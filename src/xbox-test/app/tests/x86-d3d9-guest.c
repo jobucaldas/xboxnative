@@ -258,9 +258,8 @@ void WINAPI entry(void) {
     UINT decl_count=0;
     if(FAILED(IDirect3DVertexDeclaration9_GetDeclaration(got_decl,0,&decl_count))||decl_count!=3)ExitProcess(85);
     D3DVERTEXELEMENT9 out_elems[4]={0};
-    UINT small_count=1;
-    if(SUCCEEDED(IDirect3DVertexDeclaration9_GetDeclaration(got_decl,out_elems,&small_count)))ExitProcess(86);
-    if(FAILED(IDirect3DVertexDeclaration9_GetDeclaration(got_decl,out_elems,&decl_count))||decl_count!=3||
+    UINT out_count=1;
+    if(FAILED(IDirect3DVertexDeclaration9_GetDeclaration(got_decl,out_elems,&out_count))||out_count!=3||
        out_elems[0].Type!=D3DDECLTYPE_FLOAT3||out_elems[1].Usage!=D3DDECLUSAGE_COLOR||out_elems[2].Stream!=0xFF)ExitProcess(86);
     IDirect3DDevice9_SetVertexDeclaration(device,0);
     IDirect3DVertexDeclaration9_Release(got_decl);

@@ -70,12 +70,16 @@ inline void d3d9_format_block(D3DFORMAT format, uint32_t& edge, uint32_t& bytes)
     switch (format) {
     case D3DFMT_DXT1: edge = 4; bytes = 8; return;
     case D3DFMT_DXT2: case D3DFMT_DXT3: case D3DFMT_DXT4: case D3DFMT_DXT5: edge = 4; bytes = 16; return;
-    case D3DFMT_A16B16G16R16: bytes = 8; return;
+    case D3DFMT_A32B32G32R32F: bytes = 16; return;
+    case D3DFMT_A16B16G16R16: case D3DFMT_A16B16G16R16F: case D3DFMT_G32R32F: bytes = 8; return;
     case D3DFMT_A8R8G8B8: case D3DFMT_X8R8G8B8: case D3DFMT_A8B8G8R8: case D3DFMT_X8B8G8R8:
     case D3DFMT_A2B10G10R10: case D3DFMT_A2R10G10B10: case D3DFMT_G16R16:
+    case D3DFMT_R32F: case D3DFMT_G16R16F: case D3DFMT_Q8W8V8U8: case D3DFMT_V16U16:
     case D3DFMT_D32: case D3DFMT_D32F_LOCKABLE: case D3DFMT_D24S8: case D3DFMT_D24X8:
     case D3DFMT_D24X4S4: case D3DFMT_D24FS8: bytes = 4; return;
+    case D3DFMT_R8G8B8: bytes = 3; return;
     case D3DFMT_R5G6B5: case D3DFMT_A1R5G5B5: case D3DFMT_X1R5G5B5: case D3DFMT_A4R4G4B4:
+    case D3DFMT_R16F: case D3DFMT_V8U8:
     case D3DFMT_A8L8: case D3DFMT_L16: case D3DFMT_D16_LOCKABLE: case D3DFMT_D16: bytes = 2; return;
     case D3DFMT_A8: case D3DFMT_L8: bytes = 1; return;
     default: bytes = 0; return;
@@ -358,7 +362,7 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     method("IDirect3DStateBlock9",4,1,[](Proxy& p,Cpu&){return uint32_t(static_cast<IDirect3DStateBlock9*>(p.host)->Capture());});
     method("IDirect3DStateBlock9",5,1,[](Proxy& p,Cpu&){return uint32_t(static_cast<IDirect3DStateBlock9*>(p.host)->Apply());});
     method("IDirect3DVertexDeclaration9",3,2,[&s](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;IDirect3DDevice9* x=nullptr;HRESULT hr=static_cast<IDirect3DVertexDeclaration9*>(p.host)->GetDevice(&x);if(SUCCEEDED(hr))c.mem.w32(c.arg(1),d3d9_wrap_device(s,c,x));else c.mem.w32(c.arg(1),0);return uint32_t(hr);});
-    method("IDirect3DVertexDeclaration9",4,3,[](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;auto* decl=static_cast<IDirect3DVertexDeclaration9*>(p.host);UINT needed=0;HRESULT hr=decl->GetDeclaration(nullptr,&needed);if(FAILED(hr))return uint32_t(hr);if(!c.arg(1)){c.mem.w32(c.arg(2),needed);return uint32_t(hr);}UINT cap=c.mem.r32(c.arg(2));if(cap<needed)return D3DERR_INVALIDCALL;std::vector<D3DVERTEXELEMENT9> elems(needed);UINT count=needed;hr=decl->GetDeclaration(elems.data(),&count);if(SUCCEEDED(hr)){if(count)c.mem.write_bytes(c.arg(1),elems.data(),count*sizeof(D3DVERTEXELEMENT9));c.mem.w32(c.arg(2),count);}return uint32_t(hr);});
+    method("IDirect3DVertexDeclaration9",4,3,[](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;auto* decl=static_cast<IDirect3DVertexDeclaration9*>(p.host);UINT needed=0;HRESULT hr=decl->GetDeclaration(nullptr,&needed);if(FAILED(hr))return uint32_t(hr);if(!c.arg(1)){c.mem.w32(c.arg(2),needed);return uint32_t(hr);}std::vector<D3DVERTEXELEMENT9> elems(needed);UINT count=needed;hr=decl->GetDeclaration(elems.data(),&count);if(SUCCEEDED(hr)){if(count)c.mem.write_bytes(c.arg(1),elems.data(),count*sizeof(D3DVERTEXELEMENT9));c.mem.w32(c.arg(2),count);}return uint32_t(hr);});
     method("IDirect3DVertexShader9",3,2,[&s](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;IDirect3DDevice9* x=nullptr;HRESULT hr=static_cast<IDirect3DVertexShader9*>(p.host)->GetDevice(&x);if(SUCCEEDED(hr))c.mem.w32(c.arg(1),d3d9_wrap_device(s,c,x));else c.mem.w32(c.arg(1),0);return uint32_t(hr);});
     method("IDirect3DVertexShader9",4,3,[](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;auto* shader=static_cast<IDirect3DVertexShader9*>(p.host);UINT needed=0;HRESULT hr=shader->GetFunction(nullptr,&needed);if(FAILED(hr))return uint32_t(hr);if(!c.arg(1)){c.mem.w32(c.arg(2),needed);return uint32_t(hr);}UINT cap=c.mem.r32(c.arg(2));if(cap<needed)return D3DERR_INVALIDCALL;std::vector<uint8_t> bytes(needed);UINT size=needed;hr=shader->GetFunction(bytes.data(),&size);if(SUCCEEDED(hr)&&size)c.mem.write_bytes(c.arg(1),bytes.data(),size);return uint32_t(hr);});
     method("IDirect3DPixelShader9",3,2,[&s](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;IDirect3DDevice9* x=nullptr;HRESULT hr=static_cast<IDirect3DPixelShader9*>(p.host)->GetDevice(&x);if(SUCCEEDED(hr))c.mem.w32(c.arg(1),d3d9_wrap_device(s,c,x));else c.mem.w32(c.arg(1),0);return uint32_t(hr);});
