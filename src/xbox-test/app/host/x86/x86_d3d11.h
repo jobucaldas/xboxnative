@@ -5,6 +5,7 @@
 // direction-aware Map, queries, copies, instancing and swapchain fullscreen state.
 // Phase 3 adds 1D/3D textures, UAVs, geometry/compute shaders, the GS/CS stage binds, compute and
 // indirect dispatch, CheckFeatureSupport, the common Get* state readers and GetDevice/GetResource/GetDesc.
+// Phase 4 adds deferred contexts and command lists, UAV clears and the remaining GS/CS Get* readers.
 // Every other vtable slot is a named gap: it logs "x86 D3D11 gap: Interface::Method"
 // and returns E_NOTIMPL, the same rule the D3D9 bridge applies.
 //
@@ -18,6 +19,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <tuple>
 #include <vector>
 #include "x86com.h"
 #include "x86_d3d9.h"
@@ -48,6 +50,9 @@ inline constexpr const char* const kD3D11QueryNames[] = {"QueryInterface","AddRe
 inline constexpr unsigned kD3D11QueryArgc[] = {3,1,1,2,4,4,3,1,2};
 inline constexpr const char* const kD3D11ChildNames[] = {"QueryInterface","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface"};
 inline constexpr unsigned kD3D11ChildArgc[] = {3,1,1,2,4,4,3};
+// ID3D11CommandList: ID3D11DeviceChild + GetContextFlags.
+inline constexpr const char* const kD3D11CommandListNames[] = {"QueryInterface","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","GetContextFlags"};
+inline constexpr unsigned kD3D11CommandListArgc[] = {3,1,1,2,4,4,3,1};
 inline constexpr const char* const kD3D11StateNames[] = {"QueryInterface","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","GetDesc"};
 inline constexpr unsigned kD3D11StateArgc[] = {3,1,1,2,4,4,3,2};
 // CheckFeatureSupport answers the plain-data queries below, each with the host struct's size. Every field is a
@@ -291,18 +296,22 @@ inline void d3d11_write_swapchain_desc(Cpu& c, uint32_t guest, const DXGI_SWAP_C
     for (unsigned i = 0; i < 15; ++i) c.mem.w32(guest + i * 4, v[i]);
 }
 
-// Map state per (host resource, subresource). Guest memory is a bump window that never frees, so each
-// subresource keeps one scratch range (grown only when a bigger map needs it) and a dropped resource
-// hands its range back to a coalescing free list for reuse. The shadow is host RAM: what the guest last wrote, so a WRITE or
-// NO_OVERWRITE map seeds its scratch from it (never reading the host's possibly write-combined memory)
-// and Unmap copies back only the bytes that differ from it, leaving earlier data and GPU-owned bytes alone.
+// Map state per (host resource, subresource, host context). Guest memory is a bump window that never frees, so each
+// entry keeps one scratch range (grown only when a bigger map needs it) and a dropped resource or context
+// hands its ranges back to a coalescing free list for reuse. Keying by context allows immediate and deferred contexts
+// to map the same dynamic resource independently without colliding or cross-contaminating NO_OVERWRITE shadows.
+// The shadow is host RAM: what that context last wrote, so a WRITE or NO_OVERWRITE map seeds its scratch from it
+// (never reading the host's possibly write-combined memory) and Unmap copies back only the bytes that differ from it,
+// leaving earlier data and GPU-owned bytes alone.
 struct D3d11MapState {
     struct Entry {
         uint32_t scratch = 0, capacity = 0, size = 0, mode = 0; void* host = nullptr; bool active = false;
         std::vector<uint8_t> shadow; bool shadow_valid = false;
     };
-    std::map<std::pair<void*, uint32_t>, Entry> entries;
+    using Key = std::tuple<void*, uint32_t, void*>;
+    std::map<Key, Entry> entries;
     std::set<void*> hooked;                                    // resources whose proxy release drops their entries
+    std::set<void*> hooked_contexts;                           // deferred contexts whose proxy release drops their entries
     // {guest address, capacity} ranges no resource owns: sorted by address and never adjacent, because
     // give_back merges neighbours. Ranges are multiples of 16 bytes, like the bump window's alignment.
     std::vector<std::pair<uint32_t, uint32_t>> free_scratch;
@@ -311,7 +320,7 @@ struct D3d11MapState {
         if (it + 1 != free_scratch.end() && it->first + it->second == (it + 1)->first) { it->second += (it + 1)->second; free_scratch.erase(it + 1); }
         if (it != free_scratch.begin() && (it - 1)->first + (it - 1)->second == it->first) { (it - 1)->second += it->second; free_scratch.erase(it); }
     }
-    // One range per subresource, reused while it is big enough. A bigger map takes the smallest free range
+    // One range per (resource, subresource, context), reused while it is big enough. A bigger map takes the smallest free range
     // that fits (splitting off the rest); failing that, a free range that ends at the bump cursor grows
     // into the untouched window, so released scratch never strands the 16 MiB window. A throw (the window
     // cannot hold it) leaves the entry with no scratch and the list consistent.
@@ -339,13 +348,29 @@ struct D3d11MapState {
     // The guest no longer holds the resource: its scratch ranges go back to the free list.
     void drop(void* resource) {
         hooked.erase(resource);
-        for (auto it = entries.lower_bound({resource, 0}); it != entries.end() && it->first.first == resource; it = entries.erase(it))
+        for (auto it = entries.lower_bound({resource, 0u, nullptr}); it != entries.end() && std::get<0>(it->first) == resource; it = entries.erase(it))
             if (it->second.scratch) give_back(it->second.scratch, it->second.capacity);
+    }
+    // The guest released a deferred context: return its scratch ranges to the free list.
+    void drop_context(void* context) {
+        hooked_contexts.erase(context);
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (std::get<2>(it->first) == context) {
+                if (it->second.scratch) give_back(it->second.scratch, it->second.capacity);
+                it = entries.erase(it);
+            } else ++it;
+        }
     }
     // The host copy changed behind the shadow (an update or a copy), so the shadow no longer says what is there.
     void invalidate(void* resource) {
-        for (auto it = entries.lower_bound({resource, 0}); it != entries.end() && it->first.first == resource; ++it) it->second.shadow_valid = false;
+        for (auto it = entries.lower_bound({resource, 0u, nullptr}); it != entries.end() && std::get<0>(it->first) == resource; ++it) it->second.shadow_valid = false;
     }
+    // A deferred context finished recording its command list: subsequent maps start a new recording.
+    void invalidate_context(void* context) {
+        for (auto& entry : entries) if (std::get<2>(entry.first) == context) entry.second.shadow_valid = false;
+    }
+    // A command list ran: it may have changed any resource it recorded work on.
+    void invalidate_all() { for (auto& entry : entries) entry.second.shadow_valid = false; }
 };
 // Like d3d11_out for a buffer or texture: also drops the resource's map state when its proxy is released.
 template<class T> inline uint32_t d3d11_out_resource(const std::shared_ptr<D3d11MapState>& maps, ComSpace& s, Cpu& c, uint32_t out, const char* iface, HRESULT hr, T* object) {
@@ -357,6 +382,19 @@ template<class T> inline uint32_t d3d11_out_resource(const std::shared_ptr<D3d11
     if (maps->hooked.insert(p.host).second) {
         auto previous = p.host_release;
         p.host_release = [maps, host = p.host, previous]() { maps->drop(host); if (previous) previous(); };
+    }
+    return result;
+}
+// Like d3d11_out for a deferred context: drops its per-context map state when its proxy is released.
+inline uint32_t d3d11_out_context(const std::shared_ptr<D3d11MapState>& maps, ComSpace& s, Cpu& c, uint32_t out, HRESULT hr, ID3D11DeviceContext* object) {
+    uint32_t result = d3d11_out(s, c, out, "ID3D11DeviceContext", hr, object);
+    if (!out || FAILED(hr) || !object) return result;
+    uint32_t guest = c.mem.r32(out);
+    if (!guest) return result;
+    Proxy& p = s.by_guest(guest);
+    if (maps->hooked_contexts.insert(p.host).second) {
+        auto previous = p.host_release;
+        p.host_release = [maps, host = p.host, previous]() { maps->drop_context(host); if (previous) previous(); };
     }
     return result;
 }
@@ -372,6 +410,41 @@ inline uint32_t d3d11_get_device(ComSpace& s, Proxy& p, Cpu& c) {
     ID3D11Device* device = nullptr;
     d3d11_as<ID3D11DeviceChild>(p.host)->GetDevice(&device);
     return d3d11_out(s, c, c.arg(1), "ID3D11Device", S_OK, device);
+}
+// A Get* reader of a bound array (constant buffers, shader resources, samplers, UAVs): `count` slots from `start`.
+// The range is checked against the API's slot `limit` before anything is sized, so a guest count cannot size a host
+// allocation. The guest array is zeroed first: a bad pointer faults before the host hands out a reference, and an
+// unbound slot reads back null. Each returned object comes with a reference its proxy takes (or shares); `maps`
+// hooks the map state of buffer proxies and is null for everything else.
+template<class T, class Get> inline uint32_t d3d11_get_bound(const std::shared_ptr<D3d11MapState>& maps, ComSpace& s, Cpu& c, uint32_t start,
+                                                             uint32_t count, uint32_t out, uint32_t limit, const char* iface, Get get) {
+    if (start > limit || count > limit - start) return uint32_t(E_INVALIDARG);
+    if (!count) return 0;
+    if (!out) return uint32_t(E_POINTER);
+    for (uint32_t i = 0; i < count; ++i) c.mem.w32(out + 4 * i, 0);
+    std::vector<T*> objects(count, nullptr);
+    get(start, count, objects.data());
+    for (uint32_t i = 0; i < count; ++i) {
+        if (maps) d3d11_out_resource(maps, s, c, out + 4 * i, iface, S_OK, objects[i]);
+        else d3d11_out(s, c, out + 4 * i, iface, S_OK, objects[i]);
+    }
+    return 0;
+}
+// GSGetShader / CSGetShader {this, shader*, class instances*, num*}. Class instances have no guest proxy and the bridge
+// never binds one, so the host is only asked how many there are: a non-zero count with an array asked for is the named gap.
+// Wrap the returned shader reference before writing the class-instance array so a faulting array pointer never leaks it.
+template<class Shader, class Get> inline uint32_t d3d11_get_shader(ComSpace& s, Host& h, Proxy& p, Cpu& c, const char* iface, const char* gap, Get get) {
+    const uint32_t shader_out = c.arg(1), array_out = c.arg(2), num_out = c.arg(3);
+    if (array_out && !num_out) return uint32_t(E_POINTER);
+    const uint32_t capacity = num_out ? c.mem.r32(num_out) : 0;
+    if (num_out) c.mem.w32(num_out, capacity);
+    if (shader_out) c.mem.w32(shader_out, 0);
+    Shader* shader = nullptr; UINT count = 0;
+    get(shader_out ? &shader : nullptr, num_out ? &count : nullptr);
+    const uint32_t result = d3d11_out(s, c, shader_out, iface, S_OK, shader);
+    if (num_out) c.mem.w32(num_out, count);
+    if (array_out) for (uint32_t i = 0; i < count && i < capacity; ++i) c.mem.w32(array_out + 4 * i, 0);
+    return array_out && count ? d3d11_unbridged(h, p, gap) : result;
 }
 // The proxy interface that exposes a resource of this dimension; null for one the bridge has no proxy for.
 inline const char* d3d11_resource_iface(D3D11_RESOURCE_DIMENSION dim) {
@@ -449,6 +522,7 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     d3d11_iface(s, h, "ID3D11RasterizerState", kD3D11StateNames, kD3D11StateArgc);
     d3d11_iface(s, h, "ID3D11DepthStencilState", kD3D11StateNames, kD3D11StateArgc);
     d3d11_iface(s, h, "ID3D11SamplerState", kD3D11StateNames, kD3D11StateArgc);
+    d3d11_iface(s, h, "ID3D11CommandList", kD3D11CommandListNames, kD3D11CommandListArgc);
     const auto maps = std::make_shared<D3d11MapState>();
 
     // ---- IDXGISwapChain
@@ -732,7 +806,7 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
                               "ID3D11ShaderResourceView", "ID3D11DepthStencilView", "ID3D11UnorderedAccessView", "ID3D11Query",
                               "ID3D11VertexShader", "ID3D11PixelShader", "ID3D11GeometryShader", "ID3D11ComputeShader",
                               "ID3D11InputLayout", "ID3D11BlendState", "ID3D11RasterizerState", "ID3D11DepthStencilState",
-                              "ID3D11SamplerState", "ID3D11DeviceContext"})
+                              "ID3D11SamplerState", "ID3D11DeviceContext", "ID3D11CommandList"})
         s.method(iface, 3, 2, [&s](Proxy& p, Cpu& c) -> uint32_t { return d3d11_get_device(s, p, c); });
     // The resource comes back with a reference and is wrapped as the interface its dimension names. A resource
     // the guest has released is wrapped again, so its map state is hooked like any created resource.
@@ -814,7 +888,7 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         const uint32_t sub = c.arg(2), mode = c.arg(3);
         if (mode < D3D11_MAP_READ || mode > D3D11_MAP_WRITE_NO_OVERWRITE) return uint32_t(E_INVALIDARG);
         { const uint8_t zero[12] = {}; c.mem.write_bytes(c.arg(5), zero, sizeof zero); }
-        D3d11MapState::Entry& e = maps->entries[{rp.host, sub}];
+        D3d11MapState::Entry& e = maps->entries[{rp.host, sub, p.host}];
         if (e.active) return 0x887A0001u;   // DXGI_ERROR_INVALID_CALL: already mapped
         const bool diff = mode == D3D11_MAP_WRITE || mode == D3D11_MAP_WRITE_NO_OVERWRITE;
         bool seed_from_host = false;
@@ -846,7 +920,7 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     s.method("ID3D11DeviceContext", 15, 3, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1)) return 0;
         Proxy& rp = s.by_guest(c.arg(1));
-        auto it = maps->entries.find({rp.host, c.arg(2)});
+        auto it = maps->entries.find({rp.host, c.arg(2), p.host});
         if (it == maps->entries.end() || !it->second.active) return 0;
         D3d11MapState::Entry& e = it->second;
         if (e.mode != D3D11_MAP_READ) {
@@ -1162,6 +1236,96 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         if (!rects.empty()) c.mem.write_bytes(c.arg(2), rects.data(), uint32_t(rects.size() * sizeof(D3D11_RECT)));
         return 0;
     });
+
+    // ---- Phase 4: GS and CS state readers. Slot limits match the setters: 14 constant buffers, 128 shader
+    // resources, 16 samplers, 64 UAVs; a start/count past them is E_INVALIDARG, a count with no array E_POINTER.
+    s.method("ID3D11DeviceContext", 81, 4, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11Buffer>(maps, s, c, c.arg(1), c.arg(2), c.arg(3), 14, "ID3D11Buffer",
+            [&](UINT start, UINT n, ID3D11Buffer** out) { d3d11_context(p)->GSGetConstantBuffers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 87, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11ShaderResourceView>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 128, "ID3D11ShaderResourceView",
+            [&](UINT start, UINT n, ID3D11ShaderResourceView** out) { d3d11_context(p)->GSGetShaderResources(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 88, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11SamplerState>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 16, "ID3D11SamplerState",
+            [&](UINT start, UINT n, ID3D11SamplerState** out) { d3d11_context(p)->GSGetSamplers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 82, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_shader<ID3D11GeometryShader>(s, h, p, c, "ID3D11GeometryShader", "GSGetShader class instances",
+            [&](ID3D11GeometryShader** shader, UINT* n) { d3d11_context(p)->GSGetShader(shader, nullptr, n); });
+    });
+    s.method("ID3D11DeviceContext", 109, 4, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11Buffer>(maps, s, c, c.arg(1), c.arg(2), c.arg(3), 14, "ID3D11Buffer",
+            [&](UINT start, UINT n, ID3D11Buffer** out) { d3d11_context(p)->CSGetConstantBuffers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 105, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11ShaderResourceView>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 128, "ID3D11ShaderResourceView",
+            [&](UINT start, UINT n, ID3D11ShaderResourceView** out) { d3d11_context(p)->CSGetShaderResources(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 106, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11UnorderedAccessView>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 64, "ID3D11UnorderedAccessView",
+            [&](UINT start, UINT n, ID3D11UnorderedAccessView** out) { d3d11_context(p)->CSGetUnorderedAccessViews(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 108, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11SamplerState>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 16, "ID3D11SamplerState",
+            [&](UINT start, UINT n, ID3D11SamplerState** out) { d3d11_context(p)->CSGetSamplers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 107, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_shader<ID3D11ComputeShader>(s, h, p, c, "ID3D11ComputeShader", "CSGetShader class instances",
+            [&](ID3D11ComputeShader** shader, UINT* n) { d3d11_context(p)->CSGetShader(shader, nullptr, n); });
+    });
+
+    // ---- Phase 4: UAV clears. Both read four 32-bit values from the guest; the view and the values are required.
+    s.method("ID3D11DeviceContext", 51, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        Proxy& vp = s.by_guest(c.arg(1));
+        if (std::strcmp(vp.iface, "ID3D11UnorderedAccessView") != 0) return uint32_t(E_INVALIDARG);
+        UINT values[4]; auto bytes = c.mem.read_bytes(c.arg(2), sizeof values); memcpy(values, bytes.data(), sizeof values);
+        d3d11_context(p)->ClearUnorderedAccessViewUint(d3d11_as<ID3D11UnorderedAccessView>(vp.host), values); return 0;
+    });
+    s.method("ID3D11DeviceContext", 52, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        Proxy& vp = s.by_guest(c.arg(1));
+        if (std::strcmp(vp.iface, "ID3D11UnorderedAccessView") != 0) return uint32_t(E_INVALIDARG);
+        float values[4]; auto bytes = c.mem.read_bytes(c.arg(2), sizeof values); memcpy(values, bytes.data(), sizeof values);
+        d3d11_context(p)->ClearUnorderedAccessViewFloat(d3d11_as<ID3D11UnorderedAccessView>(vp.host), values); return 0;
+    });
+
+    // ---- Phase 4: deferred contexts and command lists. A deferred context is an ID3D11DeviceContext proxy like the
+    // immediate one, so every context method (GetType and GetContextFlags included) runs against its host context.
+    // A null output is passed to the host (validation only, like every other create). FinishCommandList probes the
+    // guest output first: it consumes the recorded commands, so a bad pointer must fault before the host is asked.
+    s.method("ID3D11Device", 27, 3, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        ID3D11DeviceContext* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateDeferredContext(c.arg(1), c.arg(2) ? &x : nullptr);
+        return d3d11_out_context(maps, s, c, c.arg(2), hr, x);
+    });
+    s.method("ID3D11DeviceContext", 114, 3, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        if (c.arg(2)) c.mem.w32(c.arg(2), 0);
+        ID3D11CommandList* x = nullptr;
+        HRESULT hr = d3d11_context(p)->FinishCommandList(c.arg(1), c.arg(2) ? &x : nullptr);
+        if (SUCCEEDED(hr)) maps->invalidate_context(p.host);
+        return d3d11_out(s, c, c.arg(2), "ID3D11CommandList", hr, x);
+    });
+    s.method("ID3D11DeviceContext", 58, 3, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        Proxy& list = s.by_guest(c.arg(1));
+        if (std::strcmp(list.iface, "ID3D11CommandList") != 0) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->ExecuteCommandList(d3d11_as<ID3D11CommandList>(list.host), c.arg(2));
+        maps->invalidate_all(); return 0;
+    });
+    // ID3D11CommandList: QueryInterface answers itself for IUnknown, ID3D11DeviceChild and ID3D11CommandList (taking a
+    // guest reference); the host reference is dropped with the proxy, when the guest's count reaches zero.
+    s.method("ID3D11CommandList", 0, 3, [](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        GUID iid = d3d9_read_struct<GUID>(c, c.arg(1));
+        c.mem.w32(c.arg(2), 0);
+        if (!IsEqualGUID(iid, __uuidof(IUnknown)) && !IsEqualGUID(iid, __uuidof(ID3D11DeviceChild)) && !IsEqualGUID(iid, __uuidof(ID3D11CommandList)))
+            return uint32_t(E_NOINTERFACE);
+        ++p.guest_refs; c.mem.w32(c.arg(2), p.guest); return 0;
+    });
+    s.method("ID3D11CommandList", 7, 1, [](Proxy& p, Cpu&) -> uint32_t { return d3d11_as<ID3D11CommandList>(p.host)->GetContextFlags(); });
 }
 inline void register_d3d11(Registry& r, Host& h) {
     register_d3d11_com(h.com, h);
