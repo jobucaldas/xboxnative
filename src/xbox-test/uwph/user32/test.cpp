@@ -179,8 +179,51 @@ extern "C" DWORD WINAPI u32c_entry(){
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_LBUTTONDOWN&&(fm.wParam&MK_LBUTTON));
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_MOUSEMOVE&&(fm.wParam&MK_LBUTTON));
   m.mi.dwFlags=MOUSEEVENTF_LEFTUP;check(SendInput(1,&m,sizeof m)==1&&PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_LBUTTONUP);
-  check(uwph_u32c_input_key('Q',0x10,FALSE,TRUE,1)&&(GetAsyncKeyState('Q')&0x8000));uwph_u32c_input_release_all();check(!(GetAsyncKeyState('Q')&0x8000));
-  uwph_u32c_input_set_fallback(0);while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}check(DestroyWindow(fw));check(UnregisterClassW(fc.lpszClassName,0));}
+   check(uwph_u32c_input_key('Q',0x10,FALSE,TRUE,1)&&(GetAsyncKeyState('Q')&0x8000));uwph_u32c_input_release_all();check(!(GetAsyncKeyState('Q')&0x8000));
+   while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
+   // RawInput: keyboard and mouse WM_INPUT, GetRawInputData, GetRawInputBuffer, RIDEV_NOLEGACY, GetQueueStatus.
+   {RAWINPUTDEVICE rids[2]={{1,6,RIDEV_NOLEGACY,fw},{1,2,RIDEV_NOLEGACY,fw}};
+    check(RegisterRawInputDevices(rids,2,sizeof(RAWINPUTDEVICE)));
+    INPUT rk={};rk.type=INPUT_KEYBOARD;rk.ki.wVk='R';rk.ki.wScan=0x13;
+    check(SendInput(1,&rk,sizeof(INPUT))==1&&(GetAsyncKeyState('R')&0x8000));
+    check((GetQueueStatus(QS_RAWINPUT)&QS_RAWINPUT)!=0);
+    check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_INPUT&&fm.wParam==RIM_INPUT);
+    check(!PeekMessageW(&fm,fw,0,0,PM_REMOVE)); // RIDEV_NOLEGACY suppressed WM_KEYDOWN
+    UINT rsz=0;
+    check(GetRawInputData((HRAWINPUT)fm.lParam,RID_INPUT,0,&rsz,sizeof(RAWINPUTHEADER))==0&&rsz==sizeof(RAWINPUTHEADER)+sizeof(RAWKEYBOARD));
+    RAWINPUT ri={};check(GetRawInputData((HRAWINPUT)fm.lParam,RID_INPUT,&ri,&rsz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWKEYBOARD));
+    check(ri.header.dwType==RIM_TYPEKEYBOARD&&ri.data.keyboard.VKey=='R'&&ri.data.keyboard.MakeCode==0x13&&ri.data.keyboard.Message==WM_KEYDOWN);
+    RID_DEVICE_INFO rdi={};UINT rdiSz=sizeof(rdi);
+    check(GetRawInputDeviceInfoW(ri.header.hDevice,RIDI_DEVICEINFO,&rdi,&rdiSz)==sizeof(rdi)&&rdi.dwType==RIM_TYPEKEYBOARD);
+    rk.ki.dwFlags=KEYEVENTF_KEYUP;check(SendInput(1,&rk,sizeof(INPUT))==1&&PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_INPUT);
+    while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
+    INPUT rm={};rm.type=INPUT_MOUSE;rm.mi.dx=15;rm.mi.dy=-10;rm.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_LEFTDOWN;
+    check(SendInput(1,&rm,sizeof(INPUT))==1);
+    check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_INPUT);
+    check(!PeekMessageW(&fm,fw,0,0,PM_REMOVE)); // RIDEV_NOLEGACY suppressed WM_LBUTTONDOWN/WM_MOUSEMOVE
+    rsz=sizeof(ri);check(GetRawInputData((HRAWINPUT)fm.lParam,RID_INPUT,&ri,&rsz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWMOUSE));
+    check(ri.header.dwType==RIM_TYPEMOUSE&&ri.data.mouse.lLastX==15&&ri.data.mouse.lLastY==-10&&(ri.data.mouse.usButtonFlags&RI_MOUSE_LEFT_BUTTON_DOWN));
+    rdiSz=sizeof(rdi);check(GetRawInputDeviceInfoW(ri.header.hDevice,RIDI_DEVICEINFO,&rdi,&rdiSz)==sizeof(rdi)&&rdi.dwType==RIM_TYPEMOUSE);
+    char mname[128]={};UINT mnameSz=sizeof(mname);
+    check(GetRawInputDeviceInfoA(ri.header.hDevice,RIDI_DEVICENAME,mname,&mnameSz)>0&&mname[0]=='\\');
+    rm.mi.dx=0;rm.mi.dy=0;rm.mi.dwFlags=MOUSEEVENTF_LEFTUP|MOUSEEVENTF_WHEEL;rm.mi.mouseData=DWORD(-120);
+    check(SendInput(1,&rm,sizeof(INPUT))==1);
+    // Test GetRawInputBuffer on the queued packet(s).
+    BYTE rbuf[256]={};UINT rbufSz=sizeof(rbuf);
+    // Earlier packets left the queue through PeekMessage: only left-up and the wheel remain.
+    check(GetRawInputBuffer((PRAWINPUT)rbuf,&rbufSz,sizeof(RAWINPUTHEADER))==2);
+    check(!PeekMessageW(&fm,fw,0,0,PM_REMOVE));
+    // Relative SendInput reports its own dx/dy to raw input even after SetCursorPos moved the cursor.
+    SetCursorPos(300,200);
+    rm.mi.dx=7;rm.mi.dy=-3;rm.mi.dwFlags=MOUSEEVENTF_MOVE;rm.mi.mouseData=0;
+    check(SendInput(1,&rm,sizeof(INPUT))==1&&PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_INPUT);
+    rsz=sizeof(ri);check(GetRawInputData((HRAWINPUT)fm.lParam,RID_INPUT,&ri,&rsz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWMOUSE));
+    check(ri.data.mouse.lLastX==7&&ri.data.mouse.lLastY==-3);
+    check(!PeekMessageW(&fm,fw,0,0,PM_REMOVE));
+    rids[0].dwFlags=RIDEV_REMOVE;rids[0].hwndTarget=0;rids[1].dwFlags=RIDEV_REMOVE;rids[1].hwndTarget=0;
+    check(RegisterRawInputDevices(rids,2,sizeof(RAWINPUTDEVICE)));
+    uwph_u32c_input_release_all();SetCursorPos(960,540);}
+   uwph_u32c_input_set_fallback(0);while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}check(DestroyWindow(fw));check(UnregisterClassW(fc.lpszClassName,0));}
  // ANSI class and messages over the W records: window text converts, posted messages pass through.
  {WNDCLASSA ac={};ac.lpfnWndProc=ansiProc;ac.lpszClassName="u32cansi";check(RegisterClassA(&ac));
   HWND ah=CreateWindowExA(0,"u32cansi","",0,0,0,10,10,0,0,0,0);check(ah);

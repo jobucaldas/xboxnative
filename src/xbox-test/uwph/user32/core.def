@@ -292,3 +292,5 @@ EXPORTS
  IsDialogMessageA=c_IsDialogMessageA
  CheckDlgButton=c_CheckDlgButton
  IsDlgButtonChecked=c_IsDlgButtonChecked
+ uwph_u32c_raw_key
+ uwph_u32c_raw_mouse

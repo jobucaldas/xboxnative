@@ -16,6 +16,21 @@
 #include <algorithm>
 #include <cmath>
 
+#ifndef RI_MOUSE_LEFT_BUTTON_DOWN
+#define RI_MOUSE_LEFT_BUTTON_DOWN 0x0001
+#define RI_MOUSE_LEFT_BUTTON_UP 0x0002
+#define RI_MOUSE_RIGHT_BUTTON_DOWN 0x0004
+#define RI_MOUSE_RIGHT_BUTTON_UP 0x0008
+#define RI_MOUSE_MIDDLE_BUTTON_DOWN 0x0010
+#define RI_MOUSE_MIDDLE_BUTTON_UP 0x0020
+#define RI_MOUSE_BUTTON_4_DOWN 0x0040
+#define RI_MOUSE_BUTTON_4_UP 0x0080
+#define RI_MOUSE_BUTTON_5_DOWN 0x0100
+#define RI_MOUSE_BUTTON_5_UP 0x0200
+#define RI_MOUSE_WHEEL 0x0400
+#define RI_MOUSE_HWHEEL 0x0800
+#endif
+
 namespace corewindow_input {
 
 struct Exports {
@@ -29,6 +44,8 @@ struct Exports {
     BOOL (WINAPI* to_client)(HWND,POINT*)=nullptr;
     BOOL (WINAPI* set_cursor)(int,int)=nullptr;
     BOOL (WINAPI* get_cursor)(POINT*)=nullptr;
+    BOOL (WINAPI* raw_key)(HWND,UINT,UINT,BOOL,BOOL)=nullptr;      // optional: uwph_u32c_raw_key
+    BOOL (WINAPI* raw_mouse)(HWND,LONG,LONG,USHORT,USHORT)=nullptr; // optional: uwph_u32c_raw_mouse
     bool complete() const {
         return key&&post&&focus&&foreground&&is_window&&client_rect&&to_screen&&to_client&&set_cursor&&get_cursor;
     }
@@ -48,7 +65,11 @@ struct Feed {
     Exports api;
     HWND fallback=nullptr;          // the window whose swap chain is on screen
     std::array<bool,256> down{};
+    std::array<unsigned,256> scans{};
+    std::array<bool,256> ext{};
     unsigned buttons=0;
+    bool haveLastPos=false;
+    POINT lastPos{};
 
     // Focus, then foreground, then the presenting window: games that never
     // call SetFocus/SetForegroundWindow still receive their input.
@@ -83,12 +104,14 @@ struct Feed {
         else if(side==VK_LMENU||side==VK_RMENU)generic=VK_MENU;
         const bool wasDown=down[side];
         set(side,pressed);
+        if(pressed){scans[side]=scan;ext[side]=extended;}
         if(generic==VK_SHIFT)set(VK_SHIFT,down[VK_LSHIFT]||down[VK_RSHIFT]);
         else if(generic==VK_CONTROL)set(VK_CONTROL,down[VK_LCONTROL]||down[VK_RCONTROL]);
         else if(generic==VK_MENU)set(VK_MENU,down[VK_LMENU]||down[VK_RMENU]);
         else if(pressed&&wasDown)api.key(int(side),TRUE); // auto-repeat still counts as a press
         HWND window=target();
-        if(!window)return true;
+        const bool noLegacy=api.raw_key&&api.raw_key(window?window:fallback,generic,scan,extended,pressed)!=FALSE;
+        if(!window||noLegacy)return true;
         // Alt held (or F10) makes a system key, unless Ctrl is also held.
         const bool alt=down[VK_MENU];
         const bool system=(alt&&!down[VK_CONTROL])||generic==VK_F10||(generic==VK_MENU&&!down[VK_CONTROL]);
@@ -112,12 +135,14 @@ struct Feed {
 
     // The same, from a screen position (SendInput): the record cursor moves
     // (ClipCursor applies) and the guest window gets the same messages.
-    bool pointer_screen(POINT screen,unsigned pressed) {
+    // rawDelta, when given, is the unclipped relative motion reported to raw
+    // input instead of the client-position difference.
+    bool pointer_screen(POINT screen,unsigned pressed,const POINT* rawDelta=nullptr) {
         if(!api.complete()||!api.set_cursor(screen.x,screen.y))return false;
         HWND window=mouse_target();
         POINT client{};
         if(!window||!api.get_cursor(&client)||!api.to_client(window,&client))return false;
-        emit(window,client,pressed);
+        emit(window,client,pressed,rawDelta);
         return true;
     }
 
@@ -126,29 +151,46 @@ struct Feed {
         HWND window=mouse_target();
         POINT screen{};
         if(!window||!api.get_cursor(&screen))return false;
-        WPARAM state=MAKEWPARAM(WORD(modifiers()|buttons),WORD(SHORT(std::clamp(delta,-32768,32767))));
-        api.post(window,horizontal?WM_MOUSEHWHEEL:WM_MOUSEWHEEL,state,MAKELPARAM(screen.x,screen.y));
+        const SHORT clamped=SHORT(std::clamp(delta,-32768,32767));
+        const USHORT rawFlags=horizontal?RI_MOUSE_HWHEEL:RI_MOUSE_WHEEL;
+        const bool noLegacy=api.raw_mouse&&api.raw_mouse(window,0,0,rawFlags,USHORT(clamped))!=FALSE;
+        if(!noLegacy) {
+            WPARAM state=MAKEWPARAM(WORD(modifiers()|buttons),WORD(clamped));
+            api.post(window,horizontal?WM_MOUSEHWHEEL:WM_MOUSEWHEEL,state,MAKELPARAM(screen.x,screen.y));
+        }
         return true;
     }
 
     // Button transitions and the move, at a client position.
-    void emit(HWND window,POINT client,unsigned pressed) {
+    void emit(HWND window,POINT client,unsigned pressed,const POINT* rawDelta=nullptr) {
         const unsigned flags[]={Left,Right,Middle,X1,X2};
         const int keys[]={VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2};
         const UINT downs[]={WM_LBUTTONDOWN,WM_RBUTTONDOWN,WM_MBUTTONDOWN,WM_XBUTTONDOWN,WM_XBUTTONDOWN};
         const UINT ups[]={WM_LBUTTONUP,WM_RBUTTONUP,WM_MBUTTONUP,WM_XBUTTONUP,WM_XBUTTONUP};
+        const USHORT rawDowns[]={RI_MOUSE_LEFT_BUTTON_DOWN,RI_MOUSE_RIGHT_BUTTON_DOWN,RI_MOUSE_MIDDLE_BUTTON_DOWN,RI_MOUSE_BUTTON_4_DOWN,RI_MOUSE_BUTTON_5_DOWN};
+        const USHORT rawUps[]={RI_MOUSE_LEFT_BUTTON_UP,RI_MOUSE_RIGHT_BUTTON_UP,RI_MOUSE_MIDDLE_BUTTON_UP,RI_MOUSE_BUTTON_4_UP,RI_MOUSE_BUTTON_5_UP};
         pressed&=Left|Right|Middle|X1|X2;
         const unsigned changed=buttons^pressed;
+        const LONG dx=rawDelta?rawDelta->x:haveLastPos?(client.x-lastPos.x):0;
+        const LONG dy=rawDelta?rawDelta->y:haveLastPos?(client.y-lastPos.y):0;
+        lastPos=client;haveLastPos=true;
+        USHORT rawFlags=0;
+        for(unsigned i=0;i<5;++i) if(changed&flags[i]) {
+            rawFlags|=(pressed&flags[i])?rawDowns[i]:rawUps[i];
+        }
+        const bool noLegacy=api.raw_mouse&&api.raw_mouse(window,dx,dy,rawFlags,0)!=FALSE;
         const LPARAM at=MAKELPARAM(client.x,client.y);
         for(unsigned i=0;i<5;++i) if(changed&flags[i]) {
             const bool held=(pressed&flags[i])!=0;
             buttons=held?buttons|flags[i]:buttons&~flags[i];
             api.key(keys[i],held);
-            WPARAM state=modifiers()|buttons;
-            if(i>=3)state|=WPARAM(i==3?XBUTTON1:XBUTTON2)<<16;
-            api.post(window,held?downs[i]:ups[i],state,at);
+            if(!noLegacy) {
+                WPARAM state=modifiers()|buttons;
+                if(i>=3)state|=WPARAM(i==3?XBUTTON1:XBUTTON2)<<16;
+                api.post(window,held?downs[i]:ups[i],state,at);
+            }
         }
-        api.post(window,WM_MOUSEMOVE,modifiers()|buttons,at);
+        if(!noLegacy)api.post(window,WM_MOUSEMOVE,modifiers()|buttons,at);
     }
 
     // Wheel delta in WHEEL_DELTA units; lParam is the cursor in screen coordinates.
@@ -156,8 +198,16 @@ struct Feed {
         POINT client;HWND window;
         if(!place(x,y,width,height,client,window))return false;
         POINT screen{};api.get_cursor(&screen);
-        WPARAM state=MAKEWPARAM(WORD(modifiers()|buttons),WORD(SHORT(std::clamp(delta,-32768,32767))));
-        api.post(window,horizontal?WM_MOUSEHWHEEL:WM_MOUSEWHEEL,state,MAKELPARAM(screen.x,screen.y));
+        const LONG dx=haveLastPos?(client.x-lastPos.x):0;
+        const LONG dy=haveLastPos?(client.y-lastPos.y):0;
+        lastPos=client;haveLastPos=true;
+        const SHORT clamped=SHORT(std::clamp(delta,-32768,32767));
+        const USHORT rawFlags=horizontal?RI_MOUSE_HWHEEL:RI_MOUSE_WHEEL;
+        const bool noLegacy=api.raw_mouse&&api.raw_mouse(window,dx,dy,rawFlags,USHORT(clamped))!=FALSE;
+        if(!noLegacy) {
+            WPARAM state=MAKEWPARAM(WORD(modifiers()|buttons),WORD(clamped));
+            api.post(window,horizontal?WM_MOUSEHWHEEL:WM_MOUSEWHEEL,state,MAKELPARAM(screen.x,screen.y));
+        }
         return true;
     }
 
@@ -165,15 +215,25 @@ struct Feed {
     void release_all() {
         if(!api.key)return;
         const auto held=down;
+        const auto heldScans=scans;
+        const auto heldExt=ext;
         // Key-ups go where the key-downs went: the live key target.
         HWND window=target();
         for(unsigned vk=0;vk<down.size();++vk)set(vk,false);
-        if(window)for(unsigned vk=0;vk<held.size();++vk)if(held[vk]) {
+        for(unsigned vk=0;vk<held.size();++vk)if(held[vk]) {
             if(vk==VK_LSHIFT||vk==VK_RSHIFT||vk==VK_LCONTROL||vk==VK_RCONTROL||vk==VK_LMENU||vk==VK_RMENU)continue;
-            const bool alt=held[VK_MENU],ctrl=held[VK_CONTROL];
-            const bool system=(alt&&!ctrl)||vk==VK_F10||(vk==VK_MENU&&!ctrl);
-            DWORD bits=(1u<<30)|(1u<<31);if(alt&&system)bits|=1u<<29;
-            api.post(window,system?WM_SYSKEYUP:WM_KEYUP,vk,LPARAM(bits));
+            unsigned scan=heldScans[vk];
+            bool isExt=heldExt[vk];
+            if(vk==VK_SHIFT){if(held[VK_RSHIFT]){scan=heldScans[VK_RSHIFT];isExt=heldExt[VK_RSHIFT];}else if(held[VK_LSHIFT]){scan=heldScans[VK_LSHIFT];isExt=heldExt[VK_LSHIFT];}}
+            else if(vk==VK_CONTROL){if(held[VK_RCONTROL]){scan=heldScans[VK_RCONTROL];isExt=heldExt[VK_RCONTROL];}else if(held[VK_LCONTROL]){scan=heldScans[VK_LCONTROL];isExt=heldExt[VK_LCONTROL];}}
+            else if(vk==VK_MENU){if(held[VK_RMENU]){scan=heldScans[VK_RMENU];isExt=heldExt[VK_RMENU];}else if(held[VK_LMENU]){scan=heldScans[VK_LMENU];isExt=heldExt[VK_LMENU];}}
+            const bool noLegacy=api.raw_key&&api.raw_key(window?window:fallback,vk,scan,isExt,FALSE)!=FALSE;
+            if(window&&!noLegacy) {
+                const bool alt=held[VK_MENU],ctrl=held[VK_CONTROL];
+                const bool system=(alt&&!ctrl)||vk==VK_F10||(vk==VK_MENU&&!ctrl);
+                DWORD bits=(1u<<30)|(1u<<31);if(alt&&system)bits|=1u<<29;
+                api.post(window,system?WM_SYSKEYUP:WM_KEYUP,vk,LPARAM(bits));
+            }
         }
         // Mouse button-ups go where live mouse input goes.
         window=mouse_target();
@@ -181,15 +241,20 @@ struct Feed {
         const int keys[]={VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2};
         const unsigned flags[]={Left,Right,Middle,X1,X2};
         const UINT ups[]={WM_LBUTTONUP,WM_RBUTTONUP,WM_MBUTTONUP,WM_XBUTTONUP,WM_XBUTTONUP};
+        const USHORT rawUps[]={RI_MOUSE_LEFT_BUTTON_UP,RI_MOUSE_RIGHT_BUTTON_UP,RI_MOUSE_MIDDLE_BUTTON_UP,RI_MOUSE_BUTTON_4_UP,RI_MOUSE_BUTTON_5_UP};
+        USHORT upRawFlags=0;
+        for(unsigned i=0;i<5;++i)if(buttons&flags[i])upRawFlags|=rawUps[i];
+        const bool noLegacyMouse=upRawFlags&&api.raw_mouse&&api.raw_mouse(window?window:fallback,0,0,upRawFlags,0)!=FALSE;
         for(unsigned i=0;i<5;++i)if(buttons&flags[i]) {
             buttons&=~flags[i];api.key(keys[i],FALSE);
-            if(window&&haveClient) {
+            if(window&&haveClient&&!noLegacyMouse) {
                 WPARAM state=modifiers()|buttons;
                 if(i>=3)state|=WPARAM(i==3?XBUTTON1:XBUTTON2)<<16;
                 api.post(window,ups[i],state,MAKELPARAM(client.x,client.y));
             }
         }
         buttons=0;
+        haveLastPos=false;
     }
 
 private:

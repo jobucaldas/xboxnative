@@ -81,6 +81,12 @@ extern "C" UINT WINAPI c_SendInput(UINT count,Input* inputs,int size){
   } else if(in.type==0){ // INPUT_MOUSE
    const DWORD flags=in.mouse.flags;
    POINT pos{};c_GetCursorPos(&pos);
+   if((flags&MOUSEEVENTF_MOVE)&&!(flags&MOUSEEVENTF_ABSOLUTE)&&!feed.haveLastPos){
+    if(HWND mt=feed.mouse_target()){
+     POINT prev=pos;
+     if(c_ScreenToClient(mt,&prev)){feed.lastPos=prev;feed.haveLastPos=true;}
+    }
+   }
    if(flags&MOUSEEVENTF_MOVE){
     if(flags&MOUSEEVENTF_ABSOLUTE)pos={LONG((LONGLONG(in.mouse.dx)*desktopWidth)>>16),LONG((LONGLONG(in.mouse.dy)*desktopHeight)>>16)};
     else{pos.x+=in.mouse.dx;pos.y+=in.mouse.dy;}
@@ -95,7 +101,11 @@ extern "C" UINT WINAPI c_SendInput(UINT count,Input* inputs,int size){
     if(flags&MOUSEEVENTF_XDOWN)buttons|=bit;if(flags&MOUSEEVENTF_XUP)buttons&=~bit;
    }
    // No guest window yet: the cursor still moves, as on Windows.
-   if(!feed.pointer_screen(pos,buttons))c_SetCursorPos(pos.x,pos.y);
+   // Relative SendInput reports its own dx/dy to raw input, unclipped; absolute keeps the position difference.
+   POINT rawDelta{};
+   if(flags&MOUSEEVENTF_MOVE&&!(flags&MOUSEEVENTF_ABSOLUTE))rawDelta={in.mouse.dx,in.mouse.dy};
+   const bool relativeRaw=!(flags&MOUSEEVENTF_MOVE&&flags&MOUSEEVENTF_ABSOLUTE);
+   if(!feed.pointer_screen(pos,buttons,relativeRaw?&rawDelta:nullptr))c_SetCursorPos(pos.x,pos.y);
    if(flags&(MOUSEEVENTF_WHEEL|MOUSEEVENTF_HWHEEL))feed.wheel_here(SHORT(WORD(in.mouse.data)),(flags&MOUSEEVENTF_HWHEEL)!=0);
   } else {SetLastError(ERROR_NOT_SUPPORTED);break;} // INPUT_HARDWARE
  }
@@ -249,7 +259,8 @@ extern "C" DWORD WINAPI c_GetMessagePos(){return lastMessagePos;}
 extern "C" DWORD WINAPI c_GetQueueStatus(UINT flags){
  std::lock_guard<std::recursive_mutex> l(mutex);
  auto& queue=messageQueues[GetCurrentThreadId()];
- DWORD bits=queue.empty()?0:(QS_POSTMESSAGE|QS_ALLPOSTMESSAGE);
+ DWORD bits=0;
+ for(const auto& item:queue)bits|=messageCategories(item.message);
  return MAKELONG(bits&flags,bits&flags);
 }
 // No hooks are ever called here: refuse installation instead of accepting

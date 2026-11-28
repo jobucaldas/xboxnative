@@ -12,6 +12,7 @@ static corewindow_input::Feed& sharedFeed() {
         a.key=&uwph_u32c_key_event;a.post=&c_PostMessageW;a.focus=&c_GetFocus;a.foreground=&c_GetForegroundWindow;
         a.is_window=&c_IsWindow;a.client_rect=&c_GetClientRect;a.to_screen=&c_ClientToScreen;a.to_client=&c_ScreenToClient;
         a.set_cursor=&c_SetCursorPos;a.get_cursor=&c_GetCursorPos;
+        a.raw_key=&uwph_u32c_raw_key;a.raw_mouse=&uwph_u32c_raw_mouse;
         return f;
     }();
     return feed;

@@ -2,8 +2,27 @@
 // Off-device: the launcher's CoreWindow keyboard/mouse feed against the
 // packaged record DLL (window records, posted-message queue, key state).
 #include "corewindow_feed.h"
+#include "raw_input.h"
 #include <cstdio>
 #include <cstdlib>
+#include <cstddef>
+
+static_assert(sizeof(u32c_raw_input::RawInputDevice)==sizeof(RAWINPUTDEVICE),"RAWINPUTDEVICE size");
+static_assert(sizeof(u32c_raw_input::RawInputDeviceList)==sizeof(RAWINPUTDEVICELIST),"RAWINPUTDEVICELIST size");
+static_assert(sizeof(u32c_raw_input::RawInputHeader)==sizeof(RAWINPUTHEADER),"RAWINPUTHEADER size");
+static_assert(sizeof(u32c_raw_input::RawMouse)==sizeof(RAWMOUSE),"RAWMOUSE size");
+static_assert(sizeof(u32c_raw_input::RawKeyboard)==sizeof(RAWKEYBOARD),"RAWKEYBOARD size");
+static_assert(sizeof(u32c_raw_input::RawInput)==sizeof(RAWINPUT),"RAWINPUT size");
+static_assert(sizeof(u32c_raw_input::RidDeviceInfo)==sizeof(RID_DEVICE_INFO),"RID_DEVICE_INFO size");
+static_assert(offsetof(u32c_raw_input::RawMouse,usButtonFlags)==offsetof(RAWMOUSE,usButtonFlags),"usButtonFlags offset");
+static_assert(offsetof(u32c_raw_input::RawMouse,lLastX)==offsetof(RAWMOUSE,lLastX),"lLastX offset");
+static_assert(offsetof(u32c_raw_input::RawKeyboard,VKey)==offsetof(RAWKEYBOARD,VKey),"VKey offset");
+static_assert(offsetof(u32c_raw_input::RawKeyboard,Message)==offsetof(RAWKEYBOARD,Message),"Message offset");
+static_assert(u32c_raw_input::rid_input==RID_INPUT&&u32c_raw_input::rid_header==RID_HEADER,"RID_* match");
+static_assert(u32c_raw_input::ridev_nolegacy==RIDEV_NOLEGACY&&u32c_raw_input::ridev_inputsink==RIDEV_INPUTSINK,"RIDEV_* match");
+static_assert(u32c_raw_input::ri_key_break==RI_KEY_BREAK&&u32c_raw_input::ri_key_e0==RI_KEY_E0,"RI_KEY_* match");
+static_assert(u32c_raw_input::ri_mouse_wheel==RI_MOUSE_WHEEL&&u32c_raw_input::ri_mouse_hwheel==RI_MOUSE_HWHEEL,"RI_MOUSE_* match");
+
 static unsigned checks=0;
 #define CHECK(x) do{++checks;if(!(x)){printf("FAIL line %d: %s\n",__LINE__,#x);exit(1);}}while(0)
 static HMODULE dll;
@@ -106,6 +125,128 @@ int main(int argc,char** argv) {
   if(m.message==WM_RBUTTONUP)buttonUp=true;
  }
  CHECK(keyUp&&shiftUp&&buttonUp);
+ // RawInput: keyboard and mouse WM_INPUT, GetRawInputData, GetRawInputBuffer, RIDEV_NOLEGACY, RIDEV_INPUTSINK.
+ {
+  a.raw_key=api<decltype(a.raw_key)>("uwph_u32c_raw_key");
+  a.raw_mouse=api<decltype(a.raw_mouse)>("uwph_u32c_raw_mouse");
+  auto regRaw=api<decltype(&RegisterRawInputDevices)>("RegisterRawInputDevices");
+  auto getRawData=api<decltype(&GetRawInputData)>("GetRawInputData");
+  auto getRawBuf=api<decltype(&GetRawInputBuffer)>("GetRawInputBuffer");
+  auto getRawInfoW=api<decltype(&GetRawInputDeviceInfoW)>("GetRawInputDeviceInfoW");
+  auto getRawInfoA=api<decltype(&GetRawInputDeviceInfoA)>("GetRawInputDeviceInfoA");
+  auto setFg=api<decltype(&SetForegroundWindow)>("SetForegroundWindow");
+  auto destroy=api<decltype(&DestroyWindow)>("DestroyWindow");
+
+  RAWINPUTDEVICE rids[2]={{1,6,0,game},{1,2,0,game}};
+  CHECK(regRaw(rids,2,sizeof(RAWINPUTDEVICE)));
+
+  // Keyboard press + release: WM_INPUT + WM_KEY* both arrive.
+  CHECK(feed.key(VK_CONTROL,0x1D,true,true));
+  MSG m1=next(),m2=next();
+  CHECK(empty());
+  MSG rawMsg=m1.message==WM_INPUT?m1:m2;
+  MSG legMsg=m1.message==WM_INPUT?m2:m1;
+  CHECK(rawMsg.message==WM_INPUT&&rawMsg.wParam==RIM_INPUT&&legMsg.message==WM_KEYDOWN);
+  UINT sz=0;
+  CHECK(getRawData((HRAWINPUT)rawMsg.lParam,RID_HEADER,nullptr,&sz,sizeof(RAWINPUTHEADER))==0&&sz==sizeof(RAWINPUTHEADER));
+  RAWINPUTHEADER rh{};
+  CHECK(getRawData((HRAWINPUT)rawMsg.lParam,RID_HEADER,&rh,&sz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)&&rh.dwType==RIM_TYPEKEYBOARD);
+  sz=0;
+  CHECK(getRawData((HRAWINPUT)rawMsg.lParam,RID_INPUT,nullptr,&sz,sizeof(RAWINPUTHEADER))==0&&sz==sizeof(RAWINPUTHEADER)+sizeof(RAWKEYBOARD));
+  sz=sizeof(RAWINPUTHEADER);
+  RAWINPUT ri{};
+  SetLastError(0);
+  CHECK(getRawData((HRAWINPUT)rawMsg.lParam,RID_INPUT,&ri,&sz,sizeof(RAWINPUTHEADER))==(UINT)-1&&GetLastError()==ERROR_INSUFFICIENT_BUFFER);
+  CHECK(getRawData((HRAWINPUT)rawMsg.lParam,RID_INPUT,&ri,&sz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWKEYBOARD));
+  CHECK(ri.data.keyboard.VKey==VK_CONTROL&&ri.data.keyboard.MakeCode==0x1D&&(ri.data.keyboard.Flags&RI_KEY_E0)&&!(ri.data.keyboard.Flags&RI_KEY_BREAK)&&ri.data.keyboard.Message==WM_KEYDOWN);
+  RID_DEVICE_INFO rdi{};UINT rdiSz=sizeof(rdi);
+  CHECK(getRawInfoW(ri.header.hDevice,RIDI_DEVICEINFO,&rdi,&rdiSz)==sizeof(rdi)&&rdi.dwType==RIM_TYPEKEYBOARD);
+  char devNameA[128]={};UINT devNameASz=sizeof(devNameA);
+  CHECK(getRawInfoA(ri.header.hDevice,RIDI_DEVICENAME,devNameA,&devNameASz)>0&&devNameA[0]=='\\');
+  CHECK(feed.key(VK_CONTROL,0x1D,true,false));
+  m1=next();m2=next();rawMsg=m1.message==WM_INPUT?m1:m2;
+  sz=sizeof(ri);
+  CHECK(getRawData((HRAWINPUT)rawMsg.lParam,RID_INPUT,&ri,&sz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWKEYBOARD));
+  CHECK((ri.data.keyboard.Flags&RI_KEY_BREAK)&&ri.data.keyboard.Message==WM_KEYUP);
+  SetLastError(0);
+  CHECK(getRawData((HRAWINPUT)0x99999,RID_INPUT,&ri,&sz,sizeof(RAWINPUTHEADER))==(UINT)-1&&GetLastError()==ERROR_INVALID_HANDLE);
+
+  // Mouse move + button + wheel: deltas and flags.
+  CHECK(feed.pointer(480,270,1920,1080,0));
+  while(!empty()){}
+  CHECK(feed.pointer(960,540,1920,1080,corewindow_input::Left));
+  m1=next();m2=next();MSG m3=next();CHECK(empty());
+  rawMsg=m1.message==WM_INPUT?m1:(m2.message==WM_INPUT?m2:m3);
+  CHECK(rawMsg.message==WM_INPUT);
+  sz=sizeof(ri);
+  CHECK(getRawData((HRAWINPUT)rawMsg.lParam,RID_INPUT,&ri,&sz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWMOUSE));
+  CHECK(ri.header.dwType==RIM_TYPEMOUSE&&ri.data.mouse.lLastX==320&&ri.data.mouse.lLastY==180);
+  CHECK((ri.data.mouse.usButtonFlags&RI_MOUSE_LEFT_BUTTON_DOWN)!=0);
+  rdiSz=sizeof(rdi);
+  CHECK(getRawInfoW(ri.header.hDevice,RIDI_DEVICEINFO,&rdi,&rdiSz)==sizeof(rdi)&&rdi.dwType==RIM_TYPEMOUSE);
+  CHECK(feed.wheel(960,540,1920,1080,-120,false));
+  m1=next();m2=next();rawMsg=m1.message==WM_INPUT?m1:m2;
+  sz=sizeof(ri);
+  CHECK(getRawData((HRAWINPUT)rawMsg.lParam,RID_INPUT,&ri,&sz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWMOUSE));
+  CHECK((ri.data.mouse.usButtonFlags&RI_MOUSE_WHEEL)!=0&&SHORT(ri.data.mouse.usButtonData)==-120);
+  CHECK(feed.pointer(960,540,1920,1080,0));
+  while(!empty()){}
+
+  // RIDEV_NOLEGACY: suppresses WM_KEY*/WM_MOUSE*, still updates GetAsyncKeyState and delivers WM_INPUT.
+  rids[0].dwFlags=RIDEV_NOLEGACY;rids[1].dwFlags=RIDEV_NOLEGACY;
+  CHECK(regRaw(rids,2,sizeof(RAWINPUTDEVICE)));
+  CHECK(feed.key('K',0x25,false,true));
+  CHECK(async('K')&0x8000);
+  m=next();CHECK(m.message==WM_INPUT);CHECK(empty());
+  CHECK(feed.key('K',0x25,false,false));
+  m=next();CHECK(m.message==WM_INPUT);CHECK(empty());
+  CHECK(feed.pointer(1200,720,1920,1080,corewindow_input::Right));
+  CHECK(async(VK_RBUTTON)&0x8000);
+  m=next();CHECK(m.message==WM_INPUT);CHECK(empty());
+  CHECK(feed.pointer(1200,720,1920,1080,0));
+  m=next();CHECK(m.message==WM_INPUT);CHECK(empty());
+
+  // GetRawInputBuffer: drain queued packets and clear WM_INPUT from the thread queue.
+  CHECK(feed.key('M',0x32,false,true));
+  CHECK(feed.key('M',0x32,false,false));
+  CHECK(feed.wheel(1200,720,1920,1080,120,true));
+  sz=0;
+  CHECK(getRawBuf(nullptr,&sz,sizeof(RAWINPUTHEADER))==0&&sz>=sizeof(RAWINPUTHEADER)+sizeof(RAWKEYBOARD));
+  BYTE rawBuf[512]={};UINT rawBufSz=sizeof(rawBuf);
+  CHECK(getRawBuf(reinterpret_cast<PRAWINPUT>(rawBuf),&rawBufSz,sizeof(RAWINPUTHEADER))==3);
+  auto nextBlock=[](const RAWINPUT* p){
+   return reinterpret_cast<const RAWINPUT*>(reinterpret_cast<const BYTE*>(p)+((p->header.dwSize+7u)&~7u));
+  };
+  const RAWINPUT* b0=reinterpret_cast<const RAWINPUT*>(rawBuf);
+  const RAWINPUT* b1=nextBlock(b0);
+  const RAWINPUT* b2=nextBlock(b1);
+  CHECK(b0->header.dwType==RIM_TYPEKEYBOARD&&b0->data.keyboard.VKey=='M'&&b0->data.keyboard.Message==WM_KEYDOWN);
+  CHECK(b1->header.dwType==RIM_TYPEKEYBOARD&&b1->data.keyboard.VKey=='M'&&b1->data.keyboard.Message==WM_KEYUP);
+  CHECK(b2->header.dwType==RIM_TYPEMOUSE&&(b2->data.mouse.usButtonFlags&RI_MOUSE_HWHEEL)&&SHORT(b2->data.mouse.usButtonData)==120);
+  CHECK(empty());
+
+  // RIDEV_INPUTSINK: delivers RIM_INPUTSINK when target is not foreground.
+  HWND bg=create(0,cls.lpszClassName,L"",WS_POPUP|WS_VISIBLE,0,0,100,100,nullptr,nullptr,cls.hInstance,nullptr);
+  CHECK(bg&&setFg(bg));
+  rids[0]={1,6,RIDEV_INPUTSINK|RIDEV_NOLEGACY,game};
+  rids[1]={1,2,RIDEV_REMOVE,nullptr};
+  CHECK(regRaw(rids,2,sizeof(RAWINPUTDEVICE)));
+  CHECK(feed.key('N',0x31,false,true));
+  m=next();CHECK(m.hwnd==game&&m.message==WM_INPUT&&m.wParam==RIM_INPUTSINK);
+  sz=sizeof(ri);
+  CHECK(getRawData((HRAWINPUT)m.lParam,RID_INPUT,&ri,&sz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWKEYBOARD));
+  CHECK(ri.header.wParam==RIM_INPUTSINK&&ri.data.keyboard.VKey=='N');
+  CHECK(feed.key('N',0x31,false,false));
+  while(!empty()){}
+  rids[0]={1,6,RIDEV_REMOVE,nullptr};
+  CHECK(regRaw(rids,1,sizeof(RAWINPUTDEVICE)));
+  CHECK(setFg(game));
+  CHECK(destroy(bg));
+  while(!empty()){}
+  feed.haveLastPos=false;
+  a.raw_key=nullptr;
+  a.raw_mouse=nullptr;
+ }
  // A destroyed presenting window stops delivery without failing the feed.
  CHECK(api<decltype(&DestroyWindow)>("DestroyWindow")(game));while(!empty()){}
  CHECK(feed.target()==nullptr);CHECK(feed.key('A',0x1E,false,true));CHECK(empty());CHECK(!feed.pointer(1,1,2,2,0));
