@@ -50,6 +50,7 @@ struct PixelOptions {
     unsigned stageCount;
     int texcoordReg[8];         // the TEXCOORD input registers, or -1
     unsigned texcoordCount;
+    bool cube[8];               // the stage's bound texture is a cube map
 };
 
 // D3D9 token builders. The instruction length in bits 24-27 is the operand
@@ -82,8 +83,8 @@ enum {
 };
 // The shader version tokens: vs_3_0 and ps_3_0.
 enum { Vs30=0xFFFE0300u,Ps30=0xFFFF0300u };
-// D3DSTT_2D, the texture type a sampler declaration carries.
-enum { Texture2D=2u<<27 };
+// D3DSTT_2D and D3DSTT_CUBE, the texture type a sampler declaration carries.
+enum { Texture2D=2u<<27,TextureCube=3u<<27 };
 
 inline void dcl(Bytecode& b,D3DDECLUSAGE use,unsigned index,unsigned reg,DWORD type) {
     b.op(OpDcl,2);
@@ -275,7 +276,7 @@ inline unsigned writePixelShader(const PixelOptions& options,DWORD* out,unsigned
     for(unsigned i=0;i<options.stageCount;++i) {
         if(!stageUsesTexture(options.stages[i]))continue;
         b.op(OpDcl,2);
-        b.push(Texture2D);
+        b.push(options.cube[i]?TextureCube:Texture2D);
         b.push(Bytecode::dst(i,RegSampler));
     }
     // Stage 0 starts from the diffuse colour, which is D3D9's "current" there.
