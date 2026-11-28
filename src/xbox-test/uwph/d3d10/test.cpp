@@ -852,6 +852,195 @@ static void testDrawPath(ID3D10Device* device) {
     p.release(device);
 }
 
+// ----------------------------------------------------------------- stream-out
+static bool pollQuery(ID3D10Asynchronous* query,void* data,UINT size);
+// One expanded triangle as the GS writes it: three vertices, POSITION then COLOR.
+static const float soTriangle[3][8]={
+    {0.0f,0.4f,0.0f,1.0f,0.0f,1.0f,0.0f,1.0f},
+    {0.4f,-0.4f,0.0f,1.0f,0.0f,1.0f,0.0f,1.0f},
+    {-0.4f,-0.4f,0.0f,1.0f,0.0f,1.0f,0.0f,1.0f}};
+static bool sameFloats(const float* got,const float* want,unsigned count) {
+    for(unsigned i=0;i<count;++i)if(got[i]!=want[i])return false;
+    return true;
+}
+// Run `draws` point draws through the SO GS into `target` under one
+// SO_STATISTICS query, with the offsets array the caller passes (NULL
+// allowed), and answer the statistics.
+static bool soDraw(ID3D10Device* device,ID3D10GeometryShader* gs,ID3D10Buffer* target,
+                   const UINT* offsets,unsigned draws,D3D10_QUERY_DATA_SO_STATISTICS* stats) {
+    D3D10_QUERY_DESC desc{D3D10_QUERY_SO_STATISTICS,D3D10_QUERY_MISC_FLAG(0)};
+    ID3D10Query* query=nullptr;
+    CHECK_HR(device->CreateQuery(&desc,&query));
+    if(!query)return false;
+    device->SOSetTargets(1,&target,offsets);
+    device->GSSetShader(gs);
+    query->Begin();
+    for(unsigned i=0;i<draws;++i)device->Draw(1,0);
+    query->End();
+    device->GSSetShader(nullptr);
+    device->SOSetTargets(0,nullptr,nullptr);
+    const bool answered=pollQuery(query,stats,sizeof *stats);
+    CHECK(answered);
+    outNum("  SO stats written=",stats->NumPrimitivesWritten);outNum("  needed=",stats->PrimitivesStorageNeeded);
+    query->Release();
+    return answered;
+}
+// Copy a stream-out buffer into a staging twin and answer its floats.
+static bool soRead(ID3D10Device* device,ID3D10Buffer* target,UINT bytes,float* dest) {
+    D3D10_BUFFER_DESC desc{};target->GetDesc(&desc);   // CopyResource wants matching sizes
+    desc.BindFlags=0;desc.Usage=D3D10_USAGE_STAGING;
+    desc.CPUAccessFlags=D3D10_CPU_ACCESS_READ;
+    ID3D10Buffer* staging=nullptr;
+    CHECK_HR(device->CreateBuffer(&desc,nullptr,&staging));
+    if(!staging)return false;
+    device->CopyResource(staging,target);
+    void* mapped=nullptr;
+    CHECK_HR(staging->Map(D3D10_MAP_READ,0,&mapped));
+    if(mapped){
+        for(UINT i=0;i<bytes/4;++i)dest[i]=((const float*)mapped)[i];
+        staging->Unmap();
+    }
+    staging->Release();
+    return mapped!=nullptr;
+}
+static ID3D10Buffer* makeSoBuffer(ID3D10Device* device,UINT bytes) {
+    static unsigned char zeros[512];
+    D3D10_BUFFER_DESC desc{};desc.ByteWidth=bytes;desc.Usage=D3D10_USAGE_DEFAULT;desc.BindFlags=D3D10_BIND_STREAM_OUTPUT;
+    D3D10_SUBRESOURCE_DATA init{};init.pSysMem=zeros;
+    ID3D10Buffer* buffer=nullptr;
+    CHECK_HR(device->CreateBuffer(&desc,&init,&buffer));
+    return buffer;
+}
+static void testStreamOut(ID3D10Device* device) {
+    Pipeline p;
+    if(!p.make(device)){CHECK(false);return;}
+    p.bind(device);
+    D3D10_SO_DECLARATION_ENTRY declaration[]={{"SV_POSITION",0,0,4,0},{"COLOR",0,0,4,0}};
+    ID3D10GeometryShader* soGs=nullptr;
+    CHECK_HR(device->CreateGeometryShaderWithStreamOutput(d3d10_gs,sizeof d3d10_gs,declaration,2,32,&soGs));
+    ID3D10Buffer* point=makeBuffer(device,pointVertex,sizeof pointVertex,D3D10_BIND_VERTEX_BUFFER);
+    if(!soGs||!point){CHECK(false);RELEASE(soGs);RELEASE(point);p.release(device);return;}
+    const UINT zero=0;
+    device->IASetVertexBuffers(0,1,&point,&vertexStride,&zero);
+    device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
+    const UINT triangleBytes=sizeof soTriangle;   // 96
+    float got[48]{};
+    D3D10_QUERY_DATA_SO_STATISTICS stats{};
+    ID3D10Buffer* target=nullptr;
+
+    // A NULL offsets array writes from the start; the guest reads back offset 0.
+    target=makeSoBuffer(device,2*triangleBytes);
+    if(target&&soDraw(device,soGs,target,nullptr,1,&stats)) {
+        CHECK(stats.NumPrimitivesWritten==1&&stats.PrimitivesStorageNeeded==1);
+        CHECK(soRead(device,target,triangleBytes,got)&&sameFloats(got,&soTriangle[0][0],24));
+    }
+    device->SOSetTargets(1,&target,nullptr);
+    ID3D10Buffer* gotTarget=nullptr;UINT gotOffset=99;
+    device->SOGetTargets(1,&gotTarget,&gotOffset);
+    CHECK(gotTarget==target&&gotOffset==0);RELEASE(gotTarget);
+    device->SOSetTargets(0,nullptr,nullptr);
+    gotTarget=(ID3D10Buffer*)(uintptr_t)1;
+    device->SOGetTargets(1,&gotTarget,nullptr);
+    CHECK(gotTarget==nullptr);   // count 0 unbinds
+    RELEASE(target);
+
+    // Two draws under one query: both primitives counted, both triangles written.
+    target=makeSoBuffer(device,2*triangleBytes);
+    if(target&&soDraw(device,soGs,target,&zero,2,&stats)) {
+        CHECK(stats.NumPrimitivesWritten==2&&stats.PrimitivesStorageNeeded==2);
+        CHECK(soRead(device,target,2*triangleBytes,got)
+              &&sameFloats(got,&soTriangle[0][0],24)&&sameFloats(got+24,&soTriangle[0][0],24));
+    }
+    RELEASE(target);
+
+    // A start offset is honoured: the bytes before it stay untouched.
+    target=makeSoBuffer(device,2*triangleBytes);
+    const UINT second=triangleBytes;
+    if(target&&soDraw(device,soGs,target,&second,1,&stats)) {
+        CHECK(stats.NumPrimitivesWritten==1&&stats.PrimitivesStorageNeeded==1);
+        float zeros[24]{};
+        CHECK(soRead(device,target,2*triangleBytes,got)
+              &&sameFloats(got,zeros,24)&&sameFloats(got+24,&soTriangle[0][0],24));
+    }
+    device->SOSetTargets(1,&target,&second);
+    gotOffset=0;gotTarget=nullptr;
+    device->SOGetTargets(1,&gotTarget,&gotOffset);
+    CHECK(gotTarget==target&&gotOffset==second);RELEASE(gotTarget);
+    device->SOSetTargets(0,nullptr,nullptr);
+    RELEASE(target);
+
+    // -1 appends after what the buffer already holds: the second draw lands
+    // after the first, and the guest reads the append marker back.
+    target=makeSoBuffer(device,2*triangleBytes);
+    const UINT append=(UINT)-1;
+    if(target) {
+        D3D10_QUERY_DESC desc{D3D10_QUERY_SO_STATISTICS,D3D10_QUERY_MISC_FLAG(0)};
+        ID3D10Query* query=nullptr;
+        CHECK_HR(device->CreateQuery(&desc,&query));
+        device->GSSetShader(soGs);
+        device->SOSetTargets(1,&target,&zero);
+        device->Draw(1,0);
+        device->SOSetTargets(1,&target,&append);   // same binding session: append after the first
+        query->Begin();device->Draw(1,0);query->End();
+        device->GSSetShader(nullptr);
+        device->SOSetTargets(0,nullptr,nullptr);
+        stats={};
+        CHECK(query&&pollQuery(query,&stats,sizeof stats));
+        CHECK(stats.NumPrimitivesWritten==1&&stats.PrimitivesStorageNeeded==1);
+        const bool read=soRead(device,target,2*triangleBytes,got);
+        CHECK(read&&sameFloats(got,&soTriangle[0][0],24));
+        CHECK(read&&sameFloats(got+24,&soTriangle[0][0],24));
+        RELEASE(query);
+    }
+    device->SOSetTargets(1,&target,&append);
+    gotOffset=0;gotTarget=nullptr;
+    device->SOGetTargets(1,&gotTarget,&gotOffset);
+    CHECK(gotTarget==target&&gotOffset==append);RELEASE(gotTarget);
+    device->SOSetTargets(0,nullptr,nullptr);
+    RELEASE(target);
+
+    // A buffer one vertex too small: the primitive is needed but not written.
+    target=makeSoBuffer(device,triangleBytes-32);
+    if(target&&soDraw(device,soGs,target,&zero,1,&stats)) {
+        CHECK(stats.NumPrimitivesWritten==0&&stats.PrimitivesStorageNeeded==1);
+    }
+    RELEASE(target);
+
+    // The SO-only idiom: no render target and no pixel shader. The capture
+    // still happens, and nothing reaches the render target afterwards.
+    target=makeSoBuffer(device,triangleBytes);
+    p.target.clear(device);
+    device->PSSetShader(nullptr);
+    device->OMSetRenderTargets(0,nullptr,nullptr);
+    if(target&&soDraw(device,soGs,target,&zero,1,&stats)) {
+        CHECK(stats.NumPrimitivesWritten==1&&stats.PrimitivesStorageNeeded==1);
+        CHECK(soRead(device,target,triangleBytes,got)&&sameFloats(got,&soTriangle[0][0],24));
+    }
+    p.bind(device);
+    unsigned char px[4];
+    CHECK(p.target.pixel(device,32,32,px)&&isClear(px));
+    RELEASE(target);
+    // bind() restores the triangle list; the draws below are points again.
+    device->IASetVertexBuffers(0,1,&point,&vertexStride,&zero);
+    device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
+
+    // A PS bound with the render target attached: the capture still counts,
+    // and the rasterized triangle reaches the target too (D3D10's one stream
+    // feeds both).
+    target=makeSoBuffer(device,triangleBytes);
+    p.target.clear(device);
+    if(target&&soDraw(device,soGs,target,&zero,1,&stats)) {
+        CHECK(stats.NumPrimitivesWritten==1&&stats.PrimitivesStorageNeeded==1);
+        CHECK(soRead(device,target,triangleBytes,got)&&sameFloats(got,&soTriangle[0][0],24));
+    }
+    CHECK(p.target.pixel(device,32,32,px)&&isGreen(px));
+    RELEASE(target);
+
+    device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    point->Release();soGs->Release();
+    p.release(device);
+}
+
 // ------------------------------------------- queries, timestamps and predication
 static bool pollQuery(ID3D10Asynchronous* query,void* data,UINT size) {
     for(unsigned i=0;i<3000;++i) {
@@ -1862,6 +2051,7 @@ extern "C" DWORD WINAPI d3d10_test_entry() {
     out("INFO group refusals\n");testRefusals(device);
     out("INFO group descriptors\n");testDescriptors(device);
     out("INFO group draw-path\n");testDrawPath(device);
+    out("INFO group stream-out\n");testStreamOut(device);
     out("INFO group queries\n");testQueries(device);
     out("INFO group shader-tools\n");testShaderTools(device);
     out("INFO group adopted-objects\n");testAdoptedObjects(device);

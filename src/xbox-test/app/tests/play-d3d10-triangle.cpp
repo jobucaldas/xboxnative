@@ -89,6 +89,48 @@ static void logSoFloats(const float* values) {
     }
     emit(p,line);
 }
+// Zero SO statistics from the shim's GS: replay the same draw on the native
+// D3D11 context with one knob changed at a time, the knobs where this path
+// differs from the D3D11 fixture's passing stream-out route (rasterized stream
+// 0 vs D3D11_SO_NO_RASTERIZED_STREAM, pixel shader bound vs not). The verdict
+// is unchanged: this only logs, so the next console run says which knob matters.
+static void probeSoRoute(const char* label,ID3D10Device* device,ID3D11Device* native,
+                         ID3D11DeviceContext* context,ID3D10Buffer* soTarget,
+                         ID3D10PixelShader* ps,UINT rasterizedStream,bool psBound) {
+    const D3D11_SO_DECLARATION_ENTRY decl[2]={{0,"SV_POSITION",0,0,4,0},{0,"COLOR",0,0,4,0}};
+    const UINT stride=32;
+    ID3D11GeometryShader* gs=nullptr;ID3D11Buffer* target=nullptr;ID3D11Query* query=nullptr;
+    D3D11_QUERY_DESC queryDesc{D3D11_QUERY_SO_STATISTICS,0};
+    HRESULT hr=native->CreateGeometryShaderWithStreamOutput(d3d10_gs,sizeof d3d10_gs,decl,2,
+        &stride,1,rasterizedStream,nullptr,&gs);
+    HRESULT created=hr;
+    if(SUCCEEDED(hr))hr=native->CreateQuery(&queryDesc,&query);
+    if(SUCCEEDED(hr))hr=soTarget->QueryInterface(__uuidof(ID3D11Buffer),(void**)&target);
+    D3D11_QUERY_DATA_SO_STATISTICS got{};
+    HRESULT answer=E_FAIL;
+    if(SUCCEEDED(hr)) {
+        ID3D11Buffer* bind[1]={target};ID3D11Buffer* none[1]={nullptr};const UINT zero=0;
+        if(!psBound)device->PSSetShader(nullptr);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_POINTLIST);
+        context->GSSetShader(gs,nullptr,0);
+        context->SOSetTargets(1,bind,&zero);
+        context->Begin(query);context->Draw(1,0);context->End(query);
+        context->SOSetTargets(1,none,&zero);
+        context->GSSetShader(nullptr,nullptr,0);
+        context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        if(!psBound)device->PSSetShader(ps);
+        for(unsigned poll=0;poll<1000;++poll) {
+            answer=context->GetData(query,&got,sizeof got,0);
+            if(answer!=S_FALSE)break;
+            Sleep(1);
+        }
+    }
+    char line[256],*p=line;p=text(p,"PLAY-D3D10 SO probe ");p=text(p,label);
+    p=text(p," create=0x");p=hex(p,unsigned(created));p=text(p," data=0x");p=hex(p,unsigned(answer));
+    p=text(p," written=");p=number(p,unsigned(got.NumPrimitivesWritten));
+    p=text(p," needed=");emit(number(p,unsigned(got.PrimitivesStorageNeeded)),line);
+    if(query)query->Release();if(target)target->Release();if(gs)gs->Release();
+}
 // A 64x64 R8G8B8A8 target plus its staging copy: the pair every pass reads
 // through. Created once, cleared between passes.
 static bool makeTarget(ID3D10Device* device,ID3D10Texture2D** target,
@@ -327,6 +369,14 @@ DWORD d3d10tri_entry() {
         char line[224],*p=line;p=text(p,"PLAY-D3D10 SO d3d11 GetData hr=0x");p=hex(p,unsigned(nativeHr));
         p=text(p," written=");p=number(p,unsigned(nativeStats.NumPrimitivesWritten));
         p=text(p," needed=");emit(number(p,unsigned(nativeStats.PrimitivesStorageNeeded)),line);
+    }
+    if(d3d11Context&&d3d11Device&&soAnswered&&(stats.NumPrimitivesWritten!=1||stats.PrimitivesStorageNeeded!=1)) {
+        char line[96],*p=line;p=text(p,"PLAY-D3D10 SO probe feature-level=0x");
+        emit(hex(p,unsigned(d3d11Device->GetFeatureLevel())),line);
+        probeSoRoute("rast0-ps",device,d3d11Device,d3d11Context,soTarget,ps,0,true);
+        probeSoRoute("norast-ps",device,d3d11Device,d3d11Context,soTarget,ps,D3D11_SO_NO_RASTERIZED_STREAM,true);
+        probeSoRoute("rast0-nops",device,d3d11Device,d3d11Context,soTarget,ps,0,false);
+        probeSoRoute("norast-nops",device,d3d11Device,d3d11Context,soTarget,ps,D3D11_SO_NO_RASTERIZED_STREAM,false);
     }
     if(d3d11Stats)d3d11Stats->Release();if(d3d11Context)d3d11Context->Release();if(d3d11Device)d3d11Device->Release();
     if(!soAnswered||soQueryFailed){logSoStats(stats);logSoStage("stats",false);soStats->Release();return 37;}
