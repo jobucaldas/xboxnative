@@ -73,34 +73,55 @@ inline void reset() {
 }
 // One request. The first time an (export, version, nonNull) is seen it is
 // logged and handed to the tap; repeats are free. The tap is copied out before
-// it runs: it belongs to the launcher and takes its own lock.
-inline void observe(const char* exportName, const char* version, bool nonNull) {
-    std::string v = version ? std::string(version, strnlen(version, kMaxVersion)) : std::string("(null)");
-    std::string key = std::string(exportName) + '\x1f' + v + '\x1f' + (nonNull ? '1' : '0');
-    Tap tap;
-    Log log = nullptr;
-    bool first = false, capped = false;
-    {
-        auto& s = state();
-        std::lock_guard<std::mutex> lock(s.mutex);
-        if (s.seen.count(key)) return;
-        if (s.seen.size() >= kMaxEntries) {
-            capped = !s.full;
-            s.full = true;
-            log = s.log;
+// it runs: it belongs to the launcher and takes its own lock. Observation
+// failures never escape back into the guest or drop the provider's pointer.
+inline void observe(const char* exportName, const char* version, bool nonNull) noexcept {
+    try {
+        const bool isNull = (version == nullptr);
+        bool truncated = false;
+        std::string v;
+        if (isNull) {
+            v = "(null)";
         } else {
-            s.seen.insert(key);
-            first = true;
-            tap = s.tap;
-            log = s.log;
+            const size_t n = strnlen(version, kMaxVersion + 1);
+            truncated = n > kMaxVersion;
+            v.assign(version, truncated ? kMaxVersion : n);
+            if (truncated) v += "...(truncated)";
         }
-    }
-    if (capped && log) log("STEAM interface: inventory full, further versions are not recorded");
-    if (!first) return;
-    if (tap) tap(exportName, v, nonNull);
-    if (log)
-        log((std::string("STEAM interface: ") + exportName + " version=" + v +
-             (nonNull ? " result=ok" : " result=null")).c_str());
+        std::string key = std::string(exportName) + '\x1f' + (isNull ? 'N' : (truncated ? 'T' : 'S')) +
+                          '\x1f' + v + '\x1f' + (nonNull ? '1' : '0');
+        Tap tap;
+        Log log = nullptr;
+        bool first = false, capped = false;
+        {
+            auto& s = state();
+            std::lock_guard<std::mutex> lock(s.mutex);
+            if (s.seen.count(key)) return;
+            if (s.seen.size() >= kMaxEntries) {
+                capped = !s.full;
+                s.full = true;
+                log = s.log;
+            } else {
+                s.seen.insert(key);
+                first = true;
+                tap = s.tap;
+                log = s.log;
+            }
+        }
+        if (capped && log) {
+            try { log("STEAM interface: inventory full, further versions are not recorded"); } catch (...) {}
+        }
+        if (!first) return;
+        if (tap) {
+            try { tap(exportName, v, nonNull); } catch (...) {}
+        }
+        if (log) {
+            try {
+                log((std::string("STEAM interface: ") + exportName + " version=" + v +
+                     (nonNull ? " result=ok" : " result=null")).c_str());
+            } catch (...) {}
+        }
+    } catch (...) {}
 }
 
 // The provider's export `name` at `real`, wrapped; 0 when `name` is not one of

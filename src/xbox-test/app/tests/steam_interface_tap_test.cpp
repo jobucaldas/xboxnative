@@ -5,6 +5,7 @@
 #include "../steam_interfaces.h"
 #include <cstdio>
 #include <cstdlib>
+#include <stdexcept>
 #include <vector>
 
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); exit(1); } } while (0)
@@ -106,17 +107,38 @@ void test_null_version() {
     CHECK(tapped[0].version == "(null)");
     user(1, nullptr);
     CHECK(logs.size() == 2);
+    // Literal "(null)" is distinct from a null pointer in the dedup set.
+    CHECK(user(1, "(null)") == &fake_a);
+    CHECK(logs.size() == 3 && tapped.size() == 3 && tapped[2].version == "(null)");
     // Without a tap or a log the hooks still pass through.
     steam_interfaces::set_tap(nullptr);
     steam_interfaces::set_log(nullptr);
     CHECK(user(1, "SteamUser099") == &fake_a);
-    // An overlong version is cut, never read past the cap.
+    // Exact kMaxVersion and overlong strings sharing that prefix stay distinct and labeled.
     steam_interfaces::set_log(log_line);
+    std::string exact(steam_interfaces::kMaxVersion, 'x');
     std::string longest(1000, 'x');
+    user(1, exact.c_str());
+    CHECK(logs.size() == 4);
+    CHECK(logs.back().find("version=" + exact + " result=ok") != std::string::npos);
     user(1, longest.c_str());
-    CHECK(logs.back().find(std::string(steam_interfaces::kMaxVersion, 'x') + " ") != std::string::npos);
+    CHECK(logs.size() == 5);
+    CHECK(logs.back().find("version=" + exact + "...(truncated) result=ok") != std::string::npos);
     CHECK(logs.back().find(std::string(steam_interfaces::kMaxVersion + 1, 'x')) == std::string::npos);
-    puts("IFACE-NULL-OK: a null version is safe and a long one is bounded");
+    puts("IFACE-NULL-OK: null vs literal (null) and exact vs truncated versions are distinct");
+}
+
+void test_throwing_observers() {
+    fresh();
+    auto user = (UserFn)steam_interfaces::hook(kUser, (uintptr_t)&real_user);
+    steam_interfaces::set_tap([](const std::string&, const std::string&, bool) {
+        throw std::runtime_error("tap failure");
+    });
+    CHECK(user(1, "SteamThrowTap001") == &fake_a);
+    CHECK(logs.size() == 1 && logs[0].find("SteamThrowTap001") != std::string::npos);
+    steam_interfaces::set_log([](const char*) { throw std::runtime_error("log failure"); });
+    CHECK(user(1, "SteamThrowBoth001") == &fake_a);
+    puts("IFACE-THROW-OK: throwing tap or log does not drop the provider's pointer");
 }
 
 void test_cap() {
@@ -162,6 +184,7 @@ int main() {
     test_passthrough();
     test_dedup();
     test_null_version();
+    test_throwing_observers();
     test_cap();
     test_reset_and_remap();
     puts("STEAM-INTERFACE-TAP-OK");
