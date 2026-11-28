@@ -96,6 +96,8 @@ jobs:
           /tmp/steam-auth-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_presence_test.cpp -o /tmp/steam-presence-test
           /tmp/steam-presence-test
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_interface_tap_test.cpp -o /tmp/steam-interface-tap-test
+          /tmp/steam-interface-tap-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_leaderboards_test.cpp -o /tmp/steam-leaderboards-test
           /tmp/steam-leaderboards-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_lobbies_test.cpp -o /tmp/steam-lobbies-test

@@ -42,6 +42,7 @@ count "lobby tap cleared in the final sync" 'try{matchmaking_end();}catch(...){}
 has "lobby pushes are routed to the tap by the shared CM push handler" 'play_runtime::matchmaking_push(m.emsg,m.body);'
 has "lobby chat and game-server sets are sent without waiting for an answer" 'emsg==steam_lobbies::SendLobbyChatMsg||emsg==steam_lobbies::SetLobbyGameServer'
 grep -Fq 'matchmakingHub.reset();' "$here/../host/play_runtime.h" || { echo "launch-bugbot-guards: missing: reset_launch_config clears matchmakingHub per launch" >&2; fail=1; }
+grep -Fq 'steam_interfaces::reset();' "$here/../host/play_runtime.h" || { echo "launch-bugbot-guards: missing: reset_launch_config clears the interface inventory per launch" >&2; fail=1; }
 
 if [[ $fail -ne 0 ]]; then exit 1; fi
 echo "launch-bugbot-guards: PASS ($src)"
