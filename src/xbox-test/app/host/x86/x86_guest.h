@@ -3529,13 +3529,15 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll","SizeofResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=(c.arg(0)?c.arg(0):image_base)){set_last_error(1814);return 0;}return it->second.size;});
     reg.add("kernel32.dll","FreeResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{return resource_handles.erase(c.arg(0))?0u:1u;});
     for(bool wide:{false,true}){std::string name=wide?"LoadStringW":"LoadStringA";reg.add("user32.dll",name,Conv::Stdcall,4,[this,resource_data,wide](Cpu& c)->uint32_t{
-        uint32_t module=c.arg(0)?c.arg(0):image_base,id=c.arg(1),buffer=c.arg(2),capacity=c.arg(3);bool known=module==image_base;for(const auto& dll:dlls)if(dll.second.image.base==module)known=true;
-        if(!known||id>0xffff||!buffer){set_last_error(87);return 0;}
-        uint32_t data=0,size=0,error=0,block=id/16+1;if(!resource_data(module,6,block,false,0,false,data,size,error)){set_last_error(error);return 0;}
-        uint32_t offset=0;for(uint32_t i=0;i<16;++i){if(offset>=size){set_last_error(1814);return 0;}uint32_t length=uint32_t(mem.r(data+offset,2));offset+=2;if(i==id%16){
+        uint32_t module=c.arg(0)?c.arg(0):image_base,id=c.arg(1),buffer=c.arg(2),capacity=c.arg(3);bool known=module&&module==image_base;for(const auto& dll:dlls)if(module&&dll.second.image.base==module)known=true;
+        if(!buffer||int32_t(capacity)<0||id>0xffff){set_last_error(87);return 0;}
+        auto fail=[&](uint32_t err)->uint32_t{if(int32_t(capacity)>0&&mem.range_accessible(buffer,wide?2u:1u,PROT_W)){if(wide)mem.w(buffer,0,2);else mem.w8(buffer,0);}set_last_error(err);return 0;};
+        if(!module||!known)return fail(1813);
+        uint32_t data=0,size=0,error=0,block=id/16+1;if(!resource_data(module,6,block,false,0,false,data,size,error))return fail(error);
+        uint32_t offset=0;for(uint32_t i=0;i<16;++i){if(offset+2>size)return fail(1814);uint32_t length=uint32_t(mem.r(data+offset,2));offset+=2;if(uint64_t(offset)+uint64_t(length)*2>size)return fail(1814);if(i==id%16){
             if(!capacity){if(!wide){set_last_error(87);return 0;}mem.w32(buffer,data+offset);set_last_error(0);return length;}
             uint32_t copied=std::min<uint32_t>(length,capacity-1);for(uint32_t j=0;j<copied;++j){uint16_t ch=uint16_t(mem.r(data+offset+j*2,2));if(wide)mem.w(buffer+j*2,ch,2);else mem.w8(buffer+j,uint8_t(ch<=0xff?ch:'?'));}if(wide)mem.w(buffer+copied*2,0,2);else mem.w8(buffer+copied,0);set_last_error(0);return copied;}offset+=length*2;}
-        return 0;
+        return fail(1814);
     });}
     // GUI launcher guests have no attached console. Console-title APIs therefore
     // fail with ERROR_INVALID_HANDLE, as they do for a Windows process without one.

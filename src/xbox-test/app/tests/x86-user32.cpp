@@ -403,5 +403,314 @@ int main(int argc, char** argv) {
     host.file_call = {};
     guest.set_last_error(0); CHECK(call("LoadImageA", {0, 0x22000, 1, 0, 0, 0x10}) == 0); CHECK(guest.last_error() == 120);
     test_u32c_routes();
+
+    // Route registration checks for RawInput and newly implemented self-contained routes.
+    Route new_routes[] = {
+        {"RegisterRawInputDevices", 3, Conv::Stdcall}, {"GetRegisteredRawInputDevices", 3, Conv::Stdcall},
+        {"GetRawInputData", 5, Conv::Stdcall}, {"GetRawInputBuffer", 3, Conv::Stdcall},
+        {"GetRawInputDeviceList", 3, Conv::Stdcall}, {"GetRawInputDeviceInfoA", 4, Conv::Stdcall},
+        {"GetRawInputDeviceInfoW", 4, Conv::Stdcall}, {"GetKeyboardType", 1, Conv::Stdcall},
+        {"CallNextHookEx", 4, Conv::Stdcall}, {"LoadStringW", 4, Conv::Stdcall},
+    };
+    for (const auto& route : new_routes) {
+        auto it = reg.map.find({"user32.dll", Registry::key_sym(route.name)});
+        CHECK(it != reg.map.end());
+        if (it != reg.map.end()) { CHECK(it->second.conv == route.conv); CHECK(it->second.argc == route.argc); }
+    }
+
+    // RawInput Win32-ABI suite.
+    {
+        static_assert(sizeof(RawInputDevice32) == 12, "RawInputDevice32 size");
+        static_assert(sizeof(RawInputHeader32) == 16, "RawInputHeader32 size");
+        static_assert(sizeof(RawInputDeviceList32) == 8, "RawInputDeviceList32 size");
+        static_assert(sizeof(RidDeviceInfo32) == 32, "RidDeviceInfo32 size");
+        static_assert(raw_input_struct_size_32 == 40, "32-bit RAWINPUT size");
+
+        Memory rm; rm.map(0x1000, 0x30000, PROT_R | PROT_W); rm.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
+        ThunkTable rt; Host rh; Registry rr;
+        register_win32(rr, rh);
+        Cpu rc(rm, rt); rc.reg[ESP] = 0x2f000; rc.fs_base = 0x1000;
+        const uint32_t tid1 = 0x1001, tid2 = 0x2002;
+        rm.w32(rc.fs_base + 0x24, tid1);
+        auto rcall = [&](const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
+            unsigned index = 0; for (uint32_t v : args) rm.w32(rc.reg[ESP] + 4 + 4 * index++, v);
+            return rr.map.at({"user32.dll", Registry::key_sym(name)}).fn(rc);
+        };
+        auto r_err = [&]() { return rm.r32(rc.fs_base + 0x34); };
+        auto r_set_err = [&](uint32_t e) { rm.w32(rc.fs_base + 0x34, e); };
+
+        rh.register_window_class = [](const std::u16string& n) { return n == u"RawCls" || n == u"OtherCls"; };
+        rh.create_window = [](const Host::WindowCreate&) -> uintptr_t { return 0x8888; };
+        rh.destroy_window = [](uintptr_t h) { return h == 0x8888; };
+        const uint32_t w_raw = 0xD0F10001u;
+        rh.window_handles[w_raw] = 0x8888;
+        rh.window_threads[w_raw] = tid1;
+
+        // Device registration validation and readback.
+        const uint32_t dev_addr = 0x5000, count_addr = 0x5200;
+        auto write_rid = [&](uint32_t at, uint16_t page, uint16_t usage, uint32_t flags, uint32_t target) {
+            RawInputDevice32 d{page, usage, flags, target};
+            rm.write_bytes(at, &d, sizeof(d));
+        };
+        write_rid(dev_addr, 1, 6, 0, w_raw);
+        r_set_err(0); CHECK(rcall("RegisterRawInputDevices", {0, 1, 12}) == 0 && r_err() == 87);
+        r_set_err(0); CHECK(rcall("RegisterRawInputDevices", {dev_addr, 0, 12}) == 0 && r_err() == 87);
+        r_set_err(0); CHECK(rcall("RegisterRawInputDevices", {dev_addr, 1, 11}) == 0 && r_err() == 87);
+        write_rid(dev_addr, 1, 6, u32c_raw_input::ridev_remove, w_raw);
+        r_set_err(0); CHECK(rcall("RegisterRawInputDevices", {dev_addr, 1, 12}) == 0 && r_err() == 87);
+        write_rid(dev_addr, 1, 6, u32c_raw_input::ridev_inputsink, 0);
+        r_set_err(0); CHECK(rcall("RegisterRawInputDevices", {dev_addr, 1, 12}) == 0 && r_err() == 87);
+        write_rid(dev_addr, 1, 6, u32c_raw_input::ridev_pageonly, w_raw);
+        r_set_err(0); CHECK(rcall("RegisterRawInputDevices", {dev_addr, 1, 12}) == 0 && r_err() == 87);
+        write_rid(dev_addr, 1, 4, u32c_raw_input::ridev_nolegacy, 0);
+        r_set_err(0); CHECK(rcall("RegisterRawInputDevices", {dev_addr, 1, 12}) == 0 && r_err() == 87);
+        write_rid(dev_addr, 1, 6, 0, 0xdeadbeefu);
+        r_set_err(0); CHECK(rcall("RegisterRawInputDevices", {dev_addr, 1, 12}) == 0 && r_err() == 1400);
+
+        write_rid(dev_addr, 1, 6, u32c_raw_input::ridev_inputsink | u32c_raw_input::ridev_nolegacy, w_raw);
+        write_rid(dev_addr + 12, 1, 2, 0, 0);
+        CHECK(rcall("RegisterRawInputDevices", {dev_addr, 2, 12}) == 1);
+        rm.w32(count_addr, 0);
+        CHECK(rcall("GetRegisteredRawInputDevices", {0, count_addr, 12}) == 0 && rm.r32(count_addr) == 2);
+        rm.w32(count_addr, 1);
+        r_set_err(0); CHECK(rcall("GetRegisteredRawInputDevices", {dev_addr + 64, count_addr, 12}) == ~0u && r_err() == 122 && rm.r32(count_addr) == 2);
+        CHECK(rcall("GetRegisteredRawInputDevices", {dev_addr + 64, count_addr, 12}) == 2 && rm.r32(count_addr) == 2);
+        RawInputDevice32 rb[2]{};
+        auto rb_bytes = rm.read_bytes(dev_addr + 64, sizeof(rb));
+        std::memcpy(rb, rb_bytes.data(), sizeof(rb));
+        CHECK(rb[0].usUsagePage == 1 && rb[0].usUsage == 6 && rb[0].hwndTarget == w_raw);
+        CHECK(rb[1].usUsagePage == 1 && rb[1].usUsage == 2 && rb[1].hwndTarget == 0);
+
+        write_rid(dev_addr, 1, 6, u32c_raw_input::ridev_remove, 0);
+        CHECK(rcall("RegisterRawInputDevices", {dev_addr, 1, 12}) == 1);
+        CHECK(rcall("GetRegisteredRawInputDevices", {0, count_addr, 12}) == 0 && rm.r32(count_addr) == 1);
+
+        // Device list and info when empty.
+        rm.w32(count_addr, 99);
+        CHECK(rcall("GetRawInputDeviceList", {0, count_addr, 8}) == 0 && rm.r32(count_addr) == 0);
+        r_set_err(0); CHECK(rcall("GetRawInputDeviceList", {0, count_addr, 7}) == ~0u && r_err() == 87);
+        r_set_err(0); CHECK(rcall("GetRawInputDeviceInfoW", {1, u32c_raw_input::ridi_device_info, 0, count_addr}) == ~0u && r_err() == 6);
+
+        // Device list and info with virtual keyboard, mouse, and HID devices.
+        rh.raw_input.add_virtual_keyboard(101);
+        rh.raw_input.add_virtual_mouse(102);
+        rh.raw_input.add_virtual_hid(103, u"\\\\?\\HID#VID_045E&PID_02EA", {0x045Eu, 0x02EAu, 0x0100u, 1u, 5u}, {0xAA, 0xBB, 0xCC});
+        rm.w32(count_addr, 0);
+        CHECK(rcall("GetRawInputDeviceList", {0, count_addr, 8}) == 0 && rm.r32(count_addr) == 3);
+        rm.w32(count_addr, 2);
+        const uint32_t list_addr = 0x6000;
+        r_set_err(0); CHECK(rcall("GetRawInputDeviceList", {list_addr, count_addr, 8}) == ~0u && r_err() == 122 && rm.r32(count_addr) == 3);
+        CHECK(rcall("GetRawInputDeviceList", {list_addr, count_addr, 8}) == 3);
+        CHECK(rm.r32(list_addr) == 101 && rm.r32(list_addr + 4) == u32c_raw_input::rim_type_keyboard);
+        CHECK(rm.r32(list_addr + 8) == 102 && rm.r32(list_addr + 12) == u32c_raw_input::rim_type_mouse);
+        CHECK(rm.r32(list_addr + 16) == 103 && rm.r32(list_addr + 20) == u32c_raw_input::rim_type_hid);
+
+        const uint32_t info_addr = 0x6400;
+        rm.w32(count_addr, 0);
+        CHECK(rcall("GetRawInputDeviceInfoA", {101, u32c_raw_input::ridi_device_info, 0, count_addr}) == 0 && rm.r32(count_addr) == 32);
+        rm.w32(count_addr, 31);
+        r_set_err(0); CHECK(rcall("GetRawInputDeviceInfoA", {101, u32c_raw_input::ridi_device_info, info_addr, count_addr}) == ~0u && r_err() == 122);
+        CHECK(rcall("GetRawInputDeviceInfoA", {101, u32c_raw_input::ridi_device_info, info_addr, count_addr}) == 32);
+        CHECK(rm.r32(info_addr) == 32 && rm.r32(info_addr + 4) == u32c_raw_input::rim_type_keyboard && rm.r32(info_addr + 20) == 12);
+
+        CHECK(rcall("GetRawInputDeviceInfoW", {103, u32c_raw_input::ridi_device_info, info_addr, count_addr}) == 32);
+        CHECK(rm.r32(info_addr + 4) == u32c_raw_input::rim_type_hid && rm.r32(info_addr + 8) == 0x045Eu && rm.r32(info_addr + 12) == 0x02EAu && rm.r(info_addr + 22, 2) == 5);
+
+        rm.w32(count_addr, 0);
+        CHECK(rcall("GetRawInputDeviceInfoA", {102, u32c_raw_input::ridi_device_name, 0, count_addr}) == 0);
+        const std::string expected_mouse_name = "\\\\?\\HID#VID_045E&PID_0002&MOU#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+        const uint32_t name_a_bytes = rm.r32(count_addr);
+        CHECK(name_a_bytes == expected_mouse_name.size() + 1 &&
+              rcall("GetRawInputDeviceInfoA", {102, u32c_raw_input::ridi_device_name, info_addr, count_addr}) == name_a_bytes &&
+              rm.read_cstr(info_addr, 128) == expected_mouse_name);
+
+        rm.w32(count_addr, 0);
+        CHECK(rcall("GetRawInputDeviceInfoW", {102, u32c_raw_input::ridi_device_name, 0, count_addr}) == 0 && rm.r32(count_addr) == name_a_bytes * 2);
+        CHECK(rcall("GetRawInputDeviceInfoW", {102, u32c_raw_input::ridi_device_name, info_addr, count_addr}) == name_a_bytes * 2 &&
+              rm.r(info_addr, 2) == '\\' && rm.r(info_addr + (name_a_bytes - 2) * 2, 2) == '}' && rm.r(info_addr + (name_a_bytes - 1) * 2, 2) == 0);
+
+        rm.w32(count_addr, 0);
+        CHECK(rcall("GetRawInputDeviceInfoA", {103, u32c_raw_input::ridi_preparsed_data, 0, count_addr}) == 0 && rm.r32(count_addr) == 3);
+        CHECK(rcall("GetRawInputDeviceInfoA", {103, u32c_raw_input::ridi_preparsed_data, info_addr, count_addr}) == 3 &&
+              rm.r8(info_addr) == 0xAA && rm.r8(info_addr + 1) == 0xBB && rm.r8(info_addr + 2) == 0xCC);
+        r_set_err(0); CHECK(rcall("GetRawInputDeviceInfoW", {103, 0x9999u, info_addr, count_addr}) == ~0u && r_err() == 87);
+
+        // Packet delivery + GetRawInputData (RID_HEADER, RID_INPUT, errors).
+        u32c_raw_input::RawMouse mouse_pkt{};
+        mouse_pkt.usFlags = u32c_raw_input::mouse_move_relative;
+        mouse_pkt.usButtonFlags = u32c_raw_input::ri_mouse_left_down;
+        mouse_pkt.lLastX = 17;
+        mouse_pkt.lLastY = -9;
+        const uint32_t h_mouse = rh.raw_input.push_mouse(tid1, w_raw, 102, u32c_raw_input::rim_input, mouse_pkt);
+
+        u32c_raw_input::RawKeyboard kbd_pkt{0x1e, u32c_raw_input::ri_key_make, 0, 'A', u32c_raw_input::wm_keydown, 0};
+        const uint32_t h_kbd = rh.raw_input.push_keyboard(tid1, w_raw, 101, u32c_raw_input::rim_input, kbd_pkt);
+
+        const uint8_t hid_raw[5] = {1, 2, 3, 4, 5}; // header(16) + hidhdr(8) + 5 = 29 bytes -> 4-byte aligns to 32!
+        const uint32_t h_hid = rh.raw_input.push_hid(tid1, w_raw, 103, u32c_raw_input::rim_input, 5, 1, hid_raw, sizeof(hid_raw));
+        const uint32_t h_other = rh.raw_input.push_keyboard(tid2, w_raw, 101, u32c_raw_input::rim_input, kbd_pkt);
+
+        const uint32_t pkt_buf = 0x7000, sz_ptr = 0x7400;
+        r_set_err(0); CHECK(rcall("GetRawInputData", {h_mouse, u32c_raw_input::rid_input, pkt_buf, sz_ptr, 15}) == ~0u && r_err() == 87);
+        r_set_err(0); CHECK(rcall("GetRawInputData", {0xdeadbeefu, u32c_raw_input::rid_input, pkt_buf, sz_ptr, 16}) == ~0u && r_err() == 6);
+        r_set_err(0); CHECK(rcall("GetRawInputData", {h_mouse, 0x12345678u, pkt_buf, sz_ptr, 16}) == ~0u && r_err() == 87);
+
+        rm.w32(sz_ptr, 0);
+        CHECK(rcall("GetRawInputData", {h_mouse, u32c_raw_input::rid_header, 0, sz_ptr, 16}) == 0 && rm.r32(sz_ptr) == 16);
+        CHECK(rcall("GetRawInputData", {h_mouse, u32c_raw_input::rid_header, pkt_buf, sz_ptr, 16}) == 16);
+        CHECK(rm.r32(pkt_buf) == u32c_raw_input::rim_type_mouse && rm.r32(pkt_buf + 4) == 40 && rm.r32(pkt_buf + 8) == 102 && rm.r32(pkt_buf + 12) == u32c_raw_input::rim_input);
+
+        rm.w32(sz_ptr, 0);
+        CHECK(rcall("GetRawInputData", {h_mouse, u32c_raw_input::rid_input, 0, sz_ptr, 16}) == 0 && rm.r32(sz_ptr) == 40);
+        rm.w32(sz_ptr, 39);
+        r_set_err(0); CHECK(rcall("GetRawInputData", {h_mouse, u32c_raw_input::rid_input, pkt_buf, sz_ptr, 16}) == ~0u && r_err() == 122 && rm.r32(sz_ptr) == 40);
+        CHECK(rcall("GetRawInputData", {h_mouse, u32c_raw_input::rid_input, pkt_buf, sz_ptr, 16}) == 40);
+        CHECK(rm.r32(pkt_buf + 16 + 12) == 17 && int32_t(rm.r32(pkt_buf + 16 + 16)) == -9);
+
+        // GetRawInputBuffer: remaining tid1 packets are h_kbd (32B) and h_hid (29B -> aligned to 32B).
+        // Let's push one more kbd after h_hid so we verify h_hid's 29B -> 32B 4-byte alignment directly!
+        const uint32_t h_kbd2 = rh.raw_input.push_keyboard(tid1, w_raw, 101, u32c_raw_input::rim_input, kbd_pkt);
+        rh.thread_messages[tid1].push_back({tid1, 0x00ffu, u32c_raw_input::rim_input, h_kbd, 1});
+        rh.thread_messages[tid1].push_back({tid1, 0x00ffu, u32c_raw_input::rim_input, h_hid, 2});
+        rh.thread_messages[tid1].push_back({tid1, 0x8001u, 11, 22, 3});
+        rh.thread_messages[tid1].push_back({tid1, 0x00ffu, u32c_raw_input::rim_input, h_kbd2, 4});
+
+        r_set_err(0); CHECK(rcall("GetRawInputBuffer", {0, sz_ptr, 15}) == ~0u && r_err() == 87);
+        rm.w32(sz_ptr, 0);
+        CHECK(rcall("GetRawInputBuffer", {0, sz_ptr, 16}) == 0 && rm.r32(sz_ptr) == 32);
+        rm.w32(sz_ptr, 31);
+        r_set_err(0); CHECK(rcall("GetRawInputBuffer", {pkt_buf, sz_ptr, 16}) == ~0u && r_err() == 122 && rm.r32(sz_ptr) == 32);
+
+        // Drain all 3 packets (32 + 32(29 aligned to 4B) + 32 = 96 bytes); h_other (tid2) untouched.
+        fill_bytes(rm, pkt_buf, 128, 0xCC);
+        rm.w32(sz_ptr, 128);
+        CHECK(rcall("GetRawInputBuffer", {pkt_buf, sz_ptr, 16}) == 3);
+        CHECK(rm.r32(pkt_buf + 4) == 32 && rm.r32(pkt_buf + 32) == u32c_raw_input::rim_type_hid && rm.r32(pkt_buf + 32 + 4) == 29);
+        CHECK(rm.r8(pkt_buf + 32 + 24) == 1 && rm.r8(pkt_buf + 32 + 28) == 5);
+        CHECK(rm.r8(pkt_buf + 32 + 29) == 0 && rm.r8(pkt_buf + 32 + 31) == 0); // 4-byte alignment padding zeroed
+        CHECK(rm.r32(pkt_buf + 64) == u32c_raw_input::rim_type_keyboard && rm.r32(pkt_buf + 64 + 4) == 32); // offset 64 = 32 + align4(29)!
+        CHECK(all_bytes(rm, pkt_buf + 96, 32, 0xCC)); // nothing written past 96 bytes
+        CHECK(rh.thread_messages[tid1].size() == 1 && rh.thread_messages[tid1].front().message == 0x8001u);
+
+        // Empty GetRawInputBuffer size query returns sizeof(RAWINPUT) == 40.
+        rm.w32(sz_ptr, 0);
+        CHECK(rcall("GetRawInputBuffer", {0, sz_ptr, 16}) == 0 && rm.r32(sz_ptr) == 40);
+        rm.w32(sz_ptr, 128);
+        CHECK(rcall("GetRawInputBuffer", {pkt_buf, sz_ptr, 16}) == 0);
+
+        // DefWindowProcA on WM_INPUT retires from GetRawInputBuffer, while GetRawInputData still succeeds.
+        const uint32_t h_def = rh.raw_input.push_keyboard(tid1, w_raw, 101, u32c_raw_input::rim_input, kbd_pkt);
+        CHECK(rcall("DefWindowProcA", {w_raw, 0x00ffu, u32c_raw_input::rim_input, h_def}) == 0);
+        rm.w32(sz_ptr, 128);
+        CHECK(rcall("GetRawInputBuffer", {pkt_buf, sz_ptr, 16}) == 0);
+        rm.w32(sz_ptr, 64);
+        CHECK(rcall("GetRawInputData", {h_def, u32c_raw_input::rid_input, pkt_buf, sz_ptr, 16}) == 32);
+
+        // tid2 still has h_other.
+        rm.w32(rc.fs_base + 0x24, tid2);
+        rm.w32(sz_ptr, 128);
+        CHECK(rcall("GetRawInputBuffer", {pkt_buf, sz_ptr, 16}) == 1 && h_other != 0);
+        CHECK(!rh.calls.count("unsupported:RegisterRawInputDevices") && !rh.calls.count("unsupported:GetRawInputData") &&
+              !rh.calls.count("unsupported:GetRawInputBuffer") && !rh.calls.count("unsupported:GetRawInputDeviceInfoW"));
+    }
+
+    // Self-contained user32 routes suite.
+    {
+        Memory um; um.map(0x1000, 0x30000, PROT_R | PROT_W); um.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
+        ThunkTable ut; Host uh; Registry ur;
+        register_win32(ur, uh);
+        register_gl(ur, uh);
+        Cpu uc(um, ut); uc.reg[ESP] = 0x2f000; uc.fs_base = 0x1000;
+        const uint32_t my_tid = 0x5555;
+        um.w32(uc.fs_base + 0x24, my_tid);
+        auto ucall = [&](const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
+            unsigned index = 0; for (uint32_t v : args) um.w32(uc.reg[ESP] + 4 + 4 * index++, v);
+            return ur.map.at({"user32.dll", Registry::key_sym(name)}).fn(uc);
+        };
+        auto u_err = [&]() { return um.r32(uc.fs_base + 0x34); };
+        auto u_set_err = [&](uint32_t e) { um.w32(uc.fs_base + 0x34, e); };
+
+        // GetKeyboardType & CallNextHookEx.
+        CHECK(ucall("GetKeyboardType", {0}) == 4 && ucall("GetKeyboardType", {1}) == 0 &&
+              ucall("GetKeyboardType", {2}) == 12 && ucall("GetKeyboardType", {99}) == 0 &&
+              ucall("GetKeyboardType", {uint32_t(-1)}) == 0);
+        CHECK(ucall("CallNextHookEx", {0, 0, 0, 0}) == 0);
+
+        // FindWindowA + CreateWindowExA/W + SetWindowTextA/W + DestroyWindow + GetLastActivePopup.
+        uh.register_window_class = [](const std::u16string& n) { return n == u"FindClsA" || n == u"FindClsW"; };
+        uintptr_t next_native = 0x9000;
+        uh.create_window = [&](const Host::WindowCreate&) -> uintptr_t { return ++next_native; };
+        uh.destroy_window = [](uintptr_t) { return true; };
+        uh.window_call = [](Host::WindowCall& q) {
+            if (q.name == "SetWindowTextA" || q.name == "SetWindowTextW") { q.supported = true; q.result = 1; }
+        };
+        const uint32_t cls_a = 0x18000, title_a = 0x18100, wc_a = 0x18200;
+        um.write_bytes(cls_a, "FindClsA", 9); um.write_bytes(title_a, "AlphaTitle", 11);
+        um.w32(wc_a, 48); um.w32(wc_a + 40, cls_a);
+        const uint32_t atom_a = ucall("RegisterClassExA", {wc_a});
+        CHECK(atom_a != 0);
+        const uint32_t hwnd_a = ucall("CreateWindowExA", {0, cls_a, title_a, 0, 0, 0, 10, 10, 0, 0, 0, 0});
+        CHECK(hwnd_a != 0);
+
+        const uint32_t cls_case = 0x18300, bad_a = 0x18340, new_title = 0x18380;
+        um.write_bytes(cls_case, "fInDcLsA", 9); um.write_bytes(bad_a, "NoMatch", 8); um.write_bytes(new_title, "BetaTitle", 10);
+        CHECK(ucall("FindWindowA", {cls_case, title_a}) == hwnd_a);
+        CHECK(ucall("FindWindowA", {atom_a, title_a}) == hwnd_a);
+        CHECK(ucall("FindWindowA", {0, title_a}) == hwnd_a);
+        CHECK(ucall("FindWindowA", {cls_case, 0}) == hwnd_a);
+        CHECK(ucall("FindWindowA", {0, 0}) == hwnd_a);
+        CHECK(ucall("FindWindowA", {bad_a, 0}) == 0 && ucall("FindWindowA", {0, bad_a}) == 0);
+        CHECK(ucall("SetWindowTextA", {hwnd_a, new_title}) == 1);
+        CHECK(ucall("FindWindowA", {0, title_a}) == 0 && ucall("FindWindowA", {cls_case, new_title}) == hwnd_a);
+
+        CHECK(ucall("GetLastActivePopup", {hwnd_a}) == hwnd_a);
+        u_set_err(0); CHECK(ucall("GetLastActivePopup", {0}) == 0 && u_err() == 1400);
+        u_set_err(0); CHECK(ucall("GetLastActivePopup", {0xdeadbeefu}) == 0 && u_err() == 1400);
+
+        CHECK(ucall("DestroyWindow", {hwnd_a}) == 1);
+        CHECK(ucall("FindWindowA", {0, 0}) == 0);
+        u_set_err(0); CHECK(ucall("GetLastActivePopup", {hwnd_a}) == 0 && u_err() == 1400);
+
+        // PostThreadMessageA + PeekMessageA / GetMessageA delivery (no window_call needed).
+        uh.window_call = {};
+        u_set_err(0); CHECK(ucall("PostThreadMessageA", {0, 0x8001u, 1, 2}) == 0 && u_err() == 1444);
+        u_set_err(0); CHECK(ucall("PostThreadMessageA", {my_tid + 1, 0x8001u, 1, 2}) == 0 && u_err() == 1444);
+        CHECK(ucall("PostThreadMessageA", {my_tid, 0x8002u, 0xAAu, 0xBBu}) == 1);
+        const uint32_t msg_out = 0x6000;
+        CHECK(ucall("PeekMessageA", {msg_out, 0, 0, 0, 0}) == 1 && um.r32(msg_out + 4) == 0x8002u); // PM_NOREMOVE leaves it
+        CHECK(ucall("GetMessageA", {msg_out, 0, 0, 0}) == 1 && um.r32(msg_out) == 0 && um.r32(msg_out + 4) == 0x8002u &&
+              um.r32(msg_out + 8) == 0xAAu && um.r32(msg_out + 12) == 0xBBu);
+        CHECK(ucall("PeekMessageA", {msg_out, 0, 0, 0, 1}) == 0);
+        CHECK(ucall("PostThreadMessageA", {my_tid, 0x0012u, 77u, 0}) == 1); // WM_QUIT via PostThreadMessageA
+        CHECK(ucall("GetMessageA", {msg_out, 0, 0, 0}) == 0 && um.r32(msg_out + 4) == 0x0012u && um.r32(msg_out + 8) == 77u);
+
+        // LoadStringW against synthetic PE32 RT_STRING resource in guest memory (both standalone register_win32 and Guest).
+        const uint32_t pe_base = 0x10000, rsrc_rva = 0x200u, root = pe_base + rsrc_rva;
+        um.w(pe_base, 0x5A4Du, 2); um.w32(pe_base + 0x3c, 0x80u);
+        um.w32(pe_base + 0x80u, 0x00004550u);
+        um.w32(pe_base + 0x80u + 24 + 96 + 16, rsrc_rva);
+        um.w(root + 12, 0, 2); um.w(root + 14, 1, 2); um.w32(root + 16, 6); um.w32(root + 20, 0x80000020u);
+        um.w(root + 0x20u + 12, 0, 2); um.w(root + 0x20u + 14, 1, 2); um.w32(root + 0x30u, 1); um.w32(root + 0x34u, 0x80000040u);
+        um.w(root + 0x40u + 12, 0, 2); um.w(root + 0x40u + 14, 1, 2); um.w32(root + 0x50u, 0x0409u); um.w32(root + 0x54u, 0x60u);
+        um.w32(root + 0x60u, 0x300u); um.w32(root + 0x64u, 48u);
+        const uint32_t str_blk = pe_base + 0x300u;
+        um.w(str_blk, 0, 2);
+        um.w(str_blk + 2, 5, 2); put_wide(um, str_blk + 4, u"Hello");
+        um.w(str_blk + 14, 3, 2); put_wide(um, str_blk + 16, u"Raw");
+        const uint32_t wout = 0x7000;
+        uh.image_base = pe_base;
+        CHECK(ucall("LoadStringW", {0, 1, wout, 16}) == 5 && um.r(wout, 2) == 'H' && um.r(wout + 8, 2) == 'o' && um.r(wout + 10, 2) == 0);
+        CHECK(ucall("LoadStringW", {pe_base, 2, wout, 3}) == 2 && um.r(wout, 2) == 'R' && um.r(wout + 2, 2) == 'a' && um.r(wout + 4, 2) == 0);
+        CHECK(ucall("LoadStringW", {pe_base, 1, wout, 0}) == 5 && um.r32(wout) == str_blk + 4);
+        um.w(wout, 0x5555u, 2);
+        u_set_err(0); CHECK(ucall("LoadStringW", {pe_base, 99, wout, 16}) == 0 && um.r(wout, 2) == 0 && u_err() == 1814);
+        u_set_err(0); CHECK(ucall("LoadStringW", {pe_base, 1, 0, 16}) == 0 && u_err() == 87);
+        u_set_err(0); CHECK(ucall("LoadStringW", {pe_base, 1, wout, uint32_t(-1)}) == 0 && u_err() == 87);
+
+        // Guest::register_all LoadStringA/W bounds & null image_base guard.
+        guest.set_last_error(0); CHECK(call("LoadStringW", {0, 1, 0x6000, 16}) == 0 && guest.last_error() == 1813);
+        guest.set_last_error(0); CHECK(call("LoadStringW", {0, 1, 0x6000, uint32_t(-1)}) == 0 && guest.last_error() == 87);
+    }
+
     std::printf("x86-user32: %d checks, %d failures\n", checks, failures); return failures ? 1 : 0;
 }
