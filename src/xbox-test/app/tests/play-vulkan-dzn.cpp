@@ -24,12 +24,23 @@
 
 // The fixture links /nodefaultlib (no CRT), so it writes its stage lines with
 // WriteFile and formats the few numbers it reports by hand. Zero-initialising
-// the Vulkan structs makes the compiler emit memset, so it is provided here
-// (built with -fno-builtin so this loop is not turned back into a call).
+// or copying the Vulkan structs makes the compiler emit memset/memcpy, so both
+// are provided here (built with -fno-builtin so these loops are not turned
+// back into calls).
 extern "C" void* memset(void* dest, int value, size_t count) {
     volatile unsigned char* p = static_cast<volatile unsigned char*>(dest);
     while (count--) *p++ = static_cast<unsigned char>(value);
     return dest;
+}
+extern "C" void* memcpy(void* dest, const void* src, size_t count) {
+    volatile unsigned char* d = static_cast<volatile unsigned char*>(dest);
+    const volatile unsigned char* s = static_cast<const volatile unsigned char*>(src);
+    while (count--) *d++ = *s++;
+    return dest;
+}
+static bool strEq(const char* a, const char* b) {
+    while (*a && *a == *b) { ++a; ++b; }
+    return *a == *b;
 }
 static void emit(const char* text) {
     DWORD written = 0;
@@ -89,7 +100,7 @@ typedef struct VkFramebuffer_T* VkFramebuffer;
 typedef struct VkCommandPool_T* VkCommandPool;
 typedef struct VkAllocationCallbacks VkAllocationCallbacks;
 
-enum { VK_SUCCESS=0, VK_ERROR_INITIALIZATION_FAILED=-3, VK_ERROR_INCOMPATIBLE_DRIVER=-9, VK_TIMEOUT=2, VK_SUBOPTIMAL_KHR=1000001003 };
+enum { VK_SUCCESS=0, VK_TIMEOUT=2, VK_INCOMPLETE=5, VK_ERROR_INITIALIZATION_FAILED=-3, VK_ERROR_INCOMPATIBLE_DRIVER=-9, VK_SUBOPTIMAL_KHR=1000001003 };
 enum {
     VK_STRUCTURE_TYPE_APPLICATION_INFO=0, VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO=1,
     VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO=2, VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO=3,
@@ -105,7 +116,7 @@ enum {
 };
 enum { VK_API_VERSION_1_0=(1u<<22)|(0u<<12)|0u };
 enum { VK_QUEUE_GRAPHICS_BIT=0x1 };
-enum { VK_PRESENT_MODE_FIFO_KHR=2 };
+enum { VK_PRESENT_MODE_IMMEDIATE_KHR=0, VK_PRESENT_MODE_MAILBOX_KHR=1, VK_PRESENT_MODE_FIFO_KHR=2, VK_PRESENT_MODE_FIFO_RELAXED_KHR=3 };
 enum { VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR=0x1, VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR=0x8 };
 enum { VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT=0x10 };
 enum { VK_SHARING_MODE_EXCLUSIVE=0 };
@@ -240,24 +251,37 @@ typedef struct VkPresentInfoKHR_ {
 } VkPresentInfoKHR;
 typedef struct VkFenceCreateInfo_ { int32_t sType; const void* pNext; VkFlags flags; } VkFenceCreateInfo;
 typedef struct VkSemaphoreCreateInfo_ { int32_t sType; const void* pNext; VkFlags flags; } VkSemaphoreCreateInfo;
+typedef struct VkExtensionProperties_ { char extensionName[256]; uint32_t specVersion; } VkExtensionProperties;
 
+typedef void* (__stdcall *PFN_vkGetInstanceProcAddr)(VkInstance, const char*);
+typedef VkResult (__stdcall *PFN_vkEnumerateInstanceExtensionProperties)(const char*,uint32_t*,VkExtensionProperties*);
+typedef VkResult (__stdcall *PFN_vkEnumerateDeviceExtensionProperties)(VkPhysicalDevice,const char*,uint32_t*,VkExtensionProperties*);
 typedef VkResult (__stdcall *PFN_vkCreateInstance)(const VkInstanceCreateInfo*,const VkAllocationCallbacks*,VkInstance*);
+typedef void (__stdcall *PFN_vkDestroyInstance)(VkInstance,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkEnumeratePhysicalDevices)(VkInstance,uint32_t*,VkPhysicalDevice*);
 typedef void (__stdcall *PFN_vkGetPhysicalDeviceProperties)(VkPhysicalDevice,VkPhysicalDeviceProperties*);
 typedef void (__stdcall *PFN_vkGetPhysicalDeviceQueueFamilyProperties)(VkPhysicalDevice,uint32_t*,VkQueueFamilyProperties*);
 typedef VkResult (__stdcall *PFN_vkCreateWin32SurfaceKHR)(VkInstance,const VkWin32SurfaceCreateInfoKHR*,const VkAllocationCallbacks*,VkSurfaceKHR*);
+typedef void (__stdcall *PFN_vkDestroySurfaceKHR)(VkInstance,VkSurfaceKHR,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkGetPhysicalDeviceSurfaceSupportKHR)(VkPhysicalDevice,uint32_t,VkSurfaceKHR,uint32_t*);
 typedef VkResult (__stdcall *PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR)(VkPhysicalDevice,VkSurfaceKHR,VkSurfaceCapabilitiesKHR*);
 typedef VkResult (__stdcall *PFN_vkGetPhysicalDeviceSurfaceFormatsKHR)(VkPhysicalDevice,VkSurfaceKHR,uint32_t*,VkSurfaceFormatKHR*);
 typedef VkResult (__stdcall *PFN_vkGetPhysicalDeviceSurfacePresentModesKHR)(VkPhysicalDevice,VkSurfaceKHR,uint32_t*,int32_t*);
 typedef VkResult (__stdcall *PFN_vkCreateDevice)(VkPhysicalDevice,const VkDeviceCreateInfo*,const VkAllocationCallbacks*,VkDevice*);
+typedef void (__stdcall *PFN_vkDestroyDevice)(VkDevice,const VkAllocationCallbacks*);
+typedef VkResult (__stdcall *PFN_vkDeviceWaitIdle)(VkDevice);
 typedef void (__stdcall *PFN_vkGetDeviceQueue)(VkDevice,uint32_t,uint32_t,VkQueue*);
 typedef VkResult (__stdcall *PFN_vkCreateSwapchainKHR)(VkDevice,const VkSwapchainCreateInfoKHR*,const VkAllocationCallbacks*,VkSwapchainKHR*);
+typedef void (__stdcall *PFN_vkDestroySwapchainKHR)(VkDevice,VkSwapchainKHR,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkGetSwapchainImagesKHR)(VkDevice,VkSwapchainKHR,uint32_t*,VkImage*);
 typedef VkResult (__stdcall *PFN_vkCreateImageView)(VkDevice,const VkImageViewCreateInfo*,const VkAllocationCallbacks*,VkImageView*);
+typedef void (__stdcall *PFN_vkDestroyImageView)(VkDevice,VkImageView,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkCreateRenderPass)(VkDevice,const VkRenderPassCreateInfo*,const VkAllocationCallbacks*,VkRenderPass*);
+typedef void (__stdcall *PFN_vkDestroyRenderPass)(VkDevice,VkRenderPass,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkCreateFramebuffer)(VkDevice,const VkFramebufferCreateInfo*,const VkAllocationCallbacks*,VkFramebuffer*);
+typedef void (__stdcall *PFN_vkDestroyFramebuffer)(VkDevice,VkFramebuffer,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkCreateCommandPool)(VkDevice,const VkCommandPoolCreateInfo*,const VkAllocationCallbacks*,VkCommandPool*);
+typedef void (__stdcall *PFN_vkDestroyCommandPool)(VkDevice,VkCommandPool,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkAllocateCommandBuffers)(VkDevice,const VkCommandBufferAllocateInfo*,VkCommandBuffer*);
 typedef VkResult (__stdcall *PFN_vkBeginCommandBuffer)(VkCommandBuffer,const VkCommandBufferBeginInfo*);
 typedef void (__stdcall *PFN_vkCmdPipelineBarrier)(VkCommandBuffer,VkFlags,VkFlags,VkFlags,uint32_t,const void*,uint32_t,const void*,uint32_t,const VkImageMemoryBarrier*);
@@ -270,7 +294,9 @@ typedef VkResult (__stdcall *PFN_vkQueueWaitIdle)(VkQueue);
 typedef VkResult (__stdcall *PFN_vkAcquireNextImageKHR)(VkDevice,VkSwapchainKHR,uint64_t,VkSemaphore,VkFence,uint32_t*);
 typedef VkResult (__stdcall *PFN_vkQueuePresentKHR)(VkQueue,const VkPresentInfoKHR*);
 typedef VkResult (__stdcall *PFN_vkCreateSemaphore)(VkDevice,const VkSemaphoreCreateInfo*,const VkAllocationCallbacks*,VkSemaphore*);
+typedef void (__stdcall *PFN_vkDestroySemaphore)(VkDevice,VkSemaphore,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkCreateFence)(VkDevice,const VkFenceCreateInfo*,const VkAllocationCallbacks*,VkFence*);
+typedef void (__stdcall *PFN_vkDestroyFence)(VkDevice,VkFence,const VkAllocationCallbacks*);
 typedef VkResult (__stdcall *PFN_vkWaitForFences)(VkDevice,uint32_t,const VkFence*,uint32_t,uint64_t);
 typedef VkResult (__stdcall *PFN_vkResetFences)(VkDevice,uint32_t,const VkFence*);
 
@@ -289,6 +315,201 @@ static int fail(int code, const char* stage, VkResult result) {
     return code;
 }
 
+static void probeInstanceExtensions(HMODULE loader, PFN_vkGetInstanceProcAddr gipa) {
+    auto enumInst = (PFN_vkEnumerateInstanceExtensionProperties)gipa(nullptr, "vkEnumerateInstanceExtensionProperties");
+    if (!enumInst)
+        enumInst = (PFN_vkEnumerateInstanceExtensionProperties)GetProcAddress(loader, "vkEnumerateInstanceExtensionProperties");
+    uint32_t extCount = 0;
+    bool hasDebugUtils = false;
+    uint32_t reported = 0;
+    if (enumInst) {
+        VkResult r = enumInst(nullptr, &extCount, nullptr);
+        if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && extCount > 0) {
+            VkExtensionProperties* props = (VkExtensionProperties*)VirtualAlloc(
+                nullptr, (SIZE_T)extCount * sizeof(VkExtensionProperties),
+                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (props) {
+                uint32_t read = extCount;
+                r = enumInst(nullptr, &read, props);
+                if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+                    reported = read;
+                    for (uint32_t i = 0; i < read; ++i) {
+                        if (strEq(props[i].extensionName, "VK_EXT_debug_utils"))
+                            hasDebugUtils = true;
+                    }
+                }
+                VirtualFree(props, 0, MEM_RELEASE);
+            } else {
+                reported = extCount;
+            }
+        }
+    }
+    char line[192];
+    char* p = append(line, "PLAY-VULKAN-DZN STAGE instance-extensions count=");
+    p = appendUInt(p, reported);
+    p = append(p, " VK_EXT_debug_utils=");
+    p = append(p, hasDebugUtils ? "yes" : "no");
+    p = append(p, "\n");
+    *p = 0;
+    emit(line);
+}
+
+static void probeDeviceExtensions(VkInstance instance, VkPhysicalDevice physical, PFN_vkGetInstanceProcAddr gipa) {
+    auto enumDev = (PFN_vkEnumerateDeviceExtensionProperties)gipa(instance, "vkEnumerateDeviceExtensionProperties");
+    uint32_t extCount = 0;
+    uint32_t reported = 0;
+    bool hasSwapchain = false;
+    bool hasMemoryBudget = false;
+    bool hasMemoryPriority = false;
+    bool hasConservativeRast = false;
+    bool hasScalarBlockLayout = false;
+    if (enumDev) {
+        VkResult r = enumDev(physical, nullptr, &extCount, nullptr);
+        if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && extCount > 0) {
+            VkExtensionProperties* props = (VkExtensionProperties*)VirtualAlloc(
+                nullptr, (SIZE_T)extCount * sizeof(VkExtensionProperties),
+                MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (props) {
+                uint32_t read = extCount;
+                r = enumDev(physical, nullptr, &read, props);
+                if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
+                    reported = read;
+                    for (uint32_t i = 0; i < read; ++i) {
+                        const char* name = props[i].extensionName;
+                        if (strEq(name, "VK_KHR_swapchain")) hasSwapchain = true;
+                        else if (strEq(name, "VK_EXT_memory_budget")) hasMemoryBudget = true;
+                        else if (strEq(name, "VK_EXT_memory_priority")) hasMemoryPriority = true;
+                        else if (strEq(name, "VK_EXT_conservative_rasterization")) hasConservativeRast = true;
+                        else if (strEq(name, "VK_EXT_scalar_block_layout")) hasScalarBlockLayout = true;
+                    }
+                }
+                VirtualFree(props, 0, MEM_RELEASE);
+            } else {
+                reported = extCount;
+            }
+        }
+    }
+    char line[320];
+    char* p = append(line, "PLAY-VULKAN-DZN STAGE device-extensions count=");
+    p = appendUInt(p, reported);
+    p = append(p, " VK_KHR_swapchain="); p = append(p, hasSwapchain ? "yes" : "no");
+    p = append(p, " VK_EXT_memory_budget="); p = append(p, hasMemoryBudget ? "yes" : "no");
+    p = append(p, " VK_EXT_memory_priority="); p = append(p, hasMemoryPriority ? "yes" : "no");
+    p = append(p, " VK_EXT_conservative_rasterization="); p = append(p, hasConservativeRast ? "yes" : "no");
+    p = append(p, " VK_EXT_scalar_block_layout="); p = append(p, hasScalarBlockLayout ? "yes" : "no");
+    p = append(p, "\n");
+    *p = 0;
+    emit(line);
+}
+
+static char* appendPresentMode(char* p, int32_t mode) {
+    switch (mode) {
+    case VK_PRESENT_MODE_IMMEDIATE_KHR: return append(p, "IMMEDIATE(0)");
+    case VK_PRESENT_MODE_MAILBOX_KHR: return append(p, "MAILBOX(1)");
+    case VK_PRESENT_MODE_FIFO_KHR: return append(p, "FIFO(2)");
+    case VK_PRESENT_MODE_FIFO_RELAXED_KHR: return append(p, "FIFO_RELAXED(3)");
+    default:
+        p = append(p, "UNKNOWN(");
+        p = appendInt(p, mode);
+        return append(p, ")");
+    }
+}
+
+static VkExtent2D computeSwapchainExtent(const VkSurfaceCapabilitiesKHR& caps, uint32_t fallbackW, uint32_t fallbackH) {
+    VkExtent2D ext = caps.currentExtent;
+    if (ext.width == 0xFFFFFFFFu || ext.height == 0xFFFFFFFFu || ext.width == 0 || ext.height == 0) {
+        ext.width = fallbackW;
+        ext.height = fallbackH;
+    }
+    if (ext.width < caps.minImageExtent.width) ext.width = caps.minImageExtent.width;
+    if (ext.width > caps.maxImageExtent.width) ext.width = caps.maxImageExtent.width;
+    if (ext.height < caps.minImageExtent.height) ext.height = caps.minImageExtent.height;
+    if (ext.height > caps.maxImageExtent.height) ext.height = caps.maxImageExtent.height;
+    return ext;
+}
+
+struct FrameDispatch {
+    VkDevice device;
+    VkQueue queue;
+    VkRenderPass renderPass;
+    VkCommandPool pool;
+    VkCommandBuffer commandBuffer;
+    VkSemaphore acquired;
+    VkFence fence;
+    PFN_vkAcquireNextImageKHR acquireNextImage;
+    PFN_vkResetCommandPool resetCommandPool;
+    PFN_vkBeginCommandBuffer beginCommandBuffer;
+    PFN_vkCmdPipelineBarrier cmdPipelineBarrier;
+    PFN_vkCmdBeginRenderPass cmdBeginRenderPass;
+    PFN_vkCmdEndRenderPass cmdEndRenderPass;
+    PFN_vkEndCommandBuffer endCommandBuffer;
+    PFN_vkQueueSubmit queueSubmit;
+    PFN_vkWaitForFences waitForFences;
+    PFN_vkResetFences resetFences;
+    PFN_vkQueuePresentKHR queuePresent;
+};
+
+static int presentClearedFrames(
+    const FrameDispatch& fn, VkSwapchainKHR swapchain, const VkImage* images,
+    const VkFramebuffer* framebuffers, VkExtent2D extent,
+    float r, float g, float b, float a,
+    bool resetFirst, const char* stageName, int failBase)
+{
+    for (int frame = 0; frame < 2; ++frame) {
+        uint32_t index = 0;
+        VkResult result = fn.acquireNextImage(fn.device, swapchain, 1000000000ull, fn.acquired, nullptr, &index);
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+            return fail(failBase, "vkAcquireNextImageKHR", result);
+        // The pool has no VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, so the command buffer cannot be
+        // reset individually; resetting the pool is what returns it to the initial state. Without this the
+        // second vkBeginCommandBuffer is called on an executable buffer, which the runtime refuses.
+        if (resetFirst || frame > 0) {
+            result = fn.resetCommandPool(fn.device, fn.pool, 0);
+            if (result != VK_SUCCESS) return fail(failBase, "vkResetCommandPool", result);
+        }
+        VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
+        result = fn.beginCommandBuffer(fn.commandBuffer, &beginInfo);
+        if (result != VK_SUCCESS) return fail(failBase, "vkBeginCommandBuffer", result);
+        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageMemoryBarrier toColor{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
+            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 0, images[index], range};
+        fn.cmdPipelineBarrier(fn.commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &toColor);
+        VkClearValue clear{};
+        clear.color.r = r; clear.color.g = g; clear.color.b = b; clear.color.a = a;
+        VkRenderPassBeginInfo beginPass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, fn.renderPass,
+            framebuffers[index], {0, 0, extent}, 1, &clear};
+        fn.cmdBeginRenderPass(fn.commandBuffer, &beginPass, VK_SUBPASS_CONTENTS_INLINE);
+        fn.cmdEndRenderPass(fn.commandBuffer);
+        VkImageMemoryBarrier toPresent = toColor;
+        toPresent.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        toPresent.dstAccessMask = 0;
+        toPresent.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        fn.cmdPipelineBarrier(fn.commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &toPresent);
+        result = fn.endCommandBuffer(fn.commandBuffer);
+        if (result != VK_SUCCESS) return fail(failBase, "vkEndCommandBuffer", result);
+        VkFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &fn.acquired, &waitStage, 1, &fn.commandBuffer, 0, nullptr};
+        result = fn.queueSubmit(fn.queue, 1, &submit, fn.fence);
+        if (result != VK_SUCCESS) return fail(failBase + 1, "vkQueueSubmit", result);
+        result = fn.waitForFences(fn.device, 1, &fn.fence, 1, 1000000000ull);
+        if (result != VK_SUCCESS) return fail(failBase + 1, "vkWaitForFences", result);
+        fn.resetFences(fn.device, 1, &fn.fence);
+        VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 0, nullptr, 1, &swapchain, &index, nullptr};
+        result = fn.queuePresent(fn.queue, &present);
+        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR)
+            return fail(failBase + 1, "vkQueuePresentKHR", result);
+        char line[160]; char* p = append(line, "PLAY-VULKAN-DZN STAGE ");
+        p = append(p, stageName); p = append(p, " index=");
+        p = appendUInt(p, index); p = append(p, " frame="); p = appendInt(p, frame);
+        p = append(p, "\n"); *p = 0; emit(line);
+    }
+    return 0;
+}
+
 int vk_dzn_entry() {
     // A guest window, the way a Vulkan game creates one; the launcher's DXGI
     // adapter maps it to its CoreWindow for the swap chain.
@@ -301,7 +522,7 @@ int vk_dzn_entry() {
 
     HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
     if (!loader) return fail(11, "LoadLibraryW(vulkan-1.dll)", 0);
-    auto gipa = (void* (__stdcall*)(VkInstance, const char*))GetProcAddress(loader, "vkGetInstanceProcAddr");
+    auto gipa = (PFN_vkGetInstanceProcAddr)GetProcAddress(loader, "vkGetInstanceProcAddr");
     if (!gipa) return fail(11, "GetProcAddress(vkGetInstanceProcAddr)", 0);
     // The loader exports the global and instance commands directly; with a null
     // instance vkGetInstanceProcAddr is only required to answer the globals.
@@ -316,6 +537,7 @@ int vk_dzn_entry() {
     VkResult result = createInstance(&instanceInfo, nullptr, &instance);
     if (result != VK_SUCCESS || !instance) return fail(12, "vkCreateInstance", result);
     emit("PLAY-VULKAN-DZN STAGE instance-created\n");
+    probeInstanceExtensions(loader, gipa);
 
     uint32_t count = 0;
     result = enumerate(instance, &count, nullptr);
@@ -333,6 +555,7 @@ int vk_dzn_entry() {
      p = appendUInt(p, listed); p = append(p, " api="); p = appendHex(p, properties.apiVersion);
      p = append(p, " driver="); p = appendHex(p, properties.driverVersion);
      p = append(p, " name=\""); p = append(p, properties.deviceName); p = append(p, "\"\n"); *p = 0; emit(line);}
+    probeDeviceExtensions(instance, physical, gipa);
 
     auto createSurface = (PFN_vkCreateWin32SurfaceKHR)gipa(instance, "vkCreateWin32SurfaceKHR");
     auto surfaceSupport = (PFN_vkGetPhysicalDeviceSurfaceSupportKHR)gipa(instance, "vkGetPhysicalDeviceSurfaceSupportKHR");
@@ -387,6 +610,35 @@ int vk_dzn_entry() {
      p = append(p, " maxImages="); p = appendUInt(p, caps.maxImageCount);
      p = append(p, " extent="); p = appendUInt(p, caps.currentExtent.width);
      p = append(p, "x"); p = appendUInt(p, caps.currentExtent.height); p = append(p, "\n"); *p = 0; emit(line);}
+    {char line[256]; char* p = append(line, "PLAY-VULKAN-DZN STAGE surface-caps minExtent=");
+     p = appendUInt(p, caps.minImageExtent.width); p = append(p, "x"); p = appendUInt(p, caps.minImageExtent.height);
+     p = append(p, " maxExtent="); p = appendUInt(p, caps.maxImageExtent.width);
+     p = append(p, "x"); p = appendUInt(p, caps.maxImageExtent.height);
+     p = append(p, " transforms="); p = appendHex(p, caps.supportedTransforms);
+     p = append(p, " compositeAlpha="); p = appendHex(p, caps.supportedCompositeAlpha);
+     p = append(p, " usage="); p = appendHex(p, caps.supportedUsageFlags);
+     p = append(p, "\n"); *p = 0; emit(line);}
+
+    uint32_t modeCount = 0;
+    result = presentModes(physical, surface, &modeCount, nullptr);
+    if (result != VK_SUCCESS || !modeCount) return fail(17, "vkGetPhysicalDeviceSurfacePresentModesKHR", result);
+    int32_t modes[16]{};
+    uint32_t modesRead = modeCount < 16 ? modeCount : 16;
+    result = presentModes(physical, surface, &modesRead, modes);
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE)
+        return fail(17, "vkGetPhysicalDeviceSurfacePresentModesKHR(array)", result);
+    bool hasFifo = false;
+    {char line[384]; char* p = append(line, "PLAY-VULKAN-DZN STAGE present-modes count=");
+     p = appendUInt(p, modesRead); p = append(p, " modes=");
+     for (uint32_t i = 0; i < modesRead; ++i) {
+         if (modes[i] == VK_PRESENT_MODE_FIFO_KHR) hasFifo = true;
+         if ((p - line) < 330) {
+             if (i > 0) *p++ = ',';
+             p = appendPresentMode(p, modes[i]);
+         }
+     }
+     p = append(p, "\n"); *p = 0; emit(line);}
+    if (!hasFifo) return fail(17, "vkGetPhysicalDeviceSurfacePresentModesKHR(missing FIFO)", 0);
 
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queueInfo{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, family, 1, &priority};
@@ -411,11 +663,16 @@ int vk_dzn_entry() {
      p = appendUInt(p, (uint32_t)(uintptr_t)queue); p = append(p, "\n"); *p = 0; emit(line);}
 
     auto createSwapchain = (PFN_vkCreateSwapchainKHR)gipa(instance, "vkCreateSwapchainKHR");
+    auto destroySwapchain = (PFN_vkDestroySwapchainKHR)gipa(instance, "vkDestroySwapchainKHR");
     auto getImages = (PFN_vkGetSwapchainImagesKHR)gipa(instance, "vkGetSwapchainImagesKHR");
     auto createImageView = (PFN_vkCreateImageView)gipa(instance, "vkCreateImageView");
+    auto destroyImageView = (PFN_vkDestroyImageView)gipa(instance, "vkDestroyImageView");
     auto createRenderPass = (PFN_vkCreateRenderPass)gipa(instance, "vkCreateRenderPass");
+    auto destroyRenderPass = (PFN_vkDestroyRenderPass)gipa(instance, "vkDestroyRenderPass");
     auto createFramebuffer = (PFN_vkCreateFramebuffer)gipa(instance, "vkCreateFramebuffer");
+    auto destroyFramebuffer = (PFN_vkDestroyFramebuffer)gipa(instance, "vkDestroyFramebuffer");
     auto createCommandPool = (PFN_vkCreateCommandPool)gipa(instance, "vkCreateCommandPool");
+    auto destroyCommandPool = (PFN_vkDestroyCommandPool)gipa(instance, "vkDestroyCommandPool");
     auto allocateCommandBuffers = (PFN_vkAllocateCommandBuffers)gipa(instance, "vkAllocateCommandBuffers");
     auto beginCommandBuffer = (PFN_vkBeginCommandBuffer)gipa(instance, "vkBeginCommandBuffer");
     auto cmdPipelineBarrier = (PFN_vkCmdPipelineBarrier)gipa(instance, "vkCmdPipelineBarrier");
@@ -428,18 +685,24 @@ int vk_dzn_entry() {
     auto acquireNextImage = (PFN_vkAcquireNextImageKHR)gipa(instance, "vkAcquireNextImageKHR");
     auto queuePresent = (PFN_vkQueuePresentKHR)gipa(instance, "vkQueuePresentKHR");
     auto createSemaphore = (PFN_vkCreateSemaphore)gipa(instance, "vkCreateSemaphore");
+    auto destroySemaphore = (PFN_vkDestroySemaphore)gipa(instance, "vkDestroySemaphore");
     auto createFence = (PFN_vkCreateFence)gipa(instance, "vkCreateFence");
+    auto destroyFence = (PFN_vkDestroyFence)gipa(instance, "vkDestroyFence");
     auto waitForFences = (PFN_vkWaitForFences)gipa(instance, "vkWaitForFences");
     auto resetFences = (PFN_vkResetFences)gipa(instance, "vkResetFences");
-    if (!createSwapchain || !getImages || !createImageView || !createRenderPass || !createFramebuffer ||
+    auto deviceWaitIdle = (PFN_vkDeviceWaitIdle)gipa(instance, "vkDeviceWaitIdle");
+    auto destroyDevice = (PFN_vkDestroyDevice)gipa(instance, "vkDestroyDevice");
+    auto destroySurface = (PFN_vkDestroySurfaceKHR)gipa(instance, "vkDestroySurfaceKHR");
+    auto destroyInstance = (PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+    if (!createSwapchain || !destroySwapchain || !getImages || !createImageView || !destroyImageView ||
+        !createRenderPass || !createFramebuffer || !destroyFramebuffer ||
         !createCommandPool || !allocateCommandBuffers || !beginCommandBuffer || !cmdPipelineBarrier ||
         !cmdBeginRenderPass || !cmdEndRenderPass || !endCommandBuffer || !resetCommandPool ||
         !queueSubmit || !queueWaitIdle ||
         !acquireNextImage || !queuePresent || !createSemaphore || !createFence || !waitForFences || !resetFences)
         return 18;
 
-    VkExtent2D extent = caps.currentExtent;
-    if (extent.width == 0xFFFFFFFFu) { extent.width = 640; extent.height = 480; }
+    VkExtent2D extent = computeSwapchainExtent(caps, 640, 480);
     int32_t compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ?
                              VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     VkSwapchainCreateInfoKHR swapchainInfo{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, nullptr, 0, surface,
@@ -511,57 +774,98 @@ int vk_dzn_entry() {
     result = createFence(device, &fenceInfo, nullptr, &fence);
     if (result != VK_SUCCESS) return fail(22, "vkCreateFence", result);
 
-    for (int frame = 0; frame < 2; ++frame) {
-        uint32_t index = 0;
-        result = acquireNextImage(device, swapchain, 1000000000ull, acquired, nullptr, &index);
-        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) return fail(23, "vkAcquireNextImageKHR", result);
-        // The pool has no VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, so the command buffer cannot be
-        // reset individually; resetting the pool is what returns it to the initial state. Without this the
-        // second vkBeginCommandBuffer is called on an executable buffer, which the runtime refuses.
-        if (frame) {
-            result = resetCommandPool(device, pool, 0);
-            if (result != VK_SUCCESS) return fail(23, "vkResetCommandPool", result);
-        }
-        VkCommandBufferBeginInfo beginInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
-        result = beginCommandBuffer(commandBuffer, &beginInfo);
-        if (result != VK_SUCCESS) return fail(23, "vkBeginCommandBuffer", result);
-        VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-        VkImageMemoryBarrier toColor{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, nullptr, 0,
-            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0, 0, images[index], range};
-        cmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &toColor);
-        VkClearValue clear{};
-        clear.color.r = 0.10f; clear.color.g = 0.45f; clear.color.b = 0.85f; clear.color.a = 1.0f;
-        VkRenderPassBeginInfo beginPass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, nullptr, renderPass,
-            framebuffers[index], {0, 0, extent}, 1, &clear};
-        cmdBeginRenderPass(commandBuffer, &beginPass, VK_SUBPASS_CONTENTS_INLINE);
-        cmdEndRenderPass(commandBuffer);
-        VkImageMemoryBarrier toPresent = toColor;
-        toPresent.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        toPresent.dstAccessMask = 0;
-        toPresent.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        cmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &toPresent);
-        result = endCommandBuffer(commandBuffer);
-        if (result != VK_SUCCESS) return fail(23, "vkEndCommandBuffer", result);
-        VkFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 1, &acquired, &waitStage, 1, &commandBuffer, 0, nullptr};
-        result = queueSubmit(queue, 1, &submit, fence);
-        if (result != VK_SUCCESS) return fail(24, "vkQueueSubmit", result);
-        result = waitForFences(device, 1, &fence, 1, 1000000000ull);
-        if (result != VK_SUCCESS) return fail(24, "vkWaitForFences", result);
-        resetFences(device, 1, &fence);
-        VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, nullptr, 0, nullptr, 1, &swapchain, &index, nullptr};
-        result = queuePresent(queue, &present);
-        if (result != VK_SUCCESS && result != VK_SUBOPTIMAL_KHR) return fail(24, "vkQueuePresentKHR", result);
-        {char line[160]; char* p = append(line, "PLAY-VULKAN-DZN STAGE frame-presented index=");
-         p = appendUInt(p, index); p = append(p, " frame="); p = appendInt(p, frame);
-         p = append(p, "\n"); *p = 0; emit(line);}
-    }
+    FrameDispatch frameDispatch{
+        device, queue, renderPass, pool, commandBuffer, acquired, fence,
+        acquireNextImage, resetCommandPool, beginCommandBuffer, cmdPipelineBarrier,
+        cmdBeginRenderPass, cmdEndRenderPass, endCommandBuffer, queueSubmit,
+        waitForFences, resetFences, queuePresent
+    };
+    int frameErr = presentClearedFrames(frameDispatch, swapchain, images, framebuffers, extent,
+                                        0.10f, 0.45f, 0.85f, 1.0f, false, "frame-presented", 23);
+    if (frameErr) return frameErr;
+
     result = queueWaitIdle(queue);
     if (result != VK_SUCCESS) return fail(25, "vkQueueWaitIdle", result);
+
+    // Resize stage: resize guest HWND, re-query surface capabilities, recreate
+    // swapchain with oldSwapchain, tear down old resources, and present 2 more
+    // frames cleared to a distinct colour.
+    if (!SetWindowPos(window, nullptr, 0, 0, 800, 600, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
+        return fail(26, "SetWindowPos", (VkResult)GetLastError());
+    VkSurfaceCapabilitiesKHR caps2{};
+    result = surfaceCaps(physical, surface, &caps2);
+    if (result != VK_SUCCESS) return fail(26, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR(resize)", result);
+    VkExtent2D newExtent = computeSwapchainExtent(caps2, 800, 600);
+    int32_t compositeAlpha2 = (caps2.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ?
+                              VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+    VkSwapchainCreateInfoKHR resizeSwapchainInfo{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, nullptr, 0, surface,
+        caps2.minImageCount, chosen.format, chosen.colorSpace, newExtent, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+        VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, compositeAlpha2,
+        VK_PRESENT_MODE_FIFO_KHR, 1, swapchain};
+    VkSwapchainKHR newSwapchain = nullptr;
+    result = createSwapchain(device, &resizeSwapchainInfo, nullptr, &newSwapchain);
+    if (result != VK_SUCCESS || !newSwapchain) return fail(26, "vkCreateSwapchainKHR(resize)", result);
+
+    for (uint32_t i = 0; i < imagesRead; ++i) {
+        destroyFramebuffer(device, framebuffers[i], nullptr);
+        framebuffers[i] = nullptr;
+        destroyImageView(device, views[i], nullptr);
+        views[i] = nullptr;
+    }
+    destroySwapchain(device, swapchain, nullptr);
+    swapchain = newSwapchain;
+    extent = newExtent;
+
+    uint32_t newImageCount = 0;
+    result = getImages(device, swapchain, &newImageCount, nullptr);
+    if (result != VK_SUCCESS || !newImageCount) return fail(27, "vkGetSwapchainImagesKHR(resize)", result);
+    uint32_t newImagesRead = newImageCount < 8 ? newImageCount : 8;
+    result = getImages(device, swapchain, &newImagesRead, images);
+    if (result != VK_SUCCESS || !newImagesRead) return fail(27, "vkGetSwapchainImagesKHR(resize,array)", result);
+    if (newImagesRead < resizeSwapchainInfo.minImageCount)
+        return fail(27, "vkGetSwapchainImagesKHR(resize,fewer than requested)", (VkResult)newImagesRead);
+    imagesRead = newImagesRead;
+
+    for (uint32_t i = 0; i < imagesRead; ++i) {
+        VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, images[i],
+            VK_IMAGE_VIEW_TYPE_2D, chosen.format,
+            {VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY,
+             VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
+            {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        result = createImageView(device, &viewInfo, nullptr, &views[i]);
+        if (result != VK_SUCCESS || !views[i]) return fail(27, "vkCreateImageView(resize)", result);
+        VkFramebufferCreateInfo framebufferInfo{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0,
+            renderPass, 1, &views[i], extent.width, extent.height, 1};
+        result = createFramebuffer(device, &framebufferInfo, nullptr, &framebuffers[i]);
+        if (result != VK_SUCCESS || !framebuffers[i]) return fail(27, "vkCreateFramebuffer(resize)", result);
+    }
+    {char line[192]; char* p = append(line, "PLAY-VULKAN-DZN STAGE swapchain-resized extent=");
+     p = appendUInt(p, extent.width); p = append(p, "x"); p = appendUInt(p, extent.height);
+     p = append(p, " images="); p = appendUInt(p, imagesRead); p = append(p, "\n"); *p = 0; emit(line);}
+
+    frameErr = presentClearedFrames(frameDispatch, swapchain, images, framebuffers, extent,
+                                    0.15f, 0.75f, 0.30f, 1.0f, true, "resize-frame-presented", 28);
+    if (frameErr) return frameErr;
+
+    result = queueWaitIdle(queue);
+    if (result != VK_SUCCESS) return fail(30, "vkQueueWaitIdle(resize)", result);
+
+    if (deviceWaitIdle) deviceWaitIdle(device);
+    if (destroyFence) destroyFence(device, fence, nullptr);
+    if (destroySemaphore) destroySemaphore(device, acquired, nullptr);
+    if (destroyCommandPool) destroyCommandPool(device, pool, nullptr);
+    for (uint32_t i = 0; i < imagesRead; ++i) {
+        if (framebuffers[i]) destroyFramebuffer(device, framebuffers[i], nullptr);
+        if (views[i]) destroyImageView(device, views[i], nullptr);
+    }
+    if (destroyRenderPass) destroyRenderPass(device, renderPass, nullptr);
+    destroySwapchain(device, swapchain, nullptr);
+    if (destroyDevice) destroyDevice(device, nullptr);
+    if (destroySurface) destroySurface(instance, surface, nullptr);
+    if (destroyInstance) destroyInstance(instance, nullptr);
+    DestroyWindow(window);
+    UnregisterClassW(cls.lpszClassName, cls.hInstance);
+
     emit("PLAY-VULKAN-DZN PASS frame-presented\n");
     return 42;
 }
