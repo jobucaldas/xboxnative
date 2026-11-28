@@ -38,6 +38,11 @@ static bool audit_d3d9_device_slots() {
     }
     static constexpr unsigned surface_arities[]={3,1,1,2,5,4,2,2,1,1,1,3,2,4,1,2,2};
     static constexpr unsigned texture_arities[]={3,1,1,2,5,4,2,2,1,1,1,2,1,1,2,1,1,3,3,5,2,2};
+    static constexpr unsigned cubetexture_arities[]={3,1,1,2,5,4,2,2,1,1,1,2,1,1,2,1,1,3,4,6,3,3};
+    static constexpr unsigned buffer_arities[]={3,1,1,2,5,4,2,2,1,1,1,5,1,2};
+    static constexpr unsigned shader_arities[]={3,1,1,2,3};
+    static constexpr unsigned stateblock_arities[]={3,1,1,2,1,1};
+    static constexpr unsigned query_arities[]={3,1,1,2,1,1,2,4};
     auto audit_interface=[&](const char* name,const unsigned* arities,size_t count) {
         const auto& iface=host.com.by_name(name);
         if(iface.slots!=count||iface.methods.size()!=iface.slots-3) {
@@ -54,7 +59,14 @@ static bool audit_d3d9_device_slots() {
         return true;
     };
     if(!audit_interface("IDirect3DSurface9",surface_arities,sizeof(surface_arities)/sizeof(surface_arities[0]))||
-       !audit_interface("IDirect3DTexture9",texture_arities,sizeof(texture_arities)/sizeof(texture_arities[0])))return false;
+       !audit_interface("IDirect3DTexture9",texture_arities,sizeof(texture_arities)/sizeof(texture_arities[0]))||
+       !audit_interface("IDirect3DCubeTexture9",cubetexture_arities,sizeof(cubetexture_arities)/sizeof(cubetexture_arities[0]))||
+       !audit_interface("IDirect3DVertexBuffer9",buffer_arities,sizeof(buffer_arities)/sizeof(buffer_arities[0]))||
+       !audit_interface("IDirect3DIndexBuffer9",buffer_arities,sizeof(buffer_arities)/sizeof(buffer_arities[0]))||
+       !audit_interface("IDirect3DStateBlock9",stateblock_arities,sizeof(stateblock_arities)/sizeof(stateblock_arities[0]))||
+       !audit_interface("IDirect3DVertexShader9",shader_arities,sizeof(shader_arities)/sizeof(shader_arities[0]))||
+       !audit_interface("IDirect3DPixelShader9",shader_arities,sizeof(shader_arities)/sizeof(shader_arities[0]))||
+       !audit_interface("IDirect3DQuery9",query_arities,sizeof(query_arities)/sizeof(query_arities[0])))return false;
     // IDirect3DSwapChain9 and IDirect3DVertexDeclaration9 slot order from d3d9.h.
     static constexpr unsigned swapchain_arities[]={3,1,1,6,2,4,2,2,2,2};
     static constexpr unsigned declaration_arities[]={3,1,1,2,3};
@@ -92,7 +104,7 @@ int main(int argc,char** argv) {
     static_assert(x86::d3d9_up_index_count(D3DPT_TRIANGLESTRIP,2)==4);
     static_assert(x86::d3d9_up_index_count(D3DPT_TRIANGLEFAN,2)==4);
     if(!audit_d3d9_device_slots()){std::fprintf(stderr,"X86-D3D9 FAIL: IDirect3DDevice9 slot/arity audit against d3d9.h\n");return 1;}
-    if(argc!=4){std::fprintf(stderr,"usage: x86-d3d9 <guest.exe> <real-d3d9.dll> <d3dx9-donor-dir>\n");return 2;}
+    if(argc!=4){std::fprintf(stderr,"usage: x86-d3d9 <guest.exe> <real-d3d9.dll> <d3dx9-donor-dir|none>\n");return 2;}
     auto file=read_file(argv[1]);
     if(file.empty()){std::fprintf(stderr,"X86-D3D9 FAIL: guest image empty\n");return 1;}
     HMODULE shim=LoadLibraryW(wide(argv[2]).c_str());
@@ -108,6 +120,7 @@ int main(int argc,char** argv) {
     HWND window=CreateWindowW(class_name,L"x86 d3d9 bridge",WS_OVERLAPPEDWINDOW,0,0,64,64,nullptr,nullptr,window_class.hInstance,nullptr);
     if(!window){std::fprintf(stderr,"X86-D3D9 FAIL: CreateWindowW error=%lu\n",GetLastError());return 1;}
     const std::string donor_dir=argv[3];
+    const bool use_donor=!donor_dir.empty()&&donor_dir!="none";
     auto donor=[donor_dir](const std::string& name) { return read_file((donor_dir+"/"+name).c_str()); };
     auto game_byte=[](const std::string& name) { return name=="d3dx9_43.dll"?std::vector<uint8_t>{0x11}:std::vector<uint8_t>{}; };
     auto runtime_byte=[](const std::string& name) { return x86::is_d3dx9_dll(name)?std::vector<uint8_t>{0x22}:std::vector<uint8_t>{}; };
@@ -123,8 +136,9 @@ int main(int argc,char** argv) {
     };
     std::string d3d9_gap_log;
     std::string d3d9_route_log;
-    auto result=x86::run_image(file,"x86-d3d9-guest.exe","x86-d3d9-guest.exe",nullptr,nullptr,100'000'000,
-        x86::make_d3dx9_source(nullptr,donor,nullptr),false,
+    const std::string guest_cmdline=use_donor?"x86-d3d9-guest.exe":"x86-d3d9-guest.exe --no-d3dx9";
+    auto result=x86::run_image(file,"x86-d3d9-guest.exe",guest_cmdline,nullptr,nullptr,100'000'000,
+        use_donor?x86::make_d3dx9_source(nullptr,donor,nullptr):nullptr,false,
         nullptr,observe,[&](x86::Host& host) {
             host.tee=[&](const std::string& line){d3d9_gap_log+=line+"\n";};
             host.route_trace=[&](const std::string& line){d3d9_route_log+=line+"\n";};
@@ -143,7 +157,7 @@ int main(int argc,char** argv) {
         std::fprintf(stderr,"X86-D3D9 FAIL: loaded=%d finished=%d exit=0x%08x fault=%s\n%s%s",result.loaded,result.finished,result.exit_code,result.fault.c_str(),d3d9_route_log.c_str(),d3d9_gap_log.c_str());
         return 1;
     }
-    if(!donor_gaps.empty()){
+    if(use_donor&&!donor_gaps.empty()){
         std::fprintf(stderr,"X86-D3D9 FAIL: D3DX9 donor has unresolved imports\n");
         return 1;
     }
@@ -151,6 +165,8 @@ int main(int argc,char** argv) {
         std::fprintf(stderr,"X86-D3D9 FAIL: unbridged COM method did not report a gap\n");
         return 1;
     }
-    std::puts("X86-D3D9 PASS: real x64 shim created, rendered indexed textured quad with alpha blending, presented, read back two pixels; unbridged COM call logged a gap");
+    std::puts(use_donor
+        ?"X86-D3D9 PASS: real x64 shim created, rendered indexed textured quad with alpha blending, presented, read back two pixels; all COM bridges and unbridged gap verified"
+        :"X86-D3D9 PASS (without d3dx9 donor): real x64 shim created, rendered indexed textured quad with alpha blending, presented, read back two pixels; all COM bridges and unbridged gap verified");
     return 0;
 }
