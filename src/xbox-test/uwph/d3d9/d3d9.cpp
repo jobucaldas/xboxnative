@@ -17,7 +17,6 @@
 // Deliberate gaps, reported through the launch log rather than faked:
 //   * Fixed-function lighting is not synthesised: D3DRS_LIGHTING is reported
 //     once and geometry is drawn unlit (the decision record scopes it out).
-//   * Triangle fans have no D3D11 topology; they are reported and not drawn.
 //   * ID3DXEffect, ID3DXFont and the D3DX helpers live in d3dx9_*.dll, which
 //     Play does not ship; a game that ships its own copy gets its own copy.
 //   * Exclusive fullscreen is refused by the CoreWindow adapter, as for D3D10.
@@ -693,31 +692,45 @@ struct IndexBuffer : Resource<IDirect3DIndexBuffer9> {
     D3DSHIM_QI
     ID3D11Buffer* buffer=nullptr;   // also `inner`
     D3DINDEXBUFFER_DESC desc{};
-    ~IndexBuffer() {}
+    unsigned char* shadow=nullptr;  // CPU mirror updated on Unlock for fan expansion
+    UINT lockOffset=0;
+    UINT lockSize=0;
+    DWORD lockFlags=0;
+    ~IndexBuffer() {
+        d3dshim::release(shadow);
+    }
     D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override { return D3DRTYPE_INDEXBUFFER; }
     HRESULT STDMETHODCALLTYPE Lock(UINT offset,UINT size,void** data,DWORD flags) override {
         if(!data)return D3DERR_INVALIDCALL;
         *data=nullptr;
         if(!buffer||!context)return D3DERR_INVALIDCALL;
         if(locked)return D3DERR_INVALIDCALL;
-        if(!cpuVisible) {
+        if(!cpuVisible||!shadow) {
             d3dshim::noteOnce("D3D9 shim: Lock on a default-pool index buffer refused, as on Windows");
             return D3DERR_INVALIDCALL;
         }
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        // Same flag translation as VertexBuffer::Lock: the buffer is dynamic
-        // whatever its D3D9 pool, so only D3DLOCK_DISCARD discards.
-        HRESULT hr=context->Map(buffer,0,bufferMapMode(false,flags),0,&mapped);
-        if(FAILED(hr))return D3DERR_INVALIDCALL;
+        if(offset>=desc.Size||size>desc.Size-offset)return D3DERR_INVALIDCALL;
+        lockOffset=offset;
+        lockSize=size?size:(desc.Size-offset);
+        lockFlags=flags;
         locked=true;
-        *data=static_cast<unsigned char*>(mapped.pData)+offset;
-        (void)size;
+        *data=shadow+offset;
         return D3D_OK;
     }
     HRESULT STDMETHODCALLTYPE Unlock() override {
         if(!locked)return D3DERR_INVALIDCALL;
-        context->Unmap(buffer,0);
         locked=false;
+        if(!(lockFlags&D3DLOCK_READONLY)) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            HRESULT hr=context->Map(buffer,0,bufferMapMode(false,lockFlags),0,&mapped);
+            if(FAILED(hr))return D3DERR_INVALIDCALL;
+            if(lockFlags&D3DLOCK_DISCARD) {
+                memcpy(mapped.pData,shadow,desc.Size);
+            } else {
+                memcpy(static_cast<unsigned char*>(mapped.pData)+lockOffset,shadow+lockOffset,lockSize);
+            }
+            context->Unmap(buffer,0);
+        }
         return D3D_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDesc(D3DINDEXBUFFER_DESC* out) override {
@@ -1442,6 +1455,7 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         if(ffpVertex)ffpVertex->Release();
         if(ffpPixel)ffpPixel->Release();
         if(ffpLayout)ffpLayout->Release();
+        if(fanIndexBuffer)fanIndexBuffer->Release();
         host.destroy();
     }
     D3DSHIM_REF
@@ -1499,6 +1513,8 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
     unsigned constantsSignature=0;
     unsigned resourceSignature=0;
     bool reportedLighting=false;
+    ID3D11Buffer* fanIndexBuffer=nullptr;
+    UINT fanIndexBytes=0;
 
     Device() {
         self=static_cast<IDirect3DDevice9Ex*>(this);
@@ -1873,6 +1889,10 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         wrapper->device11=device();
         wrapper->context=context();
         wrapper->cpuVisible=desc.CPUAccessFlags!=0;
+        if(wrapper->cpuVisible) {
+            wrapper->shadow=static_cast<unsigned char*>(d3dshim::allocate(length));
+            if(!wrapper->shadow){d3dshim::destroy(wrapper);return E_OUTOFMEMORY;}
+        }
         wrapper->desc.Format=format;
         wrapper->desc.Type=D3DRTYPE_INDEXBUFFER;
         wrapper->desc.Usage=usage;
@@ -2649,7 +2669,8 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         return decodeFVF(fvf,elements,capacity);
     }
     // The D3D9 primitive type as D3D11 sees it; the topology is the same
-    // enumeration for the types both have.
+    // enumeration for the types both have. Triangle fans are expanded to
+    // triangle lists before issuing.
     static D3D11_PRIMITIVE_TOPOLOGY topologyOf(D3DPRIMITIVETYPE type,bool indexed) {
         switch(type) {
         case D3DPT_POINTLIST:return D3D11_PRIMITIVE_TOPOLOGY_POINTLIST;
@@ -2657,10 +2678,9 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         case D3DPT_LINESTRIP:return D3D11_PRIMITIVE_TOPOLOGY_LINESTRIP;
         case D3DPT_TRIANGLELIST:return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         case D3DPT_TRIANGLESTRIP:return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
+        case D3DPT_TRIANGLEFAN:return D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
         default:
-            // D3D11 has no triangle fan: the shim reports it rather than
-            // drawing nothing silently.
-            d3dshim::noteOnce("D3D9 shim: triangle fans have no D3D11 topology and are not drawn");
+            d3dshim::noteOnce("D3D9 shim: unknown primitive type is not drawn");
             return D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
         }
     }
@@ -2975,23 +2995,167 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         }
         return D3D_OK;
     }
+    bool mapFanIndexBuffer(UINT neededBytes,D3D11_MAPPED_SUBRESOURCE* mapped) {
+        if(!neededBytes)return false;
+        if(!fanIndexBuffer||fanIndexBytes<neededBytes) {
+            UINT capacity=fanIndexBytes?fanIndexBytes:4096u;
+            while(capacity<neededBytes) {
+                if(capacity>0x7fffffffu){capacity=neededBytes;break;}
+                capacity*=2u;
+            }
+            if(capacity<neededBytes)capacity=neededBytes;
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth=capacity;
+            desc.Usage=D3D11_USAGE_DYNAMIC;
+            desc.BindFlags=D3D11_BIND_INDEX_BUFFER;
+            desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+            ID3D11Buffer* made=nullptr;
+            if(FAILED(device()->CreateBuffer(&desc,nullptr,&made)))return false;
+            if(fanIndexBuffer)fanIndexBuffer->Release();
+            fanIndexBuffer=made;
+            fanIndexBytes=capacity;
+        }
+        return SUCCEEDED(context()->Map(fanIndexBuffer,0,D3D11_MAP_WRITE_DISCARD,0,mapped));
+    }
+    bool fillSequentialFan(UINT count,DXGI_FORMAT* formatOut) {
+        if(!count||count>0x15555555u)return false;
+        const bool use16=(count+2u)<=65535u;
+        const UINT indexCount=count*3u;
+        const UINT neededBytes=indexCount*(use16?2u:4u);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if(!mapFanIndexBuffer(neededBytes,&mapped))return false;
+        if(use16) {
+            UINT16* dst=static_cast<UINT16*>(mapped.pData);
+            for(UINT i=0;i<count;++i) {
+                dst[i*3+0]=0;
+                dst[i*3+1]=UINT16(i+1u);
+                dst[i*3+2]=UINT16(i+2u);
+            }
+            *formatOut=DXGI_FORMAT_R16_UINT;
+        } else {
+            UINT32* dst=static_cast<UINT32*>(mapped.pData);
+            for(UINT i=0;i<count;++i) {
+                dst[i*3+0]=0;
+                dst[i*3+1]=UINT32(i+1u);
+                dst[i*3+2]=UINT32(i+2u);
+            }
+            *formatOut=DXGI_FORMAT_R32_UINT;
+        }
+        context()->Unmap(fanIndexBuffer,0);
+        return true;
+    }
+    bool fillIndexedFan(UINT count,const void* srcData,D3DFORMAT srcFormat,DXGI_FORMAT* formatOut) {
+        if(!count||count>0x15555555u||!srcData)return false;
+        if(srcFormat!=D3DFMT_INDEX16&&srcFormat!=D3DFMT_INDEX32)return false;
+        const bool is32=(srcFormat==D3DFMT_INDEX32);
+        const UINT indexCount=count*3u;
+        const UINT neededBytes=indexCount*(is32?4u:2u);
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if(!mapFanIndexBuffer(neededBytes,&mapped))return false;
+        if(is32) {
+            const UINT32* src=static_cast<const UINT32*>(srcData);
+            UINT32* dst=static_cast<UINT32*>(mapped.pData);
+            const UINT32 root=src[0];
+            for(UINT i=0;i<count;++i) {
+                dst[i*3+0]=root;
+                dst[i*3+1]=src[i+1];
+                dst[i*3+2]=src[i+2];
+            }
+            *formatOut=DXGI_FORMAT_R32_UINT;
+        } else {
+            const UINT16* src=static_cast<const UINT16*>(srcData);
+            UINT16* dst=static_cast<UINT16*>(mapped.pData);
+            const UINT16 root=src[0];
+            for(UINT i=0;i<count;++i) {
+                dst[i*3+0]=root;
+                dst[i*3+1]=src[i+1];
+                dst[i*3+2]=src[i+2];
+            }
+            *formatOut=DXGI_FORMAT_R16_UINT;
+        }
+        context()->Unmap(fanIndexBuffer,0);
+        return true;
+    }
+    HRESULT issueFan(bool indexed,UINT count,UINT startIndex,INT baseVertex,UINT startVertex) {
+        if(!count)return D3D_OK;
+        if(count>0x15555555u)return D3DERR_INVALIDCALL;
+        ID3D11DeviceContext* ctx=context();
+        ID3D11Buffer* buffers[streamCount]{};
+        UINT offsets[streamCount]{},strides[streamCount]{};
+        unsigned highest=0;
+        for(unsigned i=0;i<streamCount;++i) {
+            if(streams[i]) {
+                buffers[i]=static_cast<VertexBuffer*>(streams[i])->buffer;
+                offsets[i]=streamOffsets[i];
+                strides[i]=streamStrides[i];
+                highest=i+1;
+            }
+        }
+        if(!highest) {
+            d3dshim::noteOnce("D3D9 shim: draw without a stream source");
+            return D3DERR_INVALIDCALL;
+        }
+        DXGI_FORMAT indexFmt=DXGI_FORMAT_UNKNOWN;
+        INT drawBase=baseVertex;
+        if(indexed) {
+            if(!indices) {
+                d3dshim::noteOnce("D3D9 shim: indexed draw without an index buffer");
+                return D3DERR_INVALIDCALL;
+            }
+            auto wrapper=static_cast<IndexBuffer*>(indices);
+            if(!wrapper->shadow) {
+                d3dshim::noteOnce("D3D9 shim: triangle fan indexed draw requires a CPU-accessible index buffer");
+                return D3DERR_INVALIDCALL;
+            }
+            const UINT elemSize=wrapper->desc.Format==D3DFMT_INDEX32?4u:2u;
+            const UINT totalIndices=wrapper->desc.Size/elemSize;
+            const UINT neededSrc=count+2u;
+            if(startIndex>totalIndices||neededSrc>totalIndices-startIndex)return D3DERR_INVALIDCALL;
+            const unsigned char* src=wrapper->shadow+startIndex*elemSize;
+            if(!fillIndexedFan(count,src,wrapper->desc.Format,&indexFmt))return D3DERR_INVALIDCALL;
+        } else {
+            if(startVertex>0x7fffffffu)return D3DERR_INVALIDCALL;
+            drawBase=INT(startVertex);
+            if(!fillSequentialFan(count,&indexFmt))return D3DERR_INVALIDCALL;
+        }
+        ctx->IASetVertexBuffers(0,highest,buffers,strides,offsets);
+        ctx->IASetIndexBuffer(fanIndexBuffer,indexFmt,0);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->DrawIndexed(count*3u,0,drawBase);
+        return D3D_OK;
+    }
     HRESULT STDMETHODCALLTYPE DrawPrimitive(D3DPRIMITIVETYPE type,UINT startVertex,UINT count) override {
+        if(type==D3DPT_TRIANGLEFAN&&!count)return D3D_OK;
         HRESULT hr=drawCheck();
         if(FAILED(hr))return hr;
         hr=bindShaders();
         if(FAILED(hr))return hr;
+        if(type==D3DPT_TRIANGLEFAN)return issueFan(false,count,0,0,startVertex);
         return issue(type,false,verticesFor(type,count),0,0,startVertex);
     }
     HRESULT STDMETHODCALLTYPE DrawIndexedPrimitive(D3DPRIMITIVETYPE type,INT baseVertex,UINT,UINT,
                                                    UINT startIndex,UINT count) override {
+        if(type==D3DPT_TRIANGLEFAN&&!count)return D3D_OK;
         HRESULT hr=drawCheck();
         if(FAILED(hr))return hr;
         hr=bindShaders();
         if(FAILED(hr))return hr;
+        if(type==D3DPT_TRIANGLEFAN)return issueFan(true,count,startIndex,baseVertex,0);
         return issue(type,true,verticesFor(type,count),startIndex,baseVertex,0);
     }
     HRESULT STDMETHODCALLTYPE DrawPrimitiveUP(D3DPRIMITIVETYPE type,UINT count,const void* data,
                                               UINT stride) override {
+        if(type==D3DPT_TRIANGLEFAN) {
+            if(!count)return D3D_OK;
+            if(!data||!stride||count>0x15555555u)return D3DERR_INVALIDCALL;
+            const UINT vertexCount=count+2u;
+            if(vertexCount>0xFFFFFFFFu/stride)return D3DERR_INVALIDCALL;
+            HRESULT hr=drawCheck();
+            if(FAILED(hr))return hr;
+            hr=bindShaders();
+            if(FAILED(hr))return hr;
+            return uploadAndDrawFan(false,count,vertexCount,data,stride,nullptr,D3DFMT_UNKNOWN);
+        }
         HRESULT hr=drawCheck();
         if(FAILED(hr))return hr;
         hr=bindShaders();
@@ -3003,6 +3167,19 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
                                                      UINT indexCount,const void* indexData,
                                                      D3DFORMAT indexFormat,const void* vertexData,
                                                      UINT stride) override {
+        if(type==D3DPT_TRIANGLEFAN) {
+            if(!indexCount)return D3D_OK;
+            if(!vertexData||!stride||!indexData)return D3DERR_INVALIDCALL;
+            if(indexFormat!=D3DFMT_INDEX16&&indexFormat!=D3DFMT_INDEX32)return D3DERR_INVALIDCALL;
+            if(minIndex>0xFFFFFFFFu-count||indexCount>0x15555555u)return D3DERR_INVALIDCALL;
+            const UINT vertexCount=minIndex+count;
+            if(!vertexCount||vertexCount>0xFFFFFFFFu/stride)return D3DERR_INVALIDCALL;
+            HRESULT hr=drawCheck();
+            if(FAILED(hr))return hr;
+            hr=bindShaders();
+            if(FAILED(hr))return hr;
+            return uploadAndDrawFan(true,indexCount,vertexCount,vertexData,stride,indexData,indexFormat);
+        }
         HRESULT hr=drawCheck();
         if(FAILED(hr))return hr;
         hr=bindShaders();
@@ -3014,6 +3191,38 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         // draws with a negative base, which is the same thing for less copy.
         return uploadAndDraw(type,true,minIndex+count,verticesFor(type,indexCount),vertexData,stride,
                              indexData,indexFormat);
+    }
+    HRESULT uploadAndDrawFan(bool indexed,UINT primitiveCount,UINT vertexCount,const void* vertexData,
+                             UINT stride,const void* indexData,D3DFORMAT indexFormat) {
+        if(!vertexData||!stride||!vertexCount||!primitiveCount)return D3DERR_INVALIDCALL;
+        if(vertexCount>0xFFFFFFFFu/stride)return D3DERR_INVALIDCALL;
+        ID3D11Device* dev=device();
+        ID3D11DeviceContext* ctx=context();
+        DXGI_FORMAT indexFmt=DXGI_FORMAT_UNKNOWN;
+        if(indexed) {
+            if(!fillIndexedFan(primitiveCount,indexData,indexFormat,&indexFmt))return D3DERR_INVALIDCALL;
+        } else {
+            if(!fillSequentialFan(primitiveCount,&indexFmt))return D3DERR_INVALIDCALL;
+        }
+        const unsigned vertexBytes=vertexCount*stride;
+        D3D11_BUFFER_DESC desc{};
+        desc.ByteWidth=vertexBytes;
+        desc.Usage=D3D11_USAGE_DYNAMIC;
+        desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
+        desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+        ID3D11Buffer* buffer=nullptr;
+        if(FAILED(dev->CreateBuffer(&desc,nullptr,&buffer)))return D3DERR_INVALIDCALL;
+        D3D11_MAPPED_SUBRESOURCE mapped{};
+        if(FAILED(ctx->Map(buffer,0,D3D11_MAP_WRITE_DISCARD,0,&mapped))){buffer->Release();return D3DERR_INVALIDCALL;}
+        memcpy(mapped.pData,vertexData,vertexBytes);
+        ctx->Unmap(buffer,0);
+        const UINT offset=0;
+        ctx->IASetVertexBuffers(0,1,&buffer,&stride,&offset);
+        ctx->IASetIndexBuffer(fanIndexBuffer,indexFmt,0);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->DrawIndexed(primitiveCount*3u,0,0);
+        buffer->Release();
+        return D3D_OK;
     }
     // The UP variants keep their data in guest memory. D3D11 has no equivalent,
     // so the data is copied into a dynamic buffer for the draw, which is what
@@ -3407,6 +3616,7 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
     HRESULT rebuildSwapChain(D3DPRESENT_PARAMETERS* parameters) {
         // A reset ends a recording, for Reset and ResetEx alike.
         if(recording){recording->Release();recording=nullptr;}
+        if(fanIndexBuffer){fanIndexBuffer->Release();fanIndexBuffer=nullptr;fanIndexBytes=0;}
         D3DPRESENT_PARAMETERS candidate=*parameters;
         if(candidate.BackBufferFormat==D3DFMT_UNKNOWN&&!candidate.Windowed)return D3DERR_INVALIDCALL;
         if(candidate.BackBufferFormat!=D3DFMT_UNKNOWN&&dxgiFormat(candidate.BackBufferFormat)==DXGI_FORMAT_UNKNOWN)return D3DERR_INVALIDCALL;

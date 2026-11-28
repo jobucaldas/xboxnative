@@ -2627,6 +2627,274 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
         CHECK(refsOf(device)==cubeBase);
     }
 
+    // Triangle fans (D3DPT_TRIANGLEFAN) across all four draw entrypoints:
+    // DrawPrimitive, DrawIndexedPrimitive (16-bit & 32-bit, partial IB lock &
+    // D3DLOCK_READONLY), DrawPrimitiveUP, and DrawIndexedPrimitiveUP (16-bit &
+    // 32-bit), plus winding-order culling under D3DCULL_CCW / D3DCULL_CW and
+    // primitiveCount == 0 no-op safety.
+    {
+        const ULONG fanBase=refsOf(device);
+        IDirect3DSurface9* target=nullptr;
+        IDirect3DSurface9* staging=nullptr;
+        CHECK_HR(device->CreateRenderTarget(64,64,D3DFMT_X8R8G8B8,D3DMULTISAMPLE_NONE,0,FALSE,&target,nullptr));
+        CHECK_HR(device->CreateOffscreenPlainSurface(64,64,D3DFMT_X8R8G8B8,D3DPOOL_SYSTEMMEM,&staging,nullptr));
+        auto readPixel=[&](const unsigned char* bits,INT pitch,unsigned x,unsigned y)->DWORD {
+            const unsigned char* p=bits+y*pitch+x*4;
+            return DWORD(p[2])<<16|DWORD(p[1])<<8|p[0];
+        };
+        auto fillQuadFan=[](ColourVertex* dst,DWORD colour,bool reversed) {
+            const ColourVertex fwd[4]={
+                { 8.0f, 8.0f,0.0f,1.0f,colour},
+                {56.0f, 8.0f,0.0f,1.0f,colour},
+                {56.0f,56.0f,0.0f,1.0f,colour},
+                { 8.0f,56.0f,0.0f,1.0f,colour},
+            };
+            if(!reversed) {
+                for(unsigned i=0;i<4;++i)dst[i]=fwd[i];
+            } else {
+                dst[0]=fwd[0];dst[1]=fwd[3];dst[2]=fwd[2];dst[3]=fwd[1];
+            }
+        };
+        auto fillPentagonFan=[](ColourVertex* dst,DWORD colour,bool reversed) {
+            const ColourVertex fwd[5]={
+                {32.0f, 8.0f,0.0f,1.0f,colour},
+                {56.0f,24.0f,0.0f,1.0f,colour},
+                {48.0f,56.0f,0.0f,1.0f,colour},
+                {16.0f,56.0f,0.0f,1.0f,colour},
+                { 8.0f,24.0f,0.0f,1.0f,colour},
+            };
+            if(!reversed) {
+                for(unsigned i=0;i<5;++i)dst[i]=fwd[i];
+            } else {
+                dst[0]=fwd[0];dst[1]=fwd[4];dst[2]=fwd[3];dst[3]=fwd[2];dst[4]=fwd[1];
+            }
+        };
+        auto setupState=[&](DWORD cullMode) {
+            CHECK_HR(device->SetVertexShader(nullptr));
+            CHECK_HR(device->SetPixelShader(nullptr));
+            CHECK_HR(device->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE));
+            CHECK_HR(device->SetRenderState(D3DRS_LIGHTING,FALSE));
+            CHECK_HR(device->SetRenderState(D3DRS_CULLMODE,cullMode));
+            CHECK_HR(device->SetRenderState(D3DRS_ZENABLE,FALSE));
+            CHECK_HR(device->SetRenderState(D3DRS_ALPHABLENDENABLE,FALSE));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_SELECTARG1));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_DIFFUSE));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_ALPHAARG1,D3DTA_DIFFUSE));
+            CHECK_HR(device->SetRenderTarget(0,target));
+            D3DVIEWPORT9 full{0,0,64,64,0.0f,1.0f};
+            CHECK_HR(device->SetViewport(&full));
+        };
+        auto clearAndRead=[&](auto&& drawFn,DWORD* outPixels,const unsigned (*coords)[2],unsigned count)->bool {
+            if(FAILED(device->Clear(0,nullptr,D3DCLEAR_TARGET,0xff000000,1.0f,0)))return false;
+            device->BeginScene();
+            const HRESULT hr=drawFn();
+            device->EndScene();
+            if(FAILED(hr))return false;
+            if(FAILED(device->GetRenderTargetData(target,staging)))return false;
+            D3DLOCKED_RECT locked{};
+            if(FAILED(staging->LockRect(&locked,nullptr,D3DLOCK_READONLY))||!locked.pBits)return false;
+            for(unsigned i=0;i<count;++i)
+                outPixels[i]=readPixel(static_cast<const unsigned char*>(locked.pBits),locked.Pitch,coords[i][0],coords[i][1]);
+            staging->UnlockRect();
+            return true;
+        };
+        if(target&&staging) {
+            setupState(D3DCULL_CCW);
+            const unsigned quadPts[3][2]={{44,16},{16,44},{4,4}};
+            const unsigned pentPts[4][2]={{46,30},{32,40},{18,30},{4,4}};
+            DWORD px[4]{};
+
+            // 1. DrawPrimitive(D3DPT_TRIANGLEFAN) with startVertex > 0, quad, pentagon,
+            //    winding order under D3DCULL_CCW / D3DCULL_CW, and count == 0 no-op.
+            IDirect3DVertexBuffer9* vb=nullptr;
+            CHECK_HR(device->CreateVertexBuffer(16*sizeof(ColourVertex),D3DUSAGE_WRITEONLY,0,D3DPOOL_MANAGED,&vb,nullptr));
+            if(vb) {
+                ColourVertex* v=nullptr;
+                CHECK_HR(vb->Lock(0,0,reinterpret_cast<void**>(&v),0));
+                if(v) {
+                    // 0..1: dummy black offscreen vertices; 2..6: forward pentagon (red)
+                    // 7..10: forward quad (green); 11..14: reversed quad (blue)
+                    v[0]={0,0,0,1,0xff000000};v[1]={0,0,0,1,0xff000000};
+                    fillPentagonFan(v+2,0xffff0000,false);
+                    fillQuadFan(v+7,0xff00ff00,false);
+                    fillQuadFan(v+11,0xff0000ff,true);
+                }
+                CHECK_HR(vb->Unlock());
+                CHECK_HR(device->SetStreamSource(0,vb,0,sizeof(ColourVertex)));
+
+                // Pentagon with startVertex = 2, primitiveCount = 3 under D3DCULL_CCW.
+                CHECK(clearAndRead([&]{return device->DrawPrimitive(D3DPT_TRIANGLEFAN,2,3);},px,pentPts,4));
+                CHECK(px[0]==0xff0000&&px[1]==0xff0000&&px[2]==0xff0000&&px[3]==0x000000);
+
+                // Quad with startVertex = 7, primitiveCount = 2 under D3DCULL_CCW.
+                CHECK(clearAndRead([&]{return device->DrawPrimitive(D3DPT_TRIANGLEFAN,7,2);},px,quadPts,3));
+                CHECK(px[0]==0x00ff00&&px[1]==0x00ff00&&px[2]==0x000000);
+
+                // Reversed quad (startVertex = 11) is culled under D3DCULL_CCW.
+                CHECK(clearAndRead([&]{return device->DrawPrimitive(D3DPT_TRIANGLEFAN,11,2);},px,quadPts,3));
+                CHECK(px[0]==0x000000&&px[1]==0x000000&&px[2]==0x000000);
+
+                // Under D3DCULL_CW, reversed quad draws and forward quad is culled.
+                CHECK_HR(device->SetRenderState(D3DRS_CULLMODE,D3DCULL_CW));
+                CHECK(clearAndRead([&]{return device->DrawPrimitive(D3DPT_TRIANGLEFAN,11,2);},px,quadPts,3));
+                CHECK(px[0]==0x0000ff&&px[1]==0x0000ff&&px[2]==0x000000);
+                CHECK(clearAndRead([&]{return device->DrawPrimitive(D3DPT_TRIANGLEFAN,7,2);},px,quadPts,3));
+                CHECK(px[0]==0x000000&&px[1]==0x000000&&px[2]==0x000000);
+                CHECK_HR(device->SetRenderState(D3DRS_CULLMODE,D3DCULL_CCW));
+
+                // primitiveCount == 0 is a no-op returning D3D_OK.
+                CHECK(clearAndRead([&]{return device->DrawPrimitive(D3DPT_TRIANGLEFAN,2,0);},px,pentPts,4));
+                CHECK(px[0]==0x000000&&px[1]==0x000000&&px[2]==0x000000&&px[3]==0x000000);
+
+                // 2. DrawIndexedPrimitive(D3DPT_TRIANGLEFAN) with D3DFMT_INDEX16:
+                //    non-zero startIndex, non-zero baseVertex, partial lock + READONLY,
+                //    and GetIndices preservation.
+                // VB layout: [0..2]=dummy, [3..7]=pentagon (cyan), [8..10]=tri for TRIANGLELIST check (yellow)
+                CHECK_HR(vb->Lock(0,0,reinterpret_cast<void**>(&v),0));
+                if(v) {
+                    for(unsigned i=0;i<3;++i)v[i]={0,0,0,1,0xff000000};
+                    fillPentagonFan(v+3,0xff00ffff,false);
+                    v[8]={8.0f,8.0f,0.0f,1.0f,0xffffff00};
+                    v[9]={56.0f,8.0f,0.0f,1.0f,0xffffff00};
+                    v[10]={32.0f,56.0f,0.0f,1.0f,0xffffff00};
+                }
+                CHECK_HR(vb->Unlock());
+
+                IDirect3DIndexBuffer9* ib16=nullptr;
+                // 10 x 16-bit indices: [0..1]=dummy, [2..6]=pentagon (0..4 relative to baseVertex=3), [7..9]=triangle list
+                CHECK_HR(device->CreateIndexBuffer(10*sizeof(WORD),D3DUSAGE_WRITEONLY,D3DFMT_INDEX16,D3DPOOL_MANAGED,&ib16,nullptr));
+                if(ib16) {
+                    WORD* idx=nullptr;
+                    // First lock: write first 4 indices [0..3] with DISCARD
+                    CHECK_HR(ib16->Lock(0,4*sizeof(WORD),reinterpret_cast<void**>(&idx),D3DLOCK_DISCARD));
+                    if(idx){idx[0]=99;idx[1]=99;idx[2]=0;idx[3]=1;}
+                    CHECK_HR(ib16->Unlock());
+                    // Second partial lock at offset 4*sizeof(WORD): write [4..9] without DISCARD
+                    CHECK_HR(ib16->Lock(4*sizeof(WORD),6*sizeof(WORD),reinterpret_cast<void**>(&idx),0));
+                    if(idx){idx[0]=2;idx[1]=3;idx[2]=4;idx[3]=8;idx[4]=9;idx[5]=10;}
+                    CHECK_HR(ib16->Unlock());
+                    // Read-only lock verifies both halves are intact in shadow and leaves GPU untouched.
+                    CHECK_HR(ib16->Lock(0,0,reinterpret_cast<void**>(&idx),D3DLOCK_READONLY));
+                    if(idx)CHECK(idx[0]==99&&idx[2]==0&&idx[3]==1&&idx[4]==2&&idx[6]==4&&idx[9]==10);
+                    CHECK_HR(ib16->Unlock());
+
+                    CHECK_HR(device->SetIndices(ib16));
+                    const ULONG ib16Refs=refsOf(ib16);
+                    // baseVertex = 3, startIndex = 2, primitiveCount = 3 -> pentagon in cyan
+                    CHECK(clearAndRead([&]{return device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN,3,0,5,2,3);},px,pentPts,4));
+                    CHECK(px[0]==0x00ffff&&px[1]==0x00ffff&&px[2]==0x00ffff&&px[3]==0x000000);
+                    // Verify GetIndices and refcount are unchanged after fan draw!
+                    IDirect3DIndexBuffer9* boundIb=nullptr;
+                    CHECK_HR(device->GetIndices(&boundIb));
+                    CHECK(boundIb==ib16);
+                    if(boundIb)boundIb->Release();
+                    CHECK(refsOf(ib16)==ib16Refs);
+
+                    // Out-of-bounds startIndex + primitiveCount + 2 is rejected.
+                    CHECK_HR_IS(device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN,3,0,5,6,3),D3DERR_INVALIDCALL);
+                    // primitiveCount == 0 is a no-op.
+                    CHECK(clearAndRead([&]{return device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN,3,0,5,2,0);},px,pentPts,4));
+                    CHECK(px[0]==0x000000&&px[1]==0x000000&&px[2]==0x000000&&px[3]==0x000000);
+                    // Subsequent TRIANGLELIST draw still uses the guest's bound IB.
+                    const unsigned triPts[2][2]={{32,20},{4,4}};
+                    CHECK(clearAndRead([&]{return device->DrawIndexedPrimitive(D3DPT_TRIANGLELIST,0,8,3,7,1);},px,triPts,2));
+                    CHECK(px[0]==0xffff00&&px[1]==0x000000);
+
+                    CHECK_HR(device->SetIndices(nullptr));
+                    ib16->Release();
+                }
+
+                // 3. DrawIndexedPrimitive(D3DPT_TRIANGLEFAN) with D3DFMT_INDEX32:
+                //    non-zero startIndex, non-zero baseVertex, and GetIndices check.
+                // VB layout: [0..1]=dummy, [2..5]=quad (magenta)
+                CHECK_HR(vb->Lock(0,0,reinterpret_cast<void**>(&v),0));
+                if(v) {
+                    v[0]={0,0,0,1,0xff000000};v[1]={0,0,0,1,0xff000000};
+                    fillQuadFan(v+2,0xffff00ff,false);
+                }
+                CHECK_HR(vb->Unlock());
+                IDirect3DIndexBuffer9* ib32=nullptr;
+                CHECK_HR(device->CreateIndexBuffer(5*sizeof(DWORD),D3DUSAGE_WRITEONLY,D3DFMT_INDEX32,D3DPOOL_MANAGED,&ib32,nullptr));
+                if(ib32) {
+                    DWORD* idx=nullptr;
+                    CHECK_HR(ib32->Lock(0,0,reinterpret_cast<void**>(&idx),0));
+                    if(idx){idx[0]=77;idx[1]=0;idx[2]=1;idx[3]=2;idx[4]=3;}
+                    CHECK_HR(ib32->Unlock());
+                    CHECK_HR(device->SetIndices(ib32));
+                    CHECK(clearAndRead([&]{return device->DrawIndexedPrimitive(D3DPT_TRIANGLEFAN,2,0,4,1,2);},px,quadPts,3));
+                    CHECK(px[0]==0xff00ff&&px[1]==0xff00ff&&px[2]==0x000000);
+                    IDirect3DIndexBuffer9* boundIb=nullptr;
+                    CHECK_HR(device->GetIndices(&boundIb));
+                    CHECK(boundIb==ib32);
+                    if(boundIb)boundIb->Release();
+                    CHECK_HR(device->SetIndices(nullptr));
+                    ib32->Release();
+                }
+
+                vb->Release();
+            }
+
+            // 4. DrawPrimitiveUP(D3DPT_TRIANGLEFAN): pentagon, quad, reversed culling, and count == 0.
+            {
+                ColourVertex pent[5]{};
+                fillPentagonFan(pent,0xffff8000,false);
+                CHECK(clearAndRead([&]{return device->DrawPrimitiveUP(D3DPT_TRIANGLEFAN,3,pent,sizeof(ColourVertex));},px,pentPts,4));
+                CHECK(px[0]==0xff8000&&px[1]==0xff8000&&px[2]==0xff8000&&px[3]==0x000000);
+
+                ColourVertex revPent[5]{};
+                fillPentagonFan(revPent,0xffff8000,true);
+                CHECK(clearAndRead([&]{return device->DrawPrimitiveUP(D3DPT_TRIANGLEFAN,3,revPent,sizeof(ColourVertex));},px,pentPts,4));
+                CHECK(px[0]==0x000000&&px[1]==0x000000&&px[2]==0x000000&&px[3]==0x000000);
+
+                CHECK(clearAndRead([&]{return device->DrawPrimitiveUP(D3DPT_TRIANGLEFAN,0,pent,sizeof(ColourVertex));},px,pentPts,4));
+                CHECK(px[0]==0x000000&&px[1]==0x000000&&px[2]==0x000000&&px[3]==0x000000);
+            }
+
+            // 5. DrawIndexedPrimitiveUP(D3DPT_TRIANGLEFAN) with D3DFMT_INDEX16 and D3DFMT_INDEX32,
+            //    minIndex > 0, count == 0, and invalid argument checks.
+            {
+                ColourVertex verts[8]{};
+                for(unsigned i=0;i<2;++i)verts[i]={0,0,0,1,0xff000000};
+                fillPentagonFan(verts+2,0xff20c040,false);
+                const WORD idx16[5]={2,3,4,5,6};
+                CHECK(clearAndRead([&]{return device->DrawIndexedPrimitiveUP(
+                    D3DPT_TRIANGLEFAN,2,5,3,idx16,D3DFMT_INDEX16,verts,sizeof(ColourVertex));},px,pentPts,4));
+                CHECK(px[0]==0x20c040&&px[1]==0x20c040&&px[2]==0x20c040&&px[3]==0x000000);
+
+                for(unsigned i=0;i<3;++i)verts[i]={0,0,0,1,0xff000000};
+                fillQuadFan(verts+3,0xff4080ff,false);
+                const DWORD idx32[4]={3,4,5,6};
+                CHECK(clearAndRead([&]{return device->DrawIndexedPrimitiveUP(
+                    D3DPT_TRIANGLEFAN,3,4,2,idx32,D3DFMT_INDEX32,verts,sizeof(ColourVertex));},px,quadPts,3));
+                CHECK(px[0]==0x4080ff&&px[1]==0x4080ff&&px[2]==0x000000);
+
+                CHECK(clearAndRead([&]{return device->DrawIndexedPrimitiveUP(
+                    D3DPT_TRIANGLEFAN,3,4,0,idx32,D3DFMT_INDEX32,verts,sizeof(ColourVertex));},px,quadPts,3));
+                CHECK(px[0]==0x000000&&px[1]==0x000000&&px[2]==0x000000);
+
+                CHECK_HR_IS(device->DrawIndexedPrimitiveUP(
+                    D3DPT_TRIANGLEFAN,0,4,2,nullptr,D3DFMT_INDEX16,verts,sizeof(ColourVertex)),D3DERR_INVALIDCALL);
+                CHECK_HR_IS(device->DrawIndexedPrimitiveUP(
+                    D3DPT_TRIANGLEFAN,0,4,2,idx16,D3DFMT_A8R8G8B8,verts,sizeof(ColourVertex)),D3DERR_INVALIDCALL);
+            }
+
+            CHECK_HR(device->SetStreamSource(0,nullptr,0,0));
+            CHECK_HR(device->SetIndices(nullptr));
+            CHECK_HR(device->SetRenderState(D3DRS_CULLMODE,D3DCULL_CCW));
+            CHECK_HR(device->SetRenderState(D3DRS_ZENABLE,D3DZB_TRUE));
+            CHECK_HR(device->SetRenderState(D3DRS_LIGHTING,TRUE));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_MODULATE));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_TEXTURE));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_ALPHAARG1,D3DTA_TEXTURE));
+            CHECK_HR(device->SetRenderTarget(0,backBuffer));
+        }
+        if(staging)staging->Release();
+        if(target)target->Release();
+        CHECK(refsOf(device)==fanBase);
+    }
+
     // A query outlives a Reset: it holds the device and its context, which Reset
     // keeps. An open state-block recording is dropped by Reset.
     IDirect3DQuery9* survivor=nullptr;
@@ -2683,6 +2951,54 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
         IDirect3DStateBlock9* fresh=nullptr;
         CHECK_HR(device->EndStateBlock(&fresh));
         if(fresh)fresh->Release();
+    }
+
+    // Triangle fan rendering still works cleanly after Reset & ResetEx released
+    // the cached fan index buffer.
+    {
+        IDirect3DSurface9* postRt=nullptr;
+        IDirect3DSurface9* postStaging=nullptr;
+        IDirect3DSurface9* postBack=nullptr;
+        CHECK_HR(device->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&postBack));
+        CHECK_HR(device->CreateRenderTarget(64,64,D3DFMT_X8R8G8B8,D3DMULTISAMPLE_NONE,0,FALSE,&postRt,nullptr));
+        CHECK_HR(device->CreateOffscreenPlainSurface(64,64,D3DFMT_X8R8G8B8,D3DPOOL_SYSTEMMEM,&postStaging,nullptr));
+        if(postRt&&postStaging) {
+            const ColourVertex quad[4]={
+                { 8.0f, 8.0f,0.0f,1.0f,0xffff0000},
+                {56.0f, 8.0f,0.0f,1.0f,0xffff0000},
+                {56.0f,56.0f,0.0f,1.0f,0xffff0000},
+                { 8.0f,56.0f,0.0f,1.0f,0xffff0000},
+            };
+            CHECK_HR(device->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE));
+            CHECK_HR(device->SetRenderState(D3DRS_LIGHTING,FALSE));
+            CHECK_HR(device->SetRenderState(D3DRS_CULLMODE,D3DCULL_CCW));
+            CHECK_HR(device->SetRenderState(D3DRS_ZENABLE,FALSE));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLOROP,D3DTOP_SELECTARG1));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLORARG1,D3DTA_DIFFUSE));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1));
+            CHECK_HR(device->SetTextureStageState(0,D3DTSS_ALPHAARG1,D3DTA_DIFFUSE));
+            CHECK_HR(device->SetRenderTarget(0,postRt));
+            D3DVIEWPORT9 full{0,0,64,64,0.0f,1.0f};
+            CHECK_HR(device->SetViewport(&full));
+            CHECK_HR(device->Clear(0,nullptr,D3DCLEAR_TARGET,0xff000000,1.0f,0));
+            CHECK_HR(device->BeginScene());
+            CHECK_HR(device->DrawPrimitiveUP(D3DPT_TRIANGLEFAN,2,quad,sizeof(ColourVertex)));
+            CHECK_HR(device->EndScene());
+            CHECK_HR(device->GetRenderTargetData(postRt,postStaging));
+            D3DLOCKED_RECT locked{};
+            CHECK_HR(postStaging->LockRect(&locked,nullptr,D3DLOCK_READONLY));
+            if(locked.pBits) {
+                const unsigned char* p0=static_cast<const unsigned char*>(locked.pBits)+16*locked.Pitch+44*4;
+                const unsigned char* p1=static_cast<const unsigned char*>(locked.pBits)+44*locked.Pitch+16*4;
+                CHECK(p0[2]>0x80&&p0[1]<0x40&&p0[0]<0x40);
+                CHECK(p1[2]>0x80&&p1[1]<0x40&&p1[0]<0x40);
+            }
+            CHECK_HR(postStaging->UnlockRect());
+            if(postBack)CHECK_HR(device->SetRenderTarget(0,postBack));
+        }
+        if(postBack)postBack->Release();
+        if(postStaging)postStaging->Release();
+        if(postRt)postRt->Release();
     }
 
     // Release everything the guest holds before the device: Wine never finishes
