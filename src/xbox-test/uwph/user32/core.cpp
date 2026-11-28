@@ -14,6 +14,7 @@
 #include "keymap.h"
 #include "corewindow_feed.h"
 #include "../hid/pad_device.h"
+#include "raw_input.h"
 // The APP family this DLL compiles under (build.sh --uwp) hides several
 // desktop-only SDK declarations this record module still needs to export
 // (they are plain data layouts/constants, not calls to restricted entry
@@ -53,6 +54,8 @@ struct Class {ClassEx info;std::wstring name,menu;ATOM atom;std::vector<BYTE> ex
 struct Window {Class* cls;Proc proc;DWORD thread;bool alive=true,destroying=false,messageOnly=false;LONG_PTR user=0,id=0;HINSTANCE instance;HWND parent;LONG style,ex;int x,y,cx,cy;bool needSize=false;std::wstring title;std::vector<BYTE> extra;std::map<std::wstring,HANDLE> props;};
 static Window* desktop;
 static HWND focusWindow,activeWindow,foregroundWindow,captureWindow;
+static u32c_raw_input::State rawInput;
+static int rawKeyboardToken,rawMouseToken;
 static void activateFirst(HWND h,Window* w);
 static std::recursive_mutex mutex;
 static std::vector<std::unique_ptr<Class>> classes;
@@ -80,7 +83,7 @@ extern "C" BOOL WINAPI c_DestroyWindow(HWND);
 extern "C" LRESULT WINAPI c_DefWindowProcW(HWND h,UINT m,WPARAM w,LPARAM p){std::lock_guard<std::recursive_mutex> l(mutex);auto v=window(h);if(!v)return 0;switch(m){case WM_NCCREATE:return TRUE;case WM_CLOSE:c_DestroyWindow(h);return 0;case WM_SETTEXT:v->title=p?(LPCWSTR)p:L"";return TRUE;case WM_GETTEXTLENGTH:return v->title.size();case WM_GETTEXT:if(!p||!w)return 0;{size_t n=std::min(size_t(w-1),v->title.size());memcpy((void*)p,v->title.data(),n*2);((WCHAR*)p)[n]=0;return n;}default:return 0;}}
 static void sendInitialSizeMove(HWND h,Window* w);static bool isFrameless(const Window* w);
 extern "C" HWND WINAPI c_CreateWindowExW(DWORD ex,LPCWSTR n,LPCWSTR title,DWORD style,int x,int y,int cx,int cy,HWND parent,HMENU menu,HINSTANCE i,void* param){std::lock_guard<std::recursive_mutex> l(mutex);auto c=klass(n,i);if(!c){SetLastError(ERROR_CANNOT_FIND_WND_CLASS);return nullptr;}bool messageOnly=parent==HWND_MESSAGE;if(messageOnly)parent=nullptr;if(parent&&!window(parent))return nullptr;if(windows.size()>=4096){SetLastError(ERROR_NOT_ENOUGH_MEMORY);return nullptr;}auto v=std::make_unique<Window>();v->cls=c;v->proc=c->info.proc;v->thread=GetCurrentThreadId();v->instance=i;v->parent=parent;v->messageOnly=messageOnly;v->id=(LONG_PTR)menu;v->style=style;v->ex=ex;v->x=x==CW_USEDEFAULT?0:x;v->y=y==CW_USEDEFAULT?0:y;v->cx=cx==CW_USEDEFAULT?640:std::max(0,cx);v->cy=cy==CW_USEDEFAULT?480:std::max(0,cy);v->title=title?title:L"";v->extra.resize(c->info.wndExtra);auto p=v.get();HWND h=(HWND)p;windows.push_back(std::move(v));Create cs{param,i,menu,parent,cy,cx,y,x,(LONG)style,title,n,ex};if(!p->proc(h,WM_NCCREATE,0,(LPARAM)&cs)){if(p->alive)p->proc(h,WM_NCDESTROY,0,0);p->alive=false;p->props.clear();return nullptr;}if(!p->alive)return nullptr;if(p->proc(h,WM_CREATE,0,(LPARAM)&cs)==-1){c_DestroyWindow(h);return nullptr;}if(p->alive){p->needSize=true;if((p->style&WS_VISIBLE)||isFrameless(p))sendInitialSizeMove(h,p);if(p->alive)activateFirst(h,p);}return p->alive?h:nullptr;}
-extern "C" BOOL WINAPI c_DestroyWindow(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w||w->destroying||w==desktop)return FALSE;if(w->thread!=GetCurrentThreadId()){SetLastError(ERROR_ACCESS_DENIED);return FALSE;}w->destroying=true;w->proc(h,WM_DESTROY,0,0);std::vector<HWND> children;for(auto& child:windows)if(child->alive&&child->parent==h&&(child->style&WS_CHILD))children.push_back((HWND)child.get());for(auto child:children)c_DestroyWindow(child);w->proc(h,WM_NCDESTROY,0,0);bool wasForeground=foregroundWindow==h;if(focusWindow==h)focusWindow=nullptr;if(activeWindow==h)activeWindow=nullptr;if(wasForeground){foregroundWindow=nullptr;activeWindow=nullptr;focusWindow=nullptr;}w->alive=false;w->props.clear();if(wasForeground)for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}return TRUE;}
+extern "C" BOOL WINAPI c_DestroyWindow(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w||w->destroying||w==desktop)return FALSE;if(w->thread!=GetCurrentThreadId()){SetLastError(ERROR_ACCESS_DENIED);return FALSE;}w->destroying=true;w->proc(h,WM_DESTROY,0,0);std::vector<HWND> children;for(auto& child:windows)if(child->alive&&child->parent==h&&(child->style&WS_CHILD))children.push_back((HWND)child.get());for(auto child:children)c_DestroyWindow(child);w->proc(h,WM_NCDESTROY,0,0);bool wasForeground=foregroundWindow==h;if(focusWindow==h)focusWindow=nullptr;if(activeWindow==h)activeWindow=nullptr;if(wasForeground){foregroundWindow=nullptr;activeWindow=nullptr;focusWindow=nullptr;}w->alive=false;w->props.clear();rawInput.on_destroy_window(reinterpret_cast<std::uintptr_t>(h));if(wasForeground)for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}return TRUE;}
 static LONG_PTR value(Window* w,int index,size_t size,bool set,LONG_PTR v){LONG_PTR old=0;if(size==sizeof(LONG)&&(index==GWLP_WNDPROC||index==GWLP_HINSTANCE||index==GWLP_HWNDPARENT)){SetLastError(ERROR_INVALID_INDEX);return 0;}if(index>=0){if(size_t(index)>w->extra.size()||size>w->extra.size()-index){SetLastError(ERROR_INVALID_INDEX);return 0;}memcpy(&old,w->extra.data()+index,size);if(set)memcpy(w->extra.data()+index,&v,size);return old;}switch(index){case GWLP_USERDATA:old=w->user;if(set)w->user=v;break;case GWLP_WNDPROC:old=(LONG_PTR)w->proc;if(set)w->proc=(Proc)v;break;case GWLP_HINSTANCE:old=(LONG_PTR)w->instance;if(set)w->instance=(HINSTANCE)v;break;case GWLP_ID:old=w->id;if(set)w->id=v;break;case GWLP_HWNDPARENT:old=(LONG_PTR)w->parent;if(set){if(v&&!window((HWND)v))return 0;w->parent=(HWND)v;}break;case GWL_STYLE:old=w->style;if(set)w->style=(LONG)v;break;case GWL_EXSTYLE:old=w->ex;if(set)w->ex=(LONG)v;break;default:SetLastError(ERROR_INVALID_INDEX);}return old;}
 extern "C" LONG_PTR WINAPI c_GetWindowLongPtrW(HWND h,int n){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return w?value(w,n,sizeof(LONG_PTR),false,0):0;}
 extern "C" LONG_PTR WINAPI c_SetWindowLongPtrW(HWND h,int n,LONG_PTR v){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return w?value(w,n,sizeof(LONG_PTR),true,v):0;}
@@ -230,7 +233,6 @@ static BYTE keyDown[256];      // bit0x80 set while key reported down
 static BYTE keyPressedSince[256]; // bit0x01: pressed since last GetAsyncKeyState poll
 static bool haveCursorPos=false; static POINT cursorPos2; static bool hasClip=false; static RECT clipRectV;
 static int cursorShowCount=0; static HCURSOR currentCursor;
-static std::vector<RawInputDevice2> rawDevices;
 static POINT& cursorPosRef(){if(!haveCursorPos){cursorPos2={desktopWidth/2,desktopHeight/2};haveCursorPos=true;}return cursorPos2;}
 #include "lock_keys.h"
 extern "C" void WINAPI uwph_u32c_key_event(int vk,BOOL down){std::lock_guard<std::recursive_mutex> l(mutex);if(vk<0||vk>255)return;if(down){u32c_input::toggle_lock(keyDown[vk],vk);keyDown[vk]|=0x80;keyPressedSince[vk]|=0x01;}else keyDown[vk]&=~0x80;}
@@ -301,27 +303,22 @@ extern "C" BOOL WINAPI c_GetWindowPlacement(HWND h,WindowPlacement2* wp){
  return TRUE;
 }
 extern "C" BOOL WINAPI c_RegisterRawInputDevices(const RawInputDevice2* devices,UINT count,UINT size){
- if(!devices||size!=sizeof(RawInputDevice2)){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
  std::lock_guard<std::recursive_mutex> l(mutex);
- for(UINT i=0;i<count;++i){auto d=devices[i];
-  if(d.dwFlags&RIDEV_REMOVE){rawDevices.erase(std::remove_if(rawDevices.begin(),rawDevices.end(),[&](auto& r){return r.usUsagePage==d.usUsagePage&&r.usUsage==d.usUsage;}),rawDevices.end());continue;}
-  if(d.hwndTarget&&!window(d.hwndTarget))return FALSE;
-  rawDevices.erase(std::remove_if(rawDevices.begin(),rawDevices.end(),[&](auto& r){return r.usUsagePage==d.usUsagePage&&r.usUsage==d.usUsage;}),rawDevices.end());
-  rawDevices.push_back(d);
- }
- return TRUE;
+ std::uint32_t err=0;
+ const bool ok=rawInput.register_devices(reinterpret_cast<const u32c_raw_input::RawInputDevice*>(devices),count,size,
+  [](std::uintptr_t h){return window(reinterpret_cast<HWND>(h))!=nullptr;},err);
+ if(!ok)SetLastError(err);
+ return ok?TRUE:FALSE;
 }
 // Wine 10 NtUserGetRegisteredRawInputDevices: sizes, NULL-buffer count query,
 // ERROR_INSUFFICIENT_BUFFER with the required count, else a copy of the table.
 extern "C" UINT WINAPI c_GetRegisteredRawInputDevices(RawInputDevice2* devices,UINT* count,UINT size){
- if(size!=sizeof(RawInputDevice2)||!count||(devices&&!*count)){SetLastError(ERROR_INVALID_PARAMETER);return ~0u;}
  std::lock_guard<std::recursive_mutex> l(mutex);
- size_t capacity=size_t(*count)*size;*count=UINT(rawDevices.size());
- size_t needed=size_t(size)*rawDevices.size();
- if(!devices)return 0;
- if(capacity<needed){SetLastError(ERROR_INSUFFICIENT_BUFFER);return ~0u;}
- if(needed)memcpy(devices,rawDevices.data(),needed);
- return *count;
+ std::uint32_t c=count?*count:0,err=0;
+ const std::uint32_t r=rawInput.get_registered_devices(reinterpret_cast<u32c_raw_input::RawInputDevice*>(devices),count?&c:nullptr,size,err);
+ if(count)*count=c;
+ if(r==~0u)SetLastError(err);
+ return r;
 }
 // No HID backend feeds this record module, so the device list holds only the
 // pads the launcher publishes (below) and any other raw-input handle is
@@ -403,6 +400,13 @@ extern "C" UINT WINAPI c_GetRawInputDeviceList(RawInputDeviceList2* list,UINT* c
 // interface.
 extern "C" UINT WINAPI c_GetRawInputDeviceInfoW(HANDLE device,UINT command,LPVOID data,PUINT size){
  if(!size){SetLastError(ERROR_INVALID_PARAMETER);return (UINT)-1;}
+ if(device==(HANDLE)&rawKeyboardToken||device==(HANDLE)&rawMouseToken){
+  std::uint32_t sz=*size,err=0;
+  const std::uint32_t r=u32c_raw_input::State::device_info(device==(HANDLE)&rawKeyboardToken,command,data,&sz,err);
+  *size=sz;
+  if(r==~0u)SetLastError(err);
+  return r;
+ }
  // The slot is resolved from one snapshot, so a pad that disconnects mid-answer
  // cannot be reported as connected for one command and gone for the next.
  int slot=padSlotOf(device,padState.load(std::memory_order_relaxed)&padMaskBits);
@@ -426,16 +430,6 @@ extern "C" UINT WINAPI c_GetRawInputDeviceInfoW(HANDLE device,UINT command,LPVOI
   return needed;
  }
  SetLastError(ERROR_INVALID_PARAMETER);return (UINT)-1;
-}
-extern "C" UINT WINAPI c_GetRawInputData(HANDLE,UINT,LPVOID data,PUINT size,UINT headerSize){
- if(!size||headerSize!=sizeof(RawInputHeader2)){SetLastError(ERROR_INVALID_PARAMETER);return (UINT)-1;}
- if(!data){*size=0;return 0;}
- SetLastError(ERROR_INVALID_PARAMETER);return (UINT)-1; // handle is never one we issued
-}
-extern "C" INT WINAPI c_GetRawInputBuffer(LPVOID data,PUINT size,UINT headerSize){
- if(!size||headerSize!=sizeof(RawInputHeader2)){SetLastError(ERROR_INVALID_PARAMETER);return -1;}
- if(!data){*size=sizeof(RawInputHeader2)+32;return 0;}
- return 0; // no buffered raw input: nothing was ever produced
 }
 extern "C" HKL WINAPI c_GetKeyboardLayout(DWORD){return (HKL)(ULONG_PTR)0x04090409;} // fixed en-US layout
 // A standard enhanced 101/102-key keyboard with 12 function keys (as Wine reports).
@@ -800,6 +794,89 @@ extern "C" int WINAPI c_LookupIconIdFromDirectoryEx(BYTE* xdir,BOOL isIcon,int w
  return best>=0?dir->idEntries[best].wResId:0;
 }
 #include "message_queue.h"
+extern "C" UINT WINAPI c_GetRawInputData(HANDLE hRawInput,UINT uiCommand,LPVOID pData,PUINT pcbSize,UINT cbSizeHeader){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t sz=pcbSize?*pcbSize:0,err=0;
+ const std::uint32_t r=rawInput.get_data(reinterpret_cast<std::uintptr_t>(hRawInput),uiCommand,pData,pcbSize?&sz:nullptr,cbSizeHeader,err);
+ if(pcbSize)*pcbSize=sz;
+ if(r==~0u)SetLastError(err);
+ return r;
+}
+extern "C" INT WINAPI c_GetRawInputBuffer(LPVOID pData,PUINT pcbSize,UINT cbSizeHeader){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t sz=pcbSize?*pcbSize:0,err=0;
+ std::vector<std::uintptr_t> consumed;
+ const DWORD tid=GetCurrentThreadId();
+ const std::uint32_t r=rawInput.get_buffer(tid,pData,pcbSize?&sz:nullptr,cbSizeHeader,err,consumed);
+ if(pcbSize)*pcbSize=sz;
+ if(r==~0u){SetLastError(err);return -1;}
+ if(!consumed.empty()){
+  auto& queue=messageQueues[tid];
+  queue.erase(std::remove_if(queue.begin(),queue.end(),[&](const GuestMessage& m){
+   if(m.message!=u32c_raw_input::wm_input)return false;
+   const auto handle=static_cast<std::uintptr_t>(m.lParam);
+   return std::find(consumed.begin(),consumed.end(),handle)!=consumed.end();
+  }),queue.end());
+ }
+ return INT(r);
+}
+extern "C" BOOL WINAPI uwph_u32c_raw_key(HWND target,UINT vk,UINT scan,BOOL extended,BOOL pressed){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ auto isWin=[](std::uintptr_t h){return window(reinterpret_cast<HWND>(h))!=nullptr;};
+ auto getRoot=[](std::uintptr_t h){return reinterpret_cast<std::uintptr_t>(c_GetAncestor(reinterpret_cast<HWND>(h),GA_ROOT));};
+ const auto res=rawInput.resolve_target(u32c_raw_input::usage_keyboard,
+  reinterpret_cast<std::uintptr_t>(target),
+  reinterpret_cast<std::uintptr_t>(focusWindow),
+  reinterpret_cast<std::uintptr_t>(foregroundWindow),
+  isWin,getRoot);
+ if(!res.deliver)return res.noLegacy?TRUE:FALSE;
+ HWND dest=reinterpret_cast<HWND>(res.target);
+ auto* w=window(dest);
+ if(!w)return res.noLegacy?TRUE:FALSE;
+ u32c_raw_input::RawInput pkt{};
+ pkt.header.dwType=u32c_raw_input::rim_type_keyboard;
+ pkt.header.dwSize=u32c_raw_input::raw_keyboard_packet_size;
+ pkt.header.hDevice=reinterpret_cast<std::uintptr_t>(&rawKeyboardToken);
+ pkt.header.wParam=res.rimCode;
+ pkt.data.keyboard.MakeCode=std::uint16_t(scan&0xffu);
+ std::uint16_t kflags=pressed?u32c_raw_input::ri_key_make:u32c_raw_input::ri_key_break;
+ if(extended)kflags|=u32c_raw_input::ri_key_e0;
+ pkt.data.keyboard.Flags=kflags;
+ pkt.data.keyboard.VKey=std::uint16_t(vk&0xffffu);
+ const bool alt=(keyDown[VK_MENU]&0x80)!=0,ctrl=(keyDown[VK_CONTROL]&0x80)!=0;
+ const bool sys=(alt&&!ctrl)||vk==VK_F10||(vk==VK_MENU&&!ctrl);
+ pkt.data.keyboard.Message=sys?(pressed?WM_SYSKEYDOWN:WM_SYSKEYUP):(pressed?WM_KEYDOWN:WM_KEYUP);
+ const std::uintptr_t handle=rawInput.push_packet(w->thread,res.target,pkt);
+ postGuest(w->thread,dest,u32c_raw_input::wm_input,WPARAM(res.rimCode),LPARAM(handle));
+ return res.noLegacy?TRUE:FALSE;
+}
+extern "C" BOOL WINAPI uwph_u32c_raw_mouse(HWND target,LONG dx,LONG dy,USHORT buttonFlags,USHORT buttonData){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ auto isWin=[](std::uintptr_t h){return window(reinterpret_cast<HWND>(h))!=nullptr;};
+ auto getRoot=[](std::uintptr_t h){return reinterpret_cast<std::uintptr_t>(c_GetAncestor(reinterpret_cast<HWND>(h),GA_ROOT));};
+ const auto res=rawInput.resolve_target(u32c_raw_input::usage_mouse,
+  reinterpret_cast<std::uintptr_t>(target),
+  reinterpret_cast<std::uintptr_t>(focusWindow),
+  reinterpret_cast<std::uintptr_t>(foregroundWindow),
+  isWin,getRoot);
+ if(!res.deliver||(dx==0&&dy==0&&buttonFlags==0))return res.noLegacy?TRUE:FALSE;
+ HWND dest=reinterpret_cast<HWND>(res.target);
+ auto* w=window(dest);
+ if(!w)return res.noLegacy?TRUE:FALSE;
+ u32c_raw_input::RawInput pkt{};
+ pkt.header.dwType=u32c_raw_input::rim_type_mouse;
+ pkt.header.dwSize=u32c_raw_input::raw_mouse_packet_size;
+ pkt.header.hDevice=reinterpret_cast<std::uintptr_t>(&rawMouseToken);
+ pkt.header.wParam=res.rimCode;
+ pkt.data.mouse.usFlags=u32c_raw_input::mouse_move_relative;
+ pkt.data.mouse.usButtonFlags=buttonFlags;
+ pkt.data.mouse.usButtonData=buttonData;
+ pkt.data.mouse.lLastX=dx;
+ pkt.data.mouse.lLastY=dy;
+ const std::uintptr_t handle=rawInput.push_packet(w->thread,res.target,pkt);
+ postGuest(w->thread,dest,u32c_raw_input::wm_input,WPARAM(res.rimCode),LPARAM(handle));
+ return res.noLegacy?TRUE:FALSE;
+}
 #include "dialog_keys.h"
 #include "dpi.h"
 #include "device_notifications.h"

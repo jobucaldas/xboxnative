@@ -49,6 +49,13 @@ static bool messageWindow(HWND candidate,HWND filter) {
  for(HWND h=candidate;h;){if(h==filter)return true;auto record=window(h);if(!record)return false;h=record->parent;}
  return false;
 }
+static UINT messageCategories(UINT message) {
+ UINT c=QS_POSTMESSAGE|QS_ALLPOSTMESSAGE;
+ if(message==0x00FF/*WM_INPUT*/)c|=QS_RAWINPUT;
+ else if(message>=WM_KEYFIRST&&message<=WM_KEYLAST)c|=QS_KEY;
+ else if(message>=WM_MOUSEFIRST&&message<=WM_MOUSELAST)c|=QS_MOUSE;
+ return c;
+}
 extern "C" BOOL WINAPI c_PeekMessageW(GuestMessage* out,HWND hwnd,UINT first,UINT last,UINT flags) {
  std::lock_guard<std::recursive_mutex> lock(mutex);
  auto& queue=messageQueues[GetCurrentThreadId()];
@@ -56,13 +63,12 @@ extern "C" BOOL WINAPI c_PeekMessageW(GuestMessage* out,HWND hwnd,UINT first,UIN
  if(hwnd&&hwnd!=(HWND)(LONG_PTR)-1&&!window(hwnd))return FALSE;
  // Checking the queue consumes the wake bit; a later post sets it again.
  if(auto wake=queueWake(GetCurrentThreadId()))ResetEvent(wake);
- // Only posted messages exist here. A caller filtering exclusively for input,
- // paint or sent-message categories must not consume this queue.
  UINT categories=HIWORD(flags);
- if(categories&&!(categories&QS_POSTMESSAGE)&&!(categories&QS_ALLPOSTMESSAGE))return FALSE;
  for(auto it=queue.begin();it!=queue.end();){
   if(it->hwnd&&!window(it->hwnd)){it=queue.erase(it);continue;}
-  if((it->message==WM_QUIT||((!first&&!last)||(it->message>=first&&it->message<=last)))&&messageWindow(it->hwnd,hwnd)){
+  if((!categories||(categories&messageCategories(it->message)))&&
+     (it->message==WM_QUIT||((!first&&!last)||(it->message>=first&&it->message<=last)))&&
+     messageWindow(it->hwnd,hwnd)){
    *out=*it;lastMessageTime=it->time;lastMessagePos=MAKELONG(SHORT(it->pt.x),SHORT(it->pt.y));
    if(flags&PM_REMOVE)queue.erase(it);return TRUE;
   }
@@ -110,11 +116,11 @@ extern "C" DWORD WINAPI c_MsgWaitForMultipleObjectsEx(DWORD count,const HANDLE* 
  HANDLE all[MAXIMUM_WAIT_OBJECTS];
  for(DWORD i=0;i<count;++i)all[i]=handles[i];
  DWORD total=count;
- if(mask&(QS_POSTMESSAGE|QS_ALLPOSTMESSAGE)) {
+ if(mask&(QS_POSTMESSAGE|QS_ALLPOSTMESSAGE|QS_INPUT|QS_RAWINPUT)) {
   std::lock_guard<std::recursive_mutex> lock(mutex);
   auto& queue=messageQueues[GetCurrentThreadId()];
   // MWMO_INPUTAVAILABLE also reports messages already seen but not removed.
-  if((flags&MWMO_INPUTAVAILABLE)&&!queue.empty())return WAIT_OBJECT_0+count;
+  if(flags&MWMO_INPUTAVAILABLE)for(const auto& item:queue)if(mask&messageCategories(item.message))return WAIT_OBJECT_0+count;
   auto wake=queueWake(GetCurrentThreadId());
   if(!wake){SetLastError(ERROR_NOT_ENOUGH_MEMORY);return WAIT_FAILED;}
   all[total++]=wake;
