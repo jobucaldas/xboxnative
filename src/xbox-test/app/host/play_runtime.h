@@ -21,6 +21,7 @@
 #include "steam_app_ticket.h"
 #include "../steam_host.h"
 #include "../steam_matchmaking.h"
+#include "../steam_interfaces.h"
 #include "redact.h"
 #include "../../shared/rwx_emulation.h"
 #include "../../shared/vulkan_driver_registry.h"
@@ -608,6 +609,11 @@ static void richPresenceSet(const std::string& key,const char* value) {
 static void richPresenceClear() {
     RichPresenceTap tap; {std::lock_guard<std::mutex> lock(richPresenceMutex);tap=richPresence;}
     if(tap.clear)tap.clear();
+}
+// Optional launcher observer of the flat-C-API interface inventory
+// (steam_interfaces.h): called once per distinct (export, version, nonNull).
+static void set_interface_inventory_tap(steam_interfaces::Tap tap) {
+    steam_interfaces::set_tap(std::move(tap));
 }
 // The real provider addresses are re-read on every resolution: a released
 // launch unmaps the provider, so the next one may map it at a different base.
@@ -1272,6 +1278,12 @@ static uintptr_t steamApiExport(Module& module,const char* name,uintptr_t addres
     if(auto hook=matchmakingHook(name,address)) {
         if(state->log&&mlp::first_report(std::string("steam matchmaking ")+name))
             state->log((std::string("STEAM matchmaking: ")+name+" observed; the provider answers unless the launcher installed a lobby tap").c_str());
+        return hook;
+    }
+    if(auto hook=steam_interfaces::hook(name,address)) {
+        steam_interfaces::set_log(state->log);
+        if(state->log&&mlp::first_report(std::string("steam interfaces ")+name))
+            state->log((std::string("STEAM interface: ")+name+" observed; requested versions are logged, the provider answers").c_str());
         return hook;
     }
     return address;
@@ -2819,6 +2831,7 @@ static void reset_launch_config() {
     set_leaderboard_tap({});
     set_leaderboard_provider(nullptr);   // the image may be unloaded with the launch
     matchmakingHub.reset();              // drop tap and per-launch ManualDispatch/pipe observations
+    steam_interfaces::reset();           // dedup set, tap and provider addresses
     clearVulkanDriverFiles();
     // The donor bridge points at the probed donor set, which the next launch
     // re-probes and re-wires (launch.h/selftest.h); a stale bridge into a
