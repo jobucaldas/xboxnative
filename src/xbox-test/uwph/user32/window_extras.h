@@ -101,7 +101,11 @@ extern "C" UINT WINAPI c_SendInput(UINT count,Input* inputs,int size){
     if(flags&MOUSEEVENTF_XDOWN)buttons|=bit;if(flags&MOUSEEVENTF_XUP)buttons&=~bit;
    }
    // No guest window yet: the cursor still moves, as on Windows.
-   if(!feed.pointer_screen(pos,buttons))c_SetCursorPos(pos.x,pos.y);
+   // Relative SendInput reports its own dx/dy to raw input, unclipped; absolute keeps the position difference.
+   POINT rawDelta{};
+   if(flags&MOUSEEVENTF_MOVE&&!(flags&MOUSEEVENTF_ABSOLUTE))rawDelta={in.mouse.dx,in.mouse.dy};
+   const bool relativeRaw=!(flags&MOUSEEVENTF_MOVE&&flags&MOUSEEVENTF_ABSOLUTE);
+   if(!feed.pointer_screen(pos,buttons,relativeRaw?&rawDelta:nullptr))c_SetCursorPos(pos.x,pos.y);
    if(flags&(MOUSEEVENTF_WHEEL|MOUSEEVENTF_HWHEEL))feed.wheel_here(SHORT(WORD(in.mouse.data)),(flags&MOUSEEVENTF_HWHEEL)!=0);
   } else {SetLastError(ERROR_NOT_SUPPORTED);break;} // INPUT_HARDWARE
  }

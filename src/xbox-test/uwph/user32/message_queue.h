@@ -70,7 +70,8 @@ extern "C" BOOL WINAPI c_PeekMessageW(GuestMessage* out,HWND hwnd,UINT first,UIN
      (it->message==WM_QUIT||((!first&&!last)||(it->message>=first&&it->message<=last)))&&
      messageWindow(it->hwnd,hwnd)){
    *out=*it;lastMessageTime=it->time;lastMessagePos=MAKELONG(SHORT(it->pt.x),SHORT(it->pt.y));
-   if(flags&PM_REMOVE)queue.erase(it);return TRUE;
+   if(flags&PM_REMOVE){if(it->message==u32c_raw_input::wm_input)rawInput.retire(std::uintptr_t(it->lParam));queue.erase(it);}
+   return TRUE;
   }
   ++it;
  }

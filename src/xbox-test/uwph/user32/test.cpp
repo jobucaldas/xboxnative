@@ -210,7 +210,15 @@ extern "C" DWORD WINAPI u32c_entry(){
     check(SendInput(1,&rm,sizeof(INPUT))==1);
     // Test GetRawInputBuffer on the queued packet(s).
     BYTE rbuf[256]={};UINT rbufSz=sizeof(rbuf);
-    check(GetRawInputBuffer((PRAWINPUT)rbuf,&rbufSz,sizeof(RAWINPUTHEADER))>=1);
+    // Earlier packets left the queue through PeekMessage: only left-up and the wheel remain.
+    check(GetRawInputBuffer((PRAWINPUT)rbuf,&rbufSz,sizeof(RAWINPUTHEADER))==2);
+    check(!PeekMessageW(&fm,fw,0,0,PM_REMOVE));
+    // Relative SendInput reports its own dx/dy to raw input even after SetCursorPos moved the cursor.
+    SetCursorPos(300,200);
+    rm.mi.dx=7;rm.mi.dy=-3;rm.mi.dwFlags=MOUSEEVENTF_MOVE;rm.mi.mouseData=0;
+    check(SendInput(1,&rm,sizeof(INPUT))==1&&PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_INPUT);
+    rsz=sizeof(ri);check(GetRawInputData((HRAWINPUT)fm.lParam,RID_INPUT,&ri,&rsz,sizeof(RAWINPUTHEADER))==sizeof(RAWINPUTHEADER)+sizeof(RAWMOUSE));
+    check(ri.data.mouse.lLastX==7&&ri.data.mouse.lLastY==-3);
     check(!PeekMessageW(&fm,fw,0,0,PM_REMOVE));
     rids[0].dwFlags=RIDEV_REMOVE;rids[0].hwndTarget=0;rids[1].dwFlags=RIDEV_REMOVE;rids[1].hwndTarget=0;
     check(RegisterRawInputDevices(rids,2,sizeof(RAWINPUTDEVICE)));

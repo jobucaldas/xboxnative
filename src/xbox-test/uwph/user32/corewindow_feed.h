@@ -135,12 +135,14 @@ struct Feed {
 
     // The same, from a screen position (SendInput): the record cursor moves
     // (ClipCursor applies) and the guest window gets the same messages.
-    bool pointer_screen(POINT screen,unsigned pressed) {
+    // rawDelta, when given, is the unclipped relative motion reported to raw
+    // input instead of the client-position difference.
+    bool pointer_screen(POINT screen,unsigned pressed,const POINT* rawDelta=nullptr) {
         if(!api.complete()||!api.set_cursor(screen.x,screen.y))return false;
         HWND window=mouse_target();
         POINT client{};
         if(!window||!api.get_cursor(&client)||!api.to_client(window,&client))return false;
-        emit(window,client,pressed);
+        emit(window,client,pressed,rawDelta);
         return true;
     }
 
@@ -160,7 +162,7 @@ struct Feed {
     }
 
     // Button transitions and the move, at a client position.
-    void emit(HWND window,POINT client,unsigned pressed) {
+    void emit(HWND window,POINT client,unsigned pressed,const POINT* rawDelta=nullptr) {
         const unsigned flags[]={Left,Right,Middle,X1,X2};
         const int keys[]={VK_LBUTTON,VK_RBUTTON,VK_MBUTTON,VK_XBUTTON1,VK_XBUTTON2};
         const UINT downs[]={WM_LBUTTONDOWN,WM_RBUTTONDOWN,WM_MBUTTONDOWN,WM_XBUTTONDOWN,WM_XBUTTONDOWN};
@@ -169,8 +171,8 @@ struct Feed {
         const USHORT rawUps[]={RI_MOUSE_LEFT_BUTTON_UP,RI_MOUSE_RIGHT_BUTTON_UP,RI_MOUSE_MIDDLE_BUTTON_UP,RI_MOUSE_BUTTON_4_UP,RI_MOUSE_BUTTON_5_UP};
         pressed&=Left|Right|Middle|X1|X2;
         const unsigned changed=buttons^pressed;
-        const LONG dx=haveLastPos?(client.x-lastPos.x):0;
-        const LONG dy=haveLastPos?(client.y-lastPos.y):0;
+        const LONG dx=rawDelta?rawDelta->x:haveLastPos?(client.x-lastPos.x):0;
+        const LONG dy=rawDelta?rawDelta->y:haveLastPos?(client.y-lastPos.y):0;
         lastPos=client;haveLastPos=true;
         USHORT rawFlags=0;
         for(unsigned i=0;i<5;++i) if(changed&flags[i]) {

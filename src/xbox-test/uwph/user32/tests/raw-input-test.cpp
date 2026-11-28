@@ -211,12 +211,31 @@ int main() {
     wMainAlive = false;
     state.on_destroy_window(wMain);
     count = 0;
-    check(state.get_registered_devices(nullptr, &count, sizeof(RawInputDevice), err) == 0 && count == 1,
-          "on_destroy_window removes hwndTarget registration while preserving null hwndTarget");
+    check(state.get_registered_devices(nullptr, &count, sizeof(RawInputDevice), err) == 0 && count == 2,
+          "on_destroy_window keeps registrations listed, as on Windows");
     consumed.clear();
     sz = sizeof(buf);
     check(state.get_buffer(50, buf, &sz, sizeof(RawInputHeader), err, consumed) == 0,
           "on_destroy_window clears buffered packets for destroyed hwnd");
+
+    // retire: a removed WM_INPUT leaves GetRawInputBuffer but stays readable by GetRawInputData
+    const auto rh = state.push_packet(60, 0, kp);
+    state.retire(rh);
+    consumed.clear();
+    sz = sizeof(buf);
+    check(state.get_buffer(60, buf, &sz, sizeof(RawInputHeader), err, consumed) == 0 && consumed.empty(),
+          "retired packet is not returned by get_buffer");
+    sz = sizeof(outPkt);
+    check(state.get_data(rh, rid_input, &outPkt, &sz, sizeof(RawInputHeader), err) == raw_keyboard_packet_size,
+          "retired packet stays readable by get_data");
+
+    // RIDEV_NOLEGACY only for generic desktop keyboard and mouse
+    RawInputDevice badLegacy{usage_page_generic, 4, ridev_nolegacy, 0};
+    check(!state.register_devices(&badLegacy, 1, sizeof(RawInputDevice), isWin, err) && err == err_invalid_parameter,
+          "RIDEV_NOLEGACY rejected for other usages");
+    badLegacy = {usage_page_generic, 0, ridev_nolegacy, 0};
+    check(!state.register_devices(&badLegacy, 1, sizeof(RawInputDevice), isWin, err) && err == err_invalid_parameter,
+          "RIDEV_NOLEGACY rejected for the page-only registration");
 
     // Synthetic keyboard/mouse device_info
     RidDeviceInfo di{};

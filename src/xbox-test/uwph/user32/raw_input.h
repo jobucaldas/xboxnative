@@ -212,6 +212,12 @@ struct State {
                 outError = err_invalid_parameter;
                 return false;
             }
+            if ((d.dwFlags & ridev_nolegacy) == ridev_nolegacy &&
+                (d.usUsagePage != usage_page_generic ||
+                 (d.usUsage != usage_keyboard && d.usUsage != usage_mouse))) {
+                outError = err_invalid_parameter;
+                return false;
+            }
             if ((d.dwFlags & ridev_inputsink) && d.hwndTarget == 0) {
                 outError = err_invalid_parameter;
                 return false;
@@ -320,11 +326,21 @@ struct State {
 
     void on_destroy_window(std::uintptr_t hwnd) {
         if (!hwnd) return;
-        devices.erase(std::remove_if(devices.begin(), devices.end(),
-            [hwnd](const RawInputDevice& d) { return d.hwndTarget == hwnd; }),
-            devices.end());
+        // Registrations stay listed (resolve_target skips dead windows), as on Windows.
         for (auto& p : ring) {
             if (p.hwnd == hwnd) p.inBuffer = false;
+        }
+    }
+
+    // The WM_INPUT message left the queue (PeekMessage/GetMessage removal or
+    // DefWindowProc): GetRawInputBuffer no longer returns it, while
+    // GetRawInputData still reads it until the ring evicts it.
+    void retire(std::uintptr_t handle) {
+        for (auto& p : ring) {
+            if (p.handle == handle) {
+                p.inBuffer = false;
+                return;
+            }
         }
     }
 
