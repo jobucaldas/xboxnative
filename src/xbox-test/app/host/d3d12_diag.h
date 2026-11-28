@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <set>
 #include <string>
@@ -263,22 +264,125 @@ inline bool dxbcHasDxilChunk(const void* code,SIZE_T length) {
 // The container key is a content hash, so a rejected pipeline state can be
 // matched to the game's file without assuming the container magic is a shader type.
 struct ShaderContainerInfo {
-    const char* kind="unknown";bool malformed=false,digestKnown=false,digestZero=false,hasModel=false,hasValidator=false,hasPsv=false;
+    const char* kind="unknown";bool malformed=false,digestKnown=false,digestZero=false,hasModel=false,hasValidator=false,hasPsv=false,hasSfi0=false,sfi0Malformed=false;
     uint32_t modelKind=0,modelMajor=0,modelMinor=0,validatorMajor=0,validatorMinor=0,psvRuntimeBytes=0;
+    uint32_t totalBytes=0,partCount=0;
+    uint64_t sfi0Flags=0;
+    char magic[5]{};
+    std::string parts;
 };
 inline uint16_t read16(const unsigned char* p){return uint16_t(p[0])|uint16_t(p[1])<<8;}
 inline uint32_t read32(const unsigned char* p){return uint32_t(p[0])|(uint32_t(p[1])<<8)|(uint32_t(p[2])<<16)|(uint32_t(p[3])<<24);}
 inline const char* shaderKindName(uint32_t kind){
     switch(kind){case 0:return "ps";case 1:return "vs";case 2:return "gs";case 3:return "hs";case 4:return "ds";case 5:return "cs";case 6:return "lib";case 13:return "ms";case 14:return "as";default:return "?";}
 }
+inline std::string sanitizeFourcc(const unsigned char* p,size_t n=4) {
+    std::string s;s.reserve(n);
+    for(size_t i=0;i<n;++i){unsigned char c=p[i];s.push_back((c>=0x20&&c<=0x7e)?char(c):'?');}
+    return s;
+}
+inline std::string sfi0FlagsText(uint64_t flags) {
+    if(!flags)return "none";
+    static const struct{uint64_t bit;const char* name;} table[]={
+        {0x00000001ull,"doubles"},
+        {0x00000002ull,"cs-raw-struct-4x"},
+        {0x00000004ull,"uavs-every-stage"},
+        {0x00000008ull,"64-uavs"},
+        {0x00000010ull,"min-precision"},
+        {0x00000020ull,"11.1-double-ext"},
+        {0x00000040ull,"11.1-shader-ext"},
+        {0x00000080ull,"fl9-cmp-filter"},
+        {0x00000100ull,"tiled-resources"},
+        {0x00000200ull,"stencil-ref"},
+        {0x00000400ull,"inner-coverage"},
+        {0x00000800ull,"typed-uav-load-extra"},
+        {0x00001000ull,"rovs"},
+        {0x00002000ull,"vp-rt-array-index"},
+        {0x00004000ull,"wave-ops"},
+        {0x00008000ull,"int64"},
+        {0x00010000ull,"view-id"},
+        {0x00020000ull,"barycentrics"},
+        {0x00040000ull,"native16"},
+        {0x00080000ull,"shading-rate"},
+        {0x00100000ull,"raytracing-1.1"},
+        {0x00200000ull,"sampler-feedback"},
+        {0x00400000ull,"atomic-i64-typed"},
+        {0x00800000ull,"atomic-i64-groupshared"},
+        {0x01000000ull,"mesh-amp-deriv"},
+        {0x02000000ull,"res-heap-idx"},
+        {0x04000000ull,"sampler-heap-idx"},
+        {0x08000000ull,"reserved-bit27"},
+        {0x10000000ull,"atomic-i64-heap"},
+        {0x20000000ull,"adv-tex-ops"},
+        {0x40000000ull,"writeable-msaa"},
+        {0x80000000ull,"sample-cmp-grad-bias"},
+    };
+    std::string out;uint64_t rem=flags;
+    for(const auto& e:table) {
+        if(flags&e.bit){if(!out.empty())out+=",";out+=e.name;rem&=~e.bit;}
+    }
+    if(rem){if(!out.empty())out+=",";out+=fmt("unknown=0x%llx",(unsigned long long)rem);}
+    return out;
+}
+inline std::string sha256Hex(const void* data,size_t length) {
+    static const uint32_t k[64]={
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t h[8]={0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u};
+    auto rotr=[](uint32_t x,uint32_t n){return (x>>n)|(x<<(32-n));};
+    auto block=[&](const unsigned char* b) {
+        uint32_t w[64];
+        for(int i=0;i<16;++i)w[i]=(uint32_t(b[i*4])<<24)|(uint32_t(b[i*4+1])<<16)|(uint32_t(b[i*4+2])<<8)|uint32_t(b[i*4+3]);
+        for(int i=16;i<64;++i) {
+            uint32_t s0=rotr(w[i-15],7)^rotr(w[i-15],18)^(w[i-15]>>3);
+            uint32_t s1=rotr(w[i-2],17)^rotr(w[i-2],19)^(w[i-2]>>10);
+            w[i]=w[i-16]+s0+w[i-7]+s1;
+        }
+        uint32_t a=h[0],b0=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+        for(int i=0;i<64;++i) {
+            uint32_t s1=rotr(e,6)^rotr(e,11)^rotr(e,25);
+            uint32_t ch=(e&f)^((~e)&g);
+            uint32_t t1=hh+s1+ch+k[i]+w[i];
+            uint32_t s0=rotr(a,2)^rotr(a,13)^rotr(a,22);
+            uint32_t maj=(a&b0)^(a&c)^(b0&c);
+            uint32_t t2=s0+maj;
+            hh=g;g=f;f=e;e=d+t1;d=c;c=b0;b0=a;a=t1+t2;
+        }
+        h[0]+=a;h[1]+=b0;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=hh;
+    };
+    const auto* bytes=static_cast<const unsigned char*>(data);
+    size_t off=0;
+    while(bytes&&length-off>=64){block(bytes+off);off+=64;}
+    unsigned char tail[128]{};
+    const size_t rem=bytes?(length-off):0;
+    if(rem)memcpy(tail,bytes+off,rem);
+    tail[rem]=0x80;
+    const size_t totalBlocks=(rem<56)?64:128;
+    const uint64_t bits=uint64_t(bytes?length:0)*8ull;
+    for(int i=0;i<8;++i)tail[totalBlocks-8+i]=static_cast<unsigned char>((bits>>(56-i*8))&0xffu);
+    block(tail);
+    if(totalBlocks==128)block(tail+64);
+    char out[65]{};
+    for(int i=0;i<8;++i)snprintf(out+i*8,9,"%08x",unsigned(h[i]));
+    return out;
+}
 inline ShaderContainerInfo inspectShaderContainer(const void* code,SIZE_T length) {
-    ShaderContainerInfo result;if(!code||!length){result.kind="none";return result;}
+    ShaderContainerInfo result;if(!code||!length){result.kind="none";memcpy(result.magic,"none",5);return result;}
     const auto* bytes=static_cast<const unsigned char*>(code);
+    {std::string m=sanitizeFourcc(bytes,size_t(std::min<SIZE_T>(length,4)));memcpy(result.magic,m.c_str(),m.size()+1);}
     if(length<4||memcmp(bytes,"DXBC",4)!=0){result.kind="unknown";return result;}
     result.digestKnown=length>=20;result.digestZero=result.digestKnown;
     if(result.digestKnown)for(size_t i=4;i<20;++i)if(bytes[i]){result.digestZero=false;break;}
     if(length<32){result.kind="malformed";result.malformed=true;return result;}
     const uint32_t total=read32(bytes+24),count=read32(bytes+28);
+    result.totalBytes=total;result.partCount=count;
     if(total<32||total>length||count>(total-32)/4){result.kind="malformed";result.malformed=true;return result;}
     const size_t tableEnd=32+size_t(count)*4;
     bool hasDxil=false,bad=false;
@@ -287,6 +391,8 @@ inline ShaderContainerInfo inspectShaderContainer(const void* code,SIZE_T length
         if(offset<tableEnd||offset>total-8){bad=true;continue;}
         const uint32_t size=read32(bytes+offset+4);
         if(size>total-offset-8){bad=true;continue;}
+        if(i<32){if(!result.parts.empty())result.parts+=",";result.parts+=sanitizeFourcc(bytes+offset);}
+        else if(i==32)result.parts+=",...";
         const auto* payload=bytes+offset+8;
         if(!memcmp(bytes+offset,"DXIL",4)) {
             hasDxil=true;
@@ -301,6 +407,10 @@ inline ShaderContainerInfo inspectShaderContainer(const void* code,SIZE_T length
             if(size<4){bad=true;continue;} result.validatorMajor=read16(payload);result.validatorMinor=read16(payload+2);result.hasValidator=true;
         } else if(!memcmp(bytes+offset,"PSV0",4)) {
             if(size<4){bad=true;continue;} result.psvRuntimeBytes=read32(payload);result.hasPsv=true;
+        } else if(!memcmp(bytes+offset,"SFI0",4)) {
+            if(size<8){result.sfi0Malformed=true;bad=true;continue;}
+            result.sfi0Flags=uint64_t(read32(payload))|(uint64_t(read32(payload+4))<<32);
+            result.hasSfi0=true;
         }
     }
     result.malformed=bad;result.kind=bad?"malformed":hasDxil?"dxil":"dxbc";return result;
@@ -309,11 +419,20 @@ inline std::string shaderStageText(const char* stage,const void* code,SIZE_T len
     if(!code||!length)return "";
     const ShaderContainerInfo info=inspectShaderContainer(code,length);
     std::string text=fmt("%s:%s",stage?stage:"?",info.kind);
-    if(info.malformed)return text+" digest="+(info.digestKnown?(info.digestZero?"zero":"set"):"unknown");
+    if(info.malformed) {
+        text+=std::string(" digest=")+(info.digestKnown?(info.digestZero?"zero":"set"):"unknown");
+        if(!info.parts.empty())text+=fmt(" parts=%u[%s]",info.partCount,info.parts.c_str());
+        if(info.sfi0Malformed)text+=" sfi0=malformed";
+        else if(info.hasSfi0)text+=fmt(" sfi0=0x%llx(%s)",(unsigned long long)info.sfi0Flags,sfi0FlagsText(info.sfi0Flags).c_str());
+        return text;
+    }
     if(info.hasModel)text+=fmt(" sm%u.%u kind=%s",info.modelMajor,info.modelMinor,shaderKindName(info.modelKind));
     if(info.digestKnown)text+=std::string(" digest=")+(info.digestZero?"zero":"set");
     if(info.hasValidator)text+=fmt(" compiler=%u.%u",info.validatorMajor,info.validatorMinor);
     else if(info.hasPsv)text+=fmt(" validator=psv%u",info.psvRuntimeBytes);
+    if(!info.parts.empty())text+=fmt(" parts=%u[%s]",info.partCount,info.parts.c_str());
+    if(info.hasSfi0)text+=fmt(" sfi0=0x%llx(%s)",(unsigned long long)info.sfi0Flags,sfi0FlagsText(info.sfi0Flags).c_str());
+    else if(!strcmp(info.kind,"dxil")||!strcmp(info.kind,"dxbc"))text+=" sfi0=none";
     return text;
 }
 inline std::string shaderText(const void* code,SIZE_T length,std::string* key=nullptr) {
@@ -468,6 +587,155 @@ inline void tracePsoShaders(const std::string& text) {
         e=TraceEntry{seq,"PSO",0,TraceVoid};std::snprintf(e.detail,sizeof e.detail,"%s",text.c_str());
     }
     emit(text);
+}
+constexpr size_t kDefaultShaderDumpPsoCap=8;
+constexpr size_t kDefaultShaderDumpBlobCap=16;
+constexpr size_t kMaxShaderDumpBlobBytes=4u<<20;
+inline std::atomic<bool> shaderDumpOptIn{false};
+inline std::atomic<size_t> shaderDumpPsoCap{kDefaultShaderDumpPsoCap};
+inline std::atomic<size_t> shaderDumpBlobCap{kDefaultShaderDumpBlobCap};
+inline std::atomic<size_t> shaderDumpMaxBytes{kMaxShaderDumpBlobBytes};
+inline bool (*set_shader_dump_requested)()=nullptr;
+using ShaderDumpWriter=bool(*)(const char* filename,const void* data,size_t bytes,std::string* outPath);
+inline ShaderDumpWriter writeShaderDump=nullptr;
+inline std::string shaderDumpDir;
+inline std::mutex shaderDumpMutex;
+inline std::set<std::string> shaderDumpPsoSeen;
+inline std::map<std::string,std::string> shaderDumpBlobPaths;
+inline size_t shaderDumpPsoCount=0;
+inline size_t shaderDumpBlobCount=0;
+inline bool shaderDumpPsoCapped=false;
+inline bool isShaderDumpEnabled() {
+    return (traceOn.load(std::memory_order_acquire)||shaderDumpOptIn.load(std::memory_order_acquire))
+        &&shaderDumpPsoCap.load(std::memory_order_acquire)>0
+        &&shaderDumpBlobCap.load(std::memory_order_acquire)>0;
+}
+inline void resetShaderDumpState() {
+    std::lock_guard<std::mutex> lock(shaderDumpMutex);
+    shaderDumpPsoSeen.clear();
+    shaderDumpBlobPaths.clear();
+    shaderDumpPsoCount=0;
+    shaderDumpBlobCount=0;
+    shaderDumpPsoCapped=false;
+}
+inline bool defaultWriteShaderDump(const char* filename,const void* data,size_t bytes,std::string* outPath) {
+    if(!filename||!*filename||!data||!bytes)return false;
+    std::string dir=shaderDumpDir;
+    if(dir.empty()) {
+        wchar_t envBuf[1024]{};
+        DWORD n=GetEnvironmentVariableW(L"D3D12_DIAG_DUMP_DIR",envBuf,1024);
+        if(n>0&&n<1024) {
+            int need=WideCharToMultiByte(CP_UTF8,0,envBuf,int(n),nullptr,0,nullptr,nullptr);
+            if(need>0){dir.resize(size_t(need));WideCharToMultiByte(CP_UTF8,0,envBuf,int(n),&dir[0],need,nullptr,nullptr);}
+        }
+    }
+    while(!dir.empty()&&(dir.back()=='/'||dir.back()=='\\'))dir.pop_back();
+    if(dir.empty())return false;
+    auto widen=[](const std::string& s)->std::wstring {
+        if(s.empty())return {};
+        int n=MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),nullptr,0);
+        if(n<=0)return {};
+        std::wstring w(size_t(n),L'\0');
+        MultiByteToWideChar(CP_UTF8,0,s.data(),int(s.size()),&w[0],n);
+        return w;
+    };
+    const std::wstring wdir=widen(dir);
+    if(wdir.empty())return false;
+    CreateDirectoryW(wdir.c_str(),nullptr);
+    const std::string path=dir+"\\"+filename;
+    const std::wstring wpath=widen(path);
+    if(wpath.empty())return false;
+    FILE* file=_wfopen(wpath.c_str(),L"wb");
+    if(!file){if(outPath)*outPath=path;return false;}
+    bool ok=fwrite(data,1,bytes,file)==bytes;
+    ok=fclose(file)==0&&ok;
+    if(ok&&outPath)*outPath=path;
+    return ok;
+}
+struct ShaderStageInput {const char* upper;const char* lower;D3D12_SHADER_BYTECODE bc;};
+inline void dumpFailedShaderStages(const std::vector<ShaderStageInput>& inputs,HRESULT hr) {
+    if(inputs.empty()||!isShaderDumpEnabled())return;
+    const size_t maxBytes=shaderDumpMaxBytes.load(std::memory_order_acquire);
+    const size_t hashLimit=std::max<size_t>(maxBytes,16u<<20);
+    struct StageMeta{
+        const char* upper;const char* lower;const void* data;size_t bytes;
+        std::string sha256;ShaderContainerInfo info;
+    };
+    std::vector<StageMeta> stages;
+    std::string psoKey;
+    for(const auto& in:inputs) {
+        if(!in.bc.pShaderBytecode||!in.bc.BytecodeLength)continue;
+        const size_t len=size_t(in.bc.BytecodeLength);
+        std::string sha=len<=hashLimit?sha256Hex(in.bc.pShaderBytecode,len):("oversized-"+u64((unsigned long long)len));
+        ShaderContainerInfo info=inspectShaderContainer(in.bc.pShaderBytecode,SIZE_T(std::min<size_t>(len,hashLimit)));
+        if(!psoKey.empty())psoKey+="|";
+        psoKey+=std::string(in.lower)+":"+sha+":"+u64((unsigned long long)len);
+        stages.push_back({in.upper,in.lower,in.bc.pShaderBytecode,len,std::move(sha),std::move(info)});
+    }
+    if(stages.empty())return;
+    size_t psoIdx=0;
+    {
+        std::lock_guard<std::mutex> lock(shaderDumpMutex);
+        if(shaderDumpPsoSeen.count(psoKey))return;
+        const size_t psoCap=shaderDumpPsoCap.load(std::memory_order_acquire);
+        if(shaderDumpPsoCount>=psoCap) {
+            if(!shaderDumpPsoCapped){shaderDumpPsoCapped=true;emit("pso-shader-dump further PSO dumps suppressed (cap reached)");}
+            return;
+        }
+        shaderDumpPsoSeen.insert(psoKey);
+        psoIdx=shaderDumpPsoCount++;
+    }
+    for(const auto& st:stages) {
+        std::string status,path="none";
+        {
+            std::lock_guard<std::mutex> lock(shaderDumpMutex);
+            const size_t blobCap=shaderDumpBlobCap.load(std::memory_order_acquire);
+            const std::string blobKey=std::string(st.lower)+"/"+st.sha256+"/"+u64((unsigned long long)st.bytes);
+            if(st.bytes>maxBytes) {
+                status="skipped(oversized)";
+            } else if(auto it=shaderDumpBlobPaths.find(blobKey);it!=shaderDumpBlobPaths.end()) {
+                status="cached";path=it->second;
+            } else if(shaderDumpBlobCount>=blobCap) {
+                status="skipped(blob-cap)";
+            } else {
+                const char* ext=!strcmp(st.info.kind,"dxil")?"dxil":!strcmp(st.info.kind,"dxbc")?"dxbc":"bin";
+                const std::string shortSha=st.sha256.size()>=16?st.sha256.substr(0,16):st.sha256;
+                const std::string filename=fmt("pso%02zu_%s_%s.%s",psoIdx,st.lower,shortSha.c_str(),ext);
+                std::string writtenPath;
+                ShaderDumpWriter writer=writeShaderDump?writeShaderDump:&defaultWriteShaderDump;
+                if(writer(filename.c_str(),st.data,st.bytes,&writtenPath)) {
+                    if(writtenPath.empty())writtenPath=filename;
+                    shaderDumpBlobPaths[blobKey]=writtenPath;
+                    ++shaderDumpBlobCount;
+                    status="dumped";path=std::move(writtenPath);
+                } else {
+                    status=writtenPath.empty()?"skipped(no-writer)":"write-failed";
+                }
+            }
+        }
+        std::string summary=std::string("magic=")+(st.info.magic[0]?st.info.magic:"?")+" parts="+u64(st.info.partCount)+"["+st.info.parts+"]";
+        if(st.info.hasModel)summary+=fmt(" sm=%u.%u kind=%s",st.info.modelMajor,st.info.modelMinor,shaderKindName(st.info.modelKind));
+        if(st.info.digestKnown)summary+=std::string(" digest=")+(st.info.digestZero?"zero":"set");
+        if(st.info.hasValidator)summary+=fmt(" compiler=%u.%u",st.info.validatorMajor,st.info.validatorMinor);
+        else if(st.info.hasPsv)summary+=fmt(" validator=psv%u",st.info.psvRuntimeBytes);
+        if(st.info.sfi0Malformed)summary+=" sfi0=malformed";
+        else if(st.info.hasSfi0)summary+=" sfi0="+fmt("0x%llx",(unsigned long long)st.info.sfi0Flags)+"("+sfi0FlagsText(st.info.sfi0Flags)+")";
+        else summary+=" sfi0=none";
+        if(st.info.malformed)summary+=" malformed=1";
+        std::string line="pso-shader-dump pso="+u64((unsigned long long)psoIdx)+" hr="+hex(hr)+" stage="+st.upper+
+            " dump="+status+" path="+path+" bytes="+u64((unsigned long long)st.bytes)+" sha256="+st.sha256+" "+summary;
+        emit(line);
+    }
+}
+inline void dumpFailedGraphicsShaders(const D3D12_GRAPHICS_PIPELINE_STATE_DESC* d,HRESULT hr) {
+    if(!d||!isShaderDumpEnabled())return;
+    std::vector<ShaderStageInput> inputs;
+    if(d->VS.pShaderBytecode&&d->VS.BytecodeLength)inputs.push_back({"VS","vs",d->VS});
+    if(d->PS.pShaderBytecode&&d->PS.BytecodeLength)inputs.push_back({"PS","ps",d->PS});
+    if(d->DS.pShaderBytecode&&d->DS.BytecodeLength)inputs.push_back({"DS","ds",d->DS});
+    if(d->HS.pShaderBytecode&&d->HS.BytecodeLength)inputs.push_back({"HS","hs",d->HS});
+    if(d->GS.pShaderBytecode&&d->GS.BytecodeLength)inputs.push_back({"GS","gs",d->GS});
+    dumpFailedShaderStages(inputs,hr);
 }
 inline const char* dxilContainerState(const unsigned char* bytes,size_t length) {
     if(length<4||memcmp(bytes,"DXBC",4)!=0) return "not-dxbc";
@@ -676,7 +944,7 @@ inline D3D12_BLEND_DESC defaultBlendDesc() {
         r.BlendOpAlpha=D3D12_BLEND_OP_ADD;r.LogicOp=D3D12_LOGIC_OP_NOOP;r.RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;}
     return d;
 }
-constexpr size_t kMaxPsoProbeCalls=128;
+constexpr size_t kMaxPsoProbeCalls=192;
 inline std::atomic<size_t> psoProbeCalls{0};
 inline std::atomic<bool> psoProbeCapped{false};
 inline bool beginPsoProbeCall() {
@@ -701,11 +969,16 @@ inline void probeGraphicsPipelineState(DevicePtr self,GraphicsPipelineCall call,
     if(copyDxbcWithZeroedDigest(d->PS,psStorage,shader)){variant=*d;variant.PS=shader;run("ps-dxbc-digest-zero",variant);}
     if(d->InputLayout.NumElements) {variant=*d;variant.InputLayout={nullptr,0};run("input-layout-empty",variant);}
     if(d->DSVFormat!=DXGI_FORMAT_UNKNOWN&&d->DSVFormat!=DXGI_FORMAT_D32_FLOAT) {variant=*d;variant.DSVFormat=DXGI_FORMAT_D32_FLOAT;run("dsv-format-d32",variant);}
+    if(d->DSVFormat!=DXGI_FORMAT_UNKNOWN&&!d->DepthStencilState.DepthEnable&&!d->DepthStencilState.StencilEnable) {variant=*d;variant.DSVFormat=DXGI_FORMAT_UNKNOWN;run("dsv-format-unknown",variant);}
     if(d->NumRenderTargets&&d->RTVFormats[0]!=DXGI_FORMAT_R8G8B8A8_UNORM) {variant=*d;variant.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;run("rtv-format-r8g8b8a8",variant);}
     const D3D12_BLEND_DESC blendDefault=defaultBlendDesc();
     if(memcmp(&d->BlendState,&blendDefault,sizeof blendDefault)!=0) {variant=*d;variant.BlendState=blendDefault;run("blend-default",variant);}
     if(d->DepthStencilState.DepthEnable) {variant=*d;variant.DepthStencilState.DepthEnable=FALSE;run("depth-disabled",variant);}
     if(d->SampleDesc.Count!=1||d->SampleDesc.Quality!=0) {variant=*d;variant.SampleDesc.Count=1;variant.SampleDesc.Quality=0;run("sample-count-1",variant);}
+    if(d->SampleMask==0) {variant=*d;variant.SampleMask=0xFFFFFFFFu;run("sample-mask-all",variant);}
+    if(d->PrimitiveTopologyType==D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED) {variant=*d;variant.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;run("topology-triangle",variant);}
+    if(d->IBStripCutValue!=D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED) {variant=*d;variant.IBStripCutValue=D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;run("ib-strip-cut-disabled",variant);}
+    if(d->CachedPSO.pCachedBlob||d->CachedPSO.CachedBlobSizeInBytes) {variant=*d;variant.CachedPSO={nullptr,0};run("cached-pso-null",variant);}
     if(d->pRootSignature) {variant=*d;variant.pRootSignature=nullptr;run("root-signature-null",variant);}
     if(d->StreamOutput.NumEntries||d->StreamOutput.NumStrides) {variant=*d;variant.StreamOutput={};run("stream-output-empty",variant);}
     if(d->NodeMask) {variant=*d;variant.NodeMask=0;run("node-mask-zero",variant);}
@@ -724,6 +997,7 @@ static HRESULT STDMETHODCALLTYPE createGraphicsPipelineState(DevicePtr self,cons
         }
         if(!shaders.empty())tracePsoShaders("pso-shaders "+shaders);
     }
+    if(FAILED(hr)&&d)dumpFailedGraphicsShaders(d,hr);
     if(hr==E_INVALIDARG)probeGraphicsPipelineState(self,call,d,id);
     if(d) {
         std::string vsKey,psKey;
@@ -844,8 +1118,8 @@ inline void collectStreamShader(int type,const unsigned char* payload,size_t siz
 inline std::string streamShaderText(const void* stream,size_t bytes) {
     std::string text;streamSubobjects(stream,bytes,&collectStreamShader,&text);return text;
 }
-enum StreamProbeMutation {StreamProbeDigest,StreamProbeInputLayout,StreamProbeDsvFormat,StreamProbeRtvFormat,
-    StreamProbeBlend,StreamProbeDepth,StreamProbeSampleCount,StreamProbeStreamOutput,StreamProbeRootSignature,StreamProbeNodeMask,StreamProbeFlags};
+enum StreamProbeMutation {StreamProbeDigest,StreamProbeInputLayout,StreamProbeDsvFormat,StreamProbeDsvFormatUnknown,StreamProbeRtvFormat,
+    StreamProbeBlend,StreamProbeDepth,StreamProbeSampleCount,StreamProbeSampleMask,StreamProbeTopology,StreamProbeIbStripCut,StreamProbeCachedPso,StreamProbeStreamOutput,StreamProbeRootSignature,StreamProbeNodeMask,StreamProbeFlags};
 struct StreamProbeContext {
     const unsigned char* base;std::vector<unsigned char>* clone;std::vector<unsigned char>* shaderStorage;
     int target;StreamProbeMutation mutation;bool mutated=false;
@@ -861,12 +1135,17 @@ inline void mutateStreamProbe(int type,const unsigned char* payload,size_t size,
         memcpy(dest,&replacement,sizeof replacement);break;
     }
     case StreamProbeInputLayout: {if(size<sizeof(D3D12_INPUT_LAYOUT_DESC))return;D3D12_INPUT_LAYOUT_DESC input{};memcpy(&input,payload,sizeof input);if(!input.NumElements)return;D3D12_INPUT_LAYOUT_DESC replacement{};memcpy(dest,&replacement,sizeof replacement);break;}
-    case StreamProbeDsvFormat: {if(size<sizeof(DXGI_FORMAT))return;DXGI_FORMAT input{};memcpy(&input,payload,sizeof input);if(input==DXGI_FORMAT_D32_FLOAT)return;DXGI_FORMAT replacement=DXGI_FORMAT_D32_FLOAT;memcpy(dest,&replacement,sizeof replacement);break;}
+    case StreamProbeDsvFormat: {if(size<sizeof(DXGI_FORMAT))return;DXGI_FORMAT input{};memcpy(&input,payload,sizeof input);if(input==DXGI_FORMAT_UNKNOWN||input==DXGI_FORMAT_D32_FLOAT)return;DXGI_FORMAT replacement=DXGI_FORMAT_D32_FLOAT;memcpy(dest,&replacement,sizeof replacement);break;}
+    case StreamProbeDsvFormatUnknown: {if(size<sizeof(DXGI_FORMAT))return;DXGI_FORMAT input{};memcpy(&input,payload,sizeof input);if(input==DXGI_FORMAT_UNKNOWN)return;DXGI_FORMAT replacement=DXGI_FORMAT_UNKNOWN;memcpy(dest,&replacement,sizeof replacement);break;}
     case StreamProbeRtvFormat: {if(size<sizeof(D3D12_RT_FORMAT_ARRAY))return;auto replacement=*static_cast<const D3D12_RT_FORMAT_ARRAY*>(static_cast<const void*>(payload));if(!replacement.NumRenderTargets||replacement.RTFormats[0]==DXGI_FORMAT_R8G8B8A8_UNORM)return;replacement.RTFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;memcpy(dest,&replacement,sizeof replacement);break;}
     case StreamProbeBlend: {if(size<sizeof(D3D12_BLEND_DESC))return;auto replacement=*static_cast<const D3D12_BLEND_DESC*>(static_cast<const void*>(payload));const D3D12_BLEND_DESC defaultBlend=defaultBlendDesc();if(memcmp(&replacement,&defaultBlend,sizeof defaultBlend)==0)return;memcpy(dest,&defaultBlend,sizeof defaultBlend);break;}
     // DepthEnable is the leading BOOL of DEPTH_STENCIL, DEPTH_STENCIL1 and DEPTH_STENCIL2 alike.
     case StreamProbeDepth: {if(size<sizeof(BOOL))return;BOOL input=FALSE;memcpy(&input,payload,sizeof input);if(!input)return;BOOL replacement=FALSE;memcpy(dest,&replacement,sizeof replacement);break;}
     case StreamProbeSampleCount: {if(size<sizeof(DXGI_SAMPLE_DESC))return;auto replacement=*static_cast<const DXGI_SAMPLE_DESC*>(static_cast<const void*>(payload));if(replacement.Count==1&&replacement.Quality==0)return;replacement.Count=1;replacement.Quality=0;memcpy(dest,&replacement,sizeof replacement);break;}
+    case StreamProbeSampleMask: {if(size<sizeof(UINT))return;UINT input=0;memcpy(&input,payload,sizeof input);if(input!=0)return;UINT replacement=0xFFFFFFFFu;memcpy(dest,&replacement,sizeof replacement);break;}
+    case StreamProbeTopology: {if(size<sizeof(D3D12_PRIMITIVE_TOPOLOGY_TYPE))return;D3D12_PRIMITIVE_TOPOLOGY_TYPE input{};memcpy(&input,payload,sizeof input);if(input!=D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED)return;D3D12_PRIMITIVE_TOPOLOGY_TYPE replacement=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;memcpy(dest,&replacement,sizeof replacement);break;}
+    case StreamProbeIbStripCut: {if(size<sizeof(D3D12_INDEX_BUFFER_STRIP_CUT_VALUE))return;D3D12_INDEX_BUFFER_STRIP_CUT_VALUE input{};memcpy(&input,payload,sizeof input);if(input==D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED)return;D3D12_INDEX_BUFFER_STRIP_CUT_VALUE replacement=D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;memcpy(dest,&replacement,sizeof replacement);break;}
+    case StreamProbeCachedPso: {if(size<sizeof(D3D12_CACHED_PIPELINE_STATE))return;D3D12_CACHED_PIPELINE_STATE input{};memcpy(&input,payload,sizeof input);if(!input.pCachedBlob&&!input.CachedBlobSizeInBytes)return;D3D12_CACHED_PIPELINE_STATE replacement{};memcpy(dest,&replacement,sizeof replacement);break;}
     case StreamProbeStreamOutput: {if(size<sizeof(D3D12_STREAM_OUTPUT_DESC))return;D3D12_STREAM_OUTPUT_DESC input{};memcpy(&input,payload,sizeof input);if(!input.NumEntries&&!input.NumStrides)return;D3D12_STREAM_OUTPUT_DESC replacement{};memcpy(dest,&replacement,sizeof replacement);break;}
     case StreamProbeRootSignature: {if(size<sizeof(ID3D12RootSignature*))return;ID3D12RootSignature* input=nullptr;memcpy(&input,payload,sizeof input);if(!input)return;ID3D12RootSignature* replacement=nullptr;memcpy(dest,&replacement,sizeof replacement);break;}
     case StreamProbeNodeMask: {if(size<sizeof(UINT))return;UINT input=0;memcpy(&input,payload,sizeof input);if(!input)return;UINT replacement=0;memcpy(dest,&replacement,sizeof replacement);break;}
@@ -886,11 +1165,24 @@ inline void probePipelineStateStream(DevicePtr self,PipelineStreamCall call,cons
         HRESULT retry=call(self,&variant,id,&probeOut);if(SUCCEEDED(retry))releasePsoProbeOutput(probeOut);
         emit(fmt("pso-probe stream %s hr=%s",name,hex(retry).c_str()));
     };
+    struct StreamDepthCheck{bool hasDesc=false;bool depthOrStencilEnabled=false;} depthCheck{};
+    streamSubobjects(base,bytes,[](int type,const unsigned char* payload,size_t size,void* raw) {
+        if((type==11||type==21||type==26)&&size>=16) {
+            auto* s=static_cast<StreamDepthCheck*>(raw);s->hasDesc=true;
+            BOOL depthEnable=FALSE,stencilEnable=FALSE;
+            memcpy(&depthEnable,payload,sizeof depthEnable);
+            memcpy(&stencilEnable,payload+offsetof(D3D12_DEPTH_STENCIL_DESC,StencilEnable),sizeof stencilEnable);
+            if(depthEnable||stencilEnable)s->depthOrStencilEnabled=true;
+        }
+    },&depthCheck);
     run("vs-dxbc-digest-zero",1,StreamProbeDigest);run("ps-dxbc-digest-zero",2,StreamProbeDigest);
     run("input-layout-empty",12,StreamProbeInputLayout);run("dsv-format-d32",16,StreamProbeDsvFormat);
+    if(depthCheck.hasDesc&&!depthCheck.depthOrStencilEnabled)run("dsv-format-unknown",16,StreamProbeDsvFormatUnknown);
     run("rtv-format-r8g8b8a8",15,StreamProbeRtvFormat);run("blend-default",8,StreamProbeBlend);
     run("depth-disabled",11,StreamProbeDepth);run("depth1-disabled",21,StreamProbeDepth);run("depth2-disabled",26,StreamProbeDepth);
-    run("sample-count-1",17,StreamProbeSampleCount);run("stream-output-empty",7,StreamProbeStreamOutput);
+    run("sample-count-1",17,StreamProbeSampleCount);run("sample-mask-all",9,StreamProbeSampleMask);
+    run("topology-triangle",14,StreamProbeTopology);run("ib-strip-cut-disabled",13,StreamProbeIbStripCut);
+    run("cached-pso-null",19,StreamProbeCachedPso);run("stream-output-empty",7,StreamProbeStreamOutput);
     run("root-signature-null",0,StreamProbeRootSignature);run("node-mask-zero",18,StreamProbeNodeMask);
     run("flags-none",20,StreamProbeFlags);
 }
@@ -899,9 +1191,23 @@ static HRESULT STDMETHODCALLTYPE createPipelineStateStream(DevicePtr self,const 
     if(d&&d->pPipelineStateSubobjectStream&&traceOn.load(std::memory_order_acquire))
         streamSubobjects(d->pPipelineStateSubobjectStream,size_t(d->SizeInBytes),&traceStreamEntry,nullptr);
     D3D12_DIAG_HOOK(Fn,createPipelineStateStreamSlot)HRESULT hr=call(self,d,id,out); traceEnd(traceAt,hr);
-    if(FAILED(hr)&&d&&d->pPipelineStateSubobjectStream&&traceOn.load(std::memory_order_acquire)) {
-        const std::string shaders=streamShaderText(d->pPipelineStateSubobjectStream,size_t(d->SizeInBytes));
-        if(!shaders.empty())tracePsoShaders("pso-shaders "+shaders);
+    if(FAILED(hr)&&d&&d->pPipelineStateSubobjectStream) {
+        if(traceOn.load(std::memory_order_acquire)) {
+            const std::string shaders=streamShaderText(d->pPipelineStateSubobjectStream,size_t(d->SizeInBytes));
+            if(!shaders.empty())tracePsoShaders("pso-shaders "+shaders);
+        }
+        if(isShaderDumpEnabled()) {
+            std::vector<ShaderStageInput> streamInputs;
+            streamSubobjects(d->pPipelineStateSubobjectStream,size_t(d->SizeInBytes),[](int type,const unsigned char* payload,size_t size,void* ctx) {
+                if(size<sizeof(D3D12_SHADER_BYTECODE))return;
+                const char* upper=type==1?"VS":type==2?"PS":type==3?"DS":type==4?"HS":type==5?"GS":type==6?"CS":type==24?"AS":type==25?"MS":nullptr;
+                const char* lower=type==1?"vs":type==2?"ps":type==3?"ds":type==4?"hs":type==5?"gs":type==6?"cs":type==24?"as":type==25?"ms":nullptr;
+                if(!upper)return;
+                D3D12_SHADER_BYTECODE bc{};memcpy(&bc,payload,sizeof bc);
+                if(bc.pShaderBytecode&&bc.BytecodeLength)static_cast<std::vector<ShaderStageInput>*>(ctx)->push_back({upper,lower,bc});
+            },&streamInputs);
+            dumpFailedShaderStages(streamInputs,hr);
+        }
     }
     if(hr==E_INVALIDARG)probePipelineStateStream(self,call,d,id);
     // The stream path (ID3D12Device2::CreatePipelineState) is what Mesa's
@@ -1413,6 +1719,18 @@ inline void adopt(ID3D12Device* device) {
         if(traceOn.load(std::memory_order_acquire)) {
             emit("trace on (LocalState\\d3d12trace.txt): the last hooked calls are kept and flushed after a fault");
             traceDxilProbe();
+        }
+        bool dumpReq=false;
+        if(set_shader_dump_requested) dumpReq=set_shader_dump_requested();
+        else {
+            wchar_t envBuf[16]{};
+            DWORD n=GetEnvironmentVariableW(L"D3D12_DIAG_SHADER_DUMP",envBuf,16);
+            if(n==1&&envBuf[0]==L'1') dumpReq=true;
+        }
+        if(dumpReq) {
+            shaderDumpOptIn.store(true,std::memory_order_release);
+            if(!traceOn.load(std::memory_order_acquire))
+                emit("pso-shader-dump on (LocalState\\d3d12shaderdump.txt): dumping rejected PSO shaders");
         }
     }
     size_t count=0;const Patch* patches=devicePatches(count);

@@ -115,6 +115,26 @@ static bool write_d3d11_shader_dump(const char* stage,unsigned long long hash,co
     FILE* file=_wfopen(path,L"wb");if(!file)return false;
     bool ok=fwrite(data,1,bytes,file)==bytes;ok=fclose(file)==0&&ok;return ok;
 }
+static bool write_d3d12_shader_dump(const char* filename,const void* data,size_t bytes,std::string* outPath) {
+    if(!filename||!*filename||!data||!bytes)return false;
+    std::wstring dir=g_dir+L"\\d3d12_shaderdump";CreateDirectoryW(dir.c_str(),nullptr);
+    std::wstring wname;for(const char* c=filename;*c;++c)wname.push_back(static_cast<unsigned char>(*c));
+    std::wstring wpath=dir+L"\\"+wname;
+    auto narrow=[](const std::wstring& w)->std::string {
+        if(w.empty())return {};
+        int need=WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),nullptr,0,nullptr,nullptr);
+        if(need<=0)return {};
+        std::string s(size_t(need),'\0');
+        WideCharToMultiByte(CP_UTF8,0,w.data(),int(w.size()),&s[0],need,nullptr,nullptr);
+        return s;
+    };
+    FILE* file=_wfopen(wpath.c_str(),L"wb");
+    if(!file){if(outPath)*outPath=narrow(wpath);return false;}
+    bool ok=fwrite(data,1,bytes,file)==bytes;
+    ok=fclose(file)==0&&ok;
+    if(ok&&outPath)*outPath=narrow(wpath);
+    return ok;
+}
 
 // ---------------------------------------------------------------- framebuffer + bitmap text
 static const int W = 1920, H = 1080;
@@ -2747,6 +2767,11 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 d3d12_diag::emit(cap);
             }
             return enabled;
+        };
+        d3d12_diag::writeShaderDump = write_d3d12_shader_dump;
+        d3d12_diag::set_shader_dump_requested = [] {
+            DWORD attrs = GetFileAttributesW((g_dir + L"\\d3d12shaderdump.txt").c_str());
+            return attrs != INVALID_FILE_ATTRIBUTES;
         };
         d3d11_diag::set_deep_draw = [] {
             FILE* file=_wfopen((g_dir+L"\\d3d11deep.txt").c_str(),L"rb");
