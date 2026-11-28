@@ -400,7 +400,22 @@ static bool verify_gdi_dib_text_paint() {
     mem.w(0x3100,0xf800,2); mem.w(0x3102,0x07e0,2); mem.w(0x3104,0x001f,2);   // BI_BITFIELDS 16bpp 565
     call("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,3,1,0,0,0,1,0x3100,0x3000,0});
     if(px(s,0,0)!=0x00ff0000u||px(s,1,0)!=0x0000ff00u||px(s,2,0)!=0x000000ffu) return fail("SetDIBitsToDevice 16bpp 565 bitfields");
+    // Fully clipped transfer writes nothing and returns 0.
+    header(0x3000,4,2,32);
+    s=surface(8,8,true);
+    if(call("gdi32.dll","SetDIBitsToDevice",{s.dc,8,0,4,2,0,0,0,2,0x3100,0x3000,0})!=0) return fail("SetDIBitsToDevice fully clipped return");
+    // Invalid BI_BITFIELDS masks (all-zero, overlapping, non-contiguous, out-of-depth) and 32-bit address wraparound fail closed.
+    header(0x3000,2,1,16,3); mem.w32(0x3028,0); mem.w32(0x302c,0); mem.w32(0x3030,0);
+    if(!fails("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,2,1,0,0,0,1,0x3100,0x3000,0},0,87)) return false;
+    mem.w32(0x3028,0xf800); mem.w32(0x302c,0x0800); mem.w32(0x3030,0x001f);
+    if(!fails("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,2,1,0,0,0,1,0x3100,0x3000,0},0,87)) return false;
+    mem.w32(0x3028,0xa000); mem.w32(0x302c,0x07e0); mem.w32(0x3030,0x001f);
+    if(!fails("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,2,1,0,0,0,1,0x3100,0x3000,0},0,87)) return false;
+    mem.w32(0x3028,0x00ff0000u); mem.w32(0x302c,0x0000ff00u); mem.w32(0x3030,0x000000ffu);
+    if(!fails("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,2,1,0,0,0,1,0x3100,0x3000,0},0,87)) return false;
     header(0x3000,2,1,32);
+    if(!fails("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,2,1,0,0,0,1,0xfffffffcu,0x3000,0},0,87)) return false;
+    if(!fails("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,2,1,0,0,0,1,0x3100,0xffffffe0u,0},0,87)) return false;
     if(!fails("gdi32.dll","SetDIBitsToDevice",{0x1234,0,0,2,1,0,0,0,1,0x3100,0x3000,0},0,6)) return false;
     if(!fails("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,2,1,0,0,0,1,0,0x3000,0},0,87)) return false;
     if(!fails("gdi32.dll","SetDIBitsToDevice",{s.dc,0,0,2,1,0,0,0,1,0x3100,0,0},0,87)) return false;
@@ -425,6 +440,7 @@ static bool verify_gdi_dib_text_paint() {
     if(px(s,0,0)!=2||px(s,1,1)!=2||px(s,2,2)!=2||px(s,3,0)!=4) return fail("StretchDIBits source sub rect");
     call("gdi32.dll","StretchDIBits",{s.dc,uint32_t(-1),4,2,2,0,0,2,2,0x3100,0x3000,0,0x00cc0020}); // clipped on the left edge
     if(px(s,0,4)!=4||px(s,0,5)!=2||px(s,1,4)) return fail("StretchDIBits destination clipping");
+    if(call("gdi32.dll","StretchDIBits",{s.dc,10,10,2,2,0,0,2,2,0x3100,0x3000,0,0x00cc0020})!=0) return fail("StretchDIBits fully clipped return");
     header(0x3000,4,-4,32);                                            // top-down 4x4 downscaled to 2x2
     for(uint32_t i=0;i<16;++i) mem.w32(0x3100+i*4,i+1);
     s=surface(6,6,false);
@@ -448,22 +464,26 @@ static bool verify_gdi_dib_text_paint() {
 
     // ---- fonts ----
     mem.write_bytes(0x4000,"Arial",6); put16(0x4100,u"Arial");
-    uint32_t font=call("gdi32.dll","CreateFontA",{uint32_t(-20),0,0,0,700,1,0,0,1,0,0,0,0x22,0x4000});
+    uint32_t font=call("gdi32.dll","CreateFontA",{uint32_t(-20),0,900,1800,700,1,1,1,1,2,3,4,0x22,0x4000});
     if(!font||guest.gdi_objects[font].kind!=3) return fail("CreateFontA did not make a font object");
-    if(call("gdi32.dll","GetObjectA",{font,60,0})!=60||call("gdi32.dll","GetObjectW",{font,92,0})!=92) return fail("GetObject font size query");
-    if(call("gdi32.dll","GetObjectA",{font,59,0x4200})!=0) return fail("GetObjectA accepted a short LOGFONTA buffer");
-    if(call("gdi32.dll","GetObjectA",{font,60,0x4200})!=60||mem.r32(0x4200)!=uint32_t(-20)||mem.r32(0x4204)!=10||mem.r32(0x4210)!=700||mem.r8(0x4214)!=1||mem.r8(0x4217)!=1||mem.r8(0x421b)!=0x22||text8(0x421c)!="Arial")
+    if(call("gdi32.dll","GetObjectA",{font,0,0})!=60||call("gdi32.dll","GetObjectA",{font,60,0})!=60||call("gdi32.dll","GetObjectW",{font,0,0})!=92) return fail("GetObject font size query");
+    if(call("gdi32.dll","GetObjectA",{font,uint32_t(-1),0x4200})!=0) return fail("GetObjectA accepted a negative length");
+    if(!fails("gdi32.dll","GetObjectA",{font,60,0x30000000u},0,87)||!fails("gdi32.dll","GetObjectW",{font,92,0xfffffff0u},0,87)) return false;
+    mem.w32(0x4238,0xdeadbeefu);
+    if(call("gdi32.dll","GetObjectA",{font,28,0x4200})!=28||mem.r32(0x4200)!=uint32_t(-20)||mem.r32(0x4208)!=900||mem.r32(0x4238)!=0xdeadbeefu) return fail("GetObjectA partial LOGFONTA read");
+    if(call("gdi32.dll","GetObjectA",{font,60,0x4200})!=60||mem.r32(0x4200)!=uint32_t(-20)||mem.r32(0x4204)!=0||mem.r32(0x4208)!=900||mem.r32(0x420c)!=1800||mem.r32(0x4210)!=700
+        ||mem.r8(0x4214)!=1||mem.r8(0x4215)!=1||mem.r8(0x4216)!=1||mem.r8(0x4217)!=1||mem.r8(0x4218)!=2||mem.r8(0x4219)!=3||mem.r8(0x421a)!=4||mem.r8(0x421b)!=0x22||text8(0x421c)!="Arial")
         return fail("GetObjectA LOGFONTA readback");
-    if(call("gdi32.dll","GetObjectW",{font,92,0x4300})!=92||mem.r32(0x4300)!=uint32_t(-20)||guest.wstr(0x431c)!=u"Arial") return fail("GetObjectW LOGFONTW readback");
+    if(call("gdi32.dll","GetObjectW",{font,92,0x4300})!=92||mem.r32(0x4300)!=uint32_t(-20)||mem.r32(0x4304)!=0||mem.r8(0x4315)!=1||guest.wstr(0x431c)!=u"Arial") return fail("GetObjectW LOGFONTW readback");
     uint32_t wide_font=call("gdi32.dll","CreateFontW",{12,6,0,0,0,0,0,0,0,0,0,0,0,0x4100});
-    if(!wide_font||call("gdi32.dll","GetObjectA",{wide_font,60,0x4200})!=60||mem.r32(0x4200)!=12||mem.r32(0x4210)!=400||text8(0x421c)!="Arial") return fail("CreateFontW");
+    if(!wide_font||call("gdi32.dll","GetObjectA",{wide_font,60,0x4200})!=60||mem.r32(0x4200)!=12||mem.r32(0x4204)!=6||mem.r32(0x4210)!=0||text8(0x421c)!="Arial") return fail("CreateFontW");
     mem.w32(0x4400,uint32_t(-14)); mem.w32(0x4404,7); mem.w32(0x4410,300); mem.w8(0x4414,1); mem.w8(0x4417,2); mem.write_bytes(0x441c,"Mono",5);
     uint32_t indirect=call("gdi32.dll","CreateFontIndirectA",{0x4400});
     if(!indirect||call("gdi32.dll","GetObjectA",{indirect,60,0x4200})!=60||mem.r32(0x4204)!=7||mem.r32(0x4210)!=300||text8(0x421c)!="Mono") return fail("CreateFontIndirectA");
     for(uint32_t i=0;i<92;i+=4) mem.w32(0x4500+i,0);
     mem.w32(0x4500,24); mem.w32(0x4510,900); put16(0x451c,u"Wide");
     uint32_t indirect_w=call("gdi32.dll","CreateFontIndirectW",{0x4500});
-    if(!indirect_w||call("gdi32.dll","GetObjectW",{indirect_w,92,0x4300})!=92||mem.r32(0x4300)!=24||mem.r32(0x4304)!=12||guest.wstr(0x431c)!=u"Wide") return fail("CreateFontIndirectW");
+    if(!indirect_w||call("gdi32.dll","GetObjectW",{indirect_w,92,0x4300})!=92||mem.r32(0x4300)!=24||mem.r32(0x4304)!=0||guest.wstr(0x431c)!=u"Wide") return fail("CreateFontIndirectW");
     if(!fails("gdi32.dll","CreateFontIndirectA",{0},0,87)||!fails("gdi32.dll","CreateFontIndirectW",{0x30000000u},0,87)) return false;
     if(!fails("gdi32.dll","CreateFontA",{12,0,0,0,0,0,0,0,0,0,0,0,0,0x30000000u},0,87)) return false;
     Surface text=surface(16,16,true);
@@ -517,6 +537,7 @@ static bool verify_gdi_dib_text_paint() {
     host.window_handles[0x100]=0xabc;
     host.get_dc=[](uintptr_t native){ return native+0x1000; };
     host.release_dc=[](uintptr_t native,uintptr_t dc){ return dc==native+0x1000; };
+    host.destroy_window=[](uintptr_t native){ return native==0xabc; };
     host.window_call=[](Host::WindowCall& q){ if(q.name=="GetClientRect"&&q.output.size()==16){ const int32_t r[4]={0,0,640,480}; std::memcpy(q.output.data(),r,16); q.supported=true; q.result=1; } };
     for(uint32_t i=0;i<64;i+=4) mem.w32(0x6000+i,0xaaaaaaaau);
     uint32_t paint_dc=call("user32.dll","BeginPaint",{0x100,0x6000});
@@ -532,7 +553,11 @@ static bool verify_gdi_dib_text_paint() {
     mem.w32(0x6000,0x1234); if(!fails("user32.dll","EndPaint",{0x100,0x6000},0,6)) return false;
     auto client_rect=host.window_call; host.window_call=nullptr;                                       // no client rect: fail closed without leaking the DC
     if(!fails("user32.dll","BeginPaint",{0x100,0x6000},0,120)||!host.dc_handles.empty()) return fail("BeginPaint without a client rect leaked a DC");
+    host.window_call=[](Host::WindowCall& q){ if(q.name=="GetClientRect"){ q.supported=true; q.result=0; } };
+    if(!fails("user32.dll","BeginPaint",{0x100,0x6000},0,1400)||!host.dc_handles.empty()) return fail("BeginPaint with failed GetClientRect leaked a DC");
     host.window_call=client_rect;
+    uint32_t leak_dc=call("user32.dll","BeginPaint",{0x100,0x6000});
+    if(!leak_dc||call("user32.dll","DestroyWindow",{0x100})!=1||guest.gdi_dcs.count(leak_dc)||host.dc_handles.count(leak_dc)) return fail("DestroyWindow did not clean up active window DCs");
 
     // ---- MsgWaitForMultipleObjectsEx: register_all installs register_win32's WAIT_FAILED stub first, the real route replaces it ----
     uint32_t signaled=call("kernel32.dll","CreateEventA",{0,1,1,0}), unsignaled=call("kernel32.dll","CreateEventA",{0,1,0,0});

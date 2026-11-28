@@ -288,9 +288,10 @@ struct Guest {
     std::map<uint32_t, uint64_t> find_handles;         // guest search handle -> native find HANDLE
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> com_apartments; // guest thread id -> model, init count
     struct GdiObject { uint32_t kind=0, width=0, height=0, bits=0, bpp=0, color=0; bool top_down=true, stock=false; uint32_t pitch=0;
-        // Fonts (kind 3) reuse width/height as the character cell; lf_height keeps the signed LOGFONT value.
-        int32_t lf_height=0; uint32_t weight=0, charset=0, pitch_family=0; bool italic=false; std::u16string face{}; };
-    struct GdiDc { uint32_t bitmap=0, brush=0, pen=0, font=0, bk_color=0x00ffffffu, text_color=0; int bk_mode=2; bool window=false; };
+        // Fonts (kind 3) keep the logical LOGFONT fields verbatim; width/height hold the rasterizer cell size.
+        int32_t lf_height=0, lf_width=0, escapement=0, orientation=0; uint32_t weight=0, charset=0, out_precision=0, clip_precision=0, quality=0, pitch_family=0;
+        bool italic=false, underline=false, strikeout=false; std::u16string face{}; };
+    struct GdiDc { uint32_t bitmap=0, brush=0, pen=0, font=0, bk_color=0x00ffffffu, text_color=0, hwnd=0; int bk_mode=2; bool window=false; };
     std::map<uint32_t, GdiObject> gdi_objects;
     std::map<uint32_t, GdiDc> gdi_dcs;
     uint32_t gdi_serial=0;
@@ -1604,11 +1605,32 @@ inline void Guest::register_all() {
         if(f.face.empty()){f.face=u"System";}
         return f;
     };
-    auto get_object=[this,resolve_font](Cpu& c,bool wide)->uint32_t { auto i=gdi_objects.find(c.arg(0));if(i==gdi_objects.end())return 0;auto& o=i->second;uint32_t size=o.kind==1?24u:o.kind==2?12u:o.kind==3?(wide?92u:60u):0u;if(!size)return 0;if(c.arg(1)<size)return 0;if(!c.arg(2))return size;uint32_t p=c.arg(2);if(o.kind==1){c.mem.w32(p,0);c.mem.w32(p+4,o.width);c.mem.w32(p+8,o.height);c.mem.w32(p+12,o.pitch?o.pitch:o.width*4);c.mem.w(p+16,1,2);c.mem.w(p+18,uint16_t(o.bpp),2);c.mem.w32(p+20,o.bits);}else if(o.kind==3){
-        GdiObject f=resolve_font(o);c.mem.write_bytes(p,std::vector<uint8_t>(size,0).data(),size);
-        c.mem.w32(p,uint32_t(f.lf_height));c.mem.w32(p+4,f.width);c.mem.w32(p+16,f.weight);c.mem.w8(p+20,f.italic?1:0);c.mem.w8(p+23,uint8_t(f.charset));c.mem.w8(p+27,uint8_t(f.pitch_family));
-        for(size_t k=0;k<f.face.size()&&k<31;++k){if(wide)c.mem.w(p+28+uint32_t(k*2),f.face[k],2);else c.mem.w8(p+28+uint32_t(k),f.face[k]<0x100?uint8_t(f.face[k]):uint8_t('?'));}
-    }else{c.mem.w32(p,0);c.mem.w32(p+4,o.color);c.mem.w32(p+8,0);}return size; };
+    auto get_object=[this,resolve_font](Cpu& c,bool wide)->uint32_t {
+        auto i=gdi_objects.find(c.arg(0));if(i==gdi_objects.end())return 0;
+        auto& o=i->second;uint32_t size=o.kind==1?24u:o.kind==2?12u:o.kind==3?(wide?92u:60u):0u;
+        if(!size)return 0;
+        uint32_t p=c.arg(2);if(!p)return size;
+        int32_t req=int32_t(c.arg(1));if(req<=0)return 0;
+        uint32_t copy_n=o.kind==3?std::min<uint32_t>(uint32_t(req),size):size;
+        if(o.kind!=3&&uint32_t(req)<size)return 0;
+        if(uint64_t(p)+copy_n>0x100000000ull||!c.mem.range_accessible(p,copy_n,PROT_W)){set_last_error(87);return 0;}
+        if(o.kind==1){
+            c.mem.w32(p,0);c.mem.w32(p+4,o.width);c.mem.w32(p+8,o.height);c.mem.w32(p+12,o.pitch?o.pitch:o.width*4);c.mem.w(p+16,1,2);c.mem.w(p+18,uint16_t(o.bpp),2);c.mem.w32(p+20,o.bits);
+        }else if(o.kind==3){
+            GdiObject f=o.stock?resolve_font(o):o;
+            uint8_t buf[92]{};
+            auto w32=[&](size_t off,uint32_t v){std::memcpy(buf+off,&v,4);};
+            auto w16=[&](size_t off,uint16_t v){std::memcpy(buf+off,&v,2);};
+            w32(0,uint32_t(f.lf_height));w32(4,uint32_t(o.stock?int32_t(f.width):f.lf_width));w32(8,uint32_t(f.escapement));w32(12,uint32_t(f.orientation));w32(16,f.weight);
+            buf[20]=f.italic?1:0;buf[21]=f.underline?1:0;buf[22]=f.strikeout?1:0;buf[23]=uint8_t(f.charset);
+            buf[24]=uint8_t(f.out_precision);buf[25]=uint8_t(f.clip_precision);buf[26]=uint8_t(f.quality);buf[27]=uint8_t(f.pitch_family);
+            for(size_t k=0;k<f.face.size()&&k<31;++k){if(wide)w16(28+k*2,uint16_t(f.face[k]));else buf[28+k]=f.face[k]<0x100?uint8_t(f.face[k]):uint8_t('?');}
+            c.mem.write_bytes(p,buf,copy_n);
+        }else{
+            c.mem.w32(p,0);c.mem.w32(p+4,o.color);c.mem.w32(p+8,0);
+        }
+        return copy_n;
+    };
     reg.add("gdi32.dll", "GetObjectA", Conv::Stdcall, 3, [get_object](Cpu& c){return get_object(c,false);});
     reg.add("gdi32.dll", "GetObjectW", Conv::Stdcall, 3, [get_object](Cpu& c){return get_object(c,true);});
     reg.add("gdi32.dll", "GetDIBits", Conv::Stdcall, 7, [this](Cpu& c) -> uint32_t {
@@ -1700,15 +1722,27 @@ inline void Guest::register_all() {
     // closed (120). ReleaseDC erases the entry. BeginPaint is GetDC plus a PAINTSTRUCT and EndPaint is ReleaseDC of its hdc.
     {
         auto& getdc=reg.map.at({"user32.dll","getdc"});
-        getdc.fn=[this,stock_gdi,inner=getdc.fn](Cpu& c)->uint32_t{uint32_t dc=inner(c);if(dc){stock_gdi();GdiDc window{};window.brush=0x73001000u;window.pen=0x73001007u;window.font=0x7300100du;window.window=true;gdi_dcs[dc]=window;}return dc;};
+        getdc.fn=[this,stock_gdi,inner=getdc.fn](Cpu& c)->uint32_t{uint32_t dc=inner(c);if(dc){stock_gdi();GdiDc window{};window.brush=0x73001000u;window.pen=0x73001007u;window.font=0x7300100du;window.hwnd=c.arg(0);window.window=true;gdi_dcs[dc]=window;}return dc;};
         auto& releasedc=reg.map.at({"user32.dll","releasedc"});
         releasedc.fn=[this,inner=releasedc.fn](Cpu& c)->uint32_t{uint32_t dc=c.arg(1);uint32_t ok=inner(c);if(ok)gdi_dcs.erase(dc);return ok;};
+        if(auto dw=reg.map.find({"user32.dll","destroywindow"});dw!=reg.map.end()){
+            dw->second.fn=[this,inner=dw->second.fn](Cpu& c)->uint32_t{
+                uint32_t hwnd=c.arg(0); uint32_t ok=inner(c);
+                if(ok){
+                    for(auto it=gdi_dcs.begin();it!=gdi_dcs.end();){
+                        if(it->second.window&&it->second.hwnd==hwnd){host.dc_handles.erase(it->first);it=gdi_dcs.erase(it);}
+                        else ++it;
+                    }
+                }
+                return ok;
+            };
+        }
         reg.add("user32.dll", "BeginPaint", Conv::Stdcall, 2, [this,get_window_dc=getdc.fn](Cpu& c) -> uint32_t {
             const uint32_t ps=c.arg(1); auto w=host.window_handles.find(c.arg(0));
             if(w==host.window_handles.end()){set_last_error(1400);return 0;}
-            if(!ps||!c.mem.range_accessible(ps,64,PROT_W)){set_last_error(87);return 0;}
+            if(!ps||uint64_t(ps)+64>0x100000000ull||!c.mem.range_accessible(ps,64,PROT_W)){set_last_error(87);return 0;}
             Host::WindowCall q{}; q.name="GetClientRect"; q.args[0]=w->second; q.output.resize(16); if(host.window_call)host.window_call(q);
-            if(!q.supported||q.output.size()<16){set_last_error(120);return 0;}
+            if(!q.supported||!q.result||q.output.size()<16){set_last_error(!q.supported?120:1400);return 0;}
             int32_t rect[4]; std::memcpy(rect,q.output.data(),16);
             const uint32_t dc=get_window_dc(c); if(!dc)return 0;
             c.mem.write_bytes(ps,std::vector<uint8_t>(64,0).data(),64);
@@ -1718,9 +1752,9 @@ inline void Guest::register_all() {
         reg.add("user32.dll", "EndPaint", Conv::Stdcall, 2, [this,release_window_dc=releasedc.fn](Cpu& c) -> uint32_t {
             const uint32_t ps=c.arg(1);
             if(!host.window_handles.count(c.arg(0))){set_last_error(1400);return 0;}
-            if(!ps||!c.mem.range_accessible(ps,4,PROT_R)){set_last_error(87);return 0;}
+            if(!ps||uint64_t(ps)+4>0x100000000ull||!c.mem.range_accessible(ps,4,PROT_R)){set_last_error(87);return 0;}
             const uint32_t dc=c.mem.r32(ps); auto d=gdi_dcs.find(dc);
-            if(d==gdi_dcs.end()||!d->second.window){set_last_error(6);return 0;}
+            if(d==gdi_dcs.end()||!d->second.window||d->second.hwnd!=c.arg(0)){set_last_error(6);return 0;}
             const uint32_t slot=c.reg[ESP]+8,saved=c.mem.r32(slot); c.mem.w32(slot,dc);  // ReleaseDC(hwnd, hdc) reads its DC from argument 1
             const uint32_t ok=release_window_dc(c); c.mem.w32(slot,saved);
             return ok?1u:0u;
@@ -1733,15 +1767,24 @@ inline void Guest::register_all() {
     // has no surface and fails closed with 120). 32bpp BI_RGB pixels copy raw; other depths convert to 0x00RRGGBB.
     struct Dib { uint32_t w=0,h=0,bpp=0,stride=0,colors=0,palette=0,masks[3]{0,0,0}; bool top_down=false,bitfields=false; };
     auto parse_dib=[this](Cpu& c,uint32_t info,uint32_t usage,Dib& d)->bool {
-        if(!info||usage>2||!c.mem.range_accessible(info,40,PROT_R)){set_last_error(87);return false;}
+        if(!info||usage>2||uint64_t(info)+40>0x100000000ull||!c.mem.range_accessible(info,40,PROT_R)){set_last_error(87);return false;}
         uint32_t size=c.mem.r32(info),comp=c.mem.r32(info+16),used=c.mem.r32(info+32),bpp=c.mem.r(info+14,2);
         int64_t w=int32_t(c.mem.r32(info+4)),h=int32_t(c.mem.r32(info+8));
         if(size<40||size>0x10000u||c.mem.r(info+12,2)!=1||(comp!=0&&comp!=3)||w<=0||w>16384||h==0||h>16384||h<-16384||
-           !(bpp==8||bpp==16||bpp==24||bpp==32)||(comp==3&&bpp!=16&&bpp!=32)||!c.mem.range_accessible(info,size,PROT_R)){set_last_error(87);return false;}
+           !(bpp==8||bpp==16||bpp==24||bpp==32)||(comp==3&&bpp!=16&&bpp!=32)||uint64_t(info)+size>0x100000000ull||!c.mem.range_accessible(info,size,PROT_R)){set_last_error(87);return false;}
         d.w=uint32_t(w);d.h=uint32_t(h<0?-h:h);d.top_down=h<0;d.bpp=bpp;d.bitfields=comp==3;d.stride=uint32_t(((uint64_t(d.w)*bpp+31)/32)*4);
         if(d.bitfields){
-            if(!c.mem.range_accessible(info+40,12,PROT_R)){set_last_error(87);return false;}
+            if(uint64_t(info)+52>0x100000000ull||!c.mem.range_accessible(info+40,12,PROT_R)){set_last_error(87);return false;}
+            const uint32_t depth_mask=bpp==16?0xffffu:0xffffffffu;
             for(uint32_t k=0;k<3;++k)d.masks[k]=c.mem.r32(info+40+4*k);
+            auto valid_mask=[&](uint32_t m)->bool {
+                if(!m)return true;
+                if(m&~depth_mask)return false;
+                uint64_t shifted=m; while(!(shifted&1u))shifted>>=1;
+                return (shifted&(shifted+1u))==0;
+            };
+            if(!(d.masks[0]|d.masks[1]|d.masks[2])||(d.masks[0]&d.masks[1])||(d.masks[0]&d.masks[2])||(d.masks[1]&d.masks[2])||
+               !valid_mask(d.masks[0])||!valid_mask(d.masks[1])||!valid_mask(d.masks[2])){set_last_error(87);return false;}
         }else{
             const uint32_t plain16[3]={0x7c00u,0x03e0u,0x001fu},plain32[3]={0x00ff0000u,0x0000ff00u,0x000000ffu};
             for(uint32_t k=0;k<3;++k)d.masks[k]=bpp==16?plain16[k]:plain32[k];
@@ -1749,8 +1792,9 @@ inline void Guest::register_all() {
         if(bpp==8){
             if(usage!=0){set_last_error(120);return false;}  // DIB_PAL_COLORS needs a palette this surface does not model
             d.colors=used?used:256;
-            if(d.colors>256||!c.mem.range_accessible(info+size,d.colors*4,PROT_R)){set_last_error(87);return false;}
-            d.palette=info+size;
+            const uint64_t pal_start=uint64_t(info)+size,pal_bytes=uint64_t(d.colors)*4;
+            if(d.colors>256||pal_start+pal_bytes>0x100000000ull||!c.mem.range_accessible(uint32_t(pal_start),uint32_t(pal_bytes),PROT_R)){set_last_error(87);return false;}
+            d.palette=uint32_t(pal_start);
         }
         return true;
     };
@@ -1785,14 +1829,18 @@ inline void Guest::register_all() {
         const uint32_t start=c.arg(7); uint32_t lines=c.arg(8);
         if(cx<0||cy<0||xs<0||ys<0||start>=d.h){set_last_error(87);return 0;}
         lines=std::min(lines,d.h-start); if(!lines)return 0;
-        if(!c.mem.range_accessible(bits,lines*d.stride,PROT_R)){set_last_error(87);return 0;}
+        const uint64_t bits_bytes=uint64_t(lines)*d.stride;
+        if(uint64_t(bits)+bits_bytes>0x100000000ull||!c.mem.range_accessible(bits,uint32_t(bits_bytes),PROT_R)){set_last_error(87);return 0;}
         const int64_t x0=std::max<int64_t>(0,-xd),x1=std::min<int64_t>(cx,int64_t(t->width)-xd),y0=std::max<int64_t>(0,-yd),y1=std::min<int64_t>(cy,int64_t(t->height)-yd);
+        uint32_t copied=0;
         for(int64_t r=y0;r<y1;++r){
             const int64_t s=d.top_down?ys+r:ys+cy-1-r; if(s<start||s>=int64_t(start)+lines)continue;
             const uint32_t row=bits+uint32_t(s-start)*d.stride;
-            for(int64_t x=x0;x<x1&&xs+x<d.w;++x)put_pixel(c,*t,xd+x,yd+r,dib_pixel(c,d,row,uint32_t(xs+x)));
+            bool wrote=false;
+            for(int64_t x=x0;x<x1&&xs+x<d.w;++x){put_pixel(c,*t,xd+x,yd+r,dib_pixel(c,d,row,uint32_t(xs+x)));wrote=true;}
+            if(wrote)++copied;
         }
-        return lines;
+        return copied;
     });
     // SRCCOPY, BLACKNESS and WHITENESS only; nearest-neighbour scaling, no mirrored (negative extent) copies.
     reg.add("gdi32.dll", "StretchDIBits", Conv::Stdcall, 13, [this,parse_dib,dib_pixel,dib_target,put_pixel](Cpu& c) -> uint32_t {
@@ -1803,17 +1851,19 @@ inline void Guest::register_all() {
         Dib d; if(!parse_dib(c,c.arg(10),c.arg(11),d))return 0;
         const int64_t xd=int32_t(c.arg(1)),yd=int32_t(c.arg(2)),wd=int32_t(c.arg(3)),hd=int32_t(c.arg(4)),xs=int32_t(c.arg(5)),ys=int32_t(c.arg(6)),ws=int32_t(c.arg(7)),hs=int32_t(c.arg(8));
         if(wd<0||hd<0||ws<0||hs<0){set_last_error(120);return 0xffffffffu;}
-        if(!wd||!hd||!ws||!hs||xs<0||ys<0||!c.mem.range_accessible(bits,d.stride*d.h,PROT_R)){set_last_error(87);return 0;}
+        const uint64_t bits_bytes=uint64_t(d.stride)*d.h;
+        if(!wd||!hd||!ws||!hs||xs<0||ys<0||uint64_t(bits)+bits_bytes>0x100000000ull||!c.mem.range_accessible(bits,uint32_t(bits_bytes),PROT_R)){set_last_error(87);return 0;}
         const int64_t x0=std::max<int64_t>(0,-xd),x1=std::min<int64_t>(wd,int64_t(t->width)-xd),y0=std::max<int64_t>(0,-yd),y1=std::min<int64_t>(hd,int64_t(t->height)-yd);
+        bool drew=false;
         for(int64_t r=y0;r<y1;++r){
             const int64_t off=r*hs/hd,s=d.top_down?ys+off:ys+hs-1-off;
             for(int64_t x=x0;x<x1;++x){
-                if(rop!=0x00cc0020u){put_pixel(c,*t,xd+x,yd+r,rop==0x00ff0062u?0x00ffffffu:0u);continue;}
+                if(rop!=0x00cc0020u){put_pixel(c,*t,xd+x,yd+r,rop==0x00ff0062u?0x00ffffffu:0u);drew=true;continue;}
                 const int64_t sx=xs+x*ws/wd; if(s>=d.h||sx>=d.w)continue;
-                put_pixel(c,*t,xd+x,yd+r,dib_pixel(c,d,bits+uint32_t(s)*d.stride,uint32_t(sx)));
+                put_pixel(c,*t,xd+x,yd+r,dib_pixel(c,d,bits+uint32_t(s)*d.stride,uint32_t(sx)));drew=true;
             }
         }
-        return uint32_t(hs);
+        return drew?uint32_t(hs):0u;
     });
     // Fonts are guest-token objects (kind 3) that remember the LOGFONT fields; text is drawn with the embedded 8x8 glyphs.
     auto read_face=[](Cpu& c,uint32_t p,bool wide,std::u16string& out)->bool {
@@ -1824,19 +1874,20 @@ inline void Guest::register_all() {
         }
         return true;
     };
-    auto make_font=[this,gdi_handle](int32_t lf_height,int32_t width,uint32_t weight,bool italic,uint32_t charset,uint32_t pitch,const std::u16string& face)->uint32_t {
-        GdiObject f{}; f.kind=3; f.stock=false; f.lf_height=lf_height; f.weight=weight; f.italic=italic; f.charset=charset&0xffu; f.pitch_family=pitch&0xffu; f.face=face;
-        f.height=uint32_t(lf_height<0?-int64_t(lf_height):int64_t(lf_height)); f.width=uint32_t(width<0?-int64_t(width):int64_t(width));
+    auto make_font=[this,gdi_handle](int32_t lf_height,int32_t lf_width,int32_t esc,int32_t orient,uint32_t weight,bool italic,bool underline,bool strikeout,uint32_t charset,uint32_t out_prec,uint32_t clip_prec,uint32_t qual,uint32_t pitch,const std::u16string& face)->uint32_t {
+        GdiObject f{}; f.kind=3; f.stock=false; f.lf_height=lf_height; f.lf_width=lf_width; f.escapement=esc; f.orientation=orient; f.weight=weight;
+        f.italic=italic; f.underline=underline; f.strikeout=strikeout; f.charset=charset&0xffu; f.out_precision=out_prec&0xffu; f.clip_precision=clip_prec&0xffu; f.quality=qual&0xffu; f.pitch_family=pitch&0xffu; f.face=face;
+        f.height=uint32_t(lf_height<0?-int64_t(lf_height):int64_t(lf_height)); f.width=uint32_t(lf_width<0?-int64_t(lf_width):int64_t(lf_width));
         uint32_t h=gdi_handle(); gdi_objects[h]=std::move(f); return h;
     };
     auto create_font=[this,read_face,make_font](Cpu& c,bool wide)->uint32_t {
         std::u16string face; if(!read_face(c,c.arg(13),wide,face)){set_last_error(87);return 0;}
-        return make_font(int32_t(c.arg(0)),int32_t(c.arg(1)),c.arg(4),c.arg(5)!=0,c.arg(8),c.arg(12),face);
+        return make_font(int32_t(c.arg(0)),int32_t(c.arg(1)),int32_t(c.arg(2)),int32_t(c.arg(3)),c.arg(4),c.arg(5)!=0,c.arg(6)!=0,c.arg(7)!=0,c.arg(8),c.arg(9),c.arg(10),c.arg(11),c.arg(12),face);
     };
     auto create_font_indirect=[this,read_face,make_font](Cpu& c,bool wide)->uint32_t {
-        const uint32_t p=c.arg(0); std::u16string face;
-        if(!p||!c.mem.range_accessible(p,wide?92:60,PROT_R)||!read_face(c,p+28,wide,face)){set_last_error(87);return 0;}
-        return make_font(int32_t(c.mem.r32(p)),int32_t(c.mem.r32(p+4)),c.mem.r32(p+16),c.mem.r8(p+20)!=0,c.mem.r8(p+23),c.mem.r8(p+27),face);
+        const uint32_t p=c.arg(0); const uint32_t bytes=wide?92u:60u; std::u16string face;
+        if(!p||uint64_t(p)+bytes>0x100000000ull||!c.mem.range_accessible(p,bytes,PROT_R)||!read_face(c,p+28,wide,face)){set_last_error(87);return 0;}
+        return make_font(int32_t(c.mem.r32(p)),int32_t(c.mem.r32(p+4)),int32_t(c.mem.r32(p+8)),int32_t(c.mem.r32(p+12)),c.mem.r32(p+16),c.mem.r8(p+20)!=0,c.mem.r8(p+21)!=0,c.mem.r8(p+22)!=0,c.mem.r8(p+23),c.mem.r8(p+24),c.mem.r8(p+25),c.mem.r8(p+26),c.mem.r8(p+27),face);
     };
     reg.add("gdi32.dll", "CreateFontA", Conv::Stdcall, 14, [create_font](Cpu& c){return create_font(c,false);});
     reg.add("gdi32.dll", "CreateFontW", Conv::Stdcall, 14, [create_font](Cpu& c){return create_font(c,true);});
