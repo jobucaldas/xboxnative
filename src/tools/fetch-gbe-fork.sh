@@ -24,6 +24,14 @@ rm -rf "$work/x"; 7z x -y -o"$work/x" "$work/$(basename "$url")" 'release/regula
 cp "$work/x/release/regular/x64/steam_api64.dll" "$work/x/release/regular/x86/steam_api.dll" \
   "$work/x/release/steamclient_experimental/steamclient64.dll" "$work/x/release/steamclient_experimental/steamclient.dll" \
   "$work/LICENSE" "$out/"
+# Static export-table audit of the two providers (core + custom-signaling exports). It only reports, so a provider
+# without the custom-signaling exports is logged and the fetch still succeeds. Nothing is executed or loaded.
+if command -v python3 >/dev/null; then
+  python3 -I "$root/src/tools/check-steam-provider-exports.py" "$out/steam_api64.dll" || echo "note: steam_api64.dll export audit could not run" >&2
+  python3 -I "$root/src/tools/check-steam-provider-exports.py" "$out/steam_api.dll" || echo "note: steam_api.dll export audit could not run" >&2
+else
+  echo "note: python3 not found, skipping the steam_api export audit" >&2
+fi
 printf 'gbe_fork %s\nsha256 %s\nlicense LGPL-3.0 (LICENSE)\nsource https://github.com/Detanup01/gbe_fork/tree/%s\n' \
   "$url" "$sha" "$(basename "$(dirname "$url")")" > "$out/SOURCE.txt"
 echo "gbe_fork steam_api64.dll, steam_api.dll, steamclient64.dll, steamclient.dll -> $out"
