@@ -723,7 +723,7 @@ int main(int argc,char** argv) {
         CHECK(d3d12_diag::sfi0FlagsText(0)=="none");
         const std::string stageWithSfi0=d3d12_diag::shaderStageText("PS",withSfi0.data(),withSfi0.size());
         CHECK(stageWithSfi0.find("PS:dxil sm6.4 kind=ps digest=set")!=std::string::npos);
-        CHECK(stageWithSfi0.find("sfi0=0x100000c4001(")!=std::string::npos);
+        CHECK(stageWithSfi0.find("sfi0=0x100000cc001(")!=std::string::npos);
 
         const auto truncSfi0=makeRichDxilContainerWithSfi0(true,0x40000ull,4,1,6,4);
         const auto truncInfo=d3d12_diag::inspectShaderContainer(truncSfi0.data(),truncSfi0.size());

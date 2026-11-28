@@ -655,6 +655,11 @@ inline bool defaultWriteShaderDump(const char* filename,const void* data,size_t 
 struct ShaderStageInput {const char* upper;const char* lower;D3D12_SHADER_BYTECODE bc;};
 inline void dumpFailedShaderStages(const std::vector<ShaderStageInput>& inputs,HRESULT hr) {
     if(inputs.empty()||!isShaderDumpEnabled())return;
+    {
+        std::lock_guard<std::mutex> lock(shaderDumpMutex);
+        const size_t psoCap=shaderDumpPsoCap.load(std::memory_order_acquire);
+        if(shaderDumpPsoCount>=psoCap&&shaderDumpPsoCapped)return;
+    }
     const size_t maxBytes=shaderDumpMaxBytes.load(std::memory_order_acquire);
     const size_t hashLimit=std::max<size_t>(maxBytes,16u<<20);
     struct StageMeta{
@@ -1729,8 +1734,11 @@ inline void adopt(ID3D12Device* device) {
         }
         if(dumpReq) {
             shaderDumpOptIn.store(true,std::memory_order_release);
-            if(!traceOn.load(std::memory_order_acquire))
-                emit("pso-shader-dump on (LocalState\\d3d12shaderdump.txt): dumping rejected PSO shaders");
+        }
+        if(isShaderDumpEnabled()) {
+            emit(dumpReq
+                ?"pso-shader-dump on (LocalState\\d3d12shaderdump.txt): dumping rejected PSO shaders"
+                :"pso-shader-dump on (via LocalState\\d3d12trace.txt): dumping rejected PSO shaders");
         }
     }
     size_t count=0;const Patch* patches=devicePatches(count);
