@@ -702,13 +702,43 @@ int vk_dzn_entry() {
     auto destroyDevice = (PFN_vkDestroyDevice)gipa(instance, "vkDestroyDevice");
     auto destroySurface = (PFN_vkDestroySurfaceKHR)gipa(instance, "vkDestroySurfaceKHR");
     auto destroyInstance = (PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
+
+    VkSwapchainKHR swapchain = nullptr;
+    VkRenderPass renderPass = nullptr;
+    VkImageView views[8]{};
+    VkFramebuffer framebuffers[8]{};
+    VkCommandPool pool = nullptr;
+    VkCommandBuffer commandBuffer = nullptr;
+    VkSemaphore acquired = nullptr;
+    VkFence fence = nullptr;
+
+    auto cleanup = [&]() {
+        if (device && deviceWaitIdle) deviceWaitIdle(device);
+        if (fence && destroyFence) { destroyFence(device, fence, nullptr); fence = nullptr; }
+        if (acquired && destroySemaphore) { destroySemaphore(device, acquired, nullptr); acquired = nullptr; }
+        if (pool && destroyCommandPool) { destroyCommandPool(device, pool, nullptr); pool = nullptr; }
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (framebuffers[i] && destroyFramebuffer) { destroyFramebuffer(device, framebuffers[i], nullptr); framebuffers[i] = nullptr; }
+            if (views[i] && destroyImageView) { destroyImageView(device, views[i], nullptr); views[i] = nullptr; }
+        }
+        if (renderPass && destroyRenderPass) { destroyRenderPass(device, renderPass, nullptr); renderPass = nullptr; }
+        if (swapchain && destroySwapchain) { destroySwapchain(device, swapchain, nullptr); swapchain = nullptr; }
+        if (device && destroyDevice) { destroyDevice(device, nullptr); device = nullptr; }
+        if (surface && destroySurface) { destroySurface(instance, surface, nullptr); surface = nullptr; }
+        if (instance && destroyInstance) { destroyInstance(instance, nullptr); instance = nullptr; }
+        DestroyWindow(window);
+        UnregisterClassW(cls.lpszClassName, cls.hInstance);
+    };
+
     if (!createSwapchain || !destroySwapchain || !getImages || !createImageView || !destroyImageView ||
         !createRenderPass || !createFramebuffer || !destroyFramebuffer ||
         !createCommandPool || !allocateCommandBuffers || !beginCommandBuffer || !cmdPipelineBarrier ||
         !cmdBeginRenderPass || !cmdEndRenderPass || !endCommandBuffer || !resetCommandPool ||
         !queueSubmit || !queueWaitIdle ||
-        !acquireNextImage || !queuePresent || !createSemaphore || !createFence || !waitForFences || !resetFences)
+        !acquireNextImage || !queuePresent || !createSemaphore || !createFence || !waitForFences || !resetFences) {
+        cleanup();
         return 18;
+    }
 
     VkExtent2D extent = computeSwapchainExtent(caps, 640, 480);
     int32_t compositeAlpha = (caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ?
@@ -717,22 +747,23 @@ int vk_dzn_entry() {
         caps.minImageCount, chosen.format, chosen.colorSpace, extent, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, compositeAlpha,
         VK_PRESENT_MODE_FIFO_KHR, 1, nullptr};
-    VkSwapchainKHR swapchain = nullptr;
     result = createSwapchain(device, &swapchainInfo, nullptr, &swapchain);
-    if (result != VK_SUCCESS || !swapchain) return fail(19, "vkCreateSwapchainKHR", result);
+    if (result != VK_SUCCESS || !swapchain) { cleanup(); return fail(19, "vkCreateSwapchainKHR", result); }
     uint32_t imageCount = 0;
     result = getImages(device, swapchain, &imageCount, nullptr);
-    if (result != VK_SUCCESS || !imageCount) return fail(19, "vkGetSwapchainImagesKHR", result);
+    if (result != VK_SUCCESS || !imageCount) { cleanup(); return fail(19, "vkGetSwapchainImagesKHR", result); }
     VkImage images[8]{};
     uint32_t imagesRead = imageCount < 8 ? imageCount : 8;
     result = getImages(device, swapchain, &imagesRead, images);
-    if (result != VK_SUCCESS || !imagesRead) return fail(19, "vkGetSwapchainImagesKHR(array)", result);
+    if (result != VK_SUCCESS || !imagesRead) { cleanup(); return fail(19, "vkGetSwapchainImagesKHR(array)", result); }
     // The driver indexes its images by the DXGI back buffer index, so a
     // swapchain that reports fewer images than were asked for is presenting
     // through a buffer it does not track. Report both counts and refuse the
     // shortfall here rather than at the first acquire.
-    if (imagesRead < swapchainInfo.minImageCount)
+    if (imagesRead < swapchainInfo.minImageCount) {
+        cleanup();
         return fail(19, "vkGetSwapchainImagesKHR(fewer than requested)", (VkResult)imagesRead);
+    }
     {char line[192]; char* p = append(line, "PLAY-VULKAN-DZN STAGE swapchain images=");
      p = appendUInt(p, imagesRead); p = append(p, " requested="); p = appendUInt(p, swapchainInfo.minImageCount);
      p = append(p, "\n"); *p = 0; emit(line);}
@@ -744,31 +775,6 @@ int vk_dzn_entry() {
     VkSubpassDescription subpass{0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, nullptr, 1, &reference, nullptr, nullptr, 0, nullptr};
     VkRenderPassCreateInfo renderPassInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0,
                                           1, &attachment, 1, &subpass, 0, nullptr};
-    VkRenderPass renderPass = nullptr;
-    VkImageView views[8]{};
-    VkFramebuffer framebuffers[8]{};
-    VkCommandPool pool = nullptr;
-    VkCommandBuffer commandBuffer = nullptr;
-    VkSemaphore acquired = nullptr;
-    VkFence fence = nullptr;
-
-    auto cleanup = [&]() {
-        if (deviceWaitIdle) deviceWaitIdle(device);
-        if (fence && destroyFence) { destroyFence(device, fence, nullptr); fence = nullptr; }
-        if (acquired && destroySemaphore) { destroySemaphore(device, acquired, nullptr); acquired = nullptr; }
-        if (pool && destroyCommandPool) { destroyCommandPool(device, pool, nullptr); pool = nullptr; }
-        for (uint32_t i = 0; i < 8; ++i) {
-            if (framebuffers[i]) { destroyFramebuffer(device, framebuffers[i], nullptr); framebuffers[i] = nullptr; }
-            if (views[i]) { destroyImageView(device, views[i], nullptr); views[i] = nullptr; }
-        }
-        if (renderPass && destroyRenderPass) { destroyRenderPass(device, renderPass, nullptr); renderPass = nullptr; }
-        if (swapchain) { destroySwapchain(device, swapchain, nullptr); swapchain = nullptr; }
-        if (device && destroyDevice) { destroyDevice(device, nullptr); device = nullptr; }
-        if (surface && destroySurface) { destroySurface(instance, surface, nullptr); surface = nullptr; }
-        if (instance && destroyInstance) { destroyInstance(instance, nullptr); instance = nullptr; }
-        DestroyWindow(window);
-        UnregisterClassW(cls.lpszClassName, cls.hInstance);
-    };
 
     result = createRenderPass(device, &renderPassInfo, nullptr, &renderPass);
     if (result != VK_SUCCESS || !renderPass) { cleanup(); return fail(20, "vkCreateRenderPass", result); }
@@ -835,7 +841,13 @@ int vk_dzn_entry() {
     if (result != VK_SUCCESS) { cleanup(); return fail(26, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR(resize)", result); }
     VkExtent2D newExtent = computeSwapchainExtent(caps2, 800, 600);
     if (newExtent.width == oldExtent.width && newExtent.height == oldExtent.height) {
-        cleanup(); return fail(26, "swapchain resize extent unchanged", 0);
+        char line[192];
+        char* p = append(line, "PLAY-VULKAN-DZN FAIL swapchain resize extent unchanged old=");
+        p = appendUInt(p, oldExtent.width); p = append(p, "x"); p = appendUInt(p, oldExtent.height);
+        p = append(p, " new="); p = appendUInt(p, newExtent.width); p = append(p, "x"); p = appendUInt(p, newExtent.height);
+        p = append(p, "\n"); *p = 0; emit(line);
+        cleanup();
+        return 26;
     }
     int32_t compositeAlpha2 = (caps2.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ?
                               VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
