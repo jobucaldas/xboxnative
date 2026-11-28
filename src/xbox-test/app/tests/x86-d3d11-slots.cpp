@@ -239,6 +239,29 @@ PROVE(ID3D11Texture3DVtbl,GetType,7,2);
 PROVE(ID3D11Texture3DVtbl,GetDesc,10,2);
 static_assert(sizeof(ID3D11Texture1DVtbl)==11*sizeof(void*) && sizeof(ID3D11Texture3DVtbl)==11*sizeof(void*),"the textures have eleven slots");
 
+// ---- Phase 4: deferred contexts, command lists, UAV clears, the remaining GS/CS Get* readers.
+PROVE(ID3D11DeviceVtbl,CreateDeferredContext,27,3);
+PROVE(ID3D11DeviceContextVtbl,ClearUnorderedAccessViewUint,51,3);
+PROVE(ID3D11DeviceContextVtbl,ClearUnorderedAccessViewFloat,52,3);
+PROVE(ID3D11DeviceContextVtbl,ExecuteCommandList,58,3);
+PROVE(ID3D11DeviceContextVtbl,GSGetConstantBuffers,81,4);
+PROVE(ID3D11DeviceContextVtbl,GSGetShader,82,4);
+PROVE(ID3D11DeviceContextVtbl,GSGetShaderResources,87,4);
+PROVE(ID3D11DeviceContextVtbl,GSGetSamplers,88,4);
+PROVE(ID3D11DeviceContextVtbl,CSGetShaderResources,105,4);
+PROVE(ID3D11DeviceContextVtbl,CSGetUnorderedAccessViews,106,4);
+PROVE(ID3D11DeviceContextVtbl,CSGetShader,107,4);
+PROVE(ID3D11DeviceContextVtbl,CSGetSamplers,108,4);
+PROVE(ID3D11DeviceContextVtbl,CSGetConstantBuffers,109,4);
+PROVE(ID3D11DeviceContextVtbl,FinishCommandList,114,3);
+// ID3D11CommandList is a DeviceChild (0-6) + GetContextFlags: eight slots.
+PROVE(ID3D11CommandListVtbl,GetDevice,3,2);
+PROVE(ID3D11CommandListVtbl,GetPrivateData,4,4);
+PROVE(ID3D11CommandListVtbl,SetPrivateData,5,4);
+PROVE(ID3D11CommandListVtbl,SetPrivateDataInterface,6,3);
+PROVE(ID3D11CommandListVtbl,GetContextFlags,7,1);
+static_assert(sizeof(ID3D11CommandListVtbl)==8*sizeof(void*),"ID3D11CommandList has eight slots");
+
 // The descriptors the bridge copies by value hold only DWORDs (no pointers), so the guest and host layouts are equal:
 // these sizes are the same under i686 and x86_64.
 static_assert(sizeof(D3D11_TEXTURE1D_DESC)==32,"D3D11_TEXTURE1D_DESC is eight DWORDs");

@@ -97,11 +97,21 @@ ARGC_IS(kD3D11ContextArgc,112,1); ARGC_IS(kD3D11ContextArgc,113,1);
 ARGC_IS(kD3D11ChildArgc,3,2); ARGC_IS(kD3D11ResourceArgc,3,2); ARGC_IS(kD3D11ViewArgc,3,2); ARGC_IS(kD3D11ViewArgc,7,2);
 ARGC_IS(kD3D11ViewArgc,8,2); ARGC_IS(kD3D11StateArgc,3,2); ARGC_IS(kD3D11StateArgc,7,2); ARGC_IS(kD3D11QueryArgc,3,2);
 static_assert(sizeof(x86::kD3D11Features)/sizeof(x86::kD3D11Features[0])==14,"CheckFeatureSupport answers fourteen features");
+// Phase 4
+ARGC_IS(kD3D11DeviceArgc,27,3);
+ARGC_IS(kD3D11ContextArgc,51,3); ARGC_IS(kD3D11ContextArgc,52,3); ARGC_IS(kD3D11ContextArgc,58,3);
+ARGC_IS(kD3D11ContextArgc,81,4); ARGC_IS(kD3D11ContextArgc,82,4); ARGC_IS(kD3D11ContextArgc,87,4); ARGC_IS(kD3D11ContextArgc,88,4);
+ARGC_IS(kD3D11ContextArgc,105,4); ARGC_IS(kD3D11ContextArgc,106,4); ARGC_IS(kD3D11ContextArgc,107,4); ARGC_IS(kD3D11ContextArgc,108,4);
+ARGC_IS(kD3D11ContextArgc,109,4); ARGC_IS(kD3D11ContextArgc,114,3);
+ARGC_IS(kD3D11CommandListArgc,3,2); ARGC_IS(kD3D11CommandListArgc,7,1);
+static_assert(sizeof(x86::kD3D11CommandListNames)/sizeof(x86::kD3D11CommandListNames[0])==8,"ID3D11CommandList has eight slots");
 
 template<size_t N> static bool audit_iface(const x86::ComSpace& s, const char* iface, const char* const (&names)[N], const unsigned (&argc)[N]) {
     const auto& record = s.by_name(iface);
-    if (record.slots != N || record.methods.size() != N - 3) {
-        std::fprintf(stderr, "X86-D3D11 FAIL: %s slots=%u methods=%zu expected=%zu\n", iface, record.slots, record.methods.size(), N);
+    size_t registered = 0;   // QueryInterface, AddRef and Release (slots 0-2) may be overridden: only slots 3 and up are counted
+    for (const auto& method : record.methods) registered += method.first >= 3;
+    if (record.slots != N || registered != N - 3) {
+        std::fprintf(stderr, "X86-D3D11 FAIL: %s slots=%u methods=%zu expected=%zu\n", iface, record.slots, registered, N);
         return false;
     }
     for (unsigned slot = 3; slot < N; ++slot) {
@@ -174,6 +184,8 @@ static void* vt_tex1[std::size(x86::kD3D11ResourceNames)];
 static void* vt_tex3[std::size(x86::kD3D11ResourceNames)];
 static void* vt_child[std::size(x86::kD3D11ChildNames)];   // shaders and the input layout
 static void* vt_state[std::size(x86::kD3D11StateNames)];
+static void* vt_dctx[std::size(x86::kD3D11ContextNames)];    // a deferred context: vt_ctx's fakes, but GetType says deferred
+static void* vt_clist[std::size(x86::kD3D11CommandListNames)];
 static Fake* make(void** vt) { g_pool.emplace_back(); Fake* f = &g_pool.back(); f->vtbl = vt; f->id = int(g_pool.size()); return f; }
 static int idof(const void* p) { return p ? static_cast<const Fake*>(p)->id : 0; }
 static std::string boxs(const D3D11_BOX* b) { return b ? F("%u,%u,%u,%u,%u,%u", b->left, b->top, b->front, b->right, b->bottom, b->back) : "null"; }
@@ -366,8 +378,51 @@ static void c_OMSetRenderTargetsAndUnorderedAccessViews(Fake*, UINT nr, ID3D11Re
     LOGF("OMSetRTAndUAV n=%u rtv=%s rtv0=%d dsv=%d slot=%u nuav=%u uav=%s uav0=%d counts=%s", nr, keep_r ? (rtv ? "ptr" : "null") : "-", !keep_r && nr ? idof(rtv[0]) : 0, idof(dsv),
          slot, nu, keep_u ? (uav ? "ptr" : "null") : "-", !keep_u && nu ? idof(uav[0]) : 0, counts_log(counts, keep_u ? 0 : nu).c_str());
 }
-static D3D11_DEVICE_CONTEXT_TYPE c_GetType(Fake*) { return D3D11_DEVICE_CONTEXT_DEFERRED; }
+static D3D11_DEVICE_CONTEXT_TYPE c_GetType(Fake* f) { return f->vtbl == vt_dctx ? D3D11_DEVICE_CONTEXT_DEFERRED : D3D11_DEVICE_CONTEXT_IMMEDIATE; }
 static UINT c_GetContextFlags(Fake*) { return 0x5; }
+
+// ---- Phase 4 fakes: deferred contexts and command lists, UAV clears, GS/CS readers
+static HRESULT d_CreateDeferredContext(Fake*, UINT flags, ID3D11DeviceContext** out) {
+    LOGF("CreateDeferredContext flags=%u out=%s", flags, out ? "ptr" : "null");
+    return give(take_hr(), make(vt_dctx), out);
+}
+// Only a deferred context can finish a command list; an immediate one answers DXGI_ERROR_INVALID_CALL. A null output discards.
+static HRESULT c_FinishCommandList(Fake* f, BOOL restore, ID3D11CommandList** out) {
+    LOGF("FinishCommandList ctx=%d restore=%d out=%s", f->id, int(restore), out ? "ptr" : "null");
+    HRESULT hr = f->vtbl == vt_dctx ? take_hr() : HRESULT(0x887A0001u);
+    if (!out) return hr;
+    return give(hr, make(vt_clist), out);
+}
+static void c_ExecuteCommandList(Fake*, ID3D11CommandList* list, BOOL restore) { LOGF("ExecuteCommandList list=%d restore=%d", idof(list), int(restore)); }
+static UINT cl_GetContextFlags(Fake*) { return 0x7; }
+static void c_ClearUnorderedAccessViewUint(Fake*, ID3D11UnorderedAccessView* v, const UINT values[4]) {
+    LOGF("ClearUnorderedAccessViewUint uav=%d %u,%u,%u,%u", idof(v), values[0], values[1], values[2], values[3]);
+}
+static void c_ClearUnorderedAccessViewFloat(Fake*, ID3D11UnorderedAccessView* v, const FLOAT values[4]) {
+    LOGF("ClearUnorderedAccessViewFloat uav=%d %.3f,%.3f,%.3f,%.3f", idof(v), double(values[0]), double(values[1]), double(values[2]), double(values[3]));
+}
+// What the fake GS (stage 0) and CS (stage 1) report bound; a slot past the array reads back unbound.
+static struct {
+    Fake *cb[2][4] = {}, *srv[2][4] = {}, *smp[2][4] = {}, *shader[2] = {}, *uav[4] = {}; UINT classes = 0;
+} g_bound;
+#define STAGE_GET_FAKES(P, I) \
+    static void c_##P##GetConstantBuffers(Fake*, UINT start, UINT n, ID3D11Buffer** v) { LOGF(#P "GetConstantBuffers start=%u n=%u", start, n); for (UINT i = 0; i < n; ++i) hand_out(start + i < 4 ? g_bound.cb[I][start + i] : nullptr, &v[i]); } \
+    static void c_##P##GetShaderResources(Fake*, UINT start, UINT n, ID3D11ShaderResourceView** v) { LOGF(#P "GetShaderResources start=%u n=%u", start, n); for (UINT i = 0; i < n; ++i) hand_out(start + i < 4 ? g_bound.srv[I][start + i] : nullptr, &v[i]); } \
+    static void c_##P##GetSamplers(Fake*, UINT start, UINT n, ID3D11SamplerState** v) { LOGF(#P "GetSamplers start=%u n=%u", start, n); for (UINT i = 0; i < n; ++i) hand_out(start + i < 4 ? g_bound.smp[I][start + i] : nullptr, &v[i]); }
+STAGE_GET_FAKES(GS, 0)
+STAGE_GET_FAKES(CS, 1)
+// The bridge never asks for the instances themselves (it has no proxy for one), only for how many there are.
+#define SHADER_GET_FAKE(P, I, SHADER) \
+    static void c_##P##GetShader(Fake*, SHADER** sh, ID3D11ClassInstance** ci, UINT* n) { \
+        LOGF(#P "GetShader shader=%s ci=%s n=%s", sh ? "ptr" : "null", ci ? "ptr" : "null", n ? "ptr" : "null"); \
+        if (sh) hand_out(g_bound.shader[I], sh); \
+        if (n) *n = g_bound.classes; }
+SHADER_GET_FAKE(GS, 0, ID3D11GeometryShader)
+SHADER_GET_FAKE(CS, 1, ID3D11ComputeShader)
+static void c_CSGetUnorderedAccessViews(Fake*, UINT start, UINT n, ID3D11UnorderedAccessView** v) {
+    LOGF("CSGetUnorderedAccessViews start=%u n=%u", start, n);
+    for (UINT i = 0; i < n; ++i) hand_out(start + i < 4 ? g_bound.uav[start + i] : nullptr, &v[i]);
+}
 
 // What the fake context reports bound, for the Get* readers.
 static struct {
@@ -470,6 +525,19 @@ static void init_fakes() {
     put(vt_ctx, cn, "IAGetPrimitiveTopology", FN(c_IAGetPrimitiveTopology)); put(vt_ctx, cn, "IAGetIndexBuffer", FN(c_IAGetIndexBuffer));
     put(vt_ctx, cn, "OMGetRenderTargets", FN(c_OMGetRenderTargets)); put(vt_ctx, cn, "OMGetBlendState", FN(c_OMGetBlendState));
     put(vt_ctx, cn, "OMGetDepthStencilState", FN(c_OMGetDepthStencilState));
+
+    // Phase 4
+    fill(vt_clist); const auto& cln = x86::kD3D11CommandListNames;
+    put(vt_clist, cln, "GetDevice", FN(ch_GetDevice)); put(vt_clist, cln, "GetContextFlags", FN(cl_GetContextFlags));
+    put(vt_dev, dn, "CreateDeferredContext", FN(d_CreateDeferredContext));
+    put(vt_ctx, cn, "FinishCommandList", FN(c_FinishCommandList)); put(vt_ctx, cn, "ExecuteCommandList", FN(c_ExecuteCommandList));
+    put(vt_ctx, cn, "ClearUnorderedAccessViewUint", FN(c_ClearUnorderedAccessViewUint)); put(vt_ctx, cn, "ClearUnorderedAccessViewFloat", FN(c_ClearUnorderedAccessViewFloat));
+    put(vt_ctx, cn, "GSGetConstantBuffers", FN(c_GSGetConstantBuffers)); put(vt_ctx, cn, "GSGetShader", FN(c_GSGetShader));
+    put(vt_ctx, cn, "GSGetShaderResources", FN(c_GSGetShaderResources)); put(vt_ctx, cn, "GSGetSamplers", FN(c_GSGetSamplers));
+    put(vt_ctx, cn, "CSGetShaderResources", FN(c_CSGetShaderResources)); put(vt_ctx, cn, "CSGetUnorderedAccessViews", FN(c_CSGetUnorderedAccessViews));
+    put(vt_ctx, cn, "CSGetShader", FN(c_CSGetShader)); put(vt_ctx, cn, "CSGetSamplers", FN(c_CSGetSamplers));
+    put(vt_ctx, cn, "CSGetConstantBuffers", FN(c_CSGetConstantBuffers));
+    std::memcpy(vt_dctx, vt_ctx, sizeof vt_ctx);   // a deferred context records through the same fakes
 }
 
 // A flat guest: stack, a data window, and a probe window that ends at an unmapped page, so a
@@ -965,7 +1033,7 @@ static void test_phase3() {
             {"ID3D11RenderTargetView", vt_view}, {"ID3D11ShaderResourceView", vt_view}, {"ID3D11DepthStencilView", vt_view}, {"ID3D11UnorderedAccessView", vt_view},
             {"ID3D11Query", vt_query}, {"ID3D11VertexShader", vt_child}, {"ID3D11PixelShader", vt_child}, {"ID3D11GeometryShader", vt_child},
             {"ID3D11ComputeShader", vt_child}, {"ID3D11InputLayout", vt_child}, {"ID3D11BlendState", vt_state}, {"ID3D11RasterizerState", vt_state},
-            {"ID3D11DepthStencilState", vt_state}, {"ID3D11SamplerState", vt_state}, {"ID3D11DeviceContext", vt_ctx}};
+            {"ID3D11DepthStencilState", vt_state}, {"ID3D11SamplerState", vt_state}, {"ID3D11DeviceContext", vt_ctx}, {"ID3D11CommandList", vt_clist}};
         for (const auto& k : kids) {
             const uint32_t g = e.proxy(k.iface, make(k.vt));
             const int refs = dev->refs; const unsigned guest = gref(dev_g);
@@ -1218,7 +1286,7 @@ static void test_phase3() {
     r = e.call("ID3D11DeviceContext", 40, {ctx_g, buf2_g, 0}); LOG(F("DrawInstancedIndirect args=%d off=0", buf2->id));
     for (unsigned slot : {42u, 39u, 40u}) { r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, 0}); HR(r, E_POINTER); }
     LOG();
-    r = e.call("ID3D11DeviceContext", 112, {ctx_g}); HR(r, D3D11_DEVICE_CONTEXT_DEFERRED);   // an enum, returned as is
+    r = e.call("ID3D11DeviceContext", 112, {ctx_g}); HR(r, D3D11_DEVICE_CONTEXT_IMMEDIATE);   // an enum, returned as is
     r = e.call("ID3D11DeviceContext", 113, {ctx_g}); HR(r, 0x5); LOG();
 
     // ---- OMSetRenderTargetsAndUnorderedAccessViews (34): {this, nrtv, rtvs, dsv, uav_start, nuav, uavs, counts}
@@ -1444,6 +1512,191 @@ static void test_phase3() {
         e.mem.w32(out, 0x1234); g_hr = E_FAIL; r = e.call("IDXGISwapChain", 7, {sw_g, dev_iid_g, out});
         HR(r, E_FAIL); LOG("SwapChain GetDevice iid=ID3D11Device"); EXPECT(e.mem.r32(out) == 0 && dev->refs == refs, "a failed GetDevice leaves a null out");
     }
+
+    // ---- Phase 4: deferred contexts and command lists. The deferred context is a context proxy over its own host
+    // context; record -> FinishCommandList -> ExecuteCommandList on the immediate one; every reference is returned.
+    {
+        const GUID unk_iid = __uuidof(IUnknown), child_iid = __uuidof(ID3D11DeviceChild), list_iid = __uuidof(ID3D11CommandList), other_iid = __uuidof(ID3D11Buffer);
+        const uint32_t unk_g = e.put(&unk_iid, sizeof unk_iid), child_g = e.put(&child_iid, sizeof child_iid);
+        const uint32_t list_iid_g = e.put(&list_iid, sizeof list_iid), other_g = e.put(&other_iid, sizeof other_iid);
+        const uint32_t vsrv = srv_g, vdsv = dsv_g, vuav = uav_g, vbuf = buf_g;
+        const unsigned live = e.host.com.live();
+        // CreateDeferredContext (device 27): {this, flags, out}
+        e.mem.w32(out, 0x1234); r = e.call("ID3D11Device", 27, {dev_g, 0, out}); HR(r, S_OK); LOG("CreateDeferredContext flags=0 out=ptr");
+        Fake* dctx = &g_pool.back(); const uint32_t dctx_g = e.mem.r32(out);
+        EXPECT(dctx_g && dctx_g != ctx_g && proxy_iface(out) == "ID3D11DeviceContext" && dctx->refs == 1 && e.host.com.live() == live + 1,
+               "a deferred context has its own context proxy (0x%08x, host refs %d)", dctx_g, dctx->refs);
+        r = e.call("ID3D11Device", 27, {dev_g, 0, 0}); HR(r, S_FALSE); LOG("CreateDeferredContext flags=0 out=null");   // validation only
+        e.mem.w32(out, 0x1234); g_hr = E_INVALIDARG; r = e.call("ID3D11Device", 27, {dev_g, 5, out}); HR(r, E_INVALIDARG); LOG("CreateDeferredContext flags=5 out=ptr");
+        EXPECT(e.mem.r32(out) == 0 && e.host.com.live() == live + 1, "a failed create leaves a null out and no proxy");
+        EXPECT(faults([&] { e.call("ID3D11Device", 27, {dev_g, 0, 0xDEAD0000u}); }), "a bad output pointer faults"); LOG("CreateDeferredContext flags=0 out=ptr");
+        EXPECT(g_pool.back().refs == 0 && e.host.com.live() == live + 1, "a bad output pointer released the host context (refs %d)", g_pool.back().refs);
+
+        // The type tells the two contexts apart; the flags go to whichever host context the proxy wraps.
+        r = e.call("ID3D11DeviceContext", 112, {ctx_g}); HR(r, D3D11_DEVICE_CONTEXT_IMMEDIATE);
+        r = e.call("ID3D11DeviceContext", 112, {dctx_g}); HR(r, D3D11_DEVICE_CONTEXT_DEFERRED);
+        r = e.call("ID3D11DeviceContext", 113, {ctx_g}); HR(r, 0x5);
+        r = e.call("ID3D11DeviceContext", 113, {dctx_g}); HR(r, 0x5); LOG();
+
+        // Record on the deferred context: binds, a depth clear, a UAV clear and a draw reach its host context.
+        r = e.call("ID3D11DeviceContext", 25, {dctx_g, 0, 1, e.words({vsrv})}); LOG(F("VSSetShaderResources start=0 n=1 v0=%d v1=0", srv->id));
+        r = e.call("ID3D11DeviceContext", 53, {dctx_g, vdsv, 1, fbits(1.0f), 0}); LOG(F("ClearDepthStencilView dsv=%d flags=1 depth=1.000 stencil=0", dsv->id));
+        r = e.call("ID3D11DeviceContext", 51, {dctx_g, vuav, e.words({9, 8, 7, 6})}); LOG(F("ClearUnorderedAccessViewUint uav=%d 9,8,7,6", uav->id));
+        r = e.call("ID3D11DeviceContext", 21, {dctx_g, 3, 1, 0, 0}); LOG("DrawInstanced 3 1 0 0");
+
+        // FinishCommandList (114): {this, restore, out}
+        e.mem.w32(out, 0x1234); r = e.call("ID3D11DeviceContext", 114, {dctx_g, 1, out}); HR(r, S_OK); LOG(F("FinishCommandList ctx=%d restore=1 out=ptr", dctx->id));
+        Fake* list = &g_pool.back(); const uint32_t list_g = e.mem.r32(out);
+        EXPECT(list_g && proxy_iface(out) == "ID3D11CommandList" && list->refs == 1 && e.host.com.live() == live + 2,
+               "the command list has its own proxy (0x%08x, host refs %d)", list_g, list->refs);
+        r = e.call("ID3D11CommandList", 7, {list_g}); HR(r, 0x7);   // GetContextFlags
+        {   // GetDevice: the device proxy comes back with a guest reference, the host's reference is balanced
+            const int refs = dev->refs; const unsigned guest = gref(dev_g);
+            e.mem.w32(out, 0x1234); r = e.call("ID3D11CommandList", 3, {list_g, out}); HR(r, S_OK);
+            EXPECT(e.mem.r32(out) == dev_g && dev->refs == refs && gref(dev_g) == guest + 1, "CommandList::GetDevice 0x%08x host %d->%d", e.mem.r32(out), refs, dev->refs);
+            e.host.com.guest_release(e.host.com.by_guest(dev_g));
+        }
+        {   // QueryInterface (slot 0): IUnknown, ID3D11DeviceChild and ID3D11CommandList answer the same proxy with a guest reference
+            const unsigned guest = gref(list_g);
+            for (uint32_t iid_g : {unk_g, child_g, list_iid_g}) {
+                e.mem.w32(out, 0x1234); r = e.call("ID3D11CommandList", 0, {list_g, iid_g, out}); HR(r, S_OK);
+                EXPECT(e.mem.r32(out) == list_g, "QueryInterface answered 0x%08x, want 0x%08x", e.mem.r32(out), list_g);
+            }
+            EXPECT(gref(list_g) == guest + 3 && list->refs == 1, "QueryInterface refs guest %u->%u host %d", guest, gref(list_g), list->refs);
+            e.mem.w32(out, 0x1234); r = e.call("ID3D11CommandList", 0, {list_g, other_g, out}); HR(r, E_NOINTERFACE);   // another interface: nothing handed out
+            EXPECT(e.mem.r32(out) == 0 && gref(list_g) == guest + 3, "an unknown IID leaves a null out and takes no reference");
+            r = e.call("ID3D11CommandList", 0, {list_g, 0, out}); HR(r, E_POINTER);
+            r = e.call("ID3D11CommandList", 0, {list_g, list_iid_g, 0}); HR(r, E_POINTER);
+            EXPECT(faults([&] { e.call("ID3D11CommandList", 0, {list_g, list_iid_g, 0xDEAD0000u}); }), "a bad output pointer faults");
+            std::vector<uint8_t> iid_bytes(16, 0);
+            EXPECT(faults([&] { e.call("ID3D11CommandList", 0, {list_g, e.at_end(iid_bytes, 1), out}); }), "the riid is read in full");
+            EXPECT(gref(list_g) == guest + 3, "failed QueryInterface calls took no reference (%u->%u)", guest, gref(list_g));
+        }
+
+        // ExecuteCommandList (58): {this, list, restore}; the list may run more than once
+        r = e.call("ID3D11DeviceContext", 58, {ctx_g, list_g, 1}); HR(r, 0); LOG(F("ExecuteCommandList list=%d restore=1", list->id));
+        r = e.call("ID3D11DeviceContext", 58, {ctx_g, list_g, 0}); HR(r, 0); LOG(F("ExecuteCommandList list=%d restore=0", list->id));
+        r = e.call("ID3D11DeviceContext", 58, {ctx_g, 0, 0}); HR(r, E_POINTER);
+        r = e.call("ID3D11DeviceContext", 58, {ctx_g, vbuf, 0}); HR(r, E_INVALIDARG); LOG();   // a proxy that is not a command list never reaches the host
+
+        // FinishCommandList edges: an immediate context cannot finish, a null output discards, a failure leaves a null out
+        e.mem.w32(out, 0x1234); r = e.call("ID3D11DeviceContext", 114, {ctx_g, 0, out}); HR(r, 0x887A0001u); LOG(F("FinishCommandList ctx=%d restore=0 out=ptr", ctx->id));
+        EXPECT(e.mem.r32(out) == 0, "a refused finish leaves a null out");
+        r = e.call("ID3D11DeviceContext", 114, {dctx_g, 0, 0}); HR(r, S_OK); LOG(F("FinishCommandList ctx=%d restore=0 out=null", dctx->id));
+        e.mem.w32(out, 0x1234); g_hr = E_FAIL; r = e.call("ID3D11DeviceContext", 114, {dctx_g, 0, out}); HR(r, E_FAIL); LOG(F("FinishCommandList ctx=%d restore=0 out=ptr", dctx->id));
+        EXPECT(e.mem.r32(out) == 0 && e.host.com.live() == live + 2, "a failed finish leaves a null out and no proxy");
+        EXPECT(faults([&] { e.call("ID3D11DeviceContext", 114, {dctx_g, 0, 0xDEAD0000u}); }), "a bad output pointer faults"); LOG();   // before the host consumes the recorded commands
+
+        // Every reference comes back: the list's four guest references (create and three QueryInterface) drop its host one.
+        for (unsigned i = 0; i < 3; ++i) e.host.com.guest_release(e.host.com.by_guest(list_g));
+        EXPECT(list->refs == 1 && e.host.com.live() == live + 2, "the list lives while a guest reference is left (host refs %d)", list->refs);
+        e.host.com.guest_release(e.host.com.by_guest(list_g));
+        EXPECT(list->refs == 0 && e.host.com.live() == live + 1, "releasing the last guest reference drops the host command list (refs %d)", list->refs);
+        e.host.com.guest_release(e.host.com.by_guest(dctx_g));
+        EXPECT(dctx->refs == 0 && e.host.com.live() == live, "releasing the deferred context drops its host context (refs %d)", dctx->refs);
+    }
+
+    // ---- Phase 4: ClearUnorderedAccessViewUint (51) / Float (52): {this, uav, values*}, four 32-bit values read from the guest
+    {
+        const uint32_t vuav = uav_g;
+        r = e.call("ID3D11DeviceContext", 51, {ctx_g, vuav, e.words({1, 2, kKeep, 4})}); HR(r, 0); LOG(F("ClearUnorderedAccessViewUint uav=%d 1,2,4294967295,4", uav->id));
+        r = e.call("ID3D11DeviceContext", 52, {ctx_g, vuav, e.words({fbits(0.5f), fbits(-1.0f), fbits(2.25f), fbits(0.0f)})}); HR(r, 0);
+        LOG(F("ClearUnorderedAccessViewFloat uav=%d 0.500,-1.000,2.250,0.000", uav->id));
+        for (unsigned slot : {51u, 52u}) {
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, e.words({1, 2, 3, 4})}); HR(r, E_POINTER);   // no view
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, vuav, 0}); HR(r, E_POINTER); LOG();             // no values
+            std::vector<uint8_t> tail(16, 0);
+            EXPECT(faults([&] { e.call("ID3D11DeviceContext", slot, {ctx_g, vuav, e.at_end(tail, 1)}); }), "slot %u reads all four values", slot); LOG();
+        }
+    }
+
+    // ---- Phase 4: GS (81, 82, 87, 88) and CS (105-109) readers
+    {
+        // {this, start, count, out*}: the array is zeroed, then one reference per bound object comes back
+        auto bound_getter = [&](const char* name, unsigned slot, Fake** bound, Fake* known, uint32_t known_g, const char* iface, void** vt, uint32_t limit) {
+            Fake* fresh = make(vt); if (!std::strcmp(iface, "ID3D11Buffer")) fresh->dim = D3D11_RESOURCE_DIMENSION_BUFFER;
+            bound[0] = known; bound[1] = nullptr; bound[2] = fresh; bound[3] = nullptr;
+            const int refs = known->refs; const unsigned guest = gref(known_g);
+            const uint32_t arr = e.words({kKeep, kKeep, kKeep, kKeep});
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, 3, arr}); HR(r, 0); LOG(F("%s start=0 n=3", name));
+            EXPECT(e.mem.r32(arr) == known_g && e.mem.r32(arr + 4) == 0 && e.mem.r32(arr + 8) != 0 && e.mem.r32(arr + 12) == kKeep,
+                   "%s: 0x%08x 0x%08x 0x%08x 0x%08x (the fourth is not asked for)", name, e.mem.r32(arr), e.mem.r32(arr + 4), e.mem.r32(arr + 8), e.mem.r32(arr + 12));
+            EXPECT(proxy_iface(arr + 8) == iface && known->refs == refs && gref(known_g) == guest + 1 && fresh->refs == 2,
+                   "%s: proxy %s, host refs %d->%d guest %u->%u, new object refs %d", name, proxy_iface(arr + 8).c_str(), refs, known->refs, guest, gref(known_g), fresh->refs);
+            e.host.com.guest_release(e.host.com.by_guest(e.mem.r32(arr + 8)));
+            EXPECT(fresh->refs == 1, "%s: a new object's proxy owns one host reference (refs %d)", name, fresh->refs);
+            e.mem.w32(arr, kKeep); e.mem.w32(arr + 4, kKeep);   // a start offset reads the slots from there
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 1, 2, arr}); HR(r, 0); LOG(F("%s start=1 n=2", name));
+            EXPECT(e.mem.r32(arr) == 0 && e.mem.r32(arr + 4) != 0, "%s: start 1 reads slot 1 (null) and slot 2", name);
+            e.host.com.guest_release(e.host.com.by_guest(e.mem.r32(arr + 4)));
+            EXPECT(fresh->refs == 1, "%s: released with its proxy (refs %d)", name, fresh->refs);
+            e.host.com.guest_release(e.host.com.by_guest(known_g));
+            bound[0] = bound[2] = nullptr;
+            // The slot limit: the whole range is fine, one past it never reaches the host, and neither does a huge count or start.
+            const uint32_t big = e.alloc(4 * limit);
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, limit, big}); HR(r, 0); LOG(F("%s start=0 n=%u", name, limit));
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, limit - 1, 1, big}); HR(r, 0); LOG(F("%s start=%u n=1", name, limit - 1));
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, limit + 1, big}); HR(r, E_INVALIDARG);
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, limit, 1, big}); HR(r, E_INVALIDARG);
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 1, limit, big}); HR(r, E_INVALIDARG);
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, kKeep, big}); HR(r, E_INVALIDARG);
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, kKeep, 2, big}); HR(r, E_INVALIDARG);
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, 0, 0}); HR(r, 0);               // nothing asked for
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, 2, 0}); HR(r, E_POINTER); LOG();   // a count with no array
+            bound[0] = known; std::vector<uint8_t> tail(12, 0);   // the third slot is on the unmapped page: the call faults before the host hands out a reference
+            EXPECT(faults([&] { e.call("ID3D11DeviceContext", slot, {ctx_g, 0, 3, e.at_end(tail, 4)}); }), "%s: an array that ends early faults", name); LOG();
+            EXPECT(known->refs == refs && gref(known_g) == guest, "%s: a bad array leaked (host %d->%d guest %u->%u)", name, refs, known->refs, guest, gref(known_g));
+            bound[0] = nullptr;
+        };
+        bound_getter("GSGetConstantBuffers", 81, g_bound.cb[0], buf, buf_g, "ID3D11Buffer", vt_buf, 14);
+        bound_getter("GSGetShaderResources", 87, g_bound.srv[0], srv, srv_g, "ID3D11ShaderResourceView", vt_view, 128);
+        bound_getter("GSGetSamplers", 88, g_bound.smp[0], smp, smp_g, "ID3D11SamplerState", vt_state, 16);
+        bound_getter("CSGetShaderResources", 105, g_bound.srv[1], srv, srv_g, "ID3D11ShaderResourceView", vt_view, 128);
+        bound_getter("CSGetUnorderedAccessViews", 106, g_bound.uav, uav, uav_g, "ID3D11UnorderedAccessView", vt_view, 64);
+        bound_getter("CSGetSamplers", 108, g_bound.smp[1], smp, smp_g, "ID3D11SamplerState", vt_state, 16);
+        bound_getter("CSGetConstantBuffers", 109, g_bound.cb[1], buf, buf_g, "ID3D11Buffer", vt_buf, 14);
+
+        // {this, shader*, class instances*, num*}: the host is only asked how many class instances there are
+        auto shader_getter = [&](const char* name, unsigned slot, Fake** bound, Fake* known, uint32_t known_g) {
+            *bound = known; g_bound.classes = 0;
+            const int refs = known->refs; const unsigned guest = gref(known_g);
+            const uint32_t so = e.words({kKeep}), no = e.words({4}), arr = e.words({kKeep, kKeep, kKeep});
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, 0, no}); HR(r, 0); LOG(F("%s shader=ptr ci=null n=ptr", name));
+            EXPECT(e.mem.r32(so) == known_g && e.mem.r32(no) == 0 && known->refs == refs && gref(known_g) == guest + 1,
+                   "%s: shader 0x%08x count %u host refs %d->%d guest %u->%u", name, e.mem.r32(so), e.mem.r32(no), refs, known->refs, guest, gref(known_g));
+            e.mem.w32(no, 4); r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, arr, no}); HR(r, 0); LOG(F("%s shader=ptr ci=null n=ptr", name));
+            EXPECT(e.mem.r32(no) == 0 && e.mem.r32(arr) == kKeep, "%s: no class instances leaves the array alone", name);
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, 0, 0}); HR(r, 0); LOG(F("%s shader=ptr ci=null n=null", name));
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, 0, no}); HR(r, 0); LOG(F("%s shader=null ci=null n=ptr", name));
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, 0, 0}); HR(r, 0); LOG(F("%s shader=null ci=null n=null", name));
+            // class instances are bound: their count is reported, the entries the guest has room for are zeroed, and the gap is named
+            g_bound.classes = 2; g_gaps.clear(); e.mem.w32(no, 4);
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, arr, no}); HR(r, gap); LOG(F("%s shader=ptr ci=null n=ptr", name));
+            EXPECT(e.mem.r32(no) == 2 && e.mem.r32(arr) == 0 && e.mem.r32(arr + 4) == 0 && e.mem.r32(arr + 8) == kKeep && e.mem.r32(so) == known_g,
+                   "%s: count %u entries 0x%08x 0x%08x 0x%08x", name, e.mem.r32(no), e.mem.r32(arr), e.mem.r32(arr + 4), e.mem.r32(arr + 8));
+            EXPECT(g_gaps.size() == 1 && g_gaps[0] == F("x86 D3D11 gap: ID3D11DeviceContext::%s class instances", name), "%s gap line %s", name, g_gaps.empty() ? "(none)" : g_gaps[0].c_str());
+            for (uint32_t i = 0; i < 3; ++i) e.mem.w32(arr + 4 * i, kKeep);
+            e.mem.w32(no, 1); r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, arr, no}); HR(r, gap); LOG(F("%s shader=ptr ci=null n=ptr", name));
+            EXPECT(e.mem.r32(no) == 2 && e.mem.r32(arr) == 0 && e.mem.r32(arr + 4) == kKeep, "%s: only the capacity of one is written", name);
+            g_bound.classes = 0;
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, arr, 0}); HR(r, E_POINTER); LOG();   // an array needs its capacity
+            *bound = nullptr; e.mem.w32(so, 0x1234); r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, 0, 0}); HR(r, 0); LOG(F("%s shader=ptr ci=null n=null", name));
+            EXPECT(e.mem.r32(so) == 0, "%s: no shader reads back null", name);
+            *bound = known;
+            EXPECT(faults([&] { e.call("ID3D11DeviceContext", slot, {ctx_g, 0xDEAD0000u, 0, 0}); }), "%s: a bad shader pointer faults", name); LOG();
+            while (gref(known_g) > guest) e.host.com.guest_release(e.host.com.by_guest(known_g));
+            EXPECT(known->refs == refs, "%s leaked host references (%d->%d)", name, refs, known->refs);
+            *bound = nullptr;
+        };
+        shader_getter("GSGetShader", 82, &g_bound.shader[0], gs, gs_g);
+        shader_getter("CSGetShader", 107, &g_bound.shader[1], cs, cs_g);
+
+        // A count read from the guest never sizes a host allocation: the existing readers refuse a huge one up front too.
+        const uint32_t va = e.alloc(24 * 16), cnt = e.words({kKeep}), arr = e.words({kKeep});
+        r = e.call("ID3D11DeviceContext", 95, {ctx_g, cnt, va}); HR(r, E_INVALIDARG);
+        r = e.call("ID3D11DeviceContext", 96, {ctx_g, cnt, va}); HR(r, E_INVALIDARG);
+        r = e.call("ID3D11DeviceContext", 89, {ctx_g, kKeep, arr, 0}); HR(r, E_INVALIDARG); LOG();
+    }
 }
 
 int main() {
@@ -1489,8 +1742,24 @@ int main() {
         && audit_iface(host.com, "ID3D11Texture3D", x86::kD3D11ResourceNames, x86::kD3D11ResourceArgc)
         && audit_iface(host.com, "ID3D11UnorderedAccessView", x86::kD3D11ViewNames, x86::kD3D11ViewArgc)
         && audit_iface(host.com, "ID3D11GeometryShader", x86::kD3D11ChildNames, x86::kD3D11ChildArgc)
-        && audit_iface(host.com, "ID3D11ComputeShader", x86::kD3D11ChildNames, x86::kD3D11ChildArgc);
+        && audit_iface(host.com, "ID3D11ComputeShader", x86::kD3D11ChildNames, x86::kD3D11ChildArgc)
+        && audit_iface(host.com, "ID3D11CommandList", x86::kD3D11CommandListNames, x86::kD3D11CommandListArgc);
     ok = ok
+        && named("ID3D11Device", x86::kD3D11DeviceNames, 27, "CreateDeferredContext")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 51, "ClearUnorderedAccessViewUint")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 52, "ClearUnorderedAccessViewFloat")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 58, "ExecuteCommandList")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 81, "GSGetConstantBuffers")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 82, "GSGetShader")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 87, "GSGetShaderResources")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 88, "GSGetSamplers")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 105, "CSGetShaderResources")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 106, "CSGetUnorderedAccessViews")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 107, "CSGetShader")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 108, "CSGetSamplers")
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 109, "CSGetConstantBuffers")
+        && named("ID3D11CommandList", x86::kD3D11CommandListNames, 3, "GetDevice")
+        && named("ID3D11CommandList", x86::kD3D11CommandListNames, 7, "GetContextFlags")
         && named("IDXGISwapChain", x86::kD3D11SwapChainNames, 8, "Present")
         && named("IDXGISwapChain", x86::kD3D11SwapChainNames, 9, "GetBuffer")
         && named("IDXGISwapChain", x86::kD3D11SwapChainNames, 12, "GetDesc")
@@ -1574,6 +1843,6 @@ int main() {
     test_routes();
     test_phase3();
     if (failures) { std::fprintf(stderr, "X86-D3D11 FAIL: %d route check(s) failed\n", failures); return 1; }
-    std::puts("X86-D3D11 PASS: 21 interfaces match the SDK slot tables, bridged arities match, PE32 struct sizes hold, Phase 2 and 3 routes marshal");
+    std::puts("X86-D3D11 PASS: 22 interfaces match the SDK slot tables, bridged arities match, PE32 struct sizes hold, Phase 2, 3 and 4 routes marshal");
     return 0;
 }
