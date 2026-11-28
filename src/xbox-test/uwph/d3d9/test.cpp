@@ -1984,14 +1984,32 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
         CHECK_HR_IS(device->CreateCubeTexture(8,1,0,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&cube,&shared),
             D3DERR_INVALIDCALL);
         CHECK(cube==nullptr);
-        poison();   // D3D9 has no depth cube
+        poison();   // D3D9 has no depth cube, and no auto-generated cube mips
         CHECK_HR_IS(device->CreateCubeTexture(8,1,D3DUSAGE_DEPTHSTENCIL,D3DFMT_D24S8,D3DPOOL_DEFAULT,
+            &cube,nullptr),D3DERR_INVALIDCALL);
+        CHECK(cube==nullptr);
+        poison();
+        CHECK_HR_IS(device->CreateCubeTexture(8,0,D3DUSAGE_AUTOGENMIPMAP,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,
+            &cube,nullptr),D3DERR_INVALIDCALL);
+        CHECK(cube==nullptr);
+        poison();
+        CHECK_HR_IS(device->CreateCubeTexture(8,1,D3DUSAGE_AUTOGENMIPMAP,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,
+            &cube,nullptr),D3DERR_INVALIDCALL);
+        CHECK(cube==nullptr);
+        poison();   // D3D11 cannot bind block-compressed formats as render targets
+        CHECK_HR_IS(device->CreateCubeTexture(8,1,D3DUSAGE_RENDERTARGET,D3DFMT_DXT1,D3DPOOL_DEFAULT,
             &cube,nullptr),D3DERR_INVALIDCALL);
         CHECK(cube==nullptr);
         CHECK_HR_IS(ex->CheckDeviceFormat(0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_DEPTHSTENCIL,
             D3DRTYPE_CUBETEXTURE,D3DFMT_D24S8),D3DERR_NOTAVAILABLE);
         CHECK_HR_IS(ex->CheckDeviceFormat(0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_AUTOGENMIPMAP,
             D3DRTYPE_CUBETEXTURE,D3DFMT_A8R8G8B8),D3DERR_NOTAVAILABLE);
+        const D3DFORMAT dxtFormats[]={D3DFMT_DXT1,D3DFMT_DXT2,D3DFMT_DXT3,D3DFMT_DXT4,D3DFMT_DXT5};
+        for(D3DFORMAT fmt:dxtFormats)
+            CHECK_HR_IS(ex->CheckDeviceFormat(0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_RENDERTARGET,
+                D3DRTYPE_CUBETEXTURE,fmt),D3DERR_NOTAVAILABLE);
+        CHECK_HR(ex->CheckDeviceFormat(0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,0,
+            D3DRTYPE_CUBETEXTURE,D3DFMT_DXT1));
         CHECK_HR(ex->CheckDeviceFormat(0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,0,
             D3DRTYPE_CUBETEXTURE,D3DFMT_A8R8G8B8));
         CHECK_HR(ex->CheckDeviceFormat(0,D3DDEVTYPE_HAL,D3DFMT_X8R8G8B8,D3DUSAGE_DEPTHSTENCIL,
@@ -2256,6 +2274,13 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
                 CHECK_HR_IS(device->UpdateTexture(sys,flat),D3DERR_INVALIDCALL);
                 flat->Release();
             }
+            // An incomplete mip chain (1 level into 3 levels) is refused.
+            IDirect3DCubeTexture9* oneLevel=nullptr;
+            CHECK_HR(device->CreateCubeTexture(4,1,0,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&oneLevel,nullptr));
+            if(oneLevel) {
+                CHECK_HR_IS(device->UpdateTexture(oneLevel,gpu),D3DERR_INVALIDCALL);
+                oneLevel->Release();
+            }
         }
         // A SYSTEMMEM cube cannot be sampled, bound directly or by a recording.
         if(sys) {
@@ -2347,6 +2372,54 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
             CHECK(cubeLevelIs(device,cube,5,0,0xff445566u,0xffffffffu));
             cube->Release();
         }
+
+        // ---- UpdateTexture into DEFAULT | DYNAMIC keeps its shadow in sync
+        sys=nullptr;
+        IDirect3DCubeTexture9* dyn=nullptr;
+        CHECK_HR(device->CreateCubeTexture(4,1,0,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&sys,nullptr));
+        CHECK_HR(device->CreateCubeTexture(4,1,D3DUSAGE_DYNAMIC,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&dyn,nullptr));
+        if(sys&&dyn) {
+            D3DLOCKED_RECT locked{};
+            CHECK_HR(dyn->LockRect(D3DCUBEMAP_FACE_POSITIVE_X,0,&locked,nullptr,0));
+            if(locked.pBits)fillLocked(locked,4,0xff556677u);
+            CHECK_HR(dyn->UnlockRect(D3DCUBEMAP_FACE_POSITIVE_X,0));
+            for(UINT face=0;face<6;++face) {
+                CHECK_HR(sys->LockRect(D3DCUBEMAP_FACES(face),0,&locked,nullptr,0));
+                if(locked.pBits)fillLocked(locked,4,cubePattern(face,0));
+                CHECK_HR(sys->UnlockRect(D3DCUBEMAP_FACES(face),0));
+            }
+            CHECK_HR(device->UpdateTexture(sys,dyn));
+            const RECT oneTexel={1,2,2,3};
+            CHECK_HR(dyn->LockRect(D3DCUBEMAP_FACE_POSITIVE_X,0,&locked,&oneTexel,0));
+            if(locked.pBits)*static_cast<DWORD*>(locked.pBits)=0xffaabbccu;
+            CHECK_HR(dyn->UnlockRect(D3DCUBEMAP_FACE_POSITIVE_X,0));
+            IDirect3DSurface9* surface=nullptr;
+            IDirect3DSurface9* readback=nullptr;
+            CHECK_HR(dyn->GetCubeMapSurface(D3DCUBEMAP_FACE_POSITIVE_X,0,&surface));
+            CHECK_HR(device->CreateOffscreenPlainSurface(4,4,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&readback,nullptr));
+            if(surface&&readback) {
+                CHECK_HR(device->GetRenderTargetData(surface,readback));
+                D3DLOCKED_RECT read{};
+                CHECK_HR(readback->LockRect(&read,nullptr,D3DLOCK_READONLY));
+                if(read.pBits) {
+                    bool ok=true;
+                    for(UINT y=0;y<4;++y) {
+                        const DWORD* row=reinterpret_cast<const DWORD*>(
+                            static_cast<const unsigned char*>(read.pBits)+y*read.Pitch);
+                        for(UINT x=0;x<4;++x) {
+                            const DWORD expect=(x==1&&y==2)?0xffaabbccu:cubePattern(0,0);
+                            if(row[x]!=expect)ok=false;
+                        }
+                    }
+                    CHECK(ok);
+                    CHECK_HR(readback->UnlockRect());
+                }
+            }
+            if(readback)readback->Release();
+            if(surface)surface->Release();
+        }
+        if(sys)sys->Release();
+        if(dyn)dyn->Release();
 
         // ---- a render-target cube: clear each face, then draw with it bound
         IDirect3DSurface9* target=nullptr;

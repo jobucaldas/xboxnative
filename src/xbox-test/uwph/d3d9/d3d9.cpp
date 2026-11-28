@@ -84,6 +84,13 @@ bool depthFormat(D3DFORMAT format) {
     default:return false;
     }
 }
+bool compressedFormat(D3DFORMAT format) {
+    switch(format) {
+    case D3DFMT_DXT1:case D3DFMT_DXT2:case D3DFMT_DXT3:case D3DFMT_DXT4:case D3DFMT_DXT5:
+        return true;
+    default:return false;
+    }
+}
 // D3DPOOL decides the D3D11 usage: DEFAULT is GPU-only, SYSTEMMEM and SCRATCH
 // are CPU-visible, MANAGED has no D3D11 equivalent and is served as a dynamic
 // CPU-writable resource (D3D11 keeps a copy, which is the observable behaviour).
@@ -1735,11 +1742,13 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         *out=nullptr;
         if(!edgeLength||UINT(pool)>UINT(D3DPOOL_SCRATCH))return D3DERR_INVALIDCALL;
         if(levels>mipChain(edgeLength,edgeLength))return D3DERR_INVALIDCALL;
-        // The shim makes no shared resources, and D3D9 has no depth cube.
-        if(shared||(usage&D3DUSAGE_DEPTHSTENCIL))return D3DERR_INVALIDCALL;
+        // The shim makes no shared resources, makes no depth cube, generates no
+        // mips, and cannot bind block-compressed formats as render targets.
+        if(shared||(usage&(D3DUSAGE_DEPTHSTENCIL|D3DUSAGE_AUTOGENMIPMAP)))return D3DERR_INVALIDCALL;
         // D3D9's own rules: a render target lives in DEFAULT, and a MANAGED
         // resource is not dynamic.
-        if((usage&D3DUSAGE_RENDERTARGET)&&(pool!=D3DPOOL_DEFAULT||(usage&D3DUSAGE_DYNAMIC)))
+        if((usage&D3DUSAGE_RENDERTARGET)&&
+           (pool!=D3DPOOL_DEFAULT||(usage&D3DUSAGE_DYNAMIC)||compressedFormat(format)))
             return D3DERR_INVALIDCALL;
         if((usage&D3DUSAGE_DYNAMIC)&&pool==D3DPOOL_MANAGED)return D3DERR_INVALIDCALL;
         // SYSTEMMEM and SCRATCH are plain staging memory already, so DYNAMIC
@@ -1901,12 +1910,17 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
            src->edge<dst->edge)return D3DERR_INVALIDCALL;
         UINT skip=0;
         while(skip<src->levels&&(src->edge>>skip?src->edge>>skip:1)!=dst->edge)++skip;
-        if(skip>=src->levels)return D3DERR_INVALIDCALL;
-        const UINT count=src->levels-skip<dst->levels?src->levels-skip:dst->levels;
+        if(skip>=src->levels||src->levels-skip<dst->levels)return D3DERR_INVALIDCALL;
         for(UINT face=0;face<CubeTexture::faces;++face)
-            for(UINT level=0;level<count;++level)
-                context()->CopySubresourceRegion(dst->texture,face*dst->levels+level,0,0,0,
-                                                 src->texture,face*src->levels+skip+level,nullptr);
+            for(UINT level=0;level<dst->levels;++level) {
+                const UINT dstSub=face*dst->levels+level;
+                const UINT srcSub=face*src->levels+skip+level;
+                context()->CopySubresourceRegion(dst->texture,dstSub,0,0,0,
+                                                 src->texture,srcSub,nullptr);
+                if(dst->shadow)
+                    context()->CopySubresourceRegion(dst->shadow,dstSub,0,0,0,
+                                                     src->texture,srcSub,nullptr);
+            }
         return D3D_OK;
     }
     // A render target's pixels copied into a SYSTEMMEM surface, which is how a
@@ -3681,9 +3695,12 @@ struct Factory : d3dshim::Base, IDirect3D9Ex {
     HRESULT STDMETHODCALLTYPE CheckDeviceFormat(UINT adapter,D3DDEVTYPE type,D3DFORMAT,DWORD usage,
                                                 D3DRESOURCETYPE resourceType,D3DFORMAT format) override {
         if(adapter!=0||type!=D3DDEVTYPE_HAL)return D3DERR_INVALIDCALL;
-        // CreateCubeTexture makes no depth cube and generates no mips.
-        if(resourceType==D3DRTYPE_CUBETEXTURE&&(usage&(D3DUSAGE_DEPTHSTENCIL|D3DUSAGE_AUTOGENMIPMAP)))
-            return D3DERR_NOTAVAILABLE;
+        // CreateCubeTexture makes no depth cube, generates no mips, and cannot
+        // bind block-compressed formats as render targets.
+        if(resourceType==D3DRTYPE_CUBETEXTURE) {
+            if(usage&(D3DUSAGE_DEPTHSTENCIL|D3DUSAGE_AUTOGENMIPMAP))return D3DERR_NOTAVAILABLE;
+            if((usage&D3DUSAGE_RENDERTARGET)&&compressedFormat(format))return D3DERR_NOTAVAILABLE;
+        }
         // A render target is a texture the shim can make a render-target view
         // for, which is any format with a DXGI equivalent (CreateTexture builds
         // the view on demand, see Texture::GetSurfaceLevel).
