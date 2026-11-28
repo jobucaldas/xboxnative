@@ -2966,7 +2966,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                     try {
                         app->m_guestSurface=true;
                         app->m_ctx->ClearState();app->m_ctx->Flush();
-                        app->m_bb=nullptr;app->m_sc=nullptr;
+                        app->m_bb=nullptr;app->m_sc=nullptr;app->m_guestChain=nullptr;
                         // The frame-latency waitable object is optional for the game
                         // (Unity falls back to Present pacing without it); on the console
                         // the game's main thread hung forever waiting on it.
