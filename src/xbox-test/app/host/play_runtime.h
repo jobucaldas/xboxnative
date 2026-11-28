@@ -334,8 +334,8 @@ static bool seed_steam_client_registry(const std::wstring& client,DWORD accountI
 static std::wstring& alteredLoadDir() {static std::wstring dir;return dir;}
 static void audioBackendLoaded(const std::string& key) {
     bool audio=key.rfind("xaudio2_",0)==0||key=="dsound.dll"||key=="winmm.dll"||
-        key=="mmdevapi.dll"||key=="audioses.dll"||key.rfind("fmod",0)==0||
-        key.rfind("wwise",0)==0||key.rfind("ak",0)==0;
+        key=="mmdevapi.dll"||key=="audioses.dll"||key=="avrt.dll"||
+        key.rfind("fmod",0)==0||key.rfind("wwise",0)==0||key.rfind("ak",0)==0;
     if(audio&&state)state->event("audio backend loaded: "+key);
 }
 static HMODULE WINAPI loadExW(LPCWSTR name,HANDLE file,DWORD flags) {
