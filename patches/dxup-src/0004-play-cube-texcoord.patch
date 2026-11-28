@@ -1,0 +1,36 @@
+diff -ruN a/src/dx9asm/dx9asm_unique_operations.cpp b/src/dx9asm/dx9asm_unique_operations.cpp
+--- a/src/dx9asm/dx9asm_unique_operations.cpp
++++ b/src/dx9asm/dx9asm_unique_operations.cpp
+@@ -322,17 +322,24 @@
+       else {
+         // SM1.4+
+         DX9Operand texCoord{ lookupOperandInfo(optype::Src0), nextToken() };
+-        texCoord.setUsedComponents(2);
+ 
+-        texCoordOp = DXBCOperand{ *this, operation, texCoord, 0 };
+-      }
++        // Play: SM2.0+ names its sampler in Src1. Read it before the texcoord
++        // operand is built, so a cube or volume sampler keeps the Z component.
++        if (getMajorVersion() >= 2) {
++          DX9Operand sampler{ lookupOperandInfo(optype::Src1), nextToken() };
++          samplerRegNum = sampler.getRegNumber();
+ 
+-      if (getMajorVersion() >= 2) {
+-        DX9Operand sampler{ lookupOperandInfo(optype::Src1), nextToken() };
+-        samplerRegNum = sampler.getRegNumber();
++          if (sampler.getRegType() != D3DSPR_SAMPLER)
++            log::warn("Sampler for texld isn't a sampler");
++        }
+ 
+-        if (sampler.getRegType() != D3DSPR_SAMPLER)
+-          log::warn("Sampler for texld isn't a sampler");
++        const SamplerDesc* samplerDesc = getSampler(samplerRegNum);
++        bool needsZ = samplerDesc != nullptr &&
++          (samplerDesc->dimension == D3D10_SB_RESOURCE_DIMENSION_TEXTURECUBE ||
++           samplerDesc->dimension == D3D10_SB_RESOURCE_DIMENSION_TEXTURE3D);
++        texCoord.setUsedComponents(needsZ ? 3 : 2);
++
++        texCoordOp = DXBCOperand{ *this, operation, texCoord, 0 };
+       }
+ 
+       if (!isSamplerUsed(samplerRegNum)) {

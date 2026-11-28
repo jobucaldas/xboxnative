@@ -24,8 +24,9 @@ read -r _ url sha < <(grep -E '^dxup-src[[:space:]]' "$root/deps.pin") || { echo
 patchfile=$root/patches/dxup-src/0001-play-crt-free.patch
 patchfile2=$root/patches/dxup-src/0002-play-positiont-siv.patch
 patchfile3=$root/patches/dxup-src/0003-play-only-used-transient-signatures.patch
+patchfile4=$root/patches/dxup-src/0004-play-cube-texcoord.patch
 read -r patchsha _ < <(sha256sum "$patchfile")
-read -r recipe _ < <(sha256sum "$patchfile" "$patchfile2" "$patchfile3" "${BASH_SOURCE[0]}" \
+read -r recipe _ < <(sha256sum "$patchfile" "$patchfile2" "$patchfile3" "$patchfile4" "${BASH_SOURCE[0]}" \
     "$root/src/tools/d3d9-translator/entry.cpp" \
     "$root/src/tools/d3d9-translator/support.cpp" \
     "$root/src/tools/d3d9-translator/libc.cpp" | sha256sum)
@@ -49,6 +50,7 @@ if [[ ! -f $work/.extracted ]]; then   # marker written only after a complete ex
   patch --batch --fuzz=0 -d "$src" -p1 < "$patchfile"
   patch --batch --fuzz=0 -d "$src" -p1 < "$patchfile2"
   patch --batch --fuzz=0 -d "$src" -p1 < "$patchfile3"
+  patch --batch --fuzz=0 -d "$src" -p1 < "$patchfile4"
   touch "$work/.extracted"
 fi
 obj=$work/obj; mkdir -p "$obj"
@@ -117,10 +119,12 @@ Build: $(x86_64-w64-mingw32-g++ --version | head -1); mingw-w64, CRT-free, kerne
 Patch: 0001-play-crt-free.patch sha256 $patchsha
 Patch: 0002-play-positiont-siv.patch sha256 $(sha256sum "$patchfile2" | cut -d' ' -f1)
 Patch: 0003-play-only-used-transient-signatures.patch sha256 $(sha256sum "$patchfile3" | cut -d' ' -f1)
+Patch: 0004-play-cube-texcoord.patch sha256 $(sha256sum "$patchfile4" | cut -d' ' -f1)
 Recipe sha256 $recipe
 This DLL is not part of the xboxnative repository; rebuild it with src/tools/build-d3d9-translator.sh.
 S
 cp "$patchfile" "$out/0001-play-crt-free.patch"
 cp "$patchfile2" "$out/0002-play-positiont-siv.patch"
 cp "$patchfile3" "$out/0003-play-only-used-transient-signatures.patch"
+cp "$patchfile4" "$out/0004-play-cube-texcoord.patch"
 echo "ok: $out"; cat "$out/SHA256SUMS"

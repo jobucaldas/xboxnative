@@ -423,6 +423,76 @@ unsigned readInputSignature(const void* dxbc,unsigned bytes,SignatureElement* ou
 }
 
 namespace {
+// ------------------------------------------------------------------ locks
+// One outstanding lock of one D3D11 subresource. A cube face is locked through
+// the cube or through its face surface, so both share the cube's entry.
+struct SubresourceLock {
+    ID3D11Texture2D* mapped=nullptr;   // the shadow when there is one, else the texture
+    DWORD flags=0;
+    bool locked=false;
+};
+// The block a lock rectangle is counted in: 4x4 for the BC formats, one texel
+// otherwise. Zero bytes for a format the shim does not lock by rectangle.
+void lockBlock(D3DFORMAT format,UINT& edge,UINT& bytes) {
+    edge=1;
+    switch(format) {
+    case D3DFMT_DXT1:edge=4;bytes=8;return;
+    case D3DFMT_DXT2:case D3DFMT_DXT3:case D3DFMT_DXT4:case D3DFMT_DXT5:edge=4;bytes=16;return;
+    case D3DFMT_A16B16G16R16:bytes=8;return;
+    case D3DFMT_A8R8G8B8:case D3DFMT_X8R8G8B8:case D3DFMT_A8B8G8R8:case D3DFMT_X8B8G8R8:
+    case D3DFMT_A2B10G10R10:case D3DFMT_A2R10G10B10:case D3DFMT_G16R16:
+    case D3DFMT_D32:case D3DFMT_D32F_LOCKABLE:case D3DFMT_D24S8:case D3DFMT_D24X8:
+    case D3DFMT_D24X4S4:case D3DFMT_D24FS8:bytes=4;return;
+    case D3DFMT_R5G6B5:case D3DFMT_A1R5G5B5:case D3DFMT_X1R5G5B5:case D3DFMT_A4R4G4B4:
+    case D3DFMT_A8L8:case D3DFMT_L16:case D3DFMT_D16_LOCKABLE:case D3DFMT_D16:bytes=2;return;
+    case D3DFMT_A8:case D3DFMT_L8:bytes=1;return;
+    default:bytes=0;return;
+    }
+}
+// Maps one subresource for LockRect, with D3D9's rectangle rules: inside the
+// level, not with DISCARD, whole blocks for a BC format; pBits then points at
+// the rectangle's first block.
+HRESULT lockSubresource(ID3D11DeviceContext* context,ID3D11Texture2D* texture,ID3D11Texture2D* shadow,
+                        UINT sub,const D3DSURFACE_DESC& desc,const RECT* rect,DWORD flags,
+                        SubresourceLock& lock,D3DLOCKED_RECT* out) {
+    if(lock.locked)return D3DERR_INVALIDCALL;   // D3D9 allows one lock at a time
+    UINT edge=1,bytes=0;
+    if(rect) {
+        lockBlock(desc.Format,edge,bytes);
+        if(!bytes||(flags&D3DLOCK_DISCARD))return D3DERR_INVALIDCALL;
+        if(rect->left<0||rect->top<0||rect->left>=rect->right||rect->top>=rect->bottom||
+           UINT(rect->right)>desc.Width||UINT(rect->bottom)>desc.Height)return D3DERR_INVALIDCALL;
+        if(rect->left%edge||rect->top%edge||(UINT(rect->right)!=desc.Width&&rect->right%edge)||
+           (UINT(rect->bottom)!=desc.Height&&rect->bottom%edge))return D3DERR_INVALIDCALL;
+    }
+    // A shadow (a MANAGED or dynamic level) is staging, so a plain lock is
+    // read-write and only D3DLOCK_READONLY takes the write away, as for a
+    // SYSTEMMEM texture.
+    ID3D11Texture2D* target=shadow?shadow:texture;
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    HRESULT hr=context->Map(target,sub,
+        shadow?textureMapMode(true,flags):textureMapMode(stagingPool(desc.Pool),flags),0,&mapped);
+    if(FAILED(hr))return D3DERR_INVALIDCALL;
+    lock.mapped=target;
+    lock.flags=flags;
+    lock.locked=true;
+    unsigned char* bits=static_cast<unsigned char*>(mapped.pData);
+    if(rect)bits+=UINT(rect->top)/edge*mapped.RowPitch+UINT(rect->left)/edge*bytes;
+    out->pBits=bits;
+    out->Pitch=INT(mapped.RowPitch);
+    return D3D_OK;
+}
+// Ends a lock: unmap, then copy a written shadow level up to the texture the
+// sampler reads.
+void unlockSubresource(ID3D11DeviceContext* context,ID3D11Texture2D* texture,ID3D11Texture2D* shadow,
+                       UINT sub,SubresourceLock& lock) {
+    if(!lock.locked)return;
+    if(context&&lock.mapped)context->Unmap(lock.mapped,sub);
+    if(context&&shadow&&texture&&!(lock.flags&D3DLOCK_READONLY))
+        context->CopySubresourceRegion(texture,sub,0,0,0,shadow,sub,nullptr);
+    lock=SubresourceLock{};
+}
+
 // ------------------------------------------------------------------ surfaces
 // A D3D9 surface is a 2D texture plus, when it can be rendered to, the views a
 // D3D11 context needs. The back buffer comes from the swap chain, so the same
@@ -449,21 +519,13 @@ struct Surface : d3dshim::Base, IDirect3DSurface9 {
     // container keeps the texture wrapper alive, as a D3D9 level surface does.
     ID3D11Texture2D* shadow=nullptr;
     IDirect3DBaseTexture9* container=nullptr;   // the texture wrapper this level is of, AddRef'd
-    // The resource an outstanding lock mapped: the shadow for a MANAGED level,
-    // the texture itself otherwise. The unlock and the destructor unmap it.
-    ID3D11Texture2D* mappedRes=nullptr;
-    bool locked=false;
-    DWORD lockedFlags=0;
+    // The outstanding lock: the surface's own, or for a cube face the cube's
+    // entry for that face, so the cube and the surface see one lock.
+    SubresourceLock ownLock;
+    SubresourceLock* lockState=&ownLock;
     // The one place a lock ends, from UnlockRect or from the destructor of a
-    // surface the guest released while still locked: unmap what was mapped,
-    // then copy a written shadow level up to the texture the sampler reads.
-    void finishLock() {
-        if(!locked)return;
-        if(context&&mappedRes)context->Unmap(mappedRes,subresource);
-        if(context&&shadow&&texture&&!(lockedFlags&D3DLOCK_READONLY))
-            context->CopySubresourceRegion(texture,subresource,0,0,0,shadow,subresource,nullptr);
-        locked=false;
-    }
+    // surface the guest released while still locked.
+    void finishLock() { unlockSubresource(context,texture,shadow,subresource,*lockState); }
     // D3D9's surfaces and swap chains hold their device weakly: the device owns
     // them, not the other way round. Base::owner would be a strong reference, so
     // the device's own implicit back buffer would keep the device alive forever.
@@ -471,7 +533,8 @@ struct Surface : d3dshim::Base, IDirect3DSurface9 {
     // defined below this wrapper.
     IDirect3DDevice9* device=nullptr;
     ~Surface() {
-        finishLock();
+        // A cube face's lock belongs to the cube, which unmaps it when it goes.
+        if(lockState==&ownLock)finishLock();
         if(shadow)shadow->Release();
         if(container)container->Release();
         if(rtv)rtv->Release();
@@ -514,30 +577,17 @@ struct Surface : d3dshim::Base, IDirect3DSurface9 {
     // The back buffer and render targets live in D3DPOOL_DEFAULT, which D3D9
     // does not allow to be locked; the same call fails on Windows. A SYSTEMMEM,
     // SCRATCH or dynamic surface is CPU-visible and does map.
-    HRESULT STDMETHODCALLTYPE LockRect(D3DLOCKED_RECT* out,const RECT*,DWORD flags) override {
+    HRESULT STDMETHODCALLTYPE LockRect(D3DLOCKED_RECT* out,const RECT* rect,DWORD flags) override {
         if(!out)return D3DERR_INVALIDCALL;
         out->pBits=nullptr;out->Pitch=0;
         if(!cpuVisible||!context||!texture) {
             d3dshim::noteOnce("D3D9 shim: LockRect on a default-pool surface refused, as on Windows");
             return D3DERR_INVALIDCALL;
         }
-        if(locked)return D3DERR_INVALIDCALL;   // D3D9 allows one lock at a time
-        // A shadow (a MANAGED texture level) is staging, so a plain lock is
-        // read-write and only D3DLOCK_READONLY takes the write away, as for a
-        // SYSTEMMEM texture.
-        mappedRes=shadow?shadow:texture;
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT hr=context->Map(mappedRes,subresource,
-            shadow?textureMapMode(true,flags):textureMapMode(stagingPool(desc.Pool),flags),0,&mapped);
-        if(FAILED(hr)){mappedRes=nullptr;return D3DERR_INVALIDCALL;}
-        locked=true;
-        lockedFlags=flags;
-        out->pBits=mapped.pData;
-        out->Pitch=INT(mapped.RowPitch);
-        return D3D_OK;
+        return lockSubresource(context,texture,shadow,subresource,desc,rect,flags,*lockState,out);
     }
     HRESULT STDMETHODCALLTYPE UnlockRect() override {
-        if(!locked)return D3DERR_INVALIDCALL;
+        if(!lockState->locked)return D3DERR_INVALIDCALL;
         finishLock();
         return D3D_OK;
     }
@@ -822,10 +872,12 @@ struct CubeTexture : Resource<IDirect3DCubeTexture9> {
     UINT edge=0;
     DWORD lod=0;
     D3DTEXTUREFILTERTYPE autoGen=D3DTEXF_LINEAR;
-    // One lock per (face, level), as D3D9 allows several at once.
-    bool lockedSub[maxSubresources]{};
-    bool readOnlySub[maxSubresources]{};
+    // One lock per (face, level), as D3D9 allows several at once; a face
+    // surface locks through the same entry.
+    SubresourceLock locks[maxSubresources];
     ~CubeTexture() {
+        // Face surfaces hold the cube, so only the cube's own locks remain.
+        for(UINT sub=0;sub<maxSubresources;++sub)unlockSubresource(context,texture,shadow,sub,locks[sub]);
         if(view)view->Release();
         if(shadow)shadow->Release();
     }
@@ -854,7 +906,8 @@ struct CubeTexture : Resource<IDirect3DCubeTexture9> {
                                                 IDirect3DSurface9** out) override {
         if(!out)return D3DERR_INVALIDCALL;
         *out=nullptr;
-        if(!texture||UINT(face)>=faces||level>=levels)return D3DERR_INVALIDCALL;
+        if(!texture||UINT(face)>=faces||level>=levels||levels*faces>maxSubresources)
+            return D3DERR_INVALIDCALL;
         auto surface=d3dshim::create<Surface>();
         if(!surface)return E_OUTOFMEMORY;
         // Owned references, as for Texture::GetSurfaceLevel: the face outlives
@@ -870,6 +923,7 @@ struct CubeTexture : Resource<IDirect3DCubeTexture9> {
         surface->container=this;
         surface->container->AddRef();
         surface->subresource=UINT(face)*levels+level;
+        surface->lockState=&locks[surface->subresource];
         GetLevelDesc(level,&surface->desc);
         if(usage&D3DUSAGE_RENDERTARGET) {
             // The texture has six slices, so D3D11 only takes an array view of
@@ -889,7 +943,7 @@ struct CubeTexture : Resource<IDirect3DCubeTexture9> {
         return D3D_OK;
     }
     HRESULT STDMETHODCALLTYPE LockRect(D3DCUBEMAP_FACES face,UINT level,D3DLOCKED_RECT* out,
-                                       const RECT*,DWORD flags) override {
+                                       const RECT* rect,DWORD flags) override {
         if(!out)return D3DERR_INVALIDCALL;
         out->pBits=nullptr;out->Pitch=0;
         if(!texture||!context||UINT(face)>=faces||level>=levels||levels*faces>maxSubresources)
@@ -899,27 +953,15 @@ struct CubeTexture : Resource<IDirect3DCubeTexture9> {
             return D3DERR_INVALIDCALL;
         }
         const UINT sub=UINT(face)*levels+level;
-        if(lockedSub[sub])return D3DERR_INVALIDCALL;
-        ID3D11Texture2D* target=shadow?shadow:texture;
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        HRESULT hr=context->Map(target,sub,
-            shadow?textureMapMode(true,flags):textureMapMode(stagingPool(pool),flags),0,&mapped);
-        if(FAILED(hr))return D3DERR_INVALIDCALL;
-        lockedSub[sub]=true;
-        readOnlySub[sub]=(flags&D3DLOCK_READONLY)!=0;
-        out->pBits=mapped.pData;
-        out->Pitch=INT(mapped.RowPitch);
-        return D3D_OK;
+        D3DSURFACE_DESC desc{};
+        GetLevelDesc(level,&desc);
+        return lockSubresource(context,texture,shadow,sub,desc,rect,flags,locks[sub],out);
     }
     HRESULT STDMETHODCALLTYPE UnlockRect(D3DCUBEMAP_FACES face,UINT level) override {
         if(UINT(face)>=faces||level>=levels||levels*faces>maxSubresources)return D3DERR_INVALIDCALL;
         const UINT sub=UINT(face)*levels+level;
-        if(!lockedSub[sub])return D3DERR_INVALIDCALL;
-        ID3D11Texture2D* target=shadow?shadow:texture;
-        context->Unmap(target,sub);
-        if(shadow&&!readOnlySub[sub])
-            context->CopySubresourceRegion(texture,sub,0,0,0,shadow,sub,nullptr);
-        lockedSub[sub]=false;
+        if(!locks[sub].locked)return D3DERR_INVALIDCALL;
+        unlockSubresource(context,texture,shadow,sub,locks[sub]);
         return D3D_OK;
     }
     HRESULT STDMETHODCALLTYPE AddDirtyRect(D3DCUBEMAP_FACES face,const RECT*) override {
@@ -1688,18 +1730,23 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         return D3DERR_INVALIDCALL;
     }
     HRESULT STDMETHODCALLTYPE CreateCubeTexture(UINT edgeLength,UINT levels,DWORD usage,D3DFORMAT format,
-                                                D3DPOOL pool,IDirect3DCubeTexture9** out,HANDLE*) override {
+                                                D3DPOOL pool,IDirect3DCubeTexture9** out,HANDLE* shared) override {
         if(!out)return D3DERR_INVALIDCALL;
         *out=nullptr;
         if(!edgeLength||UINT(pool)>UINT(D3DPOOL_SCRATCH))return D3DERR_INVALIDCALL;
         if(levels>mipChain(edgeLength,edgeLength))return D3DERR_INVALIDCALL;
-        // D3D9's own rules: a render target or depth surface lives in DEFAULT,
-        // and a MANAGED resource is not dynamic.
-        if((usage&(D3DUSAGE_RENDERTARGET|D3DUSAGE_DEPTHSTENCIL))&&
-           (pool!=D3DPOOL_DEFAULT||(usage&D3DUSAGE_DYNAMIC)))return D3DERR_INVALIDCALL;
+        // The shim makes no shared resources, and D3D9 has no depth cube.
+        if(shared||(usage&D3DUSAGE_DEPTHSTENCIL))return D3DERR_INVALIDCALL;
+        // D3D9's own rules: a render target lives in DEFAULT, and a MANAGED
+        // resource is not dynamic.
+        if((usage&D3DUSAGE_RENDERTARGET)&&(pool!=D3DPOOL_DEFAULT||(usage&D3DUSAGE_DYNAMIC)))
+            return D3DERR_INVALIDCALL;
         if((usage&D3DUSAGE_DYNAMIC)&&pool==D3DPOOL_MANAGED)return D3DERR_INVALIDCALL;
+        // SYSTEMMEM and SCRATCH are plain staging memory already, so DYNAMIC
+        // changes nothing there: no shadow and no cube flag on staging.
+        const DWORD backing=stagingPool(pool)?usage&~DWORD(D3DUSAGE_DYNAMIC):usage;
         ID3D11Texture2D* texture=nullptr;
-        HRESULT hr=createTexture2D(edgeLength,edgeLength,levels,usage,format,pool,&texture,true);
+        HRESULT hr=createTexture2D(edgeLength,edgeLength,levels,backing,format,pool,&texture,true);
         if(FAILED(hr))return hr;
         auto wrapper=d3dshim::create<CubeTexture>();
         if(!wrapper){texture->Release();return E_OUTOFMEMORY;}
@@ -1708,10 +1755,10 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         wrapper->device=static_cast<IDirect3DDevice9*>(self);
         wrapper->device11=device();
         wrapper->context=context();
-        wrapper->cpuVisible=usageFor(pool,usage)!=D3D11_USAGE_DEFAULT;
+        wrapper->cpuVisible=usageFor(pool,backing)!=D3D11_USAGE_DEFAULT;
         // The GPU texture of a MANAGED or DYNAMIC cube has no CPU access, so it
         // gets a staging copy to lock through. Staging cannot be a cube.
-        if(pool==D3DPOOL_MANAGED||(usage&D3DUSAGE_DYNAMIC)) {
+        if(pool==D3DPOOL_MANAGED||(backing&D3DUSAGE_DYNAMIC)) {
             D3D11_TEXTURE2D_DESC shadowDesc{};
             texture->GetDesc(&shadowDesc);
             shadowDesc.Usage=D3D11_USAGE_STAGING;
@@ -1729,7 +1776,7 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         wrapper->pool=pool;
         wrapper->edge=edgeLength;
         wrapper->levels=levels?levels:mipChain(edgeLength,edgeLength);
-        // A staging cube or a depth cube cannot be sampled and has no view.
+        // A staging cube cannot be sampled and has no view.
         D3D11_TEXTURE2D_DESC made{};
         texture->GetDesc(&made);
         if(made.BindFlags&D3D11_BIND_SHADER_RESOURCE) {
@@ -1842,20 +1889,24 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
     HRESULT STDMETHODCALLTYPE UpdateSurface(IDirect3DSurface9*,const RECT*,IDirect3DSurface9*,const POINT*) override {
         return D3DERR_INVALIDCALL;
     }
-    // Only cube textures are copied so far (SYSTEMMEM to DEFAULT, every face and
-    // the levels both have); a pair of different types is refused, as in D3D9.
+    // Only cube textures are copied so far, SYSTEMMEM to DEFAULT, every face. As
+    // in D3D9 the source may be larger: its level whose edge is the
+    // destination's top edge is copied to level 0, and down from there.
     HRESULT STDMETHODCALLTYPE UpdateTexture(IDirect3DBaseTexture9* source,IDirect3DBaseTexture9* destination) override {
         if(!source||!destination||source->GetType()!=destination->GetType())return D3DERR_INVALIDCALL;
         if(source->GetType()!=D3DRTYPE_CUBETEXTURE)return D3DERR_INVALIDCALL;
         auto src=static_cast<CubeTexture*>(source);
         auto dst=static_cast<CubeTexture*>(destination);
         if(src->pool!=D3DPOOL_SYSTEMMEM||dst->pool!=D3DPOOL_DEFAULT||src->format!=dst->format||
-           src->edge!=dst->edge)return D3DERR_INVALIDCALL;
-        const UINT shared=src->levels<dst->levels?src->levels:dst->levels;
+           src->edge<dst->edge)return D3DERR_INVALIDCALL;
+        UINT skip=0;
+        while(skip<src->levels&&(src->edge>>skip?src->edge>>skip:1)!=dst->edge)++skip;
+        if(skip>=src->levels)return D3DERR_INVALIDCALL;
+        const UINT count=src->levels-skip<dst->levels?src->levels-skip:dst->levels;
         for(UINT face=0;face<CubeTexture::faces;++face)
-            for(UINT level=0;level<shared;++level)
+            for(UINT level=0;level<count;++level)
                 context()->CopySubresourceRegion(dst->texture,face*dst->levels+level,0,0,0,
-                                                 src->texture,face*src->levels+level,nullptr);
+                                                 src->texture,face*src->levels+skip+level,nullptr);
         return D3D_OK;
     }
     // A render target's pixels copied into a SYSTEMMEM surface, which is how a
@@ -2143,6 +2194,9 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
     }
     HRESULT STDMETHODCALLTYPE SetTexture(DWORD stage,IDirect3DBaseTexture9* texture) override {
         if(stage>=textureStageCount)return D3DERR_INVALIDCALL;
+        // A SYSTEMMEM or SCRATCH cube is staging memory the GPU cannot sample.
+        if(texture&&texture->GetType()==D3DRTYPE_CUBETEXTURE&&
+           stagingPool(static_cast<CubeTexture*>(texture)->pool))return D3DERR_INVALIDCALL;
         if(recording){hold(recording->textures[stage],texture);recording->textureOwned[stage]=true;return D3D_OK;}
         if(textures[stage]==texture)return D3D_OK;
         if(texture)texture->AddRef();
@@ -2746,6 +2800,8 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
             stage.alphaArg1=textureStageStates[i][D3DTSS_ALPHAARG1];
             stage.alphaArg2=textureStageStates[i][D3DTSS_ALPHAARG2];
             if(stage.colorOp==ffp::TopDisable)break;
+            // A cube stage samples with a direction, so it declares a cube.
+            pixel.cube[i]=textures[i]&&textures[i]->GetType()==D3DRTYPE_CUBETEXTURE;
             ++pixel.stageCount;
         }
         const unsigned pixelSignature=pixelShaderSignature(pixel);
@@ -2835,6 +2891,7 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
             hash=mix(hash,options.stages[i].alphaOp);
             hash=mix(hash,options.stages[i].alphaArg1);
             hash=mix(hash,options.stages[i].alphaArg2);
+            hash=mix(hash,options.cube[i]?1u:0u);
         }
         return hash;
     }
@@ -3622,8 +3679,11 @@ struct Factory : d3dshim::Base, IDirect3D9Ex {
         return D3D_OK;
     }
     HRESULT STDMETHODCALLTYPE CheckDeviceFormat(UINT adapter,D3DDEVTYPE type,D3DFORMAT,DWORD usage,
-                                                D3DRESOURCETYPE,D3DFORMAT format) override {
+                                                D3DRESOURCETYPE resourceType,D3DFORMAT format) override {
         if(adapter!=0||type!=D3DDEVTYPE_HAL)return D3DERR_INVALIDCALL;
+        // CreateCubeTexture makes no depth cube and generates no mips.
+        if(resourceType==D3DRTYPE_CUBETEXTURE&&(usage&(D3DUSAGE_DEPTHSTENCIL|D3DUSAGE_AUTOGENMIPMAP)))
+            return D3DERR_NOTAVAILABLE;
         // A render target is a texture the shim can make a render-target view
         // for, which is any format with a DXGI equivalent (CreateTexture builds
         // the view on demand, see Texture::GetSurfaceLevel).
