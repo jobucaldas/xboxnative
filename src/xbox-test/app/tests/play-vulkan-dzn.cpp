@@ -322,9 +322,12 @@ static void probeInstanceExtensions(HMODULE loader, PFN_vkGetInstanceProcAddr gi
     uint32_t extCount = 0;
     bool hasDebugUtils = false;
     uint32_t reported = 0;
+    const char* status = "failed";
     if (enumInst) {
         VkResult r = enumInst(nullptr, &extCount, nullptr);
-        if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && extCount > 0) {
+        if (r == VK_SUCCESS && extCount == 0) {
+            status = "ok";
+        } else if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && extCount > 0) {
             VkExtensionProperties* props = (VkExtensionProperties*)VirtualAlloc(
                 nullptr, (SIZE_T)extCount * sizeof(VkExtensionProperties),
                 MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -333,6 +336,7 @@ static void probeInstanceExtensions(HMODULE loader, PFN_vkGetInstanceProcAddr gi
                 r = enumInst(nullptr, &read, props);
                 if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
                     reported = read;
+                    status = (r == VK_SUCCESS) ? "ok" : "incomplete";
                     for (uint32_t i = 0; i < read; ++i) {
                         if (strEq(props[i].extensionName, "VK_EXT_debug_utils"))
                             hasDebugUtils = true;
@@ -344,11 +348,14 @@ static void probeInstanceExtensions(HMODULE loader, PFN_vkGetInstanceProcAddr gi
             }
         }
     }
-    char line[192];
-    char* p = append(line, "PLAY-VULKAN-DZN STAGE instance-extensions count=");
+    const bool complete = strEq(status, "ok");
+    char line[224];
+    char* p = append(line, "PLAY-VULKAN-DZN STAGE instance-extensions status=");
+    p = append(p, status);
+    p = append(p, " count=");
     p = appendUInt(p, reported);
     p = append(p, " VK_EXT_debug_utils=");
-    p = append(p, hasDebugUtils ? "yes" : "no");
+    p = append(p, hasDebugUtils ? "yes" : (complete ? "no" : "unknown"));
     p = append(p, "\n");
     *p = 0;
     emit(line);
@@ -363,9 +370,12 @@ static void probeDeviceExtensions(VkInstance instance, VkPhysicalDevice physical
     bool hasMemoryPriority = false;
     bool hasConservativeRast = false;
     bool hasScalarBlockLayout = false;
+    const char* status = "failed";
     if (enumDev) {
         VkResult r = enumDev(physical, nullptr, &extCount, nullptr);
-        if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && extCount > 0) {
+        if (r == VK_SUCCESS && extCount == 0) {
+            status = "ok";
+        } else if ((r == VK_SUCCESS || r == VK_INCOMPLETE) && extCount > 0) {
             VkExtensionProperties* props = (VkExtensionProperties*)VirtualAlloc(
                 nullptr, (SIZE_T)extCount * sizeof(VkExtensionProperties),
                 MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
@@ -374,6 +384,7 @@ static void probeDeviceExtensions(VkInstance instance, VkPhysicalDevice physical
                 r = enumDev(physical, nullptr, &read, props);
                 if (r == VK_SUCCESS || r == VK_INCOMPLETE) {
                     reported = read;
+                    status = (r == VK_SUCCESS) ? "ok" : "incomplete";
                     for (uint32_t i = 0; i < read; ++i) {
                         const char* name = props[i].extensionName;
                         if (strEq(name, "VK_KHR_swapchain")) hasSwapchain = true;
@@ -389,14 +400,18 @@ static void probeDeviceExtensions(VkInstance instance, VkPhysicalDevice physical
             }
         }
     }
-    char line[320];
-    char* p = append(line, "PLAY-VULKAN-DZN STAGE device-extensions count=");
+    const bool complete = strEq(status, "ok");
+    auto flagStr = [&](bool present) -> const char* { return present ? "yes" : (complete ? "no" : "unknown"); };
+    char line[352];
+    char* p = append(line, "PLAY-VULKAN-DZN STAGE device-extensions status=");
+    p = append(p, status);
+    p = append(p, " count=");
     p = appendUInt(p, reported);
-    p = append(p, " VK_KHR_swapchain="); p = append(p, hasSwapchain ? "yes" : "no");
-    p = append(p, " VK_EXT_memory_budget="); p = append(p, hasMemoryBudget ? "yes" : "no");
-    p = append(p, " VK_EXT_memory_priority="); p = append(p, hasMemoryPriority ? "yes" : "no");
-    p = append(p, " VK_EXT_conservative_rasterization="); p = append(p, hasConservativeRast ? "yes" : "no");
-    p = append(p, " VK_EXT_scalar_block_layout="); p = append(p, hasScalarBlockLayout ? "yes" : "no");
+    p = append(p, " VK_KHR_swapchain="); p = append(p, flagStr(hasSwapchain));
+    p = append(p, " VK_EXT_memory_budget="); p = append(p, flagStr(hasMemoryBudget));
+    p = append(p, " VK_EXT_memory_priority="); p = append(p, flagStr(hasMemoryPriority));
+    p = append(p, " VK_EXT_conservative_rasterization="); p = append(p, flagStr(hasConservativeRast));
+    p = append(p, " VK_EXT_scalar_block_layout="); p = append(p, flagStr(hasScalarBlockLayout));
     p = append(p, "\n");
     *p = 0;
     emit(line);
@@ -482,13 +497,6 @@ static int presentClearedFrames(
             framebuffers[index], {0, 0, extent}, 1, &clear};
         fn.cmdBeginRenderPass(fn.commandBuffer, &beginPass, VK_SUBPASS_CONTENTS_INLINE);
         fn.cmdEndRenderPass(fn.commandBuffer);
-        VkImageMemoryBarrier toPresent = toColor;
-        toPresent.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        toPresent.dstAccessMask = 0;
-        toPresent.oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-        fn.cmdPipelineBarrier(fn.commandBuffer, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &toPresent);
         result = fn.endCommandBuffer(fn.commandBuffer);
         if (result != VK_SUCCESS) return fail(failBase, "vkEndCommandBuffer", result);
         VkFlags waitStage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -731,17 +739,40 @@ int vk_dzn_entry() {
 
     VkAttachmentDescription attachment{0, chosen.format, VK_SAMPLE_COUNT_1_BIT,
         VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, 0, 0,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR};
     VkAttachmentReference reference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass{0, VK_PIPELINE_BIND_POINT_GRAPHICS, 0, nullptr, 1, &reference, nullptr, nullptr, 0, nullptr};
     VkRenderPassCreateInfo renderPassInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, nullptr, 0,
                                           1, &attachment, 1, &subpass, 0, nullptr};
     VkRenderPass renderPass = nullptr;
-    result = createRenderPass(device, &renderPassInfo, nullptr, &renderPass);
-    if (result != VK_SUCCESS || !renderPass) return fail(20, "vkCreateRenderPass", result);
-
     VkImageView views[8]{};
     VkFramebuffer framebuffers[8]{};
+    VkCommandPool pool = nullptr;
+    VkCommandBuffer commandBuffer = nullptr;
+    VkSemaphore acquired = nullptr;
+    VkFence fence = nullptr;
+
+    auto cleanup = [&]() {
+        if (deviceWaitIdle) deviceWaitIdle(device);
+        if (fence && destroyFence) { destroyFence(device, fence, nullptr); fence = nullptr; }
+        if (acquired && destroySemaphore) { destroySemaphore(device, acquired, nullptr); acquired = nullptr; }
+        if (pool && destroyCommandPool) { destroyCommandPool(device, pool, nullptr); pool = nullptr; }
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (framebuffers[i]) { destroyFramebuffer(device, framebuffers[i], nullptr); framebuffers[i] = nullptr; }
+            if (views[i]) { destroyImageView(device, views[i], nullptr); views[i] = nullptr; }
+        }
+        if (renderPass && destroyRenderPass) { destroyRenderPass(device, renderPass, nullptr); renderPass = nullptr; }
+        if (swapchain) { destroySwapchain(device, swapchain, nullptr); swapchain = nullptr; }
+        if (device && destroyDevice) { destroyDevice(device, nullptr); device = nullptr; }
+        if (surface && destroySurface) { destroySurface(instance, surface, nullptr); surface = nullptr; }
+        if (instance && destroyInstance) { destroyInstance(instance, nullptr); instance = nullptr; }
+        DestroyWindow(window);
+        UnregisterClassW(cls.lpszClassName, cls.hInstance);
+    };
+
+    result = createRenderPass(device, &renderPassInfo, nullptr, &renderPass);
+    if (result != VK_SUCCESS || !renderPass) { cleanup(); return fail(20, "vkCreateRenderPass", result); }
+
     for (uint32_t i = 0; i < imagesRead; ++i) {
         VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, images[i],
             VK_IMAGE_VIEW_TYPE_2D, chosen.format,
@@ -749,30 +780,26 @@ int vk_dzn_entry() {
              VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
             {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         result = createImageView(device, &viewInfo, nullptr, &views[i]);
-        if (result != VK_SUCCESS || !views[i]) return fail(21, "vkCreateImageView", result);
+        if (result != VK_SUCCESS || !views[i]) { cleanup(); return fail(21, "vkCreateImageView", result); }
         VkFramebufferCreateInfo framebufferInfo{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0,
             renderPass, 1, &views[i], extent.width, extent.height, 1};
         result = createFramebuffer(device, &framebufferInfo, nullptr, &framebuffers[i]);
-        if (result != VK_SUCCESS || !framebuffers[i]) return fail(21, "vkCreateFramebuffer", result);
+        if (result != VK_SUCCESS || !framebuffers[i]) { cleanup(); return fail(21, "vkCreateFramebuffer", result); }
     }
 
     VkCommandPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, 0, family};
-    VkCommandPool pool = nullptr;
     result = createCommandPool(device, &poolInfo, nullptr, &pool);
-    if (result != VK_SUCCESS || !pool) return fail(22, "vkCreateCommandPool", result);
+    if (result != VK_SUCCESS || !pool) { cleanup(); return fail(22, "vkCreateCommandPool", result); }
     VkCommandBufferAllocateInfo allocateInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr,
                                              pool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1};
-    VkCommandBuffer commandBuffer = nullptr;
     result = allocateCommandBuffers(device, &allocateInfo, &commandBuffer);
-    if (result != VK_SUCCESS || !commandBuffer) return fail(22, "vkAllocateCommandBuffers", result);
+    if (result != VK_SUCCESS || !commandBuffer) { cleanup(); return fail(22, "vkAllocateCommandBuffers", result); }
     VkSemaphoreCreateInfo semaphoreInfo{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
-    VkSemaphore acquired = nullptr;
     result = createSemaphore(device, &semaphoreInfo, nullptr, &acquired);
-    if (result != VK_SUCCESS) return fail(22, "vkCreateSemaphore", result);
+    if (result != VK_SUCCESS || !acquired) { cleanup(); return fail(22, "vkCreateSemaphore", result); }
     VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-    VkFence fence = nullptr;
     result = createFence(device, &fenceInfo, nullptr, &fence);
-    if (result != VK_SUCCESS) return fail(22, "vkCreateFence", result);
+    if (result != VK_SUCCESS || !fence) { cleanup(); return fail(22, "vkCreateFence", result); }
 
     FrameDispatch frameDispatch{
         device, queue, renderPass, pool, commandBuffer, acquired, fence,
@@ -782,48 +809,53 @@ int vk_dzn_entry() {
     };
     int frameErr = presentClearedFrames(frameDispatch, swapchain, images, framebuffers, extent,
                                         0.10f, 0.45f, 0.85f, 1.0f, false, "frame-presented", 23);
-    if (frameErr) return frameErr;
+    if (frameErr) { cleanup(); return frameErr; }
 
     result = queueWaitIdle(queue);
-    if (result != VK_SUCCESS) return fail(25, "vkQueueWaitIdle", result);
+    if (result != VK_SUCCESS) { cleanup(); return fail(25, "vkQueueWaitIdle", result); }
 
-    // Resize stage: resize guest HWND, re-query surface capabilities, recreate
-    // swapchain with oldSwapchain, tear down old resources, and present 2 more
-    // frames cleared to a distinct colour.
-    if (!SetWindowPos(window, nullptr, 0, 0, 800, 600, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE))
-        return fail(26, "SetWindowPos", (VkResult)GetLastError());
+    // Resize stage: destroy the first swapchain before creating the replacement
+    // because Play's CoreWindow only allows one DXGI swapchain at a time, then
+    // resize the guest HWND, verify the extent actually changed, and present 2
+    // more frames cleared to a distinct colour.
+    const VkExtent2D oldExtent = extent;
+    for (uint32_t i = 0; i < imagesRead; ++i) {
+        if (framebuffers[i]) { destroyFramebuffer(device, framebuffers[i], nullptr); framebuffers[i] = nullptr; }
+        if (views[i]) { destroyImageView(device, views[i], nullptr); views[i] = nullptr; }
+    }
+    destroySwapchain(device, swapchain, nullptr);
+    swapchain = nullptr;
+    imagesRead = 0;
+
+    if (!SetWindowPos(window, nullptr, 0, 0, 800, 600, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)) {
+        cleanup(); return fail(26, "SetWindowPos", (VkResult)GetLastError());
+    }
     VkSurfaceCapabilitiesKHR caps2{};
     result = surfaceCaps(physical, surface, &caps2);
-    if (result != VK_SUCCESS) return fail(26, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR(resize)", result);
+    if (result != VK_SUCCESS) { cleanup(); return fail(26, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR(resize)", result); }
     VkExtent2D newExtent = computeSwapchainExtent(caps2, 800, 600);
+    if (newExtent.width == oldExtent.width && newExtent.height == oldExtent.height) {
+        cleanup(); return fail(26, "swapchain resize extent unchanged", 0);
+    }
     int32_t compositeAlpha2 = (caps2.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR) ?
                               VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
     VkSwapchainCreateInfoKHR resizeSwapchainInfo{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR, nullptr, 0, surface,
         caps2.minImageCount, chosen.format, chosen.colorSpace, newExtent, 1, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
         VK_SHARING_MODE_EXCLUSIVE, 0, nullptr, VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR, compositeAlpha2,
-        VK_PRESENT_MODE_FIFO_KHR, 1, swapchain};
-    VkSwapchainKHR newSwapchain = nullptr;
-    result = createSwapchain(device, &resizeSwapchainInfo, nullptr, &newSwapchain);
-    if (result != VK_SUCCESS || !newSwapchain) return fail(26, "vkCreateSwapchainKHR(resize)", result);
-
-    for (uint32_t i = 0; i < imagesRead; ++i) {
-        destroyFramebuffer(device, framebuffers[i], nullptr);
-        framebuffers[i] = nullptr;
-        destroyImageView(device, views[i], nullptr);
-        views[i] = nullptr;
-    }
-    destroySwapchain(device, swapchain, nullptr);
-    swapchain = newSwapchain;
+        VK_PRESENT_MODE_FIFO_KHR, 1, nullptr};
+    result = createSwapchain(device, &resizeSwapchainInfo, nullptr, &swapchain);
+    if (result != VK_SUCCESS || !swapchain) { cleanup(); return fail(26, "vkCreateSwapchainKHR(resize)", result); }
     extent = newExtent;
 
     uint32_t newImageCount = 0;
     result = getImages(device, swapchain, &newImageCount, nullptr);
-    if (result != VK_SUCCESS || !newImageCount) return fail(27, "vkGetSwapchainImagesKHR(resize)", result);
+    if (result != VK_SUCCESS || !newImageCount) { cleanup(); return fail(27, "vkGetSwapchainImagesKHR(resize)", result); }
     uint32_t newImagesRead = newImageCount < 8 ? newImageCount : 8;
     result = getImages(device, swapchain, &newImagesRead, images);
-    if (result != VK_SUCCESS || !newImagesRead) return fail(27, "vkGetSwapchainImagesKHR(resize,array)", result);
-    if (newImagesRead < resizeSwapchainInfo.minImageCount)
-        return fail(27, "vkGetSwapchainImagesKHR(resize,fewer than requested)", (VkResult)newImagesRead);
+    if (result != VK_SUCCESS || !newImagesRead) { cleanup(); return fail(27, "vkGetSwapchainImagesKHR(resize,array)", result); }
+    if (newImagesRead < resizeSwapchainInfo.minImageCount) {
+        cleanup(); return fail(27, "vkGetSwapchainImagesKHR(resize,fewer than requested)", (VkResult)newImagesRead);
+    }
     imagesRead = newImagesRead;
 
     for (uint32_t i = 0; i < imagesRead; ++i) {
@@ -833,39 +865,25 @@ int vk_dzn_entry() {
              VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY},
             {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
         result = createImageView(device, &viewInfo, nullptr, &views[i]);
-        if (result != VK_SUCCESS || !views[i]) return fail(27, "vkCreateImageView(resize)", result);
+        if (result != VK_SUCCESS || !views[i]) { cleanup(); return fail(27, "vkCreateImageView(resize)", result); }
         VkFramebufferCreateInfo framebufferInfo{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, nullptr, 0,
             renderPass, 1, &views[i], extent.width, extent.height, 1};
         result = createFramebuffer(device, &framebufferInfo, nullptr, &framebuffers[i]);
-        if (result != VK_SUCCESS || !framebuffers[i]) return fail(27, "vkCreateFramebuffer(resize)", result);
+        if (result != VK_SUCCESS || !framebuffers[i]) { cleanup(); return fail(27, "vkCreateFramebuffer(resize)", result); }
     }
-    {char line[192]; char* p = append(line, "PLAY-VULKAN-DZN STAGE swapchain-resized extent=");
-     p = appendUInt(p, extent.width); p = append(p, "x"); p = appendUInt(p, extent.height);
+    {char line[192]; char* p = append(line, "PLAY-VULKAN-DZN STAGE swapchain-resized from=");
+     p = appendUInt(p, oldExtent.width); p = append(p, "x"); p = appendUInt(p, oldExtent.height);
+     p = append(p, " extent="); p = appendUInt(p, extent.width); p = append(p, "x"); p = appendUInt(p, extent.height);
      p = append(p, " images="); p = appendUInt(p, imagesRead); p = append(p, "\n"); *p = 0; emit(line);}
 
     frameErr = presentClearedFrames(frameDispatch, swapchain, images, framebuffers, extent,
                                     0.15f, 0.75f, 0.30f, 1.0f, true, "resize-frame-presented", 28);
-    if (frameErr) return frameErr;
+    if (frameErr) { cleanup(); return frameErr; }
 
     result = queueWaitIdle(queue);
-    if (result != VK_SUCCESS) return fail(30, "vkQueueWaitIdle(resize)", result);
+    if (result != VK_SUCCESS) { cleanup(); return fail(30, "vkQueueWaitIdle(resize)", result); }
 
-    if (deviceWaitIdle) deviceWaitIdle(device);
-    if (destroyFence) destroyFence(device, fence, nullptr);
-    if (destroySemaphore) destroySemaphore(device, acquired, nullptr);
-    if (destroyCommandPool) destroyCommandPool(device, pool, nullptr);
-    for (uint32_t i = 0; i < imagesRead; ++i) {
-        if (framebuffers[i]) destroyFramebuffer(device, framebuffers[i], nullptr);
-        if (views[i]) destroyImageView(device, views[i], nullptr);
-    }
-    if (destroyRenderPass) destroyRenderPass(device, renderPass, nullptr);
-    destroySwapchain(device, swapchain, nullptr);
-    if (destroyDevice) destroyDevice(device, nullptr);
-    if (destroySurface) destroySurface(instance, surface, nullptr);
-    if (destroyInstance) destroyInstance(instance, nullptr);
-    DestroyWindow(window);
-    UnregisterClassW(cls.lpszClassName, cls.hInstance);
-
+    cleanup();
     emit("PLAY-VULKAN-DZN PASS frame-presented\n");
     return 42;
 }

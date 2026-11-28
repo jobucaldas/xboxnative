@@ -530,9 +530,9 @@ if grep -Fq 'unhandled exception code=0x80000100' "$out/vulkan-dzn.log"; then
   :
 elif [ -f out/layout/runtime/vulkan-dzn.json ]; then
   grep -q 'PLAY-VULKAN-DZN STAGE instance-created' "$out/vulkan-dzn.log"
-  grep -q 'PLAY-VULKAN-DZN STAGE instance-extensions count=' "$out/vulkan-dzn.log"
+  grep -q 'PLAY-VULKAN-DZN STAGE instance-extensions status=ok count=' "$out/vulkan-dzn.log"
   grep -q 'PLAY-VULKAN-DZN STAGE physical-device count=[1-9]' "$out/vulkan-dzn.log"
-  grep -q 'PLAY-VULKAN-DZN STAGE device-extensions count=' "$out/vulkan-dzn.log"
+  grep -q 'PLAY-VULKAN-DZN STAGE device-extensions status=ok count=' "$out/vulkan-dzn.log"
   grep -q 'PLAY-VULKAN-DZN STAGE win32-surface-created' "$out/vulkan-dzn.log"
   grep -q 'PLAY-VULKAN-DZN STAGE surface-caps minExtent=' "$out/vulkan-dzn.log"
   grep -q 'PLAY-VULKAN-DZN STAGE present-modes count=[1-9].*FIFO(2)' "$out/vulkan-dzn.log"
@@ -542,7 +542,7 @@ elif [ -f out/layout/runtime/vulkan-dzn.json ]; then
   grep -q 'Play WSI: DirectComposition device created\|Play WSI: DCompositionCreateDevice failed\|Play WSI: no DComp.DLL' "$out/vulkan-dzn.log"
   grep -q 'Play WSI: composition device discarded; swapchains are created for the guest HWND' "$out/vulkan-dzn.log"
   if grep -q 'PLAY-VULKAN-DZN PASS frame-presented' "$out/vulkan-dzn.log"; then
-    grep -q 'PLAY-VULKAN-DZN STAGE swapchain-resized extent=' "$out/vulkan-dzn.log"
+    grep -q 'PLAY-VULKAN-DZN STAGE swapchain-resized from=[0-9]*x[0-9]* extent=[0-9]*x[0-9]*' "$out/vulkan-dzn.log"
     grep -q 'PLAY-VULKAN-DZN STAGE resize-frame-presented index=' "$out/vulkan-dzn.log"
     grep -q 'Play WSI: CreateSwapChainForHwnd [0-9]*x[0-9]* buffers=[0-9]* hr=0x00000000' "$out/vulkan-dzn.log"
     grep -q 'guest DXGI CoreWindow swapchain returned hr=0x00000000' "$out/vulkan-dzn.log"
