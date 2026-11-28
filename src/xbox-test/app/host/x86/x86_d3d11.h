@@ -3,6 +3,8 @@
 // Phase 1 is device and swapchain creation plus the draw path a 2D game uses.
 // Phase 2 adds depth-stencil views, mip/array/BC textures and boxed updates,
 // direction-aware Map, queries, copies, instancing and swapchain fullscreen state.
+// Phase 3 adds 1D/3D textures, UAVs, geometry/compute shaders, the GS/CS stage binds, compute and
+// indirect dispatch, CheckFeatureSupport, the common Get* state readers and GetDevice/GetResource/GetDesc.
 // Every other vtable slot is a named gap: it logs "x86 D3D11 gap: Interface::Method"
 // and returns E_NOTIMPL, the same rule the D3D9 bridge applies.
 //
@@ -48,6 +50,25 @@ inline constexpr const char* const kD3D11ChildNames[] = {"QueryInterface","AddRe
 inline constexpr unsigned kD3D11ChildArgc[] = {3,1,1,2,4,4,3};
 inline constexpr const char* const kD3D11StateNames[] = {"QueryInterface","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","GetDesc"};
 inline constexpr unsigned kD3D11StateArgc[] = {3,1,1,2,4,4,3,2};
+// CheckFeatureSupport answers the plain-data queries below, each with the host struct's size. Every field is a
+// DWORD (BOOL, UINT, enum or DXGI_FORMAT), so the PE32 guest layout is the host layout. Other features are gaps.
+struct D3d11FeatureSize { D3D11_FEATURE feature; uint32_t size; };
+inline constexpr D3d11FeatureSize kD3D11Features[] = {
+    {D3D11_FEATURE_THREADING, sizeof(D3D11_FEATURE_DATA_THREADING)},
+    {D3D11_FEATURE_DOUBLES, sizeof(D3D11_FEATURE_DATA_DOUBLES)},
+    {D3D11_FEATURE_FORMAT_SUPPORT, sizeof(D3D11_FEATURE_DATA_FORMAT_SUPPORT)},
+    {D3D11_FEATURE_FORMAT_SUPPORT2, sizeof(D3D11_FEATURE_DATA_FORMAT_SUPPORT2)},
+    {D3D11_FEATURE_D3D10_X_HARDWARE_OPTIONS, sizeof(D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS)},
+    {D3D11_FEATURE_D3D11_OPTIONS, sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)},
+    {D3D11_FEATURE_ARCHITECTURE_INFO, sizeof(D3D11_FEATURE_DATA_ARCHITECTURE_INFO)},
+    {D3D11_FEATURE_D3D9_OPTIONS, sizeof(D3D11_FEATURE_DATA_D3D9_OPTIONS)},
+    {D3D11_FEATURE_SHADER_MIN_PRECISION_SUPPORT, sizeof(D3D11_FEATURE_DATA_SHADER_MIN_PRECISION_SUPPORT)},
+    {D3D11_FEATURE_D3D9_SHADOW_SUPPORT, sizeof(D3D11_FEATURE_DATA_D3D9_SHADOW_SUPPORT)},
+    {D3D11_FEATURE_D3D11_OPTIONS1, sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS1)},
+    {D3D11_FEATURE_D3D9_SIMPLE_INSTANCING_SUPPORT, sizeof(D3D11_FEATURE_DATA_D3D9_SIMPLE_INSTANCING_SUPPORT)},
+    {D3D11_FEATURE_MARKER_SUPPORT, sizeof(D3D11_FEATURE_DATA_MARKER_SUPPORT)},
+    {D3D11_FEATURE_D3D9_OPTIONS1, sizeof(D3D11_FEATURE_DATA_D3D9_OPTIONS1)},
+};
 
 // The gap for an unbridged slot, and for a bridged slot's unsupported input.
 inline uint32_t d3d11_unbridged(Host& h, Proxy& p, const char* method) {
@@ -202,6 +223,51 @@ inline HRESULT d3d11_read_texture_init(Cpu& c, uint32_t guest, const D3D11_TEXTU
     }
     return S_OK;
 }
+// CreateTexture1D / CreateTexture3D initial data: the same 12-byte {pSysMem, SysMemPitch, SysMemSlicePitch}
+// entries as 2D, `count` of them, entry i being mip `i % mips`. `size_of(level, pitch, slice)` is the guest bytes the
+// entry reads: 0 is invalid and ~0 a format with no row size (the gap). The total stays inside the guest window.
+template<class SizeOf> inline HRESULT d3d11_read_init_entries(Cpu& c, uint32_t guest, uint32_t count, uint32_t mips, SizeOf size_of,
+                                                              std::vector<std::vector<uint8_t>>& bytes, std::vector<D3D11_SUBRESOURCE_DATA>& subs) {
+    bytes.assign(count, {}); subs.assign(count, D3D11_SUBRESOURCE_DATA{});
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t entry = guest + 12 * i, at = c.mem.r32(entry), pitch = c.mem.r32(entry + 4), slice = c.mem.r32(entry + 8);
+        uint64_t size = size_of(i % mips, pitch, slice);
+        if (size == ~0ull) return HRESULT(D3D11_GAP_HRESULT);
+        total += size;
+        if (!at || !size || total > D3D9_GUEST_SIZE) return E_INVALIDARG;
+        bytes[i] = c.mem.read_bytes(at, uint32_t(size));
+        subs[i].pSysMem = bytes[i].data(); subs[i].SysMemPitch = pitch; subs[i].SysMemSlicePitch = slice;
+    }
+    return S_OK;
+}
+// A 1D mip is one row of texels; the pitches are unused, so only the row's bytes are read.
+inline HRESULT d3d11_read_texture1d_init(Cpu& c, uint32_t guest, const D3D11_TEXTURE1D_DESC& d,
+                                         std::vector<std::vector<uint8_t>>& bytes, std::vector<D3D11_SUBRESOURCE_DATA>& subs) {
+    if (!d.Width || d.Width > 16384 || !d.ArraySize || d.ArraySize > 2048 || d.MipLevels > 15) return E_INVALIDARG;
+    uint32_t mips = d.MipLevels;
+    if (!mips) for (uint32_t m = d.Width; m; m >>= 1) ++mips;
+    return d3d11_read_init_entries(c, guest, mips * d.ArraySize, mips, [&](uint32_t level, uint32_t, uint32_t) -> uint64_t {
+        uint64_t row = d3d11_row_bytes(d.Format, std::max<uint32_t>(1, d.Width >> level));
+        return row ? row : ~0ull;
+    }, bytes, subs);
+}
+// A 3D mip is Depth slices of one 2D image each: (Depth - 1) slice pitches plus the last slice's image span.
+// With one slice the slice pitch is unused; with more it must hold a whole image.
+inline HRESULT d3d11_read_texture3d_init(Cpu& c, uint32_t guest, const D3D11_TEXTURE3D_DESC& d,
+                                         std::vector<std::vector<uint8_t>>& bytes, std::vector<D3D11_SUBRESOURCE_DATA>& subs) {
+    if (!d.Width || !d.Height || !d.Depth || d.Width > 16384 || d.Height > 16384 || d.Depth > 16384 || d.MipLevels > 15) return E_INVALIDARG;
+    uint32_t mips = d.MipLevels;
+    if (!mips) for (uint32_t m = std::max({d.Width, d.Height, d.Depth}); m; m >>= 1) ++mips;
+    return d3d11_read_init_entries(c, guest, mips, mips, [&](uint32_t level, uint32_t pitch, uint32_t slice) -> uint64_t {
+        uint64_t row = d3d11_row_bytes(d.Format, std::max<uint32_t>(1, d.Width >> level));
+        if (!row) return ~0ull;
+        uint32_t h = std::max<uint32_t>(1, d.Height >> level), depth = std::max<uint32_t>(1, d.Depth >> level);
+        uint64_t image = d3d11_image_span(row, d3d11_is_bc(d.Format) ? (h + 3) / 4 : h, pitch);
+        if (!image || (depth > 1 && slice < image)) return 0;
+        return uint64_t(depth - 1) * slice + image;
+    }, bytes, subs);
+}
 // DXGI_SWAP_CHAIN_DESC as the PE32 guest lays it out: 15 DWORDs, 60 bytes, no pointers
 // except OutputWindow (an HWND, mapped to the host window like the D3D9 hDeviceWindow).
 inline DXGI_SWAP_CHAIN_DESC d3d11_read_swapchain_desc(Host& h, Cpu& c, uint32_t guest) {
@@ -294,6 +360,29 @@ template<class T> inline uint32_t d3d11_out_resource(const std::shared_ptr<D3d11
     }
     return result;
 }
+// GetDesc of a view or state: the descriptor is pointer-free, so the host struct is copied as is.
+template<class Obj, class Desc> inline uint32_t d3d11_get_desc(Proxy& p, Cpu& c) {
+    if (!c.arg(1)) return uint32_t(E_POINTER);
+    Desc d{}; d3d11_as<Obj>(p.host)->GetDesc(&d);
+    c.mem.write_bytes(c.arg(1), &d, sizeof d); return 0;
+}
+// ID3D11DeviceChild::GetDevice: the device comes back with a reference the guest proxy takes (or shares).
+inline uint32_t d3d11_get_device(ComSpace& s, Proxy& p, Cpu& c) {
+    if (!c.arg(1)) return uint32_t(E_POINTER);
+    ID3D11Device* device = nullptr;
+    d3d11_as<ID3D11DeviceChild>(p.host)->GetDevice(&device);
+    return d3d11_out(s, c, c.arg(1), "ID3D11Device", S_OK, device);
+}
+// The proxy interface that exposes a resource of this dimension; null for one the bridge has no proxy for.
+inline const char* d3d11_resource_iface(D3D11_RESOURCE_DIMENSION dim) {
+    switch (dim) {
+        case D3D11_RESOURCE_DIMENSION_BUFFER: return "ID3D11Buffer";
+        case D3D11_RESOURCE_DIMENSION_TEXTURE1D: return "ID3D11Texture1D";
+        case D3D11_RESOURCE_DIMENSION_TEXTURE2D: return "ID3D11Texture2D";
+        case D3D11_RESOURCE_DIMENSION_TEXTURE3D: return "ID3D11Texture3D";
+        default: return nullptr;
+    }
+}
 
 template<size_t N> inline void d3d11_iface(ComSpace& s, Host& h, const char* iface, const char* const (&names)[N], const unsigned (&argc)[N]) {
     s.interface_(iface, unsigned(N));
@@ -343,13 +432,18 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     d3d11_iface(s, h, "ID3D11Device", kD3D11DeviceNames, kD3D11DeviceArgc);
     d3d11_iface(s, h, "ID3D11DeviceContext", kD3D11ContextNames, kD3D11ContextArgc);
     d3d11_iface(s, h, "ID3D11Buffer", kD3D11ResourceNames, kD3D11ResourceArgc);
+    d3d11_iface(s, h, "ID3D11Texture1D", kD3D11ResourceNames, kD3D11ResourceArgc);
     d3d11_iface(s, h, "ID3D11Texture2D", kD3D11ResourceNames, kD3D11ResourceArgc);
+    d3d11_iface(s, h, "ID3D11Texture3D", kD3D11ResourceNames, kD3D11ResourceArgc);
     d3d11_iface(s, h, "ID3D11RenderTargetView", kD3D11ViewNames, kD3D11ViewArgc);
     d3d11_iface(s, h, "ID3D11ShaderResourceView", kD3D11ViewNames, kD3D11ViewArgc);
     d3d11_iface(s, h, "ID3D11DepthStencilView", kD3D11ViewNames, kD3D11ViewArgc);
+    d3d11_iface(s, h, "ID3D11UnorderedAccessView", kD3D11ViewNames, kD3D11ViewArgc);
     d3d11_iface(s, h, "ID3D11Query", kD3D11QueryNames, kD3D11QueryArgc);
     d3d11_iface(s, h, "ID3D11VertexShader", kD3D11ChildNames, kD3D11ChildArgc);
     d3d11_iface(s, h, "ID3D11PixelShader", kD3D11ChildNames, kD3D11ChildArgc);
+    d3d11_iface(s, h, "ID3D11GeometryShader", kD3D11ChildNames, kD3D11ChildArgc);
+    d3d11_iface(s, h, "ID3D11ComputeShader", kD3D11ChildNames, kD3D11ChildArgc);
     d3d11_iface(s, h, "ID3D11InputLayout", kD3D11ChildNames, kD3D11ChildArgc);
     d3d11_iface(s, h, "ID3D11BlendState", kD3D11StateNames, kD3D11StateArgc);
     d3d11_iface(s, h, "ID3D11RasterizerState", kD3D11StateNames, kD3D11StateArgc);
@@ -403,6 +497,17 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         DXGI_MODE_DESC mode = d3d9_read_struct<DXGI_MODE_DESC>(c, c.arg(1));
         return uint32_t(d3d11_as<IDXGISwapChain>(p.host)->ResizeTarget(&mode));
     });
+    // GetDevice(riid, out): the proxy of the swap chain's device answers ID3D11Device and IUnknown. Any other
+    // interface has no proxy, so it is E_NOINTERFACE with the output zeroed and the host not asked.
+    s.method("IDXGISwapChain", 7, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        GUID iid = d3d9_read_struct<GUID>(c, c.arg(1));
+        c.mem.w32(c.arg(2), 0);
+        if (!IsEqualGUID(iid, __uuidof(ID3D11Device)) && !IsEqualGUID(iid, __uuidof(IUnknown))) return uint32_t(E_NOINTERFACE);
+        void* raw = nullptr;
+        HRESULT hr = d3d11_as<IDXGISwapChain>(p.host)->GetDevice(__uuidof(ID3D11Device), &raw);
+        return d3d11_out(s, c, c.arg(2), "ID3D11Device", hr, static_cast<ID3D11Device*>(raw));
+    });
 
     // ---- ID3D11Device creation (the 2D game set) and feature queries
     // A null output pointer is D3D11's validation-only call: the host checks the arguments and answers
@@ -416,6 +521,32 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         ID3D11Buffer* x = nullptr;
         HRESULT hr = d3d11_device(p)->CreateBuffer(&desc, c.arg(2) ? &sub : nullptr, c.arg(3) ? &x : nullptr);
         return d3d11_out_resource(maps, s, c, c.arg(3), "ID3D11Buffer", hr, x);
+    });
+    s.method("ID3D11Device", 4, 4, [&s, &h, maps](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        D3D11_TEXTURE1D_DESC desc = d3d9_read_struct<D3D11_TEXTURE1D_DESC>(c, c.arg(1));
+        std::vector<std::vector<uint8_t>> init; std::vector<D3D11_SUBRESOURCE_DATA> subs;
+        if (c.arg(2)) {
+            HRESULT bad = d3d11_read_texture1d_init(c, c.arg(2), desc, init, subs);
+            if (bad == HRESULT(D3D11_GAP_HRESULT)) return d3d11_unbridged(h, p, "CreateTexture1D initial data format");
+            if (FAILED(bad)) return uint32_t(bad);
+        }
+        ID3D11Texture1D* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateTexture1D(&desc, c.arg(2) ? subs.data() : nullptr, c.arg(3) ? &x : nullptr);
+        return d3d11_out_resource(maps, s, c, c.arg(3), "ID3D11Texture1D", hr, x);
+    });
+    s.method("ID3D11Device", 6, 4, [&s, &h, maps](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        D3D11_TEXTURE3D_DESC desc = d3d9_read_struct<D3D11_TEXTURE3D_DESC>(c, c.arg(1));
+        std::vector<std::vector<uint8_t>> init; std::vector<D3D11_SUBRESOURCE_DATA> subs;
+        if (c.arg(2)) {
+            HRESULT bad = d3d11_read_texture3d_init(c, c.arg(2), desc, init, subs);
+            if (bad == HRESULT(D3D11_GAP_HRESULT)) return d3d11_unbridged(h, p, "CreateTexture3D initial data format");
+            if (FAILED(bad)) return uint32_t(bad);
+        }
+        ID3D11Texture3D* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateTexture3D(&desc, c.arg(2) ? subs.data() : nullptr, c.arg(3) ? &x : nullptr);
+        return d3d11_out_resource(maps, s, c, c.arg(3), "ID3D11Texture3D", hr, x);
     });
     s.method("ID3D11Device", 5, 4, [&s, &h, maps](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1)) return uint32_t(E_POINTER);
@@ -436,6 +567,13 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         ID3D11ShaderResourceView* x = nullptr;
         HRESULT hr = d3d11_device(p)->CreateShaderResourceView(d3d11_obj<ID3D11Resource>(s, c.arg(1)), dp, c.arg(3) ? &x : nullptr);
         return d3d11_out(s, c, c.arg(3), "ID3D11ShaderResourceView", hr, x);
+    });
+    s.method("ID3D11Device", 8, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        D3D11_UNORDERED_ACCESS_VIEW_DESC desc{}; D3D11_UNORDERED_ACCESS_VIEW_DESC* dp = nullptr;
+        if (c.arg(2)) { desc = d3d9_read_struct<D3D11_UNORDERED_ACCESS_VIEW_DESC>(c, c.arg(2)); dp = &desc; }
+        ID3D11UnorderedAccessView* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateUnorderedAccessView(d3d11_obj<ID3D11Resource>(s, c.arg(1)), dp, c.arg(3) ? &x : nullptr);
+        return d3d11_out(s, c, c.arg(3), "ID3D11UnorderedAccessView", hr, x);
     });
     s.method("ID3D11Device", 9, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
         D3D11_RENDER_TARGET_VIEW_DESC desc{}; D3D11_RENDER_TARGET_VIEW_DESC* dp = nullptr;
@@ -478,6 +616,22 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         ID3D11VertexShader* x = nullptr;
         HRESULT hr = d3d11_device(p)->CreateVertexShader(code.data(), c.arg(2), nullptr, c.arg(4) ? &x : nullptr);
         return d3d11_out(s, c, c.arg(4), "ID3D11VertexShader", hr, x);
+    });
+    s.method("ID3D11Device", 13, 5, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        if (c.arg(3)) return d3d11_unbridged(h, p, "CreateGeometryShader class linkage");
+        std::vector<uint8_t> code = c.mem.read_bytes(c.arg(1), c.arg(2));
+        ID3D11GeometryShader* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateGeometryShader(code.data(), c.arg(2), nullptr, c.arg(4) ? &x : nullptr);
+        return d3d11_out(s, c, c.arg(4), "ID3D11GeometryShader", hr, x);
+    });
+    s.method("ID3D11Device", 18, 5, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        if (c.arg(3)) return d3d11_unbridged(h, p, "CreateComputeShader class linkage");
+        std::vector<uint8_t> code = c.mem.read_bytes(c.arg(1), c.arg(2));
+        ID3D11ComputeShader* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateComputeShader(code.data(), c.arg(2), nullptr, c.arg(4) ? &x : nullptr);
+        return d3d11_out(s, c, c.arg(4), "ID3D11ComputeShader", hr, x);
     });
     s.method("ID3D11Device", 15, 5, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
@@ -531,6 +685,19 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         if (SUCCEEDED(hr)) c.mem.w32(c.arg(3), levels);
         return uint32_t(hr);
     });
+    // CheckFeatureSupport: one of the plain-data features, with exactly the host struct's size. The guest's
+    // input is forwarded (FORMAT_SUPPORT reads InFormat) and the output copied back only on success.
+    s.method("ID3D11Device", 33, 4, [&h](Proxy& p, Cpu& c) -> uint32_t {
+        const D3d11FeatureSize* known = nullptr;
+        for (const auto& f : kD3D11Features) if (uint32_t(f.feature) == c.arg(1)) known = &f;
+        if (!known) return d3d11_unbridged(h, p, "CheckFeatureSupport feature");
+        if (!c.arg(2)) return uint32_t(E_POINTER);
+        if (c.arg(3) != known->size) return uint32_t(E_INVALIDARG);
+        std::vector<uint8_t> data = c.mem.read_bytes(c.arg(2), known->size);
+        HRESULT hr = d3d11_device(p)->CheckFeatureSupport(known->feature, data.data(), known->size);
+        if (SUCCEEDED(hr)) c.mem.write_bytes(c.arg(2), data.data(), known->size);
+        return uint32_t(hr);
+    });
     s.method("ID3D11Device", 37, 1, [](Proxy& p, Cpu&) -> uint32_t { return uint32_t(d3d11_device(p)->GetFeatureLevel()); });
     s.method("ID3D11Device", 38, 1, [](Proxy& p, Cpu&) -> uint32_t { return d3d11_device(p)->GetCreationFlags(); });
     s.method("ID3D11Device", 39, 1, [](Proxy& p, Cpu&) -> uint32_t { return uint32_t(d3d11_device(p)->GetDeviceRemovedReason()); });
@@ -541,7 +708,7 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     });
 
     // ---- ID3D11Buffer / ID3D11Texture2D: both descriptors are pointer-free DWORDs (24 and 44 bytes)
-    for (const char* iface : {"ID3D11Buffer", "ID3D11Texture2D"})
+    for (const char* iface : {"ID3D11Buffer", "ID3D11Texture1D", "ID3D11Texture2D", "ID3D11Texture3D"})
         s.method(iface, 7, 2, [](Proxy& p, Cpu& c) -> uint32_t {
             if (!c.arg(1)) return uint32_t(E_POINTER);
             D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN; d3d11_as<ID3D11Resource>(p.host)->GetType(&dim);
@@ -557,6 +724,40 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         D3D11_TEXTURE2D_DESC d{}; d3d11_as<ID3D11Texture2D>(p.host)->GetDesc(&d);
         c.mem.write_bytes(c.arg(1), &d, sizeof d); return 0;
     });
+    s.method("ID3D11Texture1D", 10, 2, d3d11_get_desc<ID3D11Texture1D, D3D11_TEXTURE1D_DESC>);
+    s.method("ID3D11Texture3D", 10, 2, d3d11_get_desc<ID3D11Texture3D, D3D11_TEXTURE3D_DESC>);
+
+    // ---- GetDevice (slot 3 of every device child), view GetResource (7) and GetDesc (8), state GetDesc (7)
+    for (const char* iface : {"ID3D11Buffer", "ID3D11Texture1D", "ID3D11Texture2D", "ID3D11Texture3D", "ID3D11RenderTargetView",
+                              "ID3D11ShaderResourceView", "ID3D11DepthStencilView", "ID3D11UnorderedAccessView", "ID3D11Query",
+                              "ID3D11VertexShader", "ID3D11PixelShader", "ID3D11GeometryShader", "ID3D11ComputeShader",
+                              "ID3D11InputLayout", "ID3D11BlendState", "ID3D11RasterizerState", "ID3D11DepthStencilState",
+                              "ID3D11SamplerState", "ID3D11DeviceContext"})
+        s.method(iface, 3, 2, [&s](Proxy& p, Cpu& c) -> uint32_t { return d3d11_get_device(s, p, c); });
+    // The resource comes back with a reference and is wrapped as the interface its dimension names. A resource
+    // the guest has released is wrapped again, so its map state is hooked like any created resource.
+    for (const char* iface : {"ID3D11RenderTargetView", "ID3D11ShaderResourceView", "ID3D11DepthStencilView", "ID3D11UnorderedAccessView"})
+        s.method(iface, 7, 2, [&s, &h, maps](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(1)) return uint32_t(E_POINTER);
+            ID3D11Resource* resource = nullptr;
+            d3d11_as<ID3D11View>(p.host)->GetResource(&resource);
+            D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+            if (resource) resource->GetType(&dim);
+            const char* name = d3d11_resource_iface(dim);
+            if (resource && !name) {
+                resource->Release(); resource = nullptr;
+                d3d11_gap_text(h, (std::string(p.iface) + "::GetResource resource type").c_str());
+            }
+            return d3d11_out_resource(maps, s, c, c.arg(1), name ? name : "ID3D11Buffer", S_OK, resource);
+        });
+    s.method("ID3D11RenderTargetView", 8, 2, d3d11_get_desc<ID3D11RenderTargetView, D3D11_RENDER_TARGET_VIEW_DESC>);
+    s.method("ID3D11ShaderResourceView", 8, 2, d3d11_get_desc<ID3D11ShaderResourceView, D3D11_SHADER_RESOURCE_VIEW_DESC>);
+    s.method("ID3D11DepthStencilView", 8, 2, d3d11_get_desc<ID3D11DepthStencilView, D3D11_DEPTH_STENCIL_VIEW_DESC>);
+    s.method("ID3D11UnorderedAccessView", 8, 2, d3d11_get_desc<ID3D11UnorderedAccessView, D3D11_UNORDERED_ACCESS_VIEW_DESC>);
+    s.method("ID3D11BlendState", 7, 2, d3d11_get_desc<ID3D11BlendState, D3D11_BLEND_DESC>);
+    s.method("ID3D11RasterizerState", 7, 2, d3d11_get_desc<ID3D11RasterizerState, D3D11_RASTERIZER_DESC>);
+    s.method("ID3D11DepthStencilState", 7, 2, d3d11_get_desc<ID3D11DepthStencilState, D3D11_DEPTH_STENCIL_DESC>);
+    s.method("ID3D11SamplerState", 7, 2, d3d11_get_desc<ID3D11SamplerState, D3D11_SAMPLER_DESC>);
 
     // ---- ID3D11Query: GetDataSize (a byte count, returned as is) and GetDesc (two DWORDs)
     s.method("ID3D11Query", 7, 1, [](Proxy& p, Cpu&) -> uint32_t { return d3d11_as<ID3D11Query>(p.host)->GetDataSize(); });
@@ -800,6 +1001,167 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     });
     s.method("ID3D11DeviceContext", 110, 1, [](Proxy& p, Cpu&) -> uint32_t { d3d11_context(p)->ClearState(); return 0; });
     s.method("ID3D11DeviceContext", 111, 1, [](Proxy& p, Cpu&) -> uint32_t { d3d11_context(p)->Flush(); return 0; });
+
+    // ---- ID3D11DeviceContext: geometry and compute stage binds, dispatch, indirect draws, UAV output merger
+    s.method("ID3D11DeviceContext", 22, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11Buffer*> buffers;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), buffers, 14)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->GSSetConstantBuffers(c.arg(1), c.arg(2), buffers.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 23, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (c.arg(2) || c.arg(3)) return d3d11_unbridged(h, p, "GSSetShader class instances");
+        d3d11_context(p)->GSSetShader(d3d11_obj<ID3D11GeometryShader>(s, c.arg(1)), nullptr, 0); return 0;
+    });
+    s.method("ID3D11DeviceContext", 31, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11ShaderResourceView*> views;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), views, 128)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->GSSetShaderResources(c.arg(1), c.arg(2), views.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 32, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11SamplerState*> samplers;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), samplers, 16)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->GSSetSamplers(c.arg(1), c.arg(2), samplers.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 67, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11ShaderResourceView*> views;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), views, 128)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->CSSetShaderResources(c.arg(1), c.arg(2), views.data()); return 0;
+    });
+    // UAV slots: 8 on D3D11.0, 64 with D3D11.1; the host checks the exact range. A null initial-counts array keeps counters.
+    s.method("ID3D11DeviceContext", 68, 5, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11UnorderedAccessView*> views;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), views, 64)) return uint32_t(E_INVALIDARG);
+        std::vector<UINT> counts;
+        if (c.arg(4)) for (uint32_t i = 0; i < c.arg(2); ++i) counts.push_back(c.mem.r32(c.arg(4) + 4 * i));
+        d3d11_context(p)->CSSetUnorderedAccessViews(c.arg(1), c.arg(2), views.data(), c.arg(4) ? counts.data() : nullptr); return 0;
+    });
+    s.method("ID3D11DeviceContext", 69, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (c.arg(2) || c.arg(3)) return d3d11_unbridged(h, p, "CSSetShader class instances");
+        d3d11_context(p)->CSSetShader(d3d11_obj<ID3D11ComputeShader>(s, c.arg(1)), nullptr, 0); return 0;
+    });
+    s.method("ID3D11DeviceContext", 70, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11SamplerState*> samplers;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), samplers, 16)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->CSSetSamplers(c.arg(1), c.arg(2), samplers.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 71, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11Buffer*> buffers;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), buffers, 14)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->CSSetConstantBuffers(c.arg(1), c.arg(2), buffers.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 41, 4, [](Proxy& p, Cpu& c) -> uint32_t { d3d11_context(p)->Dispatch(c.arg(1), c.arg(2), c.arg(3)); return 0; });
+    s.method("ID3D11DeviceContext", 42, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        ID3D11Buffer* args = d3d11_obj<ID3D11Buffer>(s, c.arg(1));
+        if (!args) return uint32_t(E_POINTER);
+        d3d11_context(p)->DispatchIndirect(args, c.arg(2)); return 0;
+    });
+    s.method("ID3D11DeviceContext", 39, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        ID3D11Buffer* args = d3d11_obj<ID3D11Buffer>(s, c.arg(1));
+        if (!args) return uint32_t(E_POINTER);
+        d3d11_context(p)->DrawIndexedInstancedIndirect(args, c.arg(2)); return 0;
+    });
+    s.method("ID3D11DeviceContext", 40, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        ID3D11Buffer* args = d3d11_obj<ID3D11Buffer>(s, c.arg(1));
+        if (!args) return uint32_t(E_POINTER);
+        d3d11_context(p)->DrawInstancedIndirect(args, c.arg(2)); return 0;
+    });
+    // NumRTVs and NumUAVs of 0xFFFFFFFF mean "keep what is bound": their arrays (and the depth view) are ignored.
+    s.method("ID3D11DeviceContext", 34, 8, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        constexpr uint32_t keep = 0xFFFFFFFFu;
+        const bool keep_targets = c.arg(1) == keep, keep_views = c.arg(5) == keep;
+        std::vector<ID3D11RenderTargetView*> targets; std::vector<ID3D11UnorderedAccessView*> views; std::vector<UINT> counts;
+        if (!keep_targets && !d3d11_objects(s, c, c.arg(2), c.arg(1), targets, 8)) return uint32_t(E_INVALIDARG);
+        if (!keep_views && !d3d11_objects(s, c, c.arg(6), c.arg(5), views, 64)) return uint32_t(E_INVALIDARG);
+        if (!keep_views && c.arg(7)) for (uint32_t i = 0; i < c.arg(5); ++i) counts.push_back(c.mem.r32(c.arg(7) + 4 * i));
+        d3d11_context(p)->OMSetRenderTargetsAndUnorderedAccessViews(c.arg(1), keep_targets ? nullptr : targets.data(),
+            keep_targets ? nullptr : d3d11_obj<ID3D11DepthStencilView>(s, c.arg(3)), c.arg(4), c.arg(5),
+            keep_views ? nullptr : views.data(), keep_views || !c.arg(7) ? nullptr : counts.data());
+        return 0;
+    });
+    s.method("ID3D11DeviceContext", 112, 1, [](Proxy& p, Cpu&) -> uint32_t { return uint32_t(d3d11_context(p)->GetType()); });
+    s.method("ID3D11DeviceContext", 113, 1, [](Proxy& p, Cpu&) -> uint32_t { return d3d11_context(p)->GetContextFlags(); });
+
+    // ---- ID3D11DeviceContext: state readers. A returned object comes with a reference that its proxy takes (or
+    // shares with the guest's existing one); an output the guest leaves null is not asked for, so nothing leaks.
+    // Outputs that can hold several references are zeroed first, so a bad guest pointer faults before the host
+    // hands any out, and an unbound slot reads back as null.
+    s.method("ID3D11DeviceContext", 94, 2, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        ID3D11RasterizerState* x = nullptr; d3d11_context(p)->RSGetState(&x);
+        return d3d11_out(s, c, c.arg(1), "ID3D11RasterizerState", S_OK, x);
+    });
+    s.method("ID3D11DeviceContext", 78, 2, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        ID3D11InputLayout* x = nullptr; d3d11_context(p)->IAGetInputLayout(&x);
+        return d3d11_out(s, c, c.arg(1), "ID3D11InputLayout", S_OK, x);
+    });
+    s.method("ID3D11DeviceContext", 83, 2, [](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        D3D11_PRIMITIVE_TOPOLOGY topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED; d3d11_context(p)->IAGetPrimitiveTopology(&topology);
+        c.mem.w32(c.arg(1), uint32_t(topology)); return 0;
+    });
+    s.method("ID3D11DeviceContext", 80, 4, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        for (uint32_t out : {c.arg(1), c.arg(2), c.arg(3)}) if (out) c.mem.w32(out, 0);
+        ID3D11Buffer* buffer = nullptr; DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; UINT offset = 0;
+        d3d11_context(p)->IAGetIndexBuffer(c.arg(1) ? &buffer : nullptr, c.arg(2) ? &format : nullptr, c.arg(3) ? &offset : nullptr);
+        if (c.arg(2)) c.mem.w32(c.arg(2), uint32_t(format));
+        if (c.arg(3)) c.mem.w32(c.arg(3), offset);
+        return d3d11_out_resource(maps, s, c, c.arg(1), "ID3D11Buffer", S_OK, buffer);
+    });
+    s.method("ID3D11DeviceContext", 89, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t count = c.arg(1), targets_out = c.arg(2), depth_out = c.arg(3);
+        if (count > 8) return uint32_t(E_INVALIDARG);
+        if (targets_out) for (uint32_t i = 0; i < count; ++i) c.mem.w32(targets_out + 4 * i, 0);
+        if (depth_out) c.mem.w32(depth_out, 0);
+        std::vector<ID3D11RenderTargetView*> targets(targets_out ? count : 0);
+        ID3D11DepthStencilView* depth = nullptr;
+        d3d11_context(p)->OMGetRenderTargets(UINT(targets.size()), targets.empty() ? nullptr : targets.data(), depth_out ? &depth : nullptr);
+        for (uint32_t i = 0; i < targets.size(); ++i) d3d11_out(s, c, targets_out + 4 * i, "ID3D11RenderTargetView", S_OK, targets[i]);
+        return d3d11_out(s, c, depth_out, "ID3D11DepthStencilView", S_OK, depth);
+    });
+    s.method("ID3D11DeviceContext", 91, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t state_out = c.arg(1), factor_out = c.arg(2), mask_out = c.arg(3);
+        const float zero[4]{};
+        if (state_out) c.mem.w32(state_out, 0);
+        if (factor_out) c.mem.write_bytes(factor_out, zero, sizeof zero);
+        if (mask_out) c.mem.w32(mask_out, 0);
+        ID3D11BlendState* state = nullptr; float factor[4]{}; UINT mask = 0;
+        d3d11_context(p)->OMGetBlendState(state_out ? &state : nullptr, factor_out ? factor : nullptr, mask_out ? &mask : nullptr);
+        if (factor_out) c.mem.write_bytes(factor_out, factor, sizeof factor);
+        if (mask_out) c.mem.w32(mask_out, mask);
+        return d3d11_out(s, c, state_out, "ID3D11BlendState", S_OK, state);
+    });
+    s.method("ID3D11DeviceContext", 92, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t state_out = c.arg(1), ref_out = c.arg(2);
+        if (state_out) c.mem.w32(state_out, 0);
+        if (ref_out) c.mem.w32(ref_out, 0);
+        ID3D11DepthStencilState* state = nullptr; UINT ref = 0;
+        d3d11_context(p)->OMGetDepthStencilState(state_out ? &state : nullptr, ref_out ? &ref : nullptr);
+        if (ref_out) c.mem.w32(ref_out, ref);
+        return d3d11_out(s, c, state_out, "ID3D11DepthStencilState", S_OK, state);
+    });
+    // RSGetViewports / RSGetScissorRects: *count is the capacity of the array in and the number bound out; with no
+    // array it only asks for the number bound. The host fills at most the capacity, so the guest array is bounded by it.
+    s.method("ID3D11DeviceContext", 95, 3, [](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        UINT count = c.mem.r32(c.arg(1));
+        if (c.arg(2) && count > 16) return uint32_t(E_INVALIDARG);
+        std::vector<D3D11_VIEWPORT> viewports(c.arg(2) ? count : 0);
+        d3d11_context(p)->RSGetViewports(&count, viewports.empty() ? nullptr : viewports.data());
+        c.mem.w32(c.arg(1), count);
+        if (!viewports.empty()) c.mem.write_bytes(c.arg(2), viewports.data(), uint32_t(viewports.size() * sizeof(D3D11_VIEWPORT)));
+        return 0;
+    });
+    s.method("ID3D11DeviceContext", 96, 3, [](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        UINT count = c.mem.r32(c.arg(1));
+        if (c.arg(2) && count > 16) return uint32_t(E_INVALIDARG);
+        std::vector<D3D11_RECT> rects(c.arg(2) ? count : 0);
+        d3d11_context(p)->RSGetScissorRects(&count, rects.empty() ? nullptr : rects.data());
+        c.mem.w32(c.arg(1), count);
+        if (!rects.empty()) c.mem.write_bytes(c.arg(2), rects.data(), uint32_t(rects.size() * sizeof(D3D11_RECT)));
+        return 0;
+    });
 }
 inline void register_d3d11(Registry& r, Host& h) {
     register_d3d11_com(h.com, h);

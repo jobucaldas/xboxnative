@@ -160,4 +160,112 @@ PROVE(ID3D11DepthStencilViewVtbl,GetResource,7,2);
 PROVE(ID3D11DepthStencilViewVtbl,GetDesc,8,2);
 static_assert(sizeof(ID3D11DepthStencilViewVtbl)==9*sizeof(void*),"ID3D11DepthStencilView has nine slots");
 
+// ---- Phase 3: 1D/3D textures, UAVs, geometry/compute shaders, stage binds, dispatch, feature queries, Get* readers.
+PROVE(ID3D11DeviceVtbl,CreateTexture1D,4,4);
+PROVE(ID3D11DeviceVtbl,CreateTexture3D,6,4);
+PROVE(ID3D11DeviceVtbl,CreateUnorderedAccessView,8,4);
+PROVE(ID3D11DeviceVtbl,CreateGeometryShader,13,5);
+PROVE(ID3D11DeviceVtbl,CreateComputeShader,18,5);
+PROVE(ID3D11DeviceVtbl,CheckFeatureSupport,33,4);
+PROVE(ID3D11DeviceContextVtbl,GetDevice,3,2);
+PROVE(ID3D11DeviceContextVtbl,GSSetConstantBuffers,22,4);
+PROVE(ID3D11DeviceContextVtbl,GSSetShader,23,4);
+PROVE(ID3D11DeviceContextVtbl,GSSetShaderResources,31,4);
+PROVE(ID3D11DeviceContextVtbl,GSSetSamplers,32,4);
+PROVE(ID3D11DeviceContextVtbl,OMSetRenderTargetsAndUnorderedAccessViews,34,8);
+PROVE(ID3D11DeviceContextVtbl,DrawIndexedInstancedIndirect,39,3);
+PROVE(ID3D11DeviceContextVtbl,DrawInstancedIndirect,40,3);
+PROVE(ID3D11DeviceContextVtbl,Dispatch,41,4);
+PROVE(ID3D11DeviceContextVtbl,DispatchIndirect,42,3);
+PROVE(ID3D11DeviceContextVtbl,CSSetShaderResources,67,4);
+PROVE(ID3D11DeviceContextVtbl,CSSetUnorderedAccessViews,68,5);
+PROVE(ID3D11DeviceContextVtbl,CSSetShader,69,4);
+PROVE(ID3D11DeviceContextVtbl,CSSetSamplers,70,4);
+PROVE(ID3D11DeviceContextVtbl,CSSetConstantBuffers,71,4);
+PROVE(ID3D11DeviceContextVtbl,IAGetInputLayout,78,2);
+PROVE(ID3D11DeviceContextVtbl,IAGetIndexBuffer,80,4);
+PROVE(ID3D11DeviceContextVtbl,IAGetPrimitiveTopology,83,2);
+PROVE(ID3D11DeviceContextVtbl,OMGetRenderTargets,89,4);
+PROVE(ID3D11DeviceContextVtbl,OMGetBlendState,91,4);
+PROVE(ID3D11DeviceContextVtbl,OMGetDepthStencilState,92,3);
+PROVE(ID3D11DeviceContextVtbl,RSGetState,94,2);
+PROVE(ID3D11DeviceContextVtbl,RSGetViewports,95,3);
+PROVE(ID3D11DeviceContextVtbl,RSGetScissorRects,96,3);
+PROVE(ID3D11DeviceContextVtbl,GetType,112,1);
+PROVE(ID3D11DeviceContextVtbl,GetContextFlags,113,1);
+// ID3D11DeviceChild::GetDevice is slot 3 of every child.
+PROVE(ID3D11BufferVtbl,GetDevice,3,2);
+PROVE(ID3D11Texture1DVtbl,GetDevice,3,2);
+PROVE(ID3D11Texture2DVtbl,GetDevice,3,2);
+PROVE(ID3D11Texture3DVtbl,GetDevice,3,2);
+PROVE(ID3D11RenderTargetViewVtbl,GetDevice,3,2);
+PROVE(ID3D11ShaderResourceViewVtbl,GetDevice,3,2);
+PROVE(ID3D11DepthStencilViewVtbl,GetDevice,3,2);
+PROVE(ID3D11UnorderedAccessViewVtbl,GetDevice,3,2);
+PROVE(ID3D11QueryVtbl,GetDevice,3,2);
+PROVE(ID3D11VertexShaderVtbl,GetDevice,3,2);
+PROVE(ID3D11PixelShaderVtbl,GetDevice,3,2);
+PROVE(ID3D11GeometryShaderVtbl,GetDevice,3,2);
+PROVE(ID3D11ComputeShaderVtbl,GetDevice,3,2);
+PROVE(ID3D11InputLayoutVtbl,GetDevice,3,2);
+PROVE(ID3D11BlendStateVtbl,GetDevice,3,2);
+PROVE(ID3D11RasterizerStateVtbl,GetDevice,3,2);
+PROVE(ID3D11DepthStencilStateVtbl,GetDevice,3,2);
+PROVE(ID3D11SamplerStateVtbl,GetDevice,3,2);
+PROVE(IDXGISwapChainVtbl,GetDevice,7,3);
+// Views: GetResource 7, GetDesc 8 (nine slots). States: GetDesc 7 (eight slots). Shaders and the layout are a bare DeviceChild.
+PROVE(ID3D11RenderTargetViewVtbl,GetResource,7,2);
+PROVE(ID3D11RenderTargetViewVtbl,GetDesc,8,2);
+PROVE(ID3D11ShaderResourceViewVtbl,GetResource,7,2);
+PROVE(ID3D11ShaderResourceViewVtbl,GetDesc,8,2);
+PROVE(ID3D11UnorderedAccessViewVtbl,GetResource,7,2);
+PROVE(ID3D11UnorderedAccessViewVtbl,GetDesc,8,2);
+PROVE(ID3D11BlendStateVtbl,GetDesc,7,2);
+PROVE(ID3D11RasterizerStateVtbl,GetDesc,7,2);
+PROVE(ID3D11DepthStencilStateVtbl,GetDesc,7,2);
+PROVE(ID3D11SamplerStateVtbl,GetDesc,7,2);
+static_assert(sizeof(ID3D11RenderTargetViewVtbl)==9*sizeof(void*),"ID3D11RenderTargetView has nine slots");
+static_assert(sizeof(ID3D11ShaderResourceViewVtbl)==9*sizeof(void*),"ID3D11ShaderResourceView has nine slots");
+static_assert(sizeof(ID3D11UnorderedAccessViewVtbl)==9*sizeof(void*),"ID3D11UnorderedAccessView has nine slots");
+static_assert(sizeof(ID3D11BlendStateVtbl)==8*sizeof(void*) && sizeof(ID3D11RasterizerStateVtbl)==8*sizeof(void*)
+    && sizeof(ID3D11DepthStencilStateVtbl)==8*sizeof(void*) && sizeof(ID3D11SamplerStateVtbl)==8*sizeof(void*),"the four states have eight slots");
+static_assert(sizeof(ID3D11GeometryShaderVtbl)==7*sizeof(void*) && sizeof(ID3D11ComputeShaderVtbl)==7*sizeof(void*)
+    && sizeof(ID3D11VertexShaderVtbl)==7*sizeof(void*) && sizeof(ID3D11PixelShaderVtbl)==7*sizeof(void*)
+    && sizeof(ID3D11InputLayoutVtbl)==7*sizeof(void*),"shaders and the input layout are bare device children");
+// ID3D11Texture1D and ID3D11Texture3D share the ID3D11Resource layout: GetType 7, GetDesc 10, eleven slots.
+PROVE(ID3D11Texture1DVtbl,GetType,7,2);
+PROVE(ID3D11Texture1DVtbl,GetDesc,10,2);
+PROVE(ID3D11Texture3DVtbl,GetType,7,2);
+PROVE(ID3D11Texture3DVtbl,GetDesc,10,2);
+static_assert(sizeof(ID3D11Texture1DVtbl)==11*sizeof(void*) && sizeof(ID3D11Texture3DVtbl)==11*sizeof(void*),"the textures have eleven slots");
+
+// The descriptors the bridge copies by value hold only DWORDs (no pointers), so the guest and host layouts are equal:
+// these sizes are the same under i686 and x86_64.
+static_assert(sizeof(D3D11_TEXTURE1D_DESC)==32,"D3D11_TEXTURE1D_DESC is eight DWORDs");
+static_assert(sizeof(D3D11_TEXTURE3D_DESC)==36,"D3D11_TEXTURE3D_DESC is nine DWORDs");
+static_assert(sizeof(D3D11_UNORDERED_ACCESS_VIEW_DESC)==20,"D3D11_UNORDERED_ACCESS_VIEW_DESC is five DWORDs");
+static_assert(sizeof(D3D11_RENDER_TARGET_VIEW_DESC)==20,"D3D11_RENDER_TARGET_VIEW_DESC is five DWORDs");
+static_assert(sizeof(D3D11_SHADER_RESOURCE_VIEW_DESC)==24,"D3D11_SHADER_RESOURCE_VIEW_DESC is six DWORDs");
+static_assert(sizeof(D3D11_DEPTH_STENCIL_VIEW_DESC)==24,"D3D11_DEPTH_STENCIL_VIEW_DESC is six DWORDs");
+static_assert(sizeof(D3D11_BLEND_DESC)==264,"D3D11_BLEND_DESC is two BOOLs and eight 32-byte render target descs");
+static_assert(sizeof(D3D11_DEPTH_STENCIL_DESC)==52,"D3D11_DEPTH_STENCIL_DESC is pointer-free");
+static_assert(sizeof(D3D11_RASTERIZER_DESC)==40,"D3D11_RASTERIZER_DESC is ten DWORDs");
+static_assert(sizeof(D3D11_SAMPLER_DESC)==52,"D3D11_SAMPLER_DESC is pointer-free");
+static_assert(sizeof(D3D11_VIEWPORT)==24 && sizeof(D3D11_RECT)==16,"viewports and scissor rects are pointer-free");
+// CheckFeatureSupport: the fixed-size plain-data feature structs the bridge forwards (all DWORD fields).
+static_assert(sizeof(D3D11_FEATURE_DATA_THREADING)==8,"THREADING");
+static_assert(sizeof(D3D11_FEATURE_DATA_DOUBLES)==4,"DOUBLES");
+static_assert(sizeof(D3D11_FEATURE_DATA_FORMAT_SUPPORT)==8,"FORMAT_SUPPORT");
+static_assert(sizeof(D3D11_FEATURE_DATA_FORMAT_SUPPORT2)==8,"FORMAT_SUPPORT2");
+static_assert(sizeof(D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS)==4,"D3D10_X_HARDWARE_OPTIONS");
+static_assert(sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS)==56,"D3D11_OPTIONS");
+static_assert(sizeof(D3D11_FEATURE_DATA_ARCHITECTURE_INFO)==4,"ARCHITECTURE_INFO");
+static_assert(sizeof(D3D11_FEATURE_DATA_D3D9_OPTIONS)==4,"D3D9_OPTIONS");
+static_assert(sizeof(D3D11_FEATURE_DATA_SHADER_MIN_PRECISION_SUPPORT)==8,"SHADER_MIN_PRECISION_SUPPORT");
+static_assert(sizeof(D3D11_FEATURE_DATA_D3D9_SHADOW_SUPPORT)==4,"D3D9_SHADOW_SUPPORT");
+static_assert(sizeof(D3D11_FEATURE_DATA_D3D11_OPTIONS1)==16,"D3D11_OPTIONS1");
+static_assert(sizeof(D3D11_FEATURE_DATA_D3D9_SIMPLE_INSTANCING_SUPPORT)==4,"D3D9_SIMPLE_INSTANCING_SUPPORT");
+static_assert(sizeof(D3D11_FEATURE_DATA_MARKER_SUPPORT)==4,"MARKER_SUPPORT");
+static_assert(sizeof(D3D11_FEATURE_DATA_D3D9_OPTIONS1)==16,"D3D9_OPTIONS1");
+
 int main() { return 0; }
