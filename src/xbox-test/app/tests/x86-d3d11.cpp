@@ -1587,6 +1587,48 @@ static void test_phase3() {
         EXPECT(e.mem.r32(out) == 0 && e.host.com.live() == live + 2, "a failed finish leaves a null out and no proxy");
         EXPECT(faults([&] { e.call("ID3D11DeviceContext", 114, {dctx_g, 0, 0xDEAD0000u}); }), "a bad output pointer faults"); LOG();   // before the host consumes the recorded commands
 
+        // Per-context Map state: immediate and deferred contexts can Map(WRITE_DISCARD) the same dynamic buffer
+        // simultaneously without colliding, get distinct scratch windows, and keep independent NO_OVERWRITE shadows.
+        {
+            Fake* mbuf = make(vt_buf); mbuf->dim = D3D11_RESOURCE_DIMENSION_BUFFER;
+            mbuf->buf.ByteWidth = 32; mbuf->buf.Usage = D3D11_USAGE_DYNAMIC; mbuf->buf.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            mbuf->mem.assign(32, 0xCC); mbuf->row_pitch = 32;
+            const uint32_t mbuf_g = e.proxy("ID3D11Buffer", mbuf), map1 = e.alloc(12), map2 = e.alloc(12);
+            r = e.call("ID3D11DeviceContext", 14, {ctx_g, mbuf_g, 0, D3D11_MAP_WRITE_DISCARD, 0, map1}); HR(r, S_OK);
+            r = e.call("ID3D11DeviceContext", 14, {dctx_g, mbuf_g, 0, D3D11_MAP_WRITE_DISCARD, 0, map2}); HR(r, S_OK);
+            LOG(F("Map res=%d sub=0 mode=4 flags=0", mbuf->id), F("Map res=%d sub=0 mode=4 flags=0", mbuf->id));
+            const uint32_t p1 = e.mem.r32(map1), p2 = e.mem.r32(map2);
+            EXPECT(p1 && p2 && p1 != p2, "immediate and deferred maps get distinct scratch (0x%08x vs 0x%08x)", p1, p2);
+            // Each context writes distinct bytes; immediate writes 0x11 at offset 0, deferred writes 0x22 at offset 4.
+            e.mem.w8(p1, 0x11); e.mem.w8(p2 + 4, 0x22);
+            r = e.call("ID3D11DeviceContext", 15, {ctx_g, mbuf_g, 0}); HR(r, 0);
+            r = e.call("ID3D11DeviceContext", 15, {dctx_g, mbuf_g, 0}); HR(r, 0);
+            LOG(F("Unmap res=%d sub=0", mbuf->id), F("Unmap res=%d sub=0", mbuf->id));
+            // Immediate NO_OVERWRITE seeds from immediate's shadow (byte 0 == 0x11, byte 4 == 0x00), not deferred's (0x22).
+            r = e.call("ID3D11DeviceContext", 14, {ctx_g, mbuf_g, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, map1}); HR(r, S_OK);
+            LOG(F("Map res=%d sub=0 mode=5 flags=0", mbuf->id));
+            EXPECT(e.mem.r8(e.mem.r32(map1)) == 0x11 && e.mem.r8(e.mem.r32(map1) + 4) == 0x00,
+                   "immediate NO_OVERWRITE shadow is isolated from deferred writes (got 0x%02x 0x%02x)",
+                   e.mem.r8(e.mem.r32(map1)), e.mem.r8(e.mem.r32(map1) + 4));
+            r = e.call("ID3D11DeviceContext", 15, {ctx_g, mbuf_g, 0}); HR(r, 0); LOG(F("Unmap res=%d sub=0", mbuf->id));
+            // FinishCommandList invalidates the deferred context's shadow, leaving the immediate context's shadow valid.
+            e.mem.w32(out, 0x1234); r = e.call("ID3D11DeviceContext", 114, {dctx_g, 0, out}); HR(r, S_OK);
+            LOG(F("FinishCommandList ctx=%d restore=0 out=ptr", dctx->id));
+            const uint32_t mlist_g = e.mem.r32(out);
+            g_gaps.clear();
+            r = e.call("ID3D11DeviceContext", 14, {dctx_g, mbuf_g, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, map2}); HR(r, gap); LOG();
+            r = e.call("ID3D11DeviceContext", 14, {ctx_g, mbuf_g, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, map1}); HR(r, S_OK);
+            LOG(F("Map res=%d sub=0 mode=5 flags=0", mbuf->id));
+            r = e.call("ID3D11DeviceContext", 15, {ctx_g, mbuf_g, 0}); HR(r, 0); LOG(F("Unmap res=%d sub=0", mbuf->id));
+            // ExecuteCommandList invalidates all shadows (including immediate).
+            r = e.call("ID3D11DeviceContext", 58, {ctx_g, mlist_g, 0}); HR(r, 0);
+            LOG(F("ExecuteCommandList list=%d restore=0", g_pool.back().id));
+            g_gaps.clear();
+            r = e.call("ID3D11DeviceContext", 14, {ctx_g, mbuf_g, 0, D3D11_MAP_WRITE_NO_OVERWRITE, 0, map1}); HR(r, gap); LOG();
+            e.host.com.guest_release(e.host.com.by_guest(mlist_g));
+            e.host.com.guest_release(e.host.com.by_guest(mbuf_g));
+        }
+
         // Every reference comes back: the list's four guest references (create and three QueryInterface) drop its host one.
         for (unsigned i = 0; i < 3; ++i) e.host.com.guest_release(e.host.com.by_guest(list_g));
         EXPECT(list->refs == 1 && e.host.com.live() == live + 2, "the list lives while a guest reference is left (host refs %d)", list->refs);
@@ -1604,7 +1646,8 @@ static void test_phase3() {
         LOG(F("ClearUnorderedAccessViewFloat uav=%d 0.500,-1.000,2.250,0.000", uav->id));
         for (unsigned slot : {51u, 52u}) {
             r = e.call("ID3D11DeviceContext", slot, {ctx_g, 0, e.words({1, 2, 3, 4})}); HR(r, E_POINTER);   // no view
-            r = e.call("ID3D11DeviceContext", slot, {ctx_g, vuav, 0}); HR(r, E_POINTER); LOG();             // no values
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, vuav, 0}); HR(r, E_POINTER);                  // no values
+            r = e.call("ID3D11DeviceContext", slot, {ctx_g, srv_g, e.words({1, 2, 3, 4})}); HR(r, E_INVALIDARG); LOG();   // wrong proxy interface
             std::vector<uint8_t> tail(16, 0);
             EXPECT(faults([&] { e.call("ID3D11DeviceContext", slot, {ctx_g, vuav, e.at_end(tail, 1)}); }), "slot %u reads all four values", slot); LOG();
         }
@@ -1678,6 +1721,14 @@ static void test_phase3() {
             for (uint32_t i = 0; i < 3; ++i) e.mem.w32(arr + 4 * i, kKeep);
             e.mem.w32(no, 1); r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, arr, no}); HR(r, gap); LOG(F("%s shader=ptr ci=null n=ptr", name));
             EXPECT(e.mem.r32(no) == 2 && e.mem.r32(arr) == 0 && e.mem.r32(arr + 4) == kKeep, "%s: only the capacity of one is written", name);
+            // a class-instance array that faults onto an unmapped page must not leak the host shader reference
+            {
+                std::vector<uint8_t> tail(8, 0);
+                e.mem.w32(no, 2);
+                EXPECT(faults([&] { e.call("ID3D11DeviceContext", slot, {ctx_g, so, e.at_end(tail, 4), no}); }), "%s: a bad class-instance array faults", name);
+                LOG(F("%s shader=ptr ci=null n=ptr", name));
+                EXPECT(known->refs == refs, "%s: bad class-instance array leaked host reference (%d->%d)", name, refs, known->refs);
+            }
             g_bound.classes = 0;
             r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, arr, 0}); HR(r, E_POINTER); LOG();   // an array needs its capacity
             *bound = nullptr; e.mem.w32(so, 0x1234); r = e.call("ID3D11DeviceContext", slot, {ctx_g, so, 0, 0}); HR(r, 0); LOG(F("%s shader=ptr ci=null n=null", name));
