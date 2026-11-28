@@ -36,6 +36,7 @@ inline const Mode* modes(size_t& count) {
         {"d3d12", "play-d3d12.exe", false},
         {"dbt", nullptr, false, true},
         {"audio", nullptr, false, true},
+        {"net", nullptr, false, true},
     };
     count = sizeof(table) / sizeof(*table);
     return table;

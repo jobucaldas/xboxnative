@@ -25,6 +25,7 @@
 #include <vector>
 #include "selftest_plan.h"
 #include "../audio/probe.h"
+#include "net_probe.h"
 #include "host/x86/x86_dbt.h"
 
 namespace selftest {
@@ -223,9 +224,14 @@ static bool step() {
                     pass = executable(state) == 0x10005 && state.reg[0] == 42 && state.eip == 0x10005;
                 } catch (...) { pass = false; }
                 result(mode, pass ? "PASS" : "FAIL dbt-diagnostic", "");
-            } else {
+            } else if (mode == "audio") {
                 int code = audio_probe::run(lp_sink);
                 result(mode, code == 0 ? "PASS" : "FAIL audio-diagnostic", "diagnostic exit=" + std::to_string(code));
+            } else if (mode == "net") {
+                int code = net_probe::run(lp_sink);
+                result(mode, code == 0 ? "PASS" : "FAIL net-diagnostic", "diagnostic exit=" + std::to_string(code));
+            } else {
+                result(mode, "FAIL in-process-unhandled", "");
             }
             continue;
         }
