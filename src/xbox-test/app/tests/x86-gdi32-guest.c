@@ -70,13 +70,17 @@ void WINAPI entry(void) {
         lb.lbColor != RGB(1,2,3) || !GetStockObject(WHITE_BRUSH) || !SetBkMode(dst, TRANSPARENT) ||
         SetTextColor(dst, RGB(1,2,3)) == CLR_INVALID || SetBkColor(dst, RGB(4,5,6)) == CLR_INVALID || !GdiFlush()) fail(8);
     if (!StretchBlt(dst,0,0,2,2,src,0,0,2,2,SRCCOPY) || ((DWORD *)dst_bits)[1] != 0x00445566) fail(9);
-    if (StretchDIBits(dst,0,0,2,2,0,0,2,2,src_bits,&info,DIB_RGB_COLORS,SRCCOPY) != (int)GDI_ERROR ||
-        SetDIBitsToDevice(dst,0,0,2,2,0,0,0,2,src_bits,&info,DIB_RGB_COLORS) != (int)GDI_ERROR) fail(10);
+    ((DWORD *)dst_bits)[0] = ((DWORD *)dst_bits)[1] = 0;
+    if (StretchDIBits(dst,0,0,2,2,0,0,2,2,src_bits,&info,DIB_RGB_COLORS,SRCCOPY) != 2 ||
+        ((DWORD *)dst_bits)[0] != 0x00112233 || ((DWORD *)dst_bits)[1] != 0x00445566) fail(10);
+    ((DWORD *)dst_bits)[0] = ((DWORD *)dst_bits)[1] = 0;
+    if (SetDIBitsToDevice(dst,0,0,2,2,0,0,0,2,src_bits,&info,DIB_RGB_COLORS) != 2 ||
+        ((DWORD *)dst_bits)[0] != 0x00112233 || ((DWORD *)dst_bits)[1] != 0x00445566) fail(10);
     if (GetObjectW(db, sizeof(bm), &bm) != sizeof(bm)) fail(11);
     if (!SelectObject(dst, old_brush) || !SelectObject(dst, old_pen) || !SelectObject(src, old_src) || !SelectObject(dst, old_dst) || !DeleteObject(sb) || !DeleteObject(db) || !DeleteObject(bitfield) || !DeleteObject(brush) || !DeleteObject(pen) || !DeleteDC(src) || !DeleteDC(dst) || !ReleaseDC(window,window_dc)) fail(12);
-    if (CreateFontIndirectW(NULL) != NULL || CreateFontIndirectA(NULL) != NULL ||
-        CreateFontW(0,0,0,0,0,0,0,0,0,0,0,0,0,0) != NULL ||
-        CreateFontA(0,0,0,0,0,0,0,0,0,0,0,0,0,0) != NULL || GetTextMetricsW(NULL, NULL) ||
+    HFONT wide_font = CreateFontW(0,0,0,0,0,0,0,0,0,0,0,0,0,0), narrow_font = CreateFontA(0,0,0,0,0,0,0,0,0,0,0,0,0,0);
+    if (!wide_font || !narrow_font || !DeleteObject(wide_font) || !DeleteObject(narrow_font)) fail(13);  /* a default font, as on Windows */
+    if (CreateFontIndirectW(NULL) != NULL || CreateFontIndirectA(NULL) != NULL || GetTextMetricsW(NULL, NULL) ||
         GetTextMetricsA(NULL, NULL) || GetTextExtentPoint32W(NULL, L"x", 1, NULL) ||
         GetTextExtentPoint32A(NULL, "x", 1, NULL) || TextOutW(NULL,0,0,L"x",1) || TextOutA(NULL,0,0,"x",1)) fail(13);
     RECT rect = {0,0,10,10}; POINT point = {1,2}; MSG msg = {0}; DWORD process_id = 0;

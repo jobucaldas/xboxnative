@@ -364,12 +364,12 @@ int main(int argc, char** argv) {
     uint32_t rect = 0x4000;
     CHECK(call("SetRect", {rect, 1, 2, 31, 42}) == 1);
     CHECK(mem.r32(rect) == 1 && mem.r32(rect + 4) == 2 && mem.r32(rect + 8) == 31 && mem.r32(rect + 12) == 42);
-    guest.set_last_error(7); CHECK(call("BeginPaint", {0, 0}) == 0 && guest.last_error() == 120);
+    guest.set_last_error(7); CHECK(call("BeginPaint", {0, 0}) == 0 && guest.last_error() == 1400);  // a real route now: no such window
     CHECK(call("DialogBoxParamA", {0, 0, 0, 0, 0}) == uint32_t(-1) && guest.last_error() == 120);
     CHECK(call("SetTimer", {0, 1, 16, 0}) == 1);
     CHECK(call("KillTimer", {0, 1}) == 1);
     CHECK(call("wsprintfA", {0, 0}) == 0 && guest.last_error() == 120);
-    CHECK(host.calls["unsupported:BeginPaint"] == 1 && host.calls["unsupported:DialogBoxParamA"] == 1);
+    CHECK(host.calls["unsupported:BeginPaint"] == 0 && host.calls["unsupported:DialogBoxParamA"] == 1);
     CHECK(call("GetMessageW", {0x4100, 0, 0, 0}) == 0 && mem.r32(0x4100 + 4) == 0x12);
     CHECK(call("SetWindowPos", {0x1111, 0xffffffffu, 0, 0, 0, 0, 0}) == 1);
     CHECK(call("SetWindowLongPtrW", {0x1111, uint32_t(-4), 0x4321}) == 0 && call("GetWindowLongPtrW", {0x1111, uint32_t(-4)}) == 0x4321);
