@@ -6,7 +6,6 @@ proof. This inventory deliberately does not equate routing with implementation.
 """
 import argparse
 import csv
-import os
 import pathlib
 import re
 
@@ -43,6 +42,9 @@ def audit(source):
         if kind == 'uwph':
             status = 'game-asset'
             evidence = 'Unmodified game-supplied baselib; loader owned by prun'
+        if kind == 'wine-pe':
+            status = 'donor-unverified'
+            evidence = 'Wine PE donor built from pinned source; loader initialization and console behavior unverified'
         if (dll, symbol) in tail and dll != 'imm32.dll':
             kind = 'native-tail'
             status, evidence = 'native-tail', 'pe_tail explicit native allowlist; console semantics unverified'
@@ -70,14 +72,14 @@ def audit(source):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=pathlib.Path,
-        default=pathlib.Path(os.environ.get('RUNS_ROOT', pathlib.Path(__file__).resolve().parents[3] / 'out')) / 'research/u32m-wave-gap.csv')
+        default=ROOT / 'research/wine-coverage/megabonk-imports-vs-wine.csv')
     args = parser.parse_args()
     with args.source.open(newline='') as source:
         rows = audit(source)
-    todo = [row for row in rows if row['status'] in ('missing', 'native-export-unverified', 'record-builtin-partial')]
+    todo = [row for row in rows if row['status'] in ('missing', 'native-export-unverified', 'record-builtin-partial', 'donor-unverified')]
     for name, selected in [('sysx-route-audit.csv', rows), ('sysx-todo.csv', todo)]:
         with (ROOT / 'research' / name).open('w', newline='') as output:
-            writer = csv.DictWriter(output, FIELDS)
+            writer = csv.DictWriter(output, FIELDS, lineterminator='\n')
             writer.writeheader()
             writer.writerows(selected)
     print(f'{len(rows)} owned imports; {len(todo)} missing or Xbox-unverified; '
