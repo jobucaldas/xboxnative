@@ -18,6 +18,10 @@ OWNED = {
 }
 FIELDS = ['dll', 'symbol', 'console_route', 'wine_class', 'verdict',
           'tree_route', 'status', 'priority', 'evidence']
+TODO_STATUSES = frozenset({
+    'missing', 'native-export-unverified', 'record-builtin-partial',
+    'donor-unverified',
+})
 
 
 def audit(source):
@@ -76,7 +80,7 @@ def main():
     args = parser.parse_args()
     with args.source.open(newline='') as source:
         rows = audit(source)
-    todo = [row for row in rows if row['status'] in ('missing', 'native-export-unverified', 'record-builtin-partial', 'donor-unverified')]
+    todo = [row for row in rows if row['status'] in TODO_STATUSES]
     for name, selected in [('sysx-route-audit.csv', rows), ('sysx-todo.csv', todo)]:
         with (ROOT / 'research' / name).open('w', newline='') as output:
             writer = csv.DictWriter(output, FIELDS, lineterminator='\n')
