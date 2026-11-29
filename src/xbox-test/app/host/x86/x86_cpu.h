@@ -873,7 +873,7 @@ struct Cpu {
                 }
                 setreg(modrm_reg, n, count); setf(CF, !v); setf(ZF, count == 0); return;
             }
-            if (!v) { setf(ZF, 1); return; }  // the destination is left alone (undefined by the manual, unchanged on real CPUs)
+            if (!v) { setf(ZF, 1); return; }  // the destination is left alone (undefined by Intel SDM; documented on AMD, observed on Intel)
             if (op == 0xBC) { while (!((v >> i) & 1)) ++i; } else { i = bits - 1; while (!((v >> i) & 1)) --i; }
             setreg(modrm_reg, n, i); setf(ZF, 0); return; }
         case 0xA3: { Rm r = modrm(); bt(r, modrm_reg, n, 0); return; }
@@ -899,8 +899,15 @@ struct Cpu {
         case 0xC0: case 0xC1: {  // xadd r/m, r
             unsigned sz = (op & 1) ? n : 1; Rm r = modrm();
             uint32_t dst = rd(r, sz), src = getreg(modrm_reg, sz);
-            uint32_t sum = alu(0, dst, src, sz);
-            setreg(modrm_reg, sz, dst); wr(r, sz, sum); return; }  // the sum lands last: xadd eax, eax doubles eax
+            uint32_t saved_flags = eflags, sum = alu(0, dst, src, sz);
+            // Commit a memory store before updating the source register so a faulting write leaves the register
+            // and flags intact for SEH/CoW retry. For register destinations, write sum last so `xadd eax, eax` doubles eax.
+            if (r.isreg) { setreg(modrm_reg, sz, dst); wr(r, sz, sum); }
+            else {
+                try { wr(r, sz, sum); } catch (...) { eflags = saved_flags; throw; }
+                setreg(modrm_reg, sz, dst);
+            }
+            return; }
         case 0xC7: {  // group 9: cmpxchg8b (and rdrand/rdseed under its prefixes)
             Rm r = modrm();
             if (modrm_reg == 1) {
@@ -1147,9 +1154,11 @@ struct Cpu {
         uint64_t dst = rd(r, n) & m, src = getreg(regno, n) & m;
         uint32_t out;
         if (right) {
+            // 16-bit counts 17..31 are architecturally undefined; tests skip them.
             if (cnt > bits) { out = 0; setf(CF, 0); }
             else { uint64_t v = (dst >> cnt) | (src << (bits - cnt)); out = uint32_t(v) & m; setf(CF, (dst >> (cnt - 1)) & 1); }
         } else {
+            // 16-bit counts 17..31 are architecturally undefined; tests skip them.
             if (cnt > bits) { out = 0; setf(CF, 0); }
             else { uint64_t v = (dst << cnt) | (src >> (bits - cnt)); out = uint32_t(v) & m; setf(CF, (dst >> (bits - cnt)) & 1); }
         }

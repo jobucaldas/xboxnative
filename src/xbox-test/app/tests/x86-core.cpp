@@ -2276,7 +2276,7 @@ int main(int argc, char** argv) {
     };
     for (auto& s : suites) { int before = failures; s.fn(); if (failures == before) printf("%s\n", s.pass); else printf("X86-CORE FAIL: %s\n", s.name); }
     { int before = failures; stage2::run_all();
-      if (failures == before) printf("X86-CORE PASS: stage 2 bt/bts/btr/btc (register, memory, signed offsets, imm8), bsf/bsr/tzcnt/lzcnt, xadd/cmpxchg/cmpxchg8b (lock), shld/shrd, bswap, setcc/cmovcc/jcc, pinsrw/pextrw and an MSVC-style corpus match this machine's CPU (%llu cases)\n", (unsigned long long)stage2::cases); }
+      if (failures == before) printf("X86-CORE PASS: stage 2 bt/bts/btr/btc (register, memory, signed offsets, imm8), bsf/bsr/tzcnt/lzcnt, xadd/cmpxchg/cmpxchg8b (lock), shld/shrd, bswap, setcc/cmovcc/jcc, pinsrw/pextrw and an MSVC-style corpus match this machine's CPU (%llu differential cases, %llu fault checks, %llu skipped on host CPU)\n", (unsigned long long)stage2::cases, (unsigned long long)stage2::fault_cases, (unsigned long long)stage2::skipped); }
     int dbt_before = failures; test_dbt_counter();
     if (failures != dbt_before) printf("X86-CORE FAIL: dbt-counter\n");
     int seh_before = failures; test_guest_seh();

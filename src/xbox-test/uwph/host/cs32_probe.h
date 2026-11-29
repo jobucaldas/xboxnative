@@ -14,9 +14,9 @@ static bool execute(void* p, unsigned* result) {
     __try { *result=((unsigned(*)())p)(); return true; }
     __except(fault(GetExceptionInformation())) { return false; }
 }
-// Stage-0 WoW64 re-confirmation (issue #169). Every entry point is resolved at run time from a module that is
-// already mapped, so the import table gains nothing and the strict UWP import check stays clean. A missing export
-// is a logged result, never a failure.
+// Stage-0 WoW64 re-confirmation (issue #169). Each probed API is resolved at run time from an already-mapped
+// module via GetModuleHandleW + GetProcAddress (both in WINAPI_PARTITION_APP / windowsapp.lib), so none of the
+// probed WoW64/ntdll/FromApp symbols are imported statically. A missing export is a logged result, never a failure.
 static HMODULE loaded(const wchar_t* name) { return GetModuleHandleW(name); }
 static FARPROC resolve(const char* name, const wchar_t* const* mods, const wchar_t** from) {
     for(; *mods; ++mods) {

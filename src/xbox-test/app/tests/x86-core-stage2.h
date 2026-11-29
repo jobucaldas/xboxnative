@@ -13,6 +13,8 @@ namespace stage2 {
 constexpr uint32_t WINDOW = 1024, CENTER = 512;  // scratch window; pointer registers hold its centre
 static uint8_t* jit_page = nullptr;
 static uint64_t cases = 0;
+static uint64_t fault_cases = 0;
+static uint64_t skipped = 0;
 static int printed = 0;
 
 // Runs `code` (an instruction sequence, `ret` appended) natively with the given registers, flags and memory.
@@ -28,7 +30,7 @@ static void native_run(const std::vector<uint8_t>& code, uint32_t r[8], uint32_t
     uint64_t rax = v[EAX], rcx = v[ECX], rdx = v[EDX], rbx = v[EBX], rsi = v[ESI], rdi = v[EDI], out;
     asm volatile("push %[fi]\n\tpopfq\n\tcall *%[fn]\n\tpushfq\n\tpop %[fo]"
                  : "+a"(rax), "+c"(rcx), "+d"(rdx), "+b"(rbx), "+S"(rsi), "+D"(rdi), [fo] "=&r"(out)
-                 : [fi] "r"(uint64_t(fl | 2u)), [fn] "r"(jit_page) : "cc", "memory");
+                 : [fi] "r"(uint64_t(fl | 2u)), [fn] "r"(jit_page) : "cc", "memory", "xmm1");
     r[EAX] = uint32_t(rax); r[ECX] = uint32_t(rcx); r[EDX] = uint32_t(rdx); r[EBX] = uint32_t(rbx); r[ESI] = uint32_t(rsi); r[EDI] = uint32_t(rdi);
     fl = uint32_t(out);
 }
@@ -105,7 +107,7 @@ static void test_bt_immediate(Machine& m) {
         std::vector<uint8_t> enc{0x0F, 0xBA, uint8_t((mem ? 0x03 : 0xC0) | digit << 3), 3};
         FaultKind k = exec_fault(m, enc, 0, 0, 0, false);
         EXPECT(k == FaultKind::InvalidOpcode, "0f ba /%d must be an invalid opcode, got fault kind %d", digit, int(k));
-        ++cases;
+        ++fault_cases;
     }
 }
 // BSF/BSR (and TZCNT/LZCNT with F3 on hosts that have them). A zero source sets ZF and leaves the destination alone.
@@ -114,7 +116,7 @@ static void test_bit_scan(Machine& m) {
     if (__get_cpuid_count(7, 0, &a, &b, &c, &d)) bmi = b >> 3 & 1;
     if (__get_cpuid(0x80000001u, &a, &b, &c, &d)) lzcnt = c >> 5 & 1;
     for (unsigned sz : {4u, 2u}) for (uint8_t opc : {0xBC, 0xBD}) for (int mem = 0; mem < 2; ++mem) for (int f3 = 0; f3 < 2; ++f3) {
-        if (f3 && ((opc == 0xBC && !bmi) || (opc == 0xBD && !lzcnt))) continue;
+        if (f3 && ((opc == 0xBC && !bmi) || (opc == 0xBD && !lzcnt))) { skipped += (std::size(some) + 12) * std::size(flag_sets); continue; }
         std::vector<uint8_t> body{0x0F, opc, uint8_t(mem ? 0x03 : 0xC1)};
         std::vector<uint8_t> enc = with66(sz, body); if (f3) enc.insert(enc.begin(), 0xF3);
         Probe p{enc, mem ? EBX : -1, f3 ? "tzcnt/lzcnt" : "bsf/bsr"};
@@ -142,6 +144,24 @@ static void test_xadd_cmpxchg(Machine& m) {
             for (uint32_t fl : {0u, CF | ZF | SF | OF | PF | AF}) diff(m, p, in, fl, init, CF | PF | AF | ZF | SF | OF);
         }
     }
+    // Precise fault check: a faulting xadd store to a read-only page must leave the source register and memory unchanged.
+    for (int lock = 0; lock < 2; ++lock) for (unsigned sz : {1u, 2u, 4u}) {
+        std::vector<uint8_t> enc = with66(sz, {0x0F, uint8_t(sz == 1 ? 0xC0 : 0xC1), 0x0B});
+        if (lock) enc.insert(enc.begin(), 0xF0);
+        m.mem.protect(Machine::DATA, Memory::PAGE, PROT_R | PROT_W);
+        m.mem.w32(Machine::DATA + CENTER, 0x11223344u);
+        m.mem.protect(Machine::DATA, Memory::PAGE, PROT_R);
+        setup(m, enc, 0, 0x55667788u, 0, false);
+        m.cpu.reg[EBX] = Machine::DATA + CENTER;
+        m.cpu.eflags = 2u | CF | OF;
+        FaultKind fk = fault_of([&] { m.cpu.run(0); });
+        EXPECT(fk == FaultKind::AccessViolation, "xadd [ro] sz=%u lock=%d must fault with AccessViolation, got %d", sz, lock, int(fk));
+        EXPECT(m.cpu.reg[ECX] == 0x55667788u, "xadd [ro] sz=%u lock=%d clobbered src reg: got %08x", sz, lock, m.cpu.reg[ECX]);
+        EXPECT(m.cpu.eflags == (2u | CF | OF), "xadd [ro] sz=%u lock=%d clobbered eflags: got %x", sz, lock, m.cpu.eflags);
+        EXPECT(m.mem.r32(Machine::DATA + CENTER) == 0x11223344u, "xadd [ro] sz=%u lock=%d modified read-only memory", sz, lock);
+        m.mem.protect(Machine::DATA, Memory::PAGE, PROT_R | PROT_W);
+        ++fault_cases;
+    }
 }
 static void test_cmpxchg8b(Machine& m) {
     for (int lock = 0; lock < 2; ++lock) {
@@ -154,6 +174,7 @@ static void test_cmpxchg8b(Machine& m) {
         }
     }
     EXPECT(exec_fault(m, {0x0F, 0xC7, 0xCE}, 0, 0, 0, false) == FaultKind::InvalidOpcode, "cmpxchg8b with a register operand must be an invalid opcode");
+    ++fault_cases;
 }
 // SHLD/SHRD by imm8 and by CL. Count 0 changes nothing; OF is defined for count 1 only; 16-bit counts above 16 are
 // architecturally undefined and skipped.
@@ -196,36 +217,30 @@ static void test_bswap_setcc_cmov_jcc(Machine& m) {
     }
 }
 
-// pinsrw / pextrw (66 0F C4 / C5): every lane, register and memory sources; pextrw from memory is invalid.
+// pinsrw / pextrw (66 0F C4 / C5): every lane (and imm >= 8 masking), register and memory sources,
+// run differentially against this machine's CPU via movdqu load/store around xmm1. pextrw from memory is invalid.
 static void test_pinsrw_pextrw(Machine& m) {
-    for (unsigned lane = 0; lane < 8; ++lane) {
-        uint16_t src[8]; for (auto& w : src) w = uint16_t(lcg());
-        uint32_t gp = lcg();
-        // pextrw eax, xmm1, lane
-        memcpy(m.cpu.xmm.r[1], src, 16);
-        exec(m, {0x66, 0x0F, 0xC5, 0xC1, uint8_t(lane)}, 0xdeadbeefu, 0, 0, false);
-        EXPECT(m.cpu.reg[EAX] == src[lane], "pextrw lane %u: got %08x want %04x", lane, m.cpu.reg[EAX], src[lane]);
-        // pinsrw xmm1, ecx, lane (uses CX only) and pinsrw xmm1, [mem], lane
-        memcpy(m.cpu.xmm.r[1], src, 16);
-        exec(m, {0x66, 0x0F, 0xC4, 0xC9, uint8_t(lane)}, 0, gp, 0, false);
-        uint16_t want[8]; memcpy(want, src, 16); want[lane] = uint16_t(gp);
-        EXPECT(!memcmp(m.cpu.xmm.r[1], want, 16), "pinsrw reg lane %u", lane);
-        memcpy(m.cpu.xmm.r[1], src, 16); m.mem.w32(Machine::DATA, gp);
-        exec(m, {0x66, 0x0F, 0xC4, 0x0D, 0x00, 0x00, 0x02, 0x00, uint8_t(lane)}, 0, 0, 0, false);
-        EXPECT(!memcmp(m.cpu.xmm.r[1], want, 16), "pinsrw mem lane %u", lane);
-        // the immediate is masked to three bits
-        memcpy(m.cpu.xmm.r[1], src, 16);
-        exec(m, {0x66, 0x0F, 0xC5, 0xC1, uint8_t(lane | 0xf8)}, 0, 0, 0, false);
-        EXPECT(m.cpu.reg[EAX] == src[lane], "pextrw imm mask lane %u", lane);
-        cases += 4;
+    for (unsigned lane = 0; lane < 8; ++lane) for (uint8_t hi : {uint8_t(0), uint8_t(0xf8)}) {
+        uint8_t imm = uint8_t(lane | hi);
+        uint32_t in[8]; regs(in); uint8_t init[WINDOW]; fill_window(init);
+        // movdqu xmm1, [ebx]; pextrw eax, xmm1, imm
+        diff(m, Probe{{0xF3, 0x0F, 0x6F, 0x0B, 0x66, 0x0F, 0xC5, 0xC1, imm}, EBX, "pextrw"}, in, 0, init, ALL_FLAGS);
+        // movdqu xmm1, [ebx]; pinsrw xmm1, ecx, imm; movdqu [ebx+16], xmm1
+        diff(m, Probe{{0xF3, 0x0F, 0x6F, 0x0B, 0x66, 0x0F, 0xC4, 0xC9, imm, 0xF3, 0x0F, 0x7F, 0x4B, 0x10}, EBX, "pinsrw reg"}, in, 0, init, ALL_FLAGS);
+        // movdqu xmm1, [ebx]; pinsrw xmm1, word ptr [ebx+32], imm; movdqu [ebx+16], xmm1
+        diff(m, Probe{{0xF3, 0x0F, 0x6F, 0x0B, 0x66, 0x0F, 0xC4, 0x4B, 0x20, imm, 0xF3, 0x0F, 0x7F, 0x4B, 0x10}, EBX, "pinsrw mem"}, in, 0, init, ALL_FLAGS);
     }
     EXPECT(exec_fault(m, {0x66, 0x0F, 0xC5, 0x01, 0}, 0, 0, 0, false) == FaultKind::InvalidOpcode, "pextrw with a memory source must be invalid");
+    ++fault_cases;
 }
 
 // ---- MSVC-style corpus ----
 // One routine in the shape cl.exe emits for bit sets, hashing, reference counts and branch-free selection, written
 // with only EAX/ECX/EDX/ESI/EDI and EBX as the window centre so the same bytes run natively and in the interpreter.
 // EAX is an LCG state, ECX the loop count, EDI the running checksum. No stack, no absolute addresses.
+// IMPORTANT: native_run executes these bytes in 64-bit mode, while the interpreter decodes them as 32-bit x86.
+// Keep the corpus REX-free (no 0x40-0x4F bytes, which are 1-byte inc/dec in 32-bit mode but REX prefixes in 64-bit)
+// and avoid 64-bit-only encodings (r8-r15, 64-bit operand sizes, RIP-relative addressing) so both sides decode identically.
 asm(".text\n.globl x86_corpus_begin\n.globl x86_corpus_end\n.intel_syntax noprefix\n"
     "x86_corpus_begin:\n"
     "  mov ecx, 160\n"
