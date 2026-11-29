@@ -102,6 +102,7 @@ void WINAPI entry(void) {
     if (closesocket(cli) != 0 || closesocket(acc) != 0 || closesocket(srv) != 0) fail(30);
 
     if (WSACleanup() != 0) fail(39);
+    if (WSACleanup() != SOCKET_ERROR || WSAGetLastError() != WSANOTINITIALISED) fail(44);
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) fail(40);
 
     SOCKET u1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);

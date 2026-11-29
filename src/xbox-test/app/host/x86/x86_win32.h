@@ -3215,12 +3215,14 @@ inline void register_ws2(Registry& r, Host& h) {
         if (q.result && q.last_error) c.mem.w32(c.fs_base + 0x34, q.last_error);
         return uint32_t(q.result);
     };
-    auto cleanup = [&h, count](Cpu& c) -> uint32_t {
+    auto cleanup = [&h, count, fail_err](Cpu& c) -> uint32_t {
         count("WSACleanup");
+        // Never forward an unmatched WSACleanup to the host process, which may hold its own Winsock session.
+        if (!h.socket_call || h.wsa_startup_count == 0) return fail_err(c, 10093);
         Host::SocketCall q{}; q.kind = Host::SocketCall::Kind::Cleanup;
         // The last guest cleanup retires every open socket token first, so a native handle the OS reuses can never hit a stale entry.
         if (h.wsa_startup_count == 1) h.close_open_sockets();
-        if (h.socket_call) h.socket_call(q);
+        h.socket_call(q);
         if (q.result == 0 && h.wsa_startup_count > 0) --h.wsa_startup_count;
         if (q.result && q.last_error) c.mem.w32(c.fs_base + 0x34, q.last_error);
         return uint32_t(q.result);

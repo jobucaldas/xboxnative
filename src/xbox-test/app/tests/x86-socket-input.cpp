@@ -248,8 +248,14 @@ int main() {
             CHECK(call("ws2_32.dll", "WSACleanup", {}) == 0 && host.wsa_startup_count == 1 && host.lookup_socket(s_open, resolved) && closed_count == closed_before);
             CHECK(call("ws2_32.dll", "WSACleanup", {}) == 0 && host.wsa_startup_count == 0 &&
                   !host.lookup_socket(s_open, resolved) && closed_count == closed_before + 1 && host.native_sockets.empty());
+            const unsigned before_extra = socket_host_calls;
+            guest.set_last_error(0);
+            CHECK(call("ws2_32.dll", "WSACleanup", {}) == 0xffffffffu && guest.last_error() == 10093u &&
+                  socket_host_calls == before_extra && host.wsa_startup_count == 0);
         }
         host.socket_call = {};
+        guest.set_last_error(0);
+        CHECK(call("ws2_32.dll", "WSACleanup", {}) == 0xffffffffu && guest.last_error() == 10093u);
     }
 
     auto xinput = reg.ordinals.at({"xinput1_3.dll", 2}); CHECK(xinput == Registry::key_sym("XInputGetState"));
