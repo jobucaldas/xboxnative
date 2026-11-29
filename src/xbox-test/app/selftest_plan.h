@@ -162,6 +162,12 @@ inline std::string verdict(const std::string& mode, bool finished, bool executed
         if (code == 86) return "BLOCKED depth-test";
         if (code == 90) return "BLOCKED texture-array-copy";
         if (code == 94) return "BLOCKED bc1-copy";
+        // 98 = every compute call succeeded but the UAV words are not the
+        // pattern; 101 = every tessellation call succeeded but the pixels are
+        // not the patch's (u,v) colours. (96/97 and 99/100 are creation and
+        // Map failures: FAIL.)
+        if (code == 98) return "BLOCKED compute-readback";
+        if (code == 101) return "BLOCKED tessellation";
         // 95 = a Wine host: the four Wine-gated passes did not run, so the
         // run must never count as a pass — the console's D3D11-on-12 runs
         // them in full.

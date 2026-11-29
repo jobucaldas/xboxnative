@@ -135,6 +135,11 @@ int main() {
     assert(verdict("d3d11", true, true, 86) == "BLOCKED depth-test");
     assert(verdict("d3d11", true, true, 90) == "BLOCKED texture-array-copy");
     assert(verdict("d3d11", true, true, 94) == "BLOCKED bc1-copy");
+    assert(verdict("d3d11", true, true, 98) == "BLOCKED compute-readback");
+    assert(verdict("d3d11", true, true, 101) == "BLOCKED tessellation");
+    assert(verdict("d3d11", true, true, 96) == "FAIL exit-96");   // creation failure stays a failure
+    assert(verdict("d3d11", true, true, 100) == "FAIL exit-100");
+    assert(verdict("d3d12", true, true, 98) == "FAIL exit-98");   // not the d3d12 fixture's code
     // 95 = a Wine host: the gated passes did not run, so never a pass.
     assert(verdict("d3d11", true, true, 95) == "BLOCKED wine-host");
     assert(verdict("d3d11", true, true, 50) == "FAIL exit-50");   // a step failure stays a failure
