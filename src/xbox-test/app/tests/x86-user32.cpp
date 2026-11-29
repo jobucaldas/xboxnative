@@ -475,7 +475,7 @@ int main(int argc, char** argv) {
     CHECK(call("DialogBoxParamA", {0, 0, 0, 0, 0}) == uint32_t(-1) && guest.last_error() == 120);
     CHECK(call("SetTimer", {0, 1, 16, 0}) == 1);
     CHECK(call("KillTimer", {0, 1}) == 1);
-    CHECK(call("wsprintfA", {0, 0}) == 0 && guest.last_error() == 120);
+    CHECK(call("wsprintfA", {0, 0}) == 0 && guest.last_error() == 87);
     CHECK(host.calls["unsupported:BeginPaint"] == 0 && host.calls["unsupported:DialogBoxParamA"] == 1);
     CHECK(call("GetMessageW", {0x4100, 0, 0, 0}) == 0 && mem.r32(0x4100 + 4) == 0x12);
     CHECK(call("SetWindowPos", {0x1111, 0xffffffffu, 0, 0, 0, 0, 0}) == 1);
@@ -1169,6 +1169,128 @@ int main(int argc, char** argv) {
         // an unmapped module base fails without faulting
         u_set_err(0); um.w(wout, 0x5555u, 2); CHECK(ucall("LoadStringW", {0xFFFFF000u, 1, wout, 16}) == 0 && um.r(wout, 2) == 0 && u_err() == 1813);
         guest.set_last_error(0); CHECK(call("LoadStringW", {pe_base, 1, 0x6000, 16}) == 5 && guest.last_error() == 0);  // restored image resolves again
+
+        // Standalone BeginPaint / EndPaint (register_win32): DC creation, PAINTSTRUCT zero/fill, release, error paths.
+        {
+            const uint32_t ps = 0x19000, hwnd_bp = 0xD0F20001u;
+            uintptr_t released_dc = 0;
+            uh.window_handles[hwnd_bp] = 0xCAFE;
+            uh.window_call = [](Host::WindowCall& q) {
+                if (q.name == "GetClientRect" && q.args[0] == 0xCAFE) {
+                    const int32_t rc[4] = {10, 20, 330, 260};
+                    q.output.resize(16);
+                    std::memcpy(q.output.data(), rc, 16);
+                    q.supported = true; q.result = 1;
+                }
+            };
+            uh.get_dc = [](uintptr_t n) -> uintptr_t { return n == 0xCAFE ? 0xDC01 : 0; };
+            uh.release_dc = [&](uintptr_t n, uintptr_t d) { released_dc = d; return n == 0xCAFE && d == 0xDC01; };
+            for (uint32_t off = 0; off < 64; off += 4) um.w32(ps + off, 0xA5A5A5A5u);
+            const uint32_t bp_dc = ucall("BeginPaint", {hwnd_bp, ps});
+            CHECK(bp_dc != 0 && um.r32(ps) == bp_dc && um.r32(ps + 4) == 1 &&
+                  um.r32(ps + 8) == 0 && um.r32(ps + 12) == 0 && um.r32(ps + 16) == 320 && um.r32(ps + 20) == 240);
+            bool rest_zero = true;
+            for (uint32_t off = 24; off < 64; off += 4) if (um.r32(ps + off) != 0) rest_zero = false;
+            CHECK(rest_zero && uh.dc_handles.count(bp_dc));
+            CHECK(ucall("EndPaint", {hwnd_bp, ps}) == 1 && released_dc == 0xDC01 && !uh.dc_handles.count(bp_dc));
+            u_set_err(0); CHECK(ucall("EndPaint", {hwnd_bp, ps}) == 0 && u_err() == 6);
+            u_set_err(0); CHECK(ucall("BeginPaint", {hwnd_bp, 0}) == 0 && u_err() == 87);
+            uh.window_handles.erase(hwnd_bp);
+            uh.window_call = {}; uh.get_dc = {}; uh.release_dc = {};
+        }
+
+        // MsgWaitForMultipleObjects / MsgWaitForMultipleObjectsEx: validation, wake masks, timer wake, Guest sync handles.
+        {
+            u_set_err(0); CHECK(ucall("MsgWaitForMultipleObjects", {64, 0x19100, 0, 0, 0}) == 0xffffffffu && u_err() == 87);
+            u_set_err(0); CHECK(ucall("MsgWaitForMultipleObjects", {1, 0, 0, 0, 0}) == 0xffffffffu && u_err() == 87);
+            u_set_err(0); CHECK(ucall("MsgWaitForMultipleObjectsEx", {0, 0, 0, 0, 8}) == 0xffffffffu && u_err() == 87);
+            CHECK(ucall("MsgWaitForMultipleObjects", {0, 0, 0, 0, 0x0008u}) == 258u);
+            CHECK(ucall("PostThreadMessageA", {my_tid, 0x8100u, 1, 2}) == 1);
+            CHECK(ucall("MsgWaitForMultipleObjects", {0, 0, 0, 0, 0x0010u}) == 258u);      // QS_TIMER does not match posted msg
+            CHECK(ucall("MsgWaitForMultipleObjects", {0, 0, 0, 0, 0x0008u}) == 0u);        // QS_POSTMESSAGE wakes nCount==0
+            CHECK(ucall("PeekMessageA", {msg_out, 0, 0, 0, 1}) == 1);
+            const uint32_t mw_timer = ucall("SetTimer", {0, 0, 1, 0});
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            CHECK(ucall("MsgWaitForMultipleObjectsEx", {0, 0, 50, 0x0010u, 0}) == 0u);    // thread timer wakes QS_TIMER
+            CHECK(ucall("KillTimer", {0, mw_timer}) == 1);
+            while (ucall("PeekMessageA", {msg_out, 0, 0, 0, 1}) == 1) {}
+
+            // Guest-wired handles + posted wake event (returns WAIT_OBJECT_0 + nCount, and MWMO_WAITALL behavior).
+            const auto saved_wc = std::move(host.window_call);
+            host.window_call = {};
+            const uint32_t g_tid = 0x6601, g_msg_out = 0x19300;
+            mem.w32(guest.cur_teb + 0x24, g_tid);
+            auto kcall = [&](const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
+                unsigned index = 0; for (uint32_t v : args) mem.w32(cpu.reg[ESP] + 4 + 4 * index++, v);
+                return reg.map.at({"kernel32.dll", Registry::key_sym(name)}).fn(cpu);
+            };
+            const uint32_t ev_unsig = kcall("CreateEventA", {0, 1, 0, 0});
+            const uint32_t ev_sig = kcall("CreateEventA", {0, 1, 1, 0});
+            mem.w32(0x19200, ev_unsig);
+            mem.w32(0x19204, ev_sig);
+            CHECK(call("MsgWaitForMultipleObjects", {1, 0x19200, 0, 0, 0x0008u}) == 258u);
+            CHECK(call("PostThreadMessageA", {g_tid, 0x8201u, 11, 22}) == 1);
+            CHECK(call("MsgWaitForMultipleObjects", {1, 0x19200, 0, 0, 0x0008u}) == 1u);   // WAIT_OBJECT_0 + 1
+            CHECK(call("MsgWaitForMultipleObjects", {1, 0x19204, 0, 0, 0x0008u}) == 0u);   // signaled handle wins at index 0
+            CHECK(call("MsgWaitForMultipleObjectsEx", {1, 0x19204, 0, 0x0008u, 1u}) == 0u); // MWMO_WAITALL: handle signaled + msg ready
+            CHECK(call("PeekMessageA", {g_msg_out, 0, 0, 0, 1}) == 1);
+            CHECK(call("MsgWaitForMultipleObjectsEx", {1, 0x19204, 0, 0x0008u, 1u}) == 258u); // MWMO_WAITALL: msg consumed -> timeout
+            guest.set_last_error(0);
+            mem.w32(0x19208, 0xdeadbeefu);
+            CHECK(call("MsgWaitForMultipleObjectsEx", {1, 0x19208, 10, 0x0008u, 1u}) == 0xffffffffu && guest.last_error() == 6u);
+            CHECK(kcall("CloseHandle", {ev_unsig}) == 1 && kcall("CloseHandle", {ev_sig}) == 1);
+            host.window_call = std::move(saved_wc);
+        }
+
+        // wsprintfA: format specifiers, 64-bit args, %.0u zero, 1023-char cap, error checks, and cdecl stack contract.
+        {
+            const uint32_t wdst = 0x1a000, wfmt = 0x1a800, ws1 = 0x1aa00, ws2 = 0x1aa40;
+            um.write_bytes(ws1, "hello", 6);
+            put_wide(um, ws2, u"Wide");
+            auto fmt_call = [&](const char* f, std::initializer_list<uint32_t> args) -> std::string {
+                um.write_bytes(wfmt, f, uint32_t(std::strlen(f) + 1));
+                um.w32(uc.reg[ESP] + 4, wdst);
+                um.w32(uc.reg[ESP] + 8, wfmt);
+                unsigned slot = 2;
+                for (uint32_t v : args) um.w32(uc.reg[ESP] + 4 + 4 * slot++, v);
+                const uint32_t len = ur.map.at({"user32.dll", "wsprintfa"}).fn(uc);
+                const std::string got = um.read_cstr(wdst, 2048);
+                CHECK(len == got.size());
+                return got;
+            };
+            CHECK(fmt_call("%d %i %u %o %#x %#X %08X %%", {uint32_t(-42), uint32_t(-7), 99u, 0755u, 0xabu, 0xabu, 0x1fu}) ==
+                  "-42 -7 99 755 0xab 0XAB 0000001F %");
+            CHECK(fmt_call("%-6s|%6s|%.3s|%.0u|%p", {ws1, ws1, ws1, 0u, 0x12345678u}) ==
+                  "hello | hello|hel|0|0x12345678");
+            CHECK(fmt_call("%c|%lc|%S|%ls|%hd|%I64d|%I64u", {'Z', uint32_t('W'), ws2, ws2, 0x1ffffu, 0xfffffffeu, 0xffffffffu, 5u, 1u}) ==
+                  "Z|W|Wide|Wide|-1|-2|4294967301");
+
+            // 1023-character truncation limit + NUL terminator.
+            std::string long_in(1200, 'A');
+            um.write_bytes(0x1b000, long_in.c_str(), uint32_t(long_in.size() + 1));
+            um.write_bytes(wfmt, "%s", 3);
+            um.w32(uc.reg[ESP] + 4, wdst); um.w32(uc.reg[ESP] + 8, wfmt); um.w32(uc.reg[ESP] + 12, 0x1b000);
+            CHECK(ur.map.at({"user32.dll", "wsprintfa"}).fn(uc) == 1023u);
+            CHECK(um.r8(wdst + 1023u) == 0 && um.read_cstr(wdst, 2048).size() == 1023u);
+
+            // Real mapped cdecl thunk preserves ESP (caller cleans varargs).
+            const uint32_t ws_thunk = ut.add(ur.map.at({"user32.dll", "wsprintfa"}));
+            map_thunk_page(um, ut);
+            um.write_bytes(wfmt, "v=%d", 5);
+            const uint32_t esp_before = uc.reg[ESP];
+            uc.push(77u); uc.push(wfmt); uc.push(wdst);
+            uc.push(ut.sentinel());
+            uc.eip = ws_thunk;
+            uc.run(ut.sentinel());
+            CHECK(uc.reg[EAX] == 4u && um.read_cstr(wdst, 64) == "v=77" && uc.reg[ESP] == esp_before - 12u);
+            uc.reg[ESP] = esp_before;
+
+            // Unwritable destination returns 0 + ERROR_INVALID_PARAMETER.
+            um.map(0x40000, 0x1000, PROT_R);
+            u_set_err(0);
+            um.w32(uc.reg[ESP] + 4, 0x40000); um.w32(uc.reg[ESP] + 8, wfmt);
+            CHECK(ur.map.at({"user32.dll", "wsprintfa"}).fn(uc) == 0u && u_err() == 87u);
+        }
     }
 
     // Memory::read_bytes and write_bytes fault instead of wrapping a range that crosses 4 GiB onto low memory.

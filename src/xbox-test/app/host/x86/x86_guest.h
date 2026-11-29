@@ -1537,6 +1537,9 @@ inline void Guest::register_all() {
     reg.map.clear();
     reg.ordinals.clear();
     register_win32(reg, host);  // the stage-1 allowlist stays the base surface
+    host.sync_wait_multiple_fn = [this](Cpu& c, uint32_t count, uint32_t handles, bool wait_all, uint32_t timeout, bool allow_empty) {
+        return sync_wait_multiple(c, count, handles, wait_all, timeout, allow_empty);
+    };
     host.thread_exists = [this](uint32_t id) { for (const auto& t : thread_ids) if (t.second == id) return true; return false; };  // PostThreadMessage targets
     register_xinput(reg, host);
     register_dinput8(reg, host);
@@ -2496,10 +2499,6 @@ inline void Guest::register_all() {
         return wait_multiple(c,c.arg(3),c.arg(2)!=0); });
     reg.add("kernel32.dll", "WaitForMultipleObjectsEx", Conv::Stdcall, 5, [wait_multiple](Cpu& c) -> uint32_t {
         return wait_multiple(c,c.arg(3),c.arg(2)!=0); });
-    reg.add("user32.dll", "MsgWaitForMultipleObjects", Conv::Stdcall, 5, [wait_multiple](Cpu& c) -> uint32_t {
-        return wait_multiple(c,c.arg(3),c.arg(2)!=0,true); });
-    reg.add("user32.dll", "MsgWaitForMultipleObjectsEx", Conv::Stdcall, 5, [wait_multiple](Cpu& c) -> uint32_t {
-        return wait_multiple(c,c.arg(2),(c.arg(4)&1u)!=0,true); });
     reg.add("kernel32.dll", "GetExitCodeThread", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         // A poll is a yield point: pending bodies run before the code is read.
         run_pending_threads(c);

@@ -465,6 +465,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-user32.sh
       - name: "x86 Winsock and XInput ordinal contracts"
         run: bash src/xbox-test/app/tests/x86-socket-input.sh
+      - name: "x86 Winsock2 forwarders end-to-end (Win64 host + i686 guest under Wine)"
+        run: bash src/xbox-test/app/tests/x86-play-ws2.sh
       - name: "x86 MSVC CRT startup window mode"
         run: g++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/x86-crt-startup.cpp -o "$RUNNER_TEMP/x86-crt-startup" && "$RUNNER_TEMP/x86-crt-startup"
       - name: "x86 D3DX9 math registrations and semantics"
