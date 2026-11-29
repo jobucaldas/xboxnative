@@ -154,8 +154,8 @@ static void logBlob(const char* name,const unsigned char* blob,unsigned size,boo
 
 static void drainInfoQueue(ID3D12InfoQueue* info,const char* name,const char* path) {
     if(!info)return;
-    static char buffer[1024];
-    const UINT64 stored=info->GetNumStoredMessages();
+    alignas(D3D12_MESSAGE) static char buffer[1024];
+    const UINT64 stored=info->GetNumStoredMessagesAllowedByRetrievalFilter();
     for(UINT64 i=0;i<stored&&i<4;++i) {
         SIZE_T size=0;
         info->GetMessage(i,nullptr,&size);
@@ -185,7 +185,7 @@ template<class T> static size_t pushEntry(unsigned char* stream,size_t at,D3D12_
     return at+sizeof entry;
 }
 
-static HRESULT createClassic(ID3D12Device* device,ID3D12RootSignature* root,DXGI_FORMAT format,
+__attribute__((noinline)) static HRESULT createClassic(ID3D12Device* device,ID3D12RootSignature* root,DXGI_FORMAT format,
         D3D12_SHADER_BYTECODE vs,D3D12_SHADER_BYTECODE ps,ID3D12PipelineState** pipeline) {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
     pso.pRootSignature=root;pso.VS=vs;pso.PS=ps;
@@ -198,7 +198,7 @@ static HRESULT createClassic(ID3D12Device* device,ID3D12RootSignature* root,DXGI
     return device->CreateGraphicsPipelineState(&pso,__uuidof(ID3D12PipelineState),(void**)pipeline);
 }
 
-static HRESULT createStream(ID3D12Device2* device,ID3D12RootSignature* root,DXGI_FORMAT format,
+__attribute__((noinline)) static HRESULT createStream(ID3D12Device2* device,ID3D12RootSignature* root,DXGI_FORMAT format,
         D3D12_SHADER_BYTECODE vs,D3D12_SHADER_BYTECODE ps,ID3D12PipelineState** pipeline) {
     alignas(void*) static unsigned char stream[768];
     __builtin_memset(stream,0,sizeof stream);
@@ -211,6 +211,8 @@ static HRESULT createStream(ID3D12Device2* device,ID3D12RootSignature* root,DXGI
     at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,UINT(UINT_MAX));
     D3D12_RASTERIZER_DESC raster{};raster.FillMode=D3D12_FILL_MODE_SOLID;raster.CullMode=D3D12_CULL_MODE_NONE;
     at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,raster);
+    D3D12_DEPTH_STENCIL_DESC depth{};   // DepthEnable=FALSE to match createClassic (omitting defaults DepthEnable=TRUE)
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,depth);
     D3D12_INPUT_LAYOUT_DESC layout{kLayout,2};
     at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,layout);
     at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
@@ -222,7 +224,7 @@ static HRESULT createStream(ID3D12Device2* device,ID3D12RootSignature* root,DXGI
     return device->CreatePipelineState(&desc,__uuidof(ID3D12PipelineState),(void**)pipeline);
 }
 
-static void probe(ID3D12Device* device,ID3D12RootSignature* root,DXGI_FORMAT format,unsigned highestShaderModel) {
+__attribute__((noinline)) static void probe(ID3D12Device* device,ID3D12RootSignature* root,DXGI_FORMAT format,unsigned highestShaderModel) {
     ID3D12Device2* device2=nullptr;
     HRESULT hrDevice2=device->QueryInterface(__uuidof(ID3D12Device2),(void**)&device2);
     ID3D12InfoQueue* info=nullptr;
@@ -258,6 +260,7 @@ static void probe(ID3D12Device* device,ID3D12RootSignature* root,DXGI_FORMAT for
          logBlob(psName,variant.ps,variant.psSize,variant.zeroDigest);}
         const D3D12_SHADER_BYTECODE vs{variant.vs,variant.vsSize},ps{variant.ps,variant.psSize};
         for(unsigned path=0;path<kPaths;++path) {
+            if(info)info->ClearStoredMessages();
             ID3D12PipelineState* pipeline=nullptr;
             HRESULT hr=kNotRun;
             if(path==0)hr=createClassic(device,root,format,vs,ps,&pipeline);
@@ -298,8 +301,12 @@ static void probe(ID3D12Device* device,ID3D12RootSignature* root,DXGI_FORMAT for
         !controlOk?"no usable control path: the PSO entry points themselves are refused, DXIL not isolated"
         :(a[1]&&a[2]&&a[3]&&a[4])?"the runtime accepts guest DXIL SM 6.4 (any digest, validator 1.4 or 1.8)"
         :(!anyV14&&!anyV18)?"every DXIL variant is refused while the SM 5.0 control passes: not the digest and not the validator version; remaining suspects are container validation, SM 6.4 itself, SFI0 flags or the PSV part"
-        :(anyV14&&!anyV18)?"validator 1.4 is accepted and 1.8 (PSV runtime info 52) is refused: Mesa must not emit a validator newer than the device shader model"
-        :(!anyV14&&anyV18)?"validator 1.8 is accepted and 1.4 is refused"
+        :(a[1]&&a[2]&&!anyV18)?"validator 1.4 is accepted (any digest) and 1.8 (PSV runtime info 52) is refused: Mesa must not emit a validator newer than the device shader model"
+        :(a[1]&&!a[2]&&!anyV18)?"validator 1.4 with MD5 digest is accepted; both validator 1.8 (PSV runtime info 52) and zero digest are refused"
+        :(!a[1]&&a[2]&&!anyV18)?"validator 1.4 with zero digest is accepted; both validator 1.8 and MD5 digest are refused"
+        :(!anyV14&&a[3]&&a[4])?"validator 1.8 is accepted (any digest) and 1.4 is refused"
+        :(!anyV14&&a[3]&&!a[4])?"validator 1.8 with MD5 digest is accepted; both validator 1.4 and zero digest are refused"
+        :(!anyV14&&!a[3]&&a[4])?"validator 1.8 with zero digest is accepted; both validator 1.4 and MD5 digest are refused"
         :(anyMd5&&!anyZero)?"the MD5 digest is accepted and the zero (unsigned) digest is refused"
         :(anyZero&&!anyMd5)?"the zero (unsigned) digest is accepted and the MD5 digest is refused"
         :"mixed result: read the per-variant lines";
