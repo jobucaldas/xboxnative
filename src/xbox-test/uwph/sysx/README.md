@@ -30,8 +30,9 @@ listener failure fails the test; neither is native-operation evidence.
 No Xbox export availability, deployment, UWP networking, frame, or gameplay
 milestone is established by these tests. Pending native exports remain in
 `research/sysx-todo.csv` until console verification. Regenerate inventory with
-`python3 src/research/sysx/audit.py`. Source CSV defaults to the shared research
-input and can be supplied explicitly with `--source`.
+`python3 src/research/sysx/audit.py`. Source CSV defaults to the committed
+`research/wine-coverage/megabonk-imports-vs-wine.csv` and can be supplied
+explicitly with `--source`.
 
 `WINEPREFIX=<isolated-prefix> bash src/xbox-test/uwph/sysx/system-test.sh` exercises
 existing `system` routes from the actual launcher route table. Every tested
