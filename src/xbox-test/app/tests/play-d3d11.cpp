@@ -14,6 +14,7 @@
 #include <d3d11.h>
 #include "wine_probe.h"
 #include "../../uwph/host/shaders/triangle_bytecode.h"
+#include "../../uwph/host/shaders/stage_bytecode.h"
 #include "../../uwph/host/shaders/depth_bytecode.h"
 #include "d3d10_bytecode.h"
 
@@ -70,6 +71,154 @@ static void rebind_pipeline_state(ID3D11DeviceContext* ctx,ID3D11InputLayout* la
     ID3D11Buffer* cbs[]={nullptr};
     ctx->VSSetConstantBuffers(0,1,cbs);
     ctx->PSSetConstantBuffers(0,1,cbs);
+}
+
+// Compute pass (see the comment inside): 0 = verified, otherwise the exit code.
+__attribute__((noinline)) static DWORD compute_stage(ID3D11Device* device,ID3D11DeviceContext* context) {
+    // ---- compute pass: cs_5_0 dispatch into a raw UAV, read back exactly ----
+    // Two groups of 32 threads each store f(SV_DispatchThreadID) into a UAV
+    // that starts as a sentinel, so a dispatch that never ran, or ran one
+    // group, leaves 0xDEADBEEF behind. The buffer is copied to a staging
+    // buffer and every one of the 64 words is compared. 102 = a create call
+    // failed, 103 = the staging Map failed (both FAIL); 104 = everything ran
+    // but a word differs (BLOCKED compute-readback, never a pass).
+    OutputDebugStringA("PLAY-D3D11 COMPUTE begin\n");
+    constexpr UINT csWords=64;
+    UINT csSentinel[csWords];
+    for(UINT i=0;i<csWords;++i)csSentinel[i]=0xDEADBEEFu;
+    D3D11_BUFFER_DESC csDesc{};
+    csDesc.ByteWidth=sizeof csSentinel;csDesc.Usage=D3D11_USAGE_DEFAULT;
+    csDesc.BindFlags=D3D11_BIND_UNORDERED_ACCESS;
+    csDesc.MiscFlags=D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+    D3D11_SUBRESOURCE_DATA csInit{};csInit.pSysMem=csSentinel;
+    ID3D11Buffer* csBuffer=nullptr;ID3D11Buffer* csStaging=nullptr;
+    ID3D11UnorderedAccessView* csUav=nullptr;ID3D11ComputeShader* cs=nullptr;
+    bool csCreated=SUCCEEDED(device->CreateBuffer(&csDesc,&csInit,&csBuffer))&&csBuffer;
+    D3D11_UNORDERED_ACCESS_VIEW_DESC csUavDesc{};
+    csUavDesc.Format=DXGI_FORMAT_R32_TYPELESS;csUavDesc.ViewDimension=D3D11_UAV_DIMENSION_BUFFER;
+    csUavDesc.Buffer.NumElements=csWords;csUavDesc.Buffer.Flags=D3D11_BUFFER_UAV_FLAG_RAW;
+    csCreated=csCreated&&SUCCEEDED(device->CreateUnorderedAccessView(csBuffer,&csUavDesc,&csUav))&&csUav;
+    csDesc.Usage=D3D11_USAGE_STAGING;csDesc.BindFlags=0;csDesc.MiscFlags=0;
+    csDesc.CPUAccessFlags=D3D11_CPU_ACCESS_READ;
+    csCreated=csCreated&&SUCCEEDED(device->CreateBuffer(&csDesc,nullptr,&csStaging))&&csStaging;
+    csCreated=csCreated&&SUCCEEDED(device->CreateComputeShader(cs_pattern,sizeof cs_pattern,nullptr,&cs))&&cs;
+    if(!csCreated){
+        OutputDebugStringA("PLAY-D3D11 COMPUTE FAIL create\n");
+        return 102;
+    }
+    ID3D11UnorderedAccessView* csUavs[]={csUav};
+    context->CSSetShader(cs,nullptr,0);
+    context->CSSetUnorderedAccessViews(0,1,csUavs,nullptr);
+    OutputDebugStringA("PLAY-D3D11 COMPUTE dispatch\n");
+    context->Dispatch(2,1,1);
+    ID3D11UnorderedAccessView* csNoUavs[]={nullptr};
+    context->CSSetUnorderedAccessViews(0,1,csNoUavs,nullptr);
+    context->CSSetShader(nullptr,nullptr,0);
+    context->CopyResource(csStaging,csBuffer);
+    D3D11_MAPPED_SUBRESOURCE csMapped{};
+    if(FAILED(context->Map(csStaging,0,D3D11_MAP_READ,0,&csMapped))||!csMapped.pData){
+        OutputDebugStringA("PLAY-D3D11 COMPUTE FAIL readback-map\n");
+        return 103;
+    }
+    const UINT* csOut=static_cast<const UINT*>(csMapped.pData);
+    bool csMatch=true;
+    for(UINT i=0;i<csWords;++i)
+        if(csOut[i]!=((i*0x9E3779B1u)^0xA5A50000u))csMatch=false;
+    context->Unmap(csStaging,0);
+    csUav->Release();csBuffer->Release();csStaging->Release();cs->Release();
+    if(!csMatch){
+        OutputDebugStringA("PLAY-D3D11 COMPUTE FAIL pattern-mismatch\n");
+        return 104;   // BLOCKED: the dispatch ran but the UAV words are not the pattern
+    }
+    OutputDebugStringA("PLAY-D3D11 COMPUTE PASS\n");
+    return 0;
+}
+
+// Tessellation pass (see the comment inside): 0 = verified, otherwise the exit code.
+// Leaves HS/DS bound on purpose; the caller restores the pipeline state on success.
+__attribute__((noinline)) static DWORD tess_stage(ID3D11Device* device,ID3D11DeviceContext* context,ID3D11RenderTargetView* rtv,ID3D11Texture2D* target,ID3D11Texture2D* staging) {
+    const FLOAT clear[4]={0,0,0,1};
+    // ---- tessellation pass: vs_5_0 + hs_5_0 + ds_5_0 + ps_5_0, one quad patch ----
+    // Four control points over clip x,y in [-0.5,0.5], tessellated 4x4 with
+    // integer partitioning. Only the domain shader sees the generated domain
+    // location, and it writes (u,v) as the colour, so the pixels are red = u,
+    // green = v across the patch; outside it the clear colour stays. Rasteriser
+    // culling is off so the check does not depend on the winding the tessellator
+    // emits. 99 = a create call failed, 100 = the staging Map failed (both
+    // FAIL); 101 = everything ran but the pixels differ (BLOCKED tessellation).
+    OutputDebugStringA("PLAY-D3D11 TESS begin\n");
+    ID3D11VertexShader* tessVs=nullptr;ID3D11HullShader* tessHs=nullptr;
+    ID3D11DomainShader* tessDs=nullptr;ID3D11PixelShader* tessPs=nullptr;
+    ID3D11InputLayout* tessLayout=nullptr;ID3D11Buffer* tessBuffer=nullptr;
+    ID3D11RasterizerState* tessRaster=nullptr;
+    const float tessPatch[4][2]={{-0.5f,-0.5f},{0.5f,-0.5f},{0.5f,0.5f},{-0.5f,0.5f}};
+    D3D11_BUFFER_DESC tessDesc{};
+    tessDesc.ByteWidth=sizeof tessPatch;tessDesc.Usage=D3D11_USAGE_IMMUTABLE;
+    tessDesc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
+    D3D11_SUBRESOURCE_DATA tessInit{};tessInit.pSysMem=tessPatch;
+    const D3D11_INPUT_ELEMENT_DESC tessElements[]={
+        {"POSITION",0,DXGI_FORMAT_R32G32_FLOAT,0,0,D3D11_INPUT_PER_VERTEX_DATA,0}};
+    D3D11_RASTERIZER_DESC tessRs{};
+    tessRs.FillMode=D3D11_FILL_SOLID;tessRs.CullMode=D3D11_CULL_NONE;tessRs.DepthClipEnable=TRUE;
+    const bool tessCreated=
+        SUCCEEDED(device->CreateVertexShader(tess_vs,sizeof tess_vs,nullptr,&tessVs))&&tessVs&&
+        SUCCEEDED(device->CreateHullShader(tess_hs,sizeof tess_hs,nullptr,&tessHs))&&tessHs&&
+        SUCCEEDED(device->CreateDomainShader(tess_ds,sizeof tess_ds,nullptr,&tessDs))&&tessDs&&
+        SUCCEEDED(device->CreatePixelShader(tess_ps,sizeof tess_ps,nullptr,&tessPs))&&tessPs&&
+        SUCCEEDED(device->CreateInputLayout(tessElements,1,tess_vs,sizeof tess_vs,&tessLayout))&&tessLayout&&
+        SUCCEEDED(device->CreateBuffer(&tessDesc,&tessInit,&tessBuffer))&&tessBuffer&&
+        SUCCEEDED(device->CreateRasterizerState(&tessRs,&tessRaster))&&tessRaster;
+    if(!tessCreated){
+        OutputDebugStringA("PLAY-D3D11 TESS FAIL create\n");
+        return 99;
+    }
+    context->ClearRenderTargetView(rtv,clear);
+    ID3D11Buffer* tessBinds[]={tessBuffer};
+    UINT tessStride=sizeof tessPatch[0],tessOffset=0;
+    context->IASetInputLayout(tessLayout);
+    context->IASetVertexBuffers(0,1,tessBinds,&tessStride,&tessOffset);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_4_CONTROL_POINT_PATCHLIST);
+    context->VSSetShader(tessVs,nullptr,0);
+    context->HSSetShader(tessHs,nullptr,0);
+    context->DSSetShader(tessDs,nullptr,0);
+    context->PSSetShader(tessPs,nullptr,0);
+    context->RSSetState(tessRaster);
+    OutputDebugStringA("PLAY-D3D11 TESS draw\n");
+    context->Draw(4,0);
+    context->CopyResource(staging,target);
+    D3D11_MAPPED_SUBRESOURCE tessMapped{};
+    if(FAILED(context->Map(staging,0,D3D11_MAP_READ,0,&tessMapped))||!tessMapped.pData){
+        OutputDebugStringA("PLAY-D3D11 TESS FAIL readback-map\n");
+        return 100;
+    }
+    // Inside the patch (pixels 16..48 of 64): colour = (u,v,0,1) with u,v the
+    // pixel centre's position in the patch, so each sample has its own expected
+    // value; two counts of slack cover UNORM rounding and attribute
+    // interpolation. Outside: the exact clear colour (0,0,0,255).
+    const int tessInside[][2]={{24,24},{40,24},{24,40},{40,40},{32,32},{20,44},{44,20}};
+    const int tessOutside[][2]={{2,2},{61,2},{2,61},{61,61},{8,32},{56,32},{32,8},{32,56}};
+    bool tessMatch=true;
+    for(const auto& s:tessInside){
+        const unsigned char* px=static_cast<const unsigned char*>(tessMapped.pData)+s[1]*tessMapped.RowPitch+s[0]*4;
+        const float u=(s[0]+0.5f)/32.0f-0.5f;           // clip x + 0.5
+        const float v=(32.0f-(s[1]+0.5f))/32.0f+0.5f;   // clip y + 0.5, y up
+        const int wantR=static_cast<int>(u*255.0f+0.5f),wantG=static_cast<int>(v*255.0f+0.5f);
+        const int dr=px[0]-wantR,dg=px[1]-wantG;
+        if(dr<-2||dr>2||dg<-2||dg>2||px[2]!=0||px[3]!=255)tessMatch=false;
+    }
+    for(const auto& s:tessOutside){
+        const unsigned char* px=static_cast<const unsigned char*>(tessMapped.pData)+s[1]*tessMapped.RowPitch+s[0]*4;
+        if(px[0]||px[1]||px[2]||px[3]!=255)tessMatch=false;
+    }
+    context->Unmap(staging,0);
+    tessVs->Release();tessHs->Release();tessDs->Release();tessPs->Release();
+    tessLayout->Release();tessBuffer->Release();tessRaster->Release();
+    if(!tessMatch){
+        OutputDebugStringA("PLAY-D3D11 TESS FAIL pixel-mismatch\n");
+        return 101;   // BLOCKED: the patch drew but the pixels are not (u,v)
+    }
+    OutputDebugStringA("PLAY-D3D11 TESS PASS\n");
+    return 0;
 }
 
 DWORD d3d_entry() {
@@ -258,6 +407,19 @@ DWORD d3d_entry() {
         return 59;
     }
     OutputDebugStringA("PLAY-D3D11 GS-HALO PASS\n");
+
+    if(const DWORD rc=compute_stage(device,context))return rc;
+
+    if(const DWORD rc=tess_stage(device,context,rtv,target,staging))return rc;
+    // Back to the triangle pass's state for the passes below.
+    context->HSSetShader(nullptr,nullptr,0);
+    context->DSSetShader(nullptr,nullptr,0);
+    context->VSSetShader(vs,nullptr,0);
+    context->PSSetShader(ps,nullptr,0);
+    context->RSSetState(nullptr);
+    context->IASetInputLayout(layout);
+    context->IASetVertexBuffers(0,1,triBinds,&stride,&offset);
+    context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
     // ---- MSAA pass: 4x render target, clear, resolve, readback ----
     // Games pick MSAA through CheckMultisampleQualityLevels and resolve with
@@ -507,6 +669,7 @@ DWORD d3d_entry() {
         soQuery->Release();soStaging->Release();soBuffer->Release();soGs->Release();
         return soCaptured?0:captureExit;
     };
+    // vs-route owns exit codes 96/97/98 (create/map/capture); gs-route owns 64/66/67.
     DWORD soResult=runSoRoute("vs-route",d3d10_vs,sizeof d3d10_vs,false,0.75f,96,97,98);
     if(soResult)return soResult;
     soResult=runSoRoute("gs-route",d3d10_gs,sizeof d3d10_gs,true,1.15f,64,66,67);

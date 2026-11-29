@@ -50,6 +50,7 @@ jobs:
           bash src/xbox-test/app/tests/net-probe.sh
           bash src/xbox-test/app/tests/play-d3d11-so-state.sh
           bash src/xbox-test/app/tests/play-d3d11-gs-halo.sh
+          bash src/xbox-test/app/tests/play-d3d11-compute-tess.sh
           bash src/xbox-test/app/tests/play-d3d12-order.sh
           bash src/xbox-test/app/tests/d3d12-readback-contract.sh
           bash src/xbox-test/app/tests/d3d10-readback-contract.sh
@@ -281,6 +282,12 @@ jobs:
       # on the console. Compile-only, no device or Wine needed.
       - name: D3D11 diagnostics slot audit against the SDK vtable order
         run: bash src/xbox-test/app/tests/d3d11-diag-slots.sh
+      # The Wine runs of d3d11-diag are off-device only (Wine's d3d11 takes a
+      # page fault on this runner, see wine-diag-suites), but the fixture and
+      # host/d3d11_diag.h must keep building together: compile and link, no
+      # device, no Wine.
+      - name: D3D11 diagnostics contract fixture builds
+        run: bash src/xbox-test/app/tests/d3d11-diag.sh --build-only
       # The dead page's DirectComposition slots (bugbot r4559524004): the
       # real <dcomp.h> declares SetContent at vtable slot 15; the slots
       # main.cpp relies on are derived from that header with a

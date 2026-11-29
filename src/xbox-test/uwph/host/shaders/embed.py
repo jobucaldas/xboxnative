@@ -15,3 +15,13 @@ s += ''.join(' ' + ','.join(f'0x{x:02x}' for x in b[i:i+16]) + ',\n'
              for i in range(0, len(b), 16))
 s += '};\n'
 (p / 'triangle_bytecode.h').write_text(s)
+
+# Compute and tessellation fixtures (stage_compile.cpp) in their own header.
+s = '// Generated from cs_pattern.dxbc and tess_*.dxbc; regenerate with embed.py.\n'
+for name in ('cs_pattern', 'tess_vs', 'tess_hs', 'tess_ds', 'tess_ps'):
+    b = (p / f'{name}.dxbc').read_bytes()
+    s += f'static const unsigned char {name}[] = {{\n'
+    s += ''.join(' ' + ','.join(f'0x{x:02x}' for x in b[i:i+16]) + ',\n'
+                 for i in range(0, len(b), 16))
+    s += '};\n'
+(p / 'stage_bytecode.h').write_text(s)
