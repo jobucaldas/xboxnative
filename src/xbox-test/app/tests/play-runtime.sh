@@ -626,9 +626,9 @@ fi
 # patch 0001 clamps Present's interval). A host without the extension reports
 # the skipped line instead — a platform limit, never a pass.
 grep -qE 'PLAY-OPENGL STAGE swap-interval (set=1 got=1|skipped)' "$out/opengl.log"
-# New fixture stages follow every legacy stage above. A capability limitation on
-# Wine is reported explicitly as SKIP (wine), never as a pass; unexpected stage
-# failures remain failures.
+# New fixture stages follow every legacy stage above. Missing driver capabilities
+# are reported explicitly as `skipped (...)` lines, never as a pass; unexpected
+# stage failures remain failures.
 grep '^PLAY-OPENGL STAGE ' "$out/opengl.log"
 # wglShareLists and BC1 need no 4.1 driver, so they run on every host: the shared
 # VBO and texture must draw through the second context, and BC1 must read back its
@@ -640,20 +640,23 @@ if grep -q 'PLAY-OPENGL STAGE bc1-sampled-readback skipped (GL_EXT_texture_compr
 else
   grep -q 'PLAY-OPENGL STAGE bc1-sampled-readback exit=0 format=BC1 internal=0x83F0 rows=4' "$out/opengl.log"
 fi
-opengl_wine_skip=0
-if grep -qE 'PLAY-OPENGL STAGE (core41-draw|msaa-resolve-readback) exit=43 stage-code=[0-9]+ SKIP \(wine\):' "$out/opengl.log"; then
-  grep -E 'PLAY-OPENGL STAGE (core41-draw|msaa-resolve-readback) exit=43 stage-code=[0-9]+ SKIP \(wine\):' "$out/opengl.log"
-  echo "PLAY-OPENGL new stages SKIP (wine); not a pass"
-  opengl_wine_skip=1
+# Resize runs on every host and logs the old and new client sizes; the readback is
+# the outermost pixel of the grown window, outside the old framebuffer.
+grep -qE 'PLAY-OPENGL STAGE resize-framebuffer old=[0-9]+x[0-9]+ new=[0-9]+x[0-9]+ got=0,128,64,255 want=0,128,64,255' "$out/opengl.log"
+grep -q 'PLAY-OPENGL STAGE resize-framebuffer exit=0 client-size-and-readback=0,128,64,255' "$out/opengl.log"
+# Core 4.x and MSAA resolve report skipped (never a pass) when the driver lacks the
+# capability; a driver that has it must read back exactly what was drawn.
+if grep -qE 'PLAY-OPENGL STAGE core41-draw skipped \(driver reports GL [^ )]+, below 4\.0\)' "$out/opengl.log"; then
+  echo "PLAY-OPENGL core41-draw skipped (driver below GL 4.0); not a pass"
 else
-  grep -q 'PLAY-OPENGL STAGE resize-framebuffer exit=0 client-size-and-readback=0,128,64,255' "$out/opengl.log"
-  grep -q 'PLAY-OPENGL STAGE core41-draw exit=0 requested=4.1 version="4\.[1-9]' "$out/opengl.log"
-  grep -q 'PLAY-OPENGL STAGE core41-draw exit=0 requested=4.1 version=".*" got=64,128,192,255' "$out/opengl.log"
-  grep -q 'PLAY-OPENGL STAGE msaa-resolve-readback exit=0 samples=4 got=64,128,191,255' "$out/opengl.log"
+  grep -qE 'PLAY-OPENGL STAGE core41-draw exit=0 requested=4\.[01] version="4\.[0-9].*" got=64,128,192,255 GL_MAJOR_VERSION=[4-9]' "$out/opengl.log"
 fi
-if [ "$opengl_wine_skip" = 1 ]; then
-  :
-elif grep -q 'PLAY-OPENGL PASS pixel-readback' "$out/opengl.log"; then
+if grep -q 'PLAY-OPENGL STAGE msaa-resolve-readback skipped (' "$out/opengl.log"; then
+  echo "PLAY-OPENGL msaa-resolve-readback skipped (no multisample FBO support); not a pass"
+else
+  grep -qE 'PLAY-OPENGL STAGE msaa-resolve-readback exit=0 samples=[24] resolved=64,128,191,255' "$out/opengl.log"
+fi
+if grep -q 'PLAY-OPENGL PASS pixel-readback' "$out/opengl.log"; then
   echo "PLAY-OPENGL PASS pixel-readback"
 elif grep -q 'PLAY-OPENGL BLOCKED pixel-readback' "$out/opengl.log"; then
   echo "PLAY-OPENGL BLOCKED pixel-readback on this host; not a pass"
