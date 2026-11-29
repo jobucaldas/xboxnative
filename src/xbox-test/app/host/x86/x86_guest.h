@@ -1537,6 +1537,7 @@ inline void Guest::register_all() {
     reg.map.clear();
     reg.ordinals.clear();
     register_win32(reg, host);  // the stage-1 allowlist stays the base surface
+    host.thread_exists = [this](uint32_t id) { for (const auto& t : thread_ids) if (t.second == id) return true; return false; };  // PostThreadMessage targets
     register_xinput(reg, host);
     register_dinput8(reg, host);
     register_gl(reg, host);
@@ -3449,18 +3450,31 @@ inline void Guest::register_all() {
         }
         uint16_t ids=uint16_t(mem.r(directory+14,2));for(uint32_t i=0;i<ids;++i){uint32_t e=directory+16+(named+i)*8;if(mem.r32(e)==id)return e;}return 0;
     };
-    auto resource_data = [this,resource_key](uint32_t base,uint32_t type,uint32_t name,bool wide,uint16_t requested,bool exact,uint32_t& data,uint32_t& size,uint32_t& error)->bool {
-        uint32_t nt=base+mem.r32(base+0x3c);if(mem.r32(nt)!=0x00004550){error=1813;return false;}
-        uint32_t opt=nt+24,rva=mem.r32(opt+96+16);if(!rva){error=1813;return false;}uint32_t root=base+rva;
-        uint32_t te=resource_key(root,root,type,wide);if(!te){error=1813;return false;}uint32_t td=mem.r32(te+4);if(!(td&0x80000000u)){error=1813;return false;}uint32_t names=root+(td&0x7fffffffu);
-        uint32_t ne=resource_key(names,root,name,wide);if(!ne){error=1814;return false;}uint32_t nd=mem.r32(ne+4);if(!(nd&0x80000000u)){error=1814;return false;}uint32_t langs=root+(nd&0x7fffffffu),count=uint32_t(mem.r(langs+12,2))+uint32_t(mem.r(langs+14,2)),chosen=0,neutral=0,user=0,first=0;
+    // Walks the module's resource directory through PeResources: every table, name, data entry and payload is
+    // bounds-checked (64-bit), so a malformed image fails closed with an error instead of faulting the guest.
+    auto resource_data = [this](uint32_t base,uint32_t type,uint32_t name,bool wide,uint16_t requested,bool exact,uint32_t& data,uint32_t& size,uint32_t& error)->bool {
+        PeResources pe(mem,base);if(!pe.ok){error=1813;return false;}
+        // An id is numeric (below 0x10000, or "#N") or a string matched against the directory's named entries.
+        auto select=[&](uint32_t value,bool& by_name,uint32_t& id,std::string& wanted){
+            by_name=false;id=value;wanted.clear();if(value<0x10000u)return;
+            if(wide){auto w=wstr(value);wanted.assign(w.begin(),w.end());}else wanted=str(value);
+            if(wanted.size()>1&&wanted[0]=='#'){char* end=nullptr;unsigned long parsed=std::strtoul(wanted.c_str()+1,&end,10);if(end==wanted.c_str()+wanted.size()&&parsed<0x10000){id=uint32_t(parsed);return;}}
+            by_name=true;
+        };
+        bool type_named=false,name_named=false;uint32_t type_id=0,name_id=0;std::string type_text,name_text;
+        select(type,type_named,type_id,type_text);select(name,name_named,name_id,name_text);
+        uint64_t te=pe.find(0,type_named,type_id,type_text),types=0;if(!te||!pe.subdir(te,types)){error=1813;return false;}
+        uint64_t ne=pe.find(types,name_named,name_id,name_text),langs=0;if(!ne||!pe.subdir(ne,langs)){error=1814;return false;}
+        uint32_t named=0,ids=0;if(!pe.table(langs,named,ids)){error=1814;return false;}
+        uint64_t chosen=0,neutral=0,user=0,first=0;
         uint16_t user_lang=0x0409;
 #if defined(_WIN32)
         user_lang=uint16_t(::GetUserDefaultLangID());
 #endif
-        for(uint32_t i=0;i<count;++i){uint32_t e=langs+16+i*8,id=mem.r32(e);if(id&0x80000000u)continue;uint16_t lang=uint16_t(id);if(!first)first=e;if(lang==0)neutral=e;if(lang==user_lang)user=e;if(exact&&lang==requested){chosen=e;break;}}
+        for(uint32_t i=0;i<named+ids;++i){uint64_t e=langs+16+uint64_t(i)*8;uint32_t id=0;if(!pe.get32(e,id)||(id&0x80000000u))continue;uint16_t lang=uint16_t(id);if(!first)first=e;if(lang==0)neutral=e;if(lang==user_lang)user=e;if(exact&&lang==requested){chosen=e;break;}}
         if(!chosen)chosen=neutral?neutral:(user?user:first);
-        if(!chosen){error=1814;return false;}uint32_t dd=root+(mem.r32(chosen+4)&0x7fffffffu);data=base+mem.r32(dd);size=mem.r32(dd+4);error=0;return true;
+        if(!chosen||!pe.leaf(chosen,data,size)){error=1814;return false;}
+        error=0;return true;
     };
     auto find_resource = [this,resource_data](Cpu& c,bool wide,bool extended)->uint32_t {
         uint32_t module=c.arg(0),typep=extended?c.arg(1):c.arg(2),namep=extended?c.arg(2):c.arg(1),lang=extended?c.arg(3):0;
@@ -3534,7 +3548,7 @@ inline void Guest::register_all() {
         auto fail=[&](uint32_t err)->uint32_t{if(int32_t(capacity)>0&&mem.range_accessible(buffer,wide?2u:1u,PROT_W)){if(wide)mem.w(buffer,0,2);else mem.w8(buffer,0);}set_last_error(err);return 0;};
         if(!module||!known)return fail(1813);
         uint32_t data=0,size=0,error=0,block=id/16+1;if(!resource_data(module,6,block,false,0,false,data,size,error))return fail(error);
-        uint32_t offset=0;for(uint32_t i=0;i<16;++i){if(offset+2>size)return fail(1814);uint32_t length=uint32_t(mem.r(data+offset,2));offset+=2;if(uint64_t(offset)+uint64_t(length)*2>size)return fail(1814);if(i==id%16){
+        uint32_t offset=0;for(uint32_t i=0;i<16;++i){if(uint64_t(offset)+2>size)return fail(1814);uint32_t length=uint32_t(mem.r(data+offset,2));offset+=2;if(uint64_t(offset)+uint64_t(length)*2>size)return fail(1814);if(i==id%16){
             if(!capacity){if(!wide){set_last_error(87);return 0;}mem.w32(buffer,data+offset);set_last_error(0);return length;}
             uint32_t copied=std::min<uint32_t>(length,capacity-1);for(uint32_t j=0;j<copied;++j){uint16_t ch=uint16_t(mem.r(data+offset+j*2,2));if(wide)mem.w(buffer+j*2,ch,2);else mem.w8(buffer+j,uint8_t(ch<=0xff?ch:'?'));}if(wide)mem.w(buffer+copied*2,0,2);else mem.w8(buffer+copied,0);set_last_error(0);return copied;}offset+=length*2;}
         return fail(1814);
