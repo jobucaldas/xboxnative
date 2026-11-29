@@ -83,7 +83,17 @@ struct Cpu {
     std::unordered_map<uint32_t, DbtUnsupported> dbt_unsupported;
     std::unordered_map<std::string, uint64_t> dbt_fallbacks;
     unsigned depth = 0;
-    bool seh_dispatching = false;
+    // Win32 <excpt.h> _EXCEPTION_DISPOSITION values a guest SEH handler returns.
+    enum : uint32_t { ExceptionContinueExecution = 0, ExceptionContinueSearch = 1, ExceptionNestedException = 2, ExceptionCollidedUnwind = 3 };
+    // Thrown by RtlUnwind after it set the recovery state from inside a handler that
+    // dispatch_exception called. It abandons every host call() frame between the handler
+    // and the dispatcher, so recovery code that later returns to the shared sentinel is
+    // never mistaken for the handler returning a disposition.
+    struct SehTransfer {};
+    std::vector<unsigned> seh_depths;  // call depth of each active dispatch_exception
+    uint32_t unhandled_filter = 0;     // SetUnhandledExceptionFilter's guest top-level filter
+    bool unhandled_filter_active = false;
+    bool in_seh_handler() const { return !seh_depths.empty() && depth > seh_depths.back(); }
     bool trace_fault_context = false;
     std::function<std::string(uint32_t)> format_eip;
     std::array<uint32_t, 12> recent_eip{};
@@ -176,49 +186,77 @@ struct Cpu {
         reg[ESP] = saved_esp; eip = saved_eip; reg[ECX] = keep[ECX]; reg[EDX] = keep[EDX];
         return r;
     }
-    bool dispatch_seh(const Fault& fault) {
-        if (fault.kind != FaultKind::AccessViolation || seh_dispatching || !fs_base || mem.r32(fs_base) == 0xffffffffu) return false;
-        uint32_t scratch = reg[ESP] - 1024, record = scratch, context = scratch + 96, dispatcher = scratch + 820;
-        if (!mem.range_accessible(scratch, 856, PROT_W)) return false;
+    // Walks the guest FS:[0] chain for one exception, then the SetUnhandledExceptionFilter
+    // filter. Returns true when control resumed (a handler returned ExceptionContinueExecution
+    // or unwound to a recovery IP, or the filter continued): registers/EIP are then the new
+    // guest state. Returns false when nothing handled it. caller_esp is the ESP the CONTEXT
+    // resumes with, exception_eip both ExceptionAddress and the resume EIP.
+    bool dispatch_exception(uint32_t code, uint32_t flags, uint32_t exception_eip, uint32_t nparams, const uint32_t* params, uint32_t caller_esp) {
+        if (!fs_base || seh_depths.size() >= 16) return false;
+        const uint32_t saved_esp = reg[ESP], scratch = (saved_esp - 1024 - 864) & ~15u;
+        if (!mem.range_accessible(scratch, 864, PROT_W)) return false;
+        const uint32_t record = scratch, context = scratch + 96, dispatcher = scratch + 816, pointers = scratch + 852;
+        nparams = std::min(nparams, 15u); flags &= 1u;
+        for (uint32_t i = 0; i != 860; i += 4) mem.w32(scratch + i, 0);
+        mem.w32(record + 0, code); mem.w32(record + 4, flags); mem.w32(record + 12, exception_eip); mem.w32(record + 16, nparams);
+        for (uint32_t i = 0; i != nparams; ++i) mem.w32(record + 20 + 4 * i, params[i]);
+        mem.w32(context + 0, 0x00010007u);
+        mem.w32(context + 156, reg[EDI]); mem.w32(context + 160, reg[ESI]);
+        mem.w32(context + 164, reg[EBX]); mem.w32(context + 168, reg[EDX]);
+        mem.w32(context + 172, reg[ECX]); mem.w32(context + 176, reg[EAX]);
+        mem.w32(context + 180, reg[EBP]); mem.w32(context + 184, exception_eip);
+        mem.w32(context + 188, 0x1bu); mem.w32(context + 192, eflags);
+        mem.w32(context + 196, caller_esp); mem.w32(context + 200, 0x23u);
+        mem.w32(pointers, record); mem.w32(pointers + 4, context);
+        auto resume = [&] {
+            if (flags & 1u) throw Fault(FaultKind::Unsupported, exception_eip, code, "STATUS_NONCONTINUABLE_EXCEPTION (0xC0000025): guest continued noncontinuable exception " + hex32(code));
+            reg[EDI] = mem.r32(context + 156); reg[ESI] = mem.r32(context + 160);
+            reg[EBX] = mem.r32(context + 164); reg[EDX] = mem.r32(context + 168);
+            reg[ECX] = mem.r32(context + 172); reg[EAX] = mem.r32(context + 176);
+            reg[EBP] = mem.r32(context + 180); eip = mem.r32(context + 184);
+            eflags = mem.r32(context + 192); reg[ESP] = mem.r32(context + 196);
+        };
+        seh_depths.push_back(depth);
+        struct Pop { std::vector<unsigned>& v; ~Pop() { v.pop_back(); } } pop{seh_depths};
         try {
-            for (uint32_t i = 0; i != 80; i += 4) mem.w32(record + i, 0);
-            mem.w32(record + 0, fault.kind == FaultKind::AccessViolation ? 0xC0000005u : 0xC000001Du);
-            mem.w32(record + 12, fault.eip); mem.w32(record + 16, 2);
-            mem.w32(record + 20, fault.write ? 1 : 0); mem.w32(record + 24, fault.addr);
-            for (uint32_t i = 0; i != 716; i += 4) mem.w32(context + i, 0);
-            mem.w32(context + 0, 0x00010007u);
-            mem.w32(context + 156, reg[EDI]); mem.w32(context + 160, reg[ESI]);
-            mem.w32(context + 164, reg[EBX]); mem.w32(context + 168, reg[EDX]);
-            mem.w32(context + 172, reg[ECX]); mem.w32(context + 176, reg[EAX]);
-            mem.w32(context + 180, reg[EBP]); mem.w32(context + 184, fault.eip);
-            mem.w32(context + 188, 0x1bu); mem.w32(context + 192, eflags);
-            mem.w32(context + 196, reg[ESP]); mem.w32(context + 200, 0x23u);
+            reg[ESP] = scratch;  // handler frames grow below the record/CONTEXT, never over them
             uint32_t frame = mem.r32(fs_base);
-            seh_dispatching = true;
             for (unsigned count = 0; count != 1024 && frame != 0xffffffffu; ++count) {
                 uint32_t next = mem.r32(frame), handler = mem.r32(frame + 4);
                 if (!handler) break;
-                mem.w32(dispatcher + 0, fault.eip); mem.w32(dispatcher + 4, 0);
-                mem.w32(dispatcher + 12, frame); mem.w32(dispatcher + 20, context);
-                mem.w32(dispatcher + 24, handler);
+                mem.w32(dispatcher + 0, exception_eip); mem.w32(dispatcher + 12, frame);
+                mem.w32(dispatcher + 20, context); mem.w32(dispatcher + 24, handler);
                 uint32_t disposition = call(handler, {record, frame, context, dispatcher});
-                if (disposition == 0xffffffffu) {
-                    reg[EDI] = mem.r32(context + 156); reg[ESI] = mem.r32(context + 160);
-                    reg[EBX] = mem.r32(context + 164); reg[EDX] = mem.r32(context + 168);
-                    reg[ECX] = mem.r32(context + 172); reg[EAX] = mem.r32(context + 176);
-                    reg[EBP] = mem.r32(context + 180); eip = mem.r32(context + 184);
-                    eflags = mem.r32(context + 192); reg[ESP] = mem.r32(context + 196);
-                    seh_dispatching = false; return true;
-                }
-                if (disposition != 0) break;
+                if (exited) return true;
+                if (disposition == ExceptionContinueExecution) { resume(); return true; }
+                if (disposition != ExceptionContinueSearch)
+                    throw Fault(FaultKind::Unsupported, exception_eip, handler, "guest SEH handler returned unsupported disposition " + std::to_string(disposition) + " (nested/collided unwind) for exception " + hex32(code));
                 frame = next;
             }
-            seh_dispatching = false;
-        } catch (...) {
-            seh_dispatching = false;
-            throw;
-        }
+            if (unhandled_filter && !unhandled_filter_active) {
+                unhandled_filter_active = true;
+                uint32_t verdict;
+                try { verdict = call(unhandled_filter, {pointers}); } catch (...) { unhandled_filter_active = false; throw; }
+                unhandled_filter_active = false;
+                if (exited) return true;
+                if (verdict == 0xffffffffu) { resume(); return true; }  // EXCEPTION_CONTINUE_EXECUTION
+            }
+        } catch (const SehTransfer&) {
+            host_transfer_requested = false; return true;  // RtlUnwind already set EIP/ESP/EAX
+        } catch (...) { reg[ESP] = saved_esp; throw; }
+        reg[ESP] = saved_esp;
         return false;
+    }
+    static std::string hex32(uint32_t v) { char b[16]; snprintf(b, sizeof b, "0x%08X", v); return b; }
+    bool dispatch_seh(const Fault& fault) {
+        uint32_t code, params[2] = {fault.write ? 1u : 0u, fault.addr};
+        switch (fault.kind) {  // never Unsupported, InstructionLimit or unresolved imports
+            case FaultKind::AccessViolation: return dispatch_exception(0xC0000005u, 0, fault.eip, 2, params, reg[ESP]);
+            case FaultKind::DivideError: code = 0xC0000094u; break;
+            case FaultKind::InvalidOpcode: code = 0xC000001Du; break;
+            default: return false;
+        }
+        return dispatch_exception(code, 0, fault.eip, 0, params, reg[ESP]);
     }
     void run(uint32_t stop) {
         const uint32_t host_csr = _mm_getcsr();

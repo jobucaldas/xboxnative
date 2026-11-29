@@ -2186,31 +2186,45 @@ static void test_dbt_counter() {
               "X86-DBT FAIL: self-patching code or rewritten JIT buffer reused a stale translation");
 }
 
-static void test_guest_seh_fault(bool dbt) {
+// The handler follows the real Win32 ABI: it reports ExceptionCode through CONTEXT->Eax, points
+// CONTEXT->Eip at the recovery code and returns ExceptionContinueExecution (0). `chain` puts a
+// handler returning ExceptionContinueSearch (1) in front of it; `divide` faults with #DE instead.
+static void test_guest_seh_fault(bool dbt, bool chain = false, bool divide = false) {
     Machine m;
-    m.load({0x8B, 0x05, 0x00, 0x00, 0x02, 0x00, 0xB8, 0, 0, 0, 0});
+    if (divide) m.load({0xB9, 0, 0, 0, 0, 0xF7, 0xF1});  // mov ecx,0 ; div ecx
+    else m.load({0x8B, 0x05, 0x00, 0x00, 0x02, 0x00, 0xB8, 0, 0, 0, 0});
     m.mem.map(0x40000, Memory::PAGE, PROT_R | PROT_W);
-    constexpr uint32_t frame = Machine::STACK + 0x100, handler = Machine::CODE + 0x100, recovery = Machine::CODE + 20;
-    m.mem.w32(0x40000, frame); m.mem.w32(frame, 0xffffffffu); m.mem.w32(frame + 4, handler);
-    const uint8_t recovery_code[] = {0xB8, 0x42, 0, 0, 0, 0xF4};
-    const uint8_t handler_code[] = {0x8B, 0x44, 0x24, 0x0C, 0xC7, 0x80, 0xB8, 0, 0, 0,
-                                    uint8_t(recovery), uint8_t(recovery >> 8), uint8_t(recovery >> 16), uint8_t(recovery >> 24),
-                                    0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0xC3};
+    constexpr uint32_t outer = Machine::STACK + 0x100, inner = Machine::STACK + 0x80;
+    constexpr uint32_t handler = Machine::CODE + 0x100, search = Machine::CODE + 0x180, recovery = Machine::CODE + 20;
+    m.mem.w32(0x40000, chain ? inner : outer); m.mem.w32(outer, 0xffffffffu); m.mem.w32(outer + 4, handler);
+    m.mem.w32(inner, outer); m.mem.w32(inner + 4, search);
+    const uint8_t recovery_code[] = {0xB8, 0x42, 0, 0, 0, 0xF4}, divide_recovery[] = {0xF4};
+    const uint8_t search_code[] = {0xB8, 1, 0, 0, 0, 0xC3};
+    const uint8_t handler_code[] = {0x8B, 0x4C, 0x24, 0x04, 0x8B, 0x09, 0x8B, 0x44, 0x24, 0x0C,
+                                    0x89, 0x88, 0xB0, 0, 0, 0,
+                                    0xC7, 0x80, 0xB8, 0, 0, 0, uint8_t(recovery), uint8_t(recovery >> 8), uint8_t(recovery >> 16), uint8_t(recovery >> 24),
+                                    0xB8, 0, 0, 0, 0, 0xC3};
     m.mem.protect(Machine::CODE, Memory::PAGE, PROT_R | PROT_W);
-    m.mem.write_bytes(recovery, recovery_code, sizeof recovery_code);
+    if (divide) m.mem.write_bytes(recovery, divide_recovery, sizeof divide_recovery);
+    else m.mem.write_bytes(recovery, recovery_code, sizeof recovery_code);
     m.mem.write_bytes(handler, handler_code, sizeof handler_code);
+    m.mem.write_bytes(search, search_code, sizeof search_code);
     m.mem.protect(Machine::CODE, Memory::PAGE, PROT_R | PROT_X);
     m.mem.protect(Machine::DATA, Memory::PAGE, PROT_W);
     m.cpu.fs_base = 0x40000; m.cpu.dbt_enabled = dbt && m.mem.base() != nullptr;
+    const uint32_t want_eip = divide ? recovery : recovery + 5, want_eax = divide ? 0xC0000094u : 0x42;
     bool recovered = false; uint32_t got_eip = 0, got_eax = 0, got_addr = 0; FaultKind got_kind = FaultKind::InvalidOpcode;
     try { m.cpu.run(0); }
-    catch (const Fault& f) { got_kind = f.kind; got_eip = f.eip; got_addr = f.addr; got_eax = m.cpu.reg[EAX]; recovered = f.kind == FaultKind::Unsupported && f.eip == recovery + 5 && m.cpu.reg[EAX] == 0x42; }
-    EXPECT(recovered, "guest SEH %s did not recover: kind=%d eip=%08x addr=%08x eax=%08x", dbt ? "DBT" : "interpreter", int(got_kind), got_eip, got_addr, got_eax);
+    catch (const Fault& f) { got_kind = f.kind; got_eip = f.eip; got_addr = f.addr; got_eax = m.cpu.reg[EAX]; recovered = f.kind == FaultKind::Unsupported && f.eip == want_eip && m.cpu.reg[EAX] == want_eax; }
+    EXPECT(recovered && m.cpu.seh_depths.empty(), "guest SEH %s%s%s did not recover: kind=%d eip=%08x addr=%08x eax=%08x", dbt ? "DBT" : "interpreter", chain ? " chain" : "", divide ? " #DE" : "", int(got_kind), got_eip, got_addr, got_eax);
 }
 static void test_guest_seh() {
-    test_guest_seh_fault(false);
-    test_guest_seh_fault(true);
-    if (failures == 0) std::puts("X86-DBT PASS: guest SEH recovered translated and interpreted load faults");
+    for (bool dbt : {false, true}) {
+        test_guest_seh_fault(dbt);
+        test_guest_seh_fault(dbt, true);
+        test_guest_seh_fault(dbt, false, true);
+    }
+    if (failures == 0) std::puts("X86-DBT PASS: guest SEH recovered translated and interpreted load and divide faults through a real Win32 disposition chain");
 }
 
 struct RunResult { bool completed = false; uint32_t exit_code = 0xdead; std::string out; std::map<std::string, unsigned> calls; Image img; std::string fault; uint64_t executed = 0; };
