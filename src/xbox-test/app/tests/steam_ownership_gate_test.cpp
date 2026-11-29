@@ -13,6 +13,7 @@
 #include "../host/steam_app_ticket.h"
 #include "../host/x86/x86_pe.h"
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -159,25 +160,69 @@ static void source_order(const std::string& launch_h) {
     struct Fn { const char* name; std::string signature; const std::vector<std::string>* effects; };
     const Fn fns[] = {{"stage_steam_provider", "bool stage_steam_provider(uint32_t appid", &x64},
                       {"stage_steam_provider_x86", "bool stage_steam_provider_x86(uint32_t appid", &x86}};
+    // Scan every call expression before the gate in a staging function and
+    // require it to be on the read-only allowlist so new side effects (e.g.
+    // MoveFileExW or create_directories) cannot slip in before owner_ticket().
+    auto check_pre_gate_calls = [](const char* fn_name, const std::string& pre) {
+        static const std::vector<std::string> allowed = {
+            "stage_steam_provider", "stage_steam_provider_x86", "if",
+            "GetModuleFileNameW", "package", "resize", "find_last_of",
+            "steamstub_wrapped", "GetFileAttributesW", "c_str",
+            "user_session", "lp_sink", "stage_owned"
+        };
+        for (size_t i = 0; i < pre.size(); ++i) {
+            if (pre[i] != '(') continue;
+            // Skip string literals by scanning only non-quoted code (pre-gate lines have simple literals).
+            size_t quotes = 0;
+            for (size_t q = 0; q < i; ++q) if (pre[q] == '"' && (q == 0 || pre[q - 1] != '\\')) ++quotes;
+            if (quotes % 2 == 1) continue;
+            size_t end = i;
+            while (end > 0 && (pre[end - 1] == ' ' || pre[end - 1] == '\t')) --end;
+            size_t start = end;
+            while (start > 0 && (std::isalnum(static_cast<unsigned char>(pre[start - 1])) || pre[start - 1] == '_')) --start;
+            if (start == end) continue;
+            const std::string name = pre.substr(start, end - start);
+            bool ok = false;
+            for (const auto& a : allowed) if (a == name) { ok = true; break; }
+            if (!ok) std::printf("FAIL %s: non-allowlisted call `%s(` before ownership gate\n", fn_name, name.c_str());
+            CHECK(ok);
+        }
+    };
+
     std::string bodies;
     for (const Fn& fn : fns) {
         const std::string body = body_of(src, fn.signature);
         bodies += body;
         CHECK(!body.empty());
-        const size_t gate = body.find("owner_ticket(appid,ticket)");
-        CHECK(gate != std::string::npos);
+        // Require the exact gating statement (not just a bare owner_ticket() call
+        // whose result could be ignored or bypassed with `&& false`).
+        size_t gate_start = std::string::npos;
+        size_t gate_end = std::string::npos;
+        if (std::string(fn.name) == "stage_steam_provider") {
+            const std::string head = "if(!owner_ticket(appid,ticket)){";
+            gate_start = body.find(head);
+            CHECK(gate_start != std::string::npos);
+            if (gate_start != std::string::npos) {
+                const size_t ret = body.find("return false;}", gate_start + head.size());
+                const size_t nl = body.find('\n', gate_start);
+                CHECK(ret != std::string::npos && (nl == std::string::npos || ret < nl));
+                gate_end = (ret != std::string::npos) ? ret + std::string("return false;}").size() : std::string::npos;
+            }
+        } else {
+            const std::string head = "x86::stage_owned(signedIn,[&]{ownershipPassed=owner_ticket(appid,ticket);return ownershipPassed;},[&]{";
+            gate_start = body.find(head);
+            CHECK(gate_start != std::string::npos);
+            if (gate_start != std::string::npos) gate_end = gate_start + head.size();
+        }
+        if (gate_start != std::string::npos) check_pre_gate_calls(fn.name, body.substr(0, gate_start));
         for (const std::string& effect : *fn.effects) {
             const size_t at = body.find(effect);
-            if (at == std::string::npos || gate == std::string::npos || at < gate)
-                std::printf("FAIL %s: `%s` %s\n", fn.name, effect.c_str(), at == std::string::npos ? "is gone (update this guard)" : "runs before owner_ticket()");
-            CHECK(at != std::string::npos && gate != std::string::npos && at > gate);
+            if (at == std::string::npos || gate_end == std::string::npos || at < gate_end)
+                std::printf("FAIL %s: `%s` %s\n", fn.name, effect.c_str(), at == std::string::npos ? "is gone (update this guard)" : "runs before ownership gate completes");
+            CHECK(at != std::string::npos && gate_end != std::string::npos && at >= gate_end);
         }
     }
-    // The PE32 route hands ownership and staging to the gate helper: the check is
-    // an argument of stage_owned, and staging is its last argument.
     const std::string b86 = body_of(src, "bool stage_steam_provider_x86(uint32_t appid");
-    const size_t call = b86.find("x86::stage_owned(");
-    CHECK(call != std::string::npos && b86.find("owner_ticket(appid,ticket)") > call);
     CHECK(b86.find("if(!owned)return false;") != std::string::npos);
 
     // No third path: these installers appear nowhere else in launch.h. The

@@ -321,7 +321,8 @@ inline Probe tcp_dial(const sockaddr_in& remote, int timeout_ms, const Hooks& ho
 }
 
 // STUN Binding request (RFC 8489): type 0x0001, length 0, magic cookie, a
-// 12-byte transaction id. A fixed id is fine for a reachability probe.
+// 12-byte transaction id. RFC 8489 §6 recommends a random id; a fixed id is
+// acceptable here because the result is INFO telemetry only.
 static const char kStunTxn[12] = {'x', 'b', 'n', '-', 'p', 'r', 'o', 'b', 'e', '-', '0', '1'};
 inline std::string stun_binding_request() {
     std::string m("\x00\x01\x00\x00\x21\x12\xa4\x42", 8);
@@ -380,6 +381,7 @@ inline Probe outbound_stage(Sink log, const char* name, const Endpoint& ep, int 
     log(stage_line(name, "INFO", target + " ip=" + address_text(remote) + " " + describe(p, timeout_ms)).c_str());
     return p;
 }
+// On Windows, callers outside run() must hold an initialized net_probe::Session.
 inline Probe cm_tcp_dial(Sink log, const Endpoint& ep, int timeout_ms, const Hooks& hooks = Hooks()) {
     return outbound_stage(log, "cm-tcp-dial", ep, SOCK_STREAM, timeout_ms, hooks);
 }

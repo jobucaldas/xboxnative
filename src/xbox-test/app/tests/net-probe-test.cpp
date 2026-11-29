@@ -35,14 +35,16 @@ static bool responder_wait(net_probe::sock_t client, bool write, int ms) {
     char buf[512];
     sockaddr_in from;
     addr_len_t len = sizeof from;
-    assert(wait_ready(g_server, false, kTimeoutMs));
+    const bool ready = wait_ready(g_server, false, kTimeoutMs);
+    if (!ready) return false;
     int n = recvfrom(g_server, buf, sizeof buf, 0, reinterpret_cast<sockaddr*>(&from), &len);
-    assert(n > 0);
+    if (n <= 0) return false;
     g_seen.assign(buf, n);
     std::string reply("\x01\x01\x00\x00\x21\x12\xa4\x42", 8);
     reply.append(kStunTxn, sizeof kStunTxn);
     if (g_reply_mode == 1) reply = "nope";
-    assert(sendto(g_server, reply.data(), static_cast<int>(reply.size()), kSendFlags, reinterpret_cast<sockaddr*>(&from), len) == static_cast<int>(reply.size()));
+    const int sent = sendto(g_server, reply.data(), static_cast<int>(reply.size()), kSendFlags, reinterpret_cast<sockaddr*>(&from), len);
+    if (sent != static_cast<int>(reply.size())) return false;
     return wait_ready_or_error(client, write, ms);
 }
 // A loopback port nobody listens on: bind, note the port, close.
@@ -86,9 +88,10 @@ static void outbound_dial_and_udp() {
     assert(has("NET-PROBE STAGE cm-tcp-dial INFO " + target + " ip=127.0.0.1 timeout timeout_ms=1000 latency_ms=5"));
 
     // TCP refused: the port was just freed, so the stack answers with a reset.
+    // Use >=3000 ms because Windows retries SYN after RST for ~2 s before failing.
     Endpoint shut{"127.0.0.1", closed_port(SOCK_STREAM, IPPROTO_TCP)};
     g_lines.clear();
-    p = cm_tcp_dial(sink, shut, 1000, fake_clock_hooks());
+    p = cm_tcp_dial(sink, shut, 3000, fake_clock_hooks());
     assert(p.outcome == Outcome::Refused && is_refused(p.error) && p.error != 0 && p.latency_ms == 5);
     assert(has("NET-PROBE STAGE cm-tcp-dial INFO 127.0.0.1:" + std::to_string(shut.port) + " ip=127.0.0.1 refused error=" + std::to_string(p.error) + " latency_ms=5"));
 

@@ -75,7 +75,8 @@ static int child(const std::string& mode,DWORD parent,LONG seq) {
     } else if (mode=="hang") {
         shared->child_pid=static_cast<LONG>(GetCurrentProcessId());
         CHECK(API(SetEvent)(done));
-        Sleep(INFINITE);   // the parent terminates this process while it holds every handle
+        // Wait bounded so a failed check in the parent cannot leave an orphan child.
+        API(WaitForSingleObject)(data, 30000);
     } else CHECK(false);
     CHECK(API(UnmapViewOfFile)(const_cast<Shared*>(shared)));
     CHECK(CloseHandle(map)&&CloseHandle(done)&&CloseHandle(data)&&CloseHandle(pipe));
