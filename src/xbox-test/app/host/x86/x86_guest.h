@@ -2659,40 +2659,59 @@ inline void Guest::register_all() {
     // Time/clock queries the C++ runtime's once-init and this_thread use.
     reg.add("kernel32.dll", "QueryUnbiasedInterruptTime", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         uint32_t p = c.arg(0); if (p) { mem.w32(p, 0x00200000u); mem.w32(p + 4, 0); } return 1; });
-    // RtlUnwind walks the live FS:[0] registration chain and invokes each
-    // language handler with unwind flags before transferring to the target IP.
+    // RtlUnwind walks the live FS:[0] registration chain and invokes each language handler
+    // with EXCEPTION_UNWINDING, like the real x86 routine, for every frame strictly before
+    // the target; the target's own handler is not called and x64's TARGET_UNWIND is never set.
     // The x86 record/CONTEXT/dispatcher blocks live in checked guest memory, and
     // unsupported handler dispositions fail loudly rather than skipping frames.
     auto rtl_unwind = [this](Cpu& c) -> uint32_t {
         uint32_t target=c.arg(0), target_ip=c.arg(1), record=c.arg(2), return_value=c.arg(3);
-        if(!c.fs_base||!target_ip||!target||target==0xffffffffu)
-            throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: requires a non-null target frame and instruction pointer");
+        // target==0 unwinds the whole chain; target_ip==0 returns to RtlUnwind's own caller.
+        uint32_t return_eip=mem.r32(c.reg[ESP]), caller_esp=c.reg[ESP]+20, saved_esp=c.reg[ESP];
+        if(!c.fs_base||target==0xffffffffu)
+            throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: requires a TEB and a target frame on the SEH chain");
         std::vector<std::pair<uint32_t,uint32_t>> frames; uint32_t frame=mem.r32(c.fs_base);
-        bool found=false;
+        bool found=!target;
         for(unsigned count=0;count<1024&&frame!=0xffffffffu;++count){
+            if(target&&frame==target){found=true;break;}  // the target's own handler is not called
             for(const auto& seen:frames)if(seen.first==frame)throw Fault(FaultKind::Unsupported,c.eip,frame,"RtlUnwind: cyclic SEH registration chain");
             uint32_t next=mem.r32(frame),handler=mem.r32(frame+4);if(!handler)throw Fault(FaultKind::Unsupported,c.eip,frame,"RtlUnwind: null SEH handler");
-            frames.push_back({frame,handler});if(frame==target){found=true;break;}frame=next;
+            frames.push_back({frame,handler});frame=next;
         }
         if(!found)throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: target frame is not on the guest SEH chain");
-        if(!record){record=heap.alloc(80);std::vector<uint8_t> zero_record(80);mem.write_bytes(record,zero_record.data(),80);mem.w32(record,0xC0000027u);}
-        uint32_t context=heap.alloc(716),dispatcher=heap.alloc(36);
-        std::vector<uint8_t> zero_context(716),zero_dispatcher(36);mem.write_bytes(context,zero_context.data(),716);mem.write_bytes(dispatcher,zero_dispatcher.data(),36);
+        // Does this unwind leave the handler dispatch_exception is running? Then recovery code
+        // must not return into that dead call(), so the host frames are abandoned below. A
+        // target inside the handler's own stack (a local unwind) just resumes in place.
+        const bool crosses_seh=c.in_seh_handler()&&(!target||target>=c.seh_frames.back().esp);
+        const uint32_t host_floor=crosses_seh?c.seh_frames.back().outer_call_esp:(c.call_entry_esps.empty()?0u:c.call_entry_esps.back());
+        if(target&&host_floor&&target>=host_floor)
+            throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: cannot unwind across a host callback frame");
+        // Record/CONTEXT/dispatcher live on the guest stack below the handler frames, not the heap.
+        uint32_t scratch=(saved_esp-256-832)&~15u;
+        if(!mem.range_accessible(scratch,832,PROT_W))throw Fault(FaultKind::AccessViolation,c.eip,scratch,"RtlUnwind: no guest stack for unwind scratch");
+        uint32_t own_record=scratch+752,context=scratch,dispatcher=scratch+716;
+        for(uint32_t i=0;i!=832;i+=4)mem.w32(scratch+i,0);
+        if(!record){record=own_record;mem.w32(record,0xC0000027u);}
         mem.w32(context,0x00010007u);mem.w32(context+156,c.reg[EDI]);mem.w32(context+160,c.reg[ESI]);mem.w32(context+164,c.reg[EBX]);
         mem.w32(context+168,c.reg[EDX]);mem.w32(context+172,c.reg[ECX]);mem.w32(context+176,c.reg[EAX]);mem.w32(context+180,c.reg[EBP]);
         mem.w32(context+184,c.eip);mem.w32(context+192,c.eflags);mem.w32(context+196,c.reg[ESP]);
         uint32_t prior_flags=mem.r32(record+4);
+        c.reg[ESP]=scratch;  // handler frames grow below the unwind scratch
         for(const auto& entry:frames){
             uint32_t current=entry.first,handler=entry.second,next=mem.r32(current);
             if(mem.r32(c.fs_base)!=current)throw Fault(FaultKind::Unsupported,c.eip,current,"RtlUnwind: handler changed the SEH chain (collided unwind unsupported)");
-            mem.w32(record+4,prior_flags|2u|(current==target?0x20u:0u));
+            mem.w32(record+4,prior_flags|2u|(target?0u:4u));
             mem.w32(dispatcher,c.eip);mem.w32(dispatcher+4,image_base);mem.w32(dispatcher+8,0);mem.w32(dispatcher+12,current);
             mem.w32(dispatcher+16,target_ip);mem.w32(dispatcher+20,context);mem.w32(dispatcher+24,handler);mem.w32(dispatcher+28,0);mem.w32(dispatcher+32,0);
             uint32_t disposition=c.call(handler,{record,current,context,dispatcher});
             if(disposition!=1u)throw Fault(FaultKind::Unsupported,c.eip,current,"RtlUnwind: handler disposition is not CONTINUE_SEARCH");
-            if(current!=target)mem.w32(c.fs_base,next);
+            mem.w32(c.fs_base,next);
         }
-        mem.w32(c.fs_base,target);c.reg[EAX]=return_value;c.resume_at(target_ip,target);return 0;
+        mem.w32(c.fs_base,target?target:0xffffffffu);c.reg[EAX]=return_value;
+        // stdcall return state: the 4 arguments are popped and the callee-saved registers are the caller's.
+        c.resume_at(target_ip?target_ip:return_eip,caller_esp);
+        if(crosses_seh)throw Cpu::SehTransfer{};
+        return 0;
     };
     reg.add("kernel32.dll","RtlUnwind",Conv::Stdcall,4,rtl_unwind);
     reg.add("ntdll.dll","RtlUnwind",Conv::Stdcall,4,rtl_unwind);
@@ -2719,10 +2738,34 @@ inline void Guest::register_all() {
         emit(handle == Host::H_STDOUT ? 1 : 2, std::string(bytes.begin(), bytes.end()));
         if (written) mem.w32(written, n);
         return 1; });
-    reg.add("kernel32.dll", "SetUnhandledExceptionFilter", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("kernel32.dll", "UnhandledExceptionFilter", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 1; });
-    reg.add("kernel32.dll", "RaiseException", Conv::Stdcall, 4, [](Cpu& c) -> uint32_t {
-        throw Fault(FaultKind::Unsupported, c.eip, c.arg(0), "RaiseException (guest SEH not implemented)"); });
+    reg.add("kernel32.dll", "SetUnhandledExceptionFilter", Conv::Stdcall, 1, [](Cpu& c) -> uint32_t {
+        uint32_t previous = c.unhandled_filter; c.unhandled_filter = c.arg(0); return previous; });
+    reg.add("kernel32.dll", "UnhandledExceptionFilter", Conv::Stdcall, 1, [](Cpu& c) -> uint32_t {
+        uint32_t info = c.arg(0);
+        if (!c.unhandled_filter || !info || c.unhandled_filter_active) return 1;  // EXCEPTION_EXECUTE_HANDLER
+        c.unhandled_filter_active = true;
+        uint32_t verdict;
+        try { verdict = c.call(c.unhandled_filter, {info}); } catch (...) { c.unhandled_filter_active = false; throw; }
+        c.unhandled_filter_active = false;
+        return verdict ? verdict : 1; });  // CONTINUE_SEARCH: with no debugger Windows executes the handler
+    // RaiseException/RtlRaiseException walk the guest FS:[0] chain, then the top-level filter.
+    // A handler that continues restores the CONTEXT; one that unwinds already moved EIP/ESP.
+    auto raise_guest = [](Cpu& c, uint32_t code, uint32_t flags, uint32_t nparams, const uint32_t* params, uint32_t return_eip, uint32_t caller_esp) -> uint32_t {
+        if (c.dispatch_exception(code, flags, return_eip, nparams, params, caller_esp)) { c.host_transfer_requested = true; return 0; }
+        throw Fault(FaultKind::Unsupported, return_eip, code, "unhandled guest exception " + Cpu::hex32(code) + " (no FS:[0] handler or top-level filter continued it)");
+    };
+    reg.add("kernel32.dll", "RaiseException", Conv::Stdcall, 4, [this, raise_guest](Cpu& c) -> uint32_t {
+        uint32_t code = c.arg(0), flags = c.arg(1) & 1u, n = c.arg(2), args = c.arg(3), params[15] = {};
+        n = args ? std::min(n, 15u) : 0;
+        for (uint32_t i = 0; i != n; ++i) params[i] = mem.r32(args + 4 * i);
+        return raise_guest(c, code, flags, n, params, mem.r32(c.reg[ESP]), c.reg[ESP] + 20); });
+    reg.add("ntdll.dll", "RtlRaiseException", Conv::Stdcall, 1, [this, raise_guest](Cpu& c) -> uint32_t {
+        uint32_t rec = c.arg(0), params[15] = {};
+        if (!rec) throw Fault(FaultKind::Unsupported, c.eip, 0, "RtlRaiseException: null EXCEPTION_RECORD");
+        uint32_t code = mem.r32(rec), flags = mem.r32(rec + 4) & 1u, n = std::min(mem.r32(rec + 16), 15u);
+        for (uint32_t i = 0; i != n; ++i) params[i] = mem.r32(rec + 20 + 4 * i);
+        // Like the real routine, ExceptionAddress is the caller's return address, which is also where a continue resumes.
+        return raise_guest(c, code, flags, n, params, mem.r32(c.reg[ESP]), c.reg[ESP] + 8); });
     reg.add("kernel32.dll", "MulDiv", Conv::Stdcall, 3, [](Cpu& c) -> uint32_t {
         int64_t product=int64_t(int32_t(c.arg(0)))*int32_t(c.arg(1)); int32_t divisor=int32_t(c.arg(2));
         if(!divisor)return 0xffffffffu;
