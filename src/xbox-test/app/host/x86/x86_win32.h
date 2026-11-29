@@ -349,7 +349,7 @@ struct Host {
     std::map<uint32_t, uint32_t> window_threads;  // guest window token -> guest thread id that created it
     struct WindowMeta { std::u16string class_name, title; bool child = false; uint32_t owner = 0; };
     std::map<uint32_t, WindowMeta> window_meta;
-    struct ThreadMessage { uint32_t thread = 0, message = 0, wp = 0, lp = 0, time = 0; };
+    struct ThreadMessage { uint32_t thread = 0, message = 0, wp = 0, lp = 0, time = 0; bool seen = false; };  // seen: reported by PeekMessage(PM_NOREMOVE)
     std::map<uint32_t, std::deque<ThreadMessage>> thread_messages;
     static constexpr size_t thread_message_quota = 10000;  // posted messages per thread queue (Windows: 10000)
     std::set<uint32_t> known_thread_ids;                    // guest thread ids a thread message may be posted to
@@ -818,8 +818,11 @@ struct Host {
     std::map<std::string, unsigned> calls;        // import -> call count
     std::map<uint32_t, uintptr_t> socket_handles;
     std::map<uintptr_t, uint32_t> native_sockets;
-    uint32_t socket_serial = 0x41000000u, ws_scratch_page = 0, wsa_startup_count = 0;
+    uint32_t socket_serial = 0x41000000u, wsa_startup_count = 0;
+    std::map<uint32_t, uint32_t> ws_scratch_pages;  // guest thread id -> Winsock result scratch page
     std::function<uint32_t(Cpu&, uint32_t, uint32_t, bool, uint32_t, bool)> sync_wait_multiple_fn;
+    // Checks a wait handle array (known, no duplicates for wait-all) without waiting, acquiring or running guest threads.
+    std::function<uint32_t(Cpu&, uint32_t, uint32_t, bool)> sync_validate_handles_fn;
     uint32_t map_native_socket(uintptr_t native) {
         if (native == ~uintptr_t(0)) return 0xFFFFFFFFu;
         auto it = native_sockets.find(native);
@@ -1133,7 +1136,7 @@ inline void register_win32(Registry& r, Host& h) {
             if (remove) {
                 if (it->message == 0x00ffu) h.raw_input.retire(it->lp);
                 dq.erase(it);
-            }
+            } else it->seen = true;
             return true;
         }
         return false;
@@ -1835,6 +1838,8 @@ inline void register_win32(Registry& r, Host& h) {
                 auto qit = h.thread_messages.find(tid);
                 if (qit != h.thread_messages.end()) {
                     for (const auto& m : qit->second) {
+                        // A message PeekMessage(PM_NOREMOVE) already reported is old input: only MWMO_INPUTAVAILABLE wakes for it.
+                        if (m.seen && !(flags & 4u)) continue;
                         if (m.message == 0x00ffu && (wake_mask & 0x0400u)) return true;
                         if (m.message == 0x0113u && (wake_mask & 0x0010u)) return true;
                         if (m.message != 0x00ffu && m.message != 0x0113u && (wake_mask & 0x0108u)) return true;
@@ -1843,7 +1848,7 @@ inline void register_win32(Registry& r, Host& h) {
             }
             if (wake_mask & 0x0010u) {
                 for (const auto& timer : h.timers)
-                    if (!timer.hwnd && timer.pending) return true;
+                    if (timer.pending) return true;  // thread and window timers both raise QS_TIMER
             }
             if (h.window_call) {
                 Host::WindowCall q{};
@@ -1887,13 +1892,15 @@ inline void register_win32(Registry& r, Host& h) {
         const auto deadline = timeout == 0xFFFFFFFFu ? std::chrono::steady_clock::time_point{} :
             std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
         if (wait_all) {
+            // Reject bad or duplicated handles without touching any object: a probing wait would consume
+            // auto-reset events, semaphore counts and mutexes. The mutating wait runs only once the wake
+            // condition already holds, so each object is acquired at most once, and only when all are signaled.
+            if (h.sync_validate_handles_fn && h.sync_validate_handles_fn(c, n_count, handles, true) == 0xFFFFFFFFu) return 0xFFFFFFFFu;
             for (;;) {
-                const uint32_t probe = h.sync_wait_multiple_fn(c, n_count, handles, true, 0, true);
-                if (probe == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+                h.sync_wait_multiple_fn(c, 0, 0, false, 0, true);  // let pending guest threads run (they may post the message)
                 if (wake_ready()) {
-                    const uint32_t rem = timeout == 0xFFFFFFFFu ? 0xFFFFFFFFu :
-                        uint32_t(std::max<int64_t>(0, std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count()));
-                    return h.sync_wait_multiple_fn(c, n_count, handles, true, rem, true);
+                    const uint32_t res = h.sync_wait_multiple_fn(c, n_count, handles, true, 0, true);
+                    if (res != 258u) return res;
                 }
                 if (!timeout || (timeout != 0xFFFFFFFFu && std::chrono::steady_clock::now() >= deadline)) return 258u;
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -2179,7 +2186,8 @@ inline void register_win32(Registry& r, Host& h) {
                 if (ptr) {
                     if (is_wide) {
                         std::vector<uint8_t> utf16;
-                        for (uint32_t n = 0; n < 2048; ++n) {
+                        // Stop at the requested precision, and never read a character that crosses the 4 GiB guest limit.
+                        for (uint32_t n = 0; n < 2048 && (precision < 0 || n < uint32_t(precision)) && uint64_t(ptr) + uint64_t(n) * 2 + 2 <= 0x100000000ull; ++n) {
                             const uint16_t u = uint16_t(c.mem.r(ptr + n * 2, 2));
                             if (!u) break;
                             utf16.push_back(uint8_t(u & 0xffu));
@@ -2217,14 +2225,15 @@ inline void register_win32(Registry& r, Host& h) {
                     else if (length == 'h') value = uint16_t(next());
                     else value = next();
                 }
-                const int digits = precision < 0 ? 1 : precision;
-                const char* hex_digits = (type == 'X') ? "0123456789ABCDEF" : "0123456789abcdef";
+                // Win32 x86 %p is eight zero-padded uppercase hex digits with no 0x prefix.
+                const int digits = precision < 0 ? (type == 'p' ? 8 : 1) : precision;
+                const char* hex_digits = (type == 'X' || type == 'p') ? "0123456789ABCDEF" : "0123456789abcdef";
                 std::string rev; rev.reserve(65);
                 do { rev.push_back(hex_digits[value % base]); value /= base; } while (value);
                 while (rev.size() < size_t(std::max(digits, 1))) rev.push_back('0');
                 std::string prefix;
                 if (negative) prefix.push_back('-');
-                if ((alternate || type == 'p') && base == 16) prefix.append(type == 'X' ? "0X" : "0x");
+                if (alternate && base == 16 && type != 'p') prefix.append(type == 'X' ? "0X" : "0x");
                 std::string body;
                 body.reserve(rev.size());
                 while (!rev.empty()) { body.push_back(rev.back()); rev.pop_back(); }
@@ -3113,7 +3122,11 @@ inline void register_ws2(Registry& r, Host& h) {
     };
     auto check_range = [](Cpu& c, uint32_t ptr, uint32_t size, uint32_t prot) -> bool {
         if (!size) return ptr != 0;
-        return ptr && uint64_t(ptr) + size <= 0x100000000ull && c.mem.range_accessible(ptr, size, prot);
+        if (!ptr || uint64_t(ptr) + size > 0x100000000ull) return false;
+        // range_accessible accepts a page that has ANY requested bit: test read and write separately.
+        if ((prot & PROT_R) && !c.mem.range_accessible(ptr, size, PROT_R)) return false;
+        if ((prot & PROT_W) && !c.mem.range_accessible(ptr, size, PROT_W)) return false;
+        return true;
     };
     auto call_host = [&h, fail_err](Cpu& c, Host::SocketCall& q, uint32_t fail_ret = 0xFFFFFFFFu) -> bool {
         if (!h.socket_call) { fail_err(c, 10045, fail_ret); return false; }
@@ -3123,13 +3136,16 @@ inline void register_ws2(Registry& r, Host& h) {
         return true;
     };
     auto ensure_scratch = [&h](Cpu& c) -> uint32_t {
-        if (h.ws_scratch_page && c.mem.range_accessible(h.ws_scratch_page, Memory::PAGE, PROT_R | PROT_W))
-            return h.ws_scratch_page;
+        // One scratch page per guest thread: inet_ntoa/gethostbyname results are thread-local on Windows.
+        const uint32_t tid = c.fs_base ? c.mem.r32(c.fs_base + 0x24) : 0u;
+        uint32_t& slot = h.ws_scratch_pages[tid];
+        if (slot && c.mem.range_accessible(slot, Memory::PAGE, PROT_R) && c.mem.range_accessible(slot, Memory::PAGE, PROT_W))
+            return slot;
         uint32_t cand = 0x75000000u;
         for (unsigned attempt = 0; attempt < 4096; ++attempt) {
             if (c.mem.free_range(cand, Memory::PAGE)) {
                 c.mem.map(cand, Memory::PAGE, PROT_R | PROT_W);
-                h.ws_scratch_page = cand;
+                slot = cand;
                 return cand;
             }
             cand += Memory::PAGE;
@@ -3184,15 +3200,17 @@ inline void register_ws2(Registry& r, Host& h) {
         r.add("ws2_32.dll", name, Conv::Stdcall, argc, std::move(fn));
         r.add_ordinal("ws2_32.dll", ord, name);
     };
-    auto startup = [&h, count](Cpu& c) -> uint32_t {
+    auto startup = [&h, count, fail_err, check_range](Cpu& c) -> uint32_t {
         count("WSAStartup");
         Host::SocketCall q{}; q.kind = Host::SocketCall::Kind::Startup; q.version = uint16_t(c.arg(0));
         if (!h.socket_call) { c.mem.w32(c.fs_base + 0x34, 10093); return 10093; }
+        // WSAStartup returns its error code directly; the 400-byte WSADATA must be writable before the host starts up.
+        if (!check_range(c, c.arg(1), 400, PROT_W)) return fail_err(c, 10014, 10014);
         h.socket_call(q);
         if (q.result == 0) {
+            ++h.wsa_startup_count;  // counted before any guest write so SocketGuard always pairs the native startup
             if (q.data.size() != 400) throw Fault(FaultKind::AccessViolation, c.eip, c.arg(1), "WSAStartup host returned malformed WSADATA");
             c.mem.write_bytes(c.arg(1), q.data.data(), 400);
-            ++h.wsa_startup_count;
         }
         if (q.result && q.last_error) c.mem.w32(c.fs_base + 0x34, q.last_error);
         return uint32_t(q.result);
@@ -3200,6 +3218,8 @@ inline void register_ws2(Registry& r, Host& h) {
     auto cleanup = [&h, count](Cpu& c) -> uint32_t {
         count("WSACleanup");
         Host::SocketCall q{}; q.kind = Host::SocketCall::Kind::Cleanup;
+        // The last guest cleanup retires every open socket token first, so a native handle the OS reuses can never hit a stale entry.
+        if (h.wsa_startup_count == 1) h.close_open_sockets();
         if (h.socket_call) h.socket_call(q);
         if (q.result == 0 && h.wsa_startup_count > 0) --h.wsa_startup_count;
         if (q.result && q.last_error) c.mem.w32(c.fs_base + 0x34, q.last_error);
@@ -3420,7 +3440,15 @@ inline void register_ws2(Registry& r, Host& h) {
         if (recv_len && !check_range(c, buf, recv_len, PROT_W)) return fail_err(c, 10014);
         q.args[0] = recv_len;
         q.args[1] = c.arg(3);
-        if (!call_host(c, q) || q.result < 0) return 0xFFFFFFFFu;
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        if (q.result < 0) {
+            // WSAEMSGSIZE: the truncated prefix still reaches the caller's buffer.
+            if (q.last_error == 10040) {
+                const uint32_t prefix = uint32_t(std::min<size_t>(q.data.size(), recv_len));
+                if (prefix) c.mem.write_bytes(buf, q.data.data(), prefix);
+            }
+            return 0xFFFFFFFFu;
+        }
         const uint32_t copy_n = uint32_t(std::min<size_t>(size_t(q.result), std::min<size_t>(q.data.size(), recv_len)));
         if (copy_n) c.mem.write_bytes(buf, q.data.data(), copy_n);
         return copy_n;
@@ -3472,7 +3500,20 @@ inline void register_ws2(Registry& r, Host& h) {
         }
         q.args[0] = recv_len;
         q.args[1] = c.arg(3);
-        if (!call_host(c, q) || q.result < 0) return 0xFFFFFFFFu;
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        if (q.result < 0) {
+            // WSAEMSGSIZE: the truncated prefix and the sender address still reach the caller.
+            if (q.last_error == 10040) {
+                const uint32_t prefix = uint32_t(std::min<size_t>(q.data.size(), recv_len));
+                if (prefix) c.mem.write_bytes(buf, q.data.data(), prefix);
+                if (from) {
+                    c.mem.w32(fromlen, q.args[2]);
+                    const uint32_t addr_n = uint32_t(std::min<size_t>(q.addr.size(), size_t(cap)));
+                    if (addr_n) c.mem.write_bytes(from, q.addr.data(), addr_n);
+                }
+            }
+            return 0xFFFFFFFFu;
+        }
         const uint32_t copy_n = uint32_t(std::min<size_t>(size_t(q.result), std::min<size_t>(q.data.size(), recv_len)));
         if (copy_n) c.mem.write_bytes(buf, q.data.data(), copy_n);
         if (from) {
@@ -3509,6 +3550,8 @@ inline void register_ws2(Registry& r, Host& h) {
         q.args[0] = c.arg(1);
         q.args[1] = c.arg(2);
         const uint32_t optval = c.arg(3), optlen = c.arg(4);
+        // SO_BSP_STATE returns a CSADDR_INFO holding native 64-bit pointers: it cannot be copied into 32-bit guest memory.
+        if (c.arg(1) == 0xFFFFu && c.arg(2) == 0x1009u) return fail_err(c, 10042);
         if (!check_range(c, optlen, 4, PROT_R | PROT_W)) return fail_err(c, 10014);
         int32_t olen = int32_t(c.mem.r32(optlen));
         if (olen < 0) return fail_err(c, 10014);

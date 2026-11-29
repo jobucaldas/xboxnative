@@ -49,8 +49,11 @@ int main() {
         const uintptr_t kNativeListen = uintptr_t(0x123456789abcdef0ull);
         const uintptr_t kNativeClient = uintptr_t(0xfedcba9876543210ull);
         unsigned closed_count = 0;
-        bool recv_reached_host = false;
+        bool recv_reached_host = false, msgsize_mode = false;
+        unsigned socket_host_calls = 0, last_recvfrom_cap = ~0u;
+        bool last_recvfrom_has_addr = false;
         host.socket_call = [&](Host::SocketCall& q) {
+            ++socket_host_calls;
             q.supported = true;
             switch (q.kind) {
             case Host::SocketCall::Kind::Startup: q.result = 0; q.data.assign(400, 0); break;
@@ -78,10 +81,17 @@ int main() {
                 break;
             case Host::SocketCall::Kind::Recv:
                 recv_reached_host = true;
+                if (msgsize_mode) { q.data = {'t', 'r'}; q.result = -1; q.last_error = 10040; break; }
                 if (q.socket != kNativeClient) { q.result = -1; q.last_error = 10038; break; }
                 q.data = {'p', 'o', 'n', 'g'}; q.result = 4;
                 break;
             case Host::SocketCall::Kind::RecvFrom:
+                last_recvfrom_has_addr = q.has_addr; last_recvfrom_cap = q.args[2];
+                if (msgsize_mode) {
+                    q.data = {'t', 'r'}; q.result = -1; q.last_error = 10040;
+                    if (q.has_addr) { q.addr = {2, 0, 0x20, 0x01, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}; q.args[2] = 16; }
+                    break;
+                }
                 if (q.socket != kNativeListen) { q.result = -1; q.last_error = 10038; break; }
                 q.data = {'u', 'd', 'p'}; q.result = 3;
                 if (q.has_addr) { q.addr = {2, 0, 0x20, 0x01, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0}; q.args[2] = 16; }
@@ -141,6 +151,44 @@ int main() {
         mem.w32(salen, 16);
         CHECK(call("ws2_32.dll", "recvfrom", {s_listen, rx, 16, 0, sa, salen}) == 3 && mem.r32(salen) == 16 && mem.r8(sa + 2) == 0x20);
 
+        // WSAEMSGSIZE still delivers the truncated prefix (and the sender address for recvfrom) while failing the call.
+        msgsize_mode = true;
+        mem.write_bytes(rx, "\0\0\0\0", 4); mem.w32(salen, 16);
+        guest.set_last_error(0);
+        CHECK(call("ws2_32.dll", "recv", {s_client, rx, 2, 0}) == 0xffffffffu && guest.last_error() == 10040u && mem.r8(rx) == 't' && mem.r8(rx + 1) == 'r');
+        mem.write_bytes(rx, "\0\0\0\0", 4); mem.w32(salen, 16); mem.w8(sa + 2, 0);
+        guest.set_last_error(0);
+        CHECK(call("ws2_32.dll", "recvfrom", {s_listen, rx, 2, 0, sa, salen}) == 0xffffffffu && guest.last_error() == 10040u &&
+              mem.r8(rx) == 't' && mem.r8(rx + 1) == 'r' && mem.r32(salen) == 16 && mem.r8(sa + 2) == 0x20);
+        msgsize_mode = false;
+        // A non-null `from` with zero capacity reaches the host as has_addr with capacity 0 (so Winsock can answer WSAEFAULT).
+        mem.w32(salen, 0);
+        CHECK(call("ws2_32.dll", "recvfrom", {s_listen, rx, 16, 0, sa, salen}) == 3 && last_recvfrom_has_addr && last_recvfrom_cap == 0);
+
+        // A read-only page fails every read+write precheck (fromlen, optlen, argp, fd_set) before the host is called.
+        {
+            const unsigned before_ro = socket_host_calls;
+            auto efault = [&](const char* name, std::initializer_list<uint32_t> args) {
+                guest.set_last_error(0);
+                return call("ws2_32.dll", name, args) == 0xffffffffu && guest.last_error() == 10014u;
+            };
+            mem.w32(salen, 16);
+            CHECK(efault("accept", {s_listen, sa, 0x60000}));
+            CHECK(efault("recvfrom", {s_listen, rx, 16, 0, sa, 0x60000}));
+            CHECK(efault("getsockopt", {s_listen, 0xffffu, 4u, 0x5300, 0x60000}));
+            CHECK(efault("ioctlsocket", {s_listen, 0x4004667fu, 0x60000}));
+            CHECK(efault("select", {0, 0x60000, 0, 0, 0}));
+            CHECK(socket_host_calls == before_ro);
+        }
+
+        // SO_BSP_STATE carries native pointers: refused with WSAENOPROTOOPT without reaching the host.
+        {
+            const unsigned before_bsp = socket_host_calls;
+            mem.w32(0x5310, 64); guest.set_last_error(0);
+            CHECK(call("ws2_32.dll", "getsockopt", {s_listen, 0xffffu, 0x1009u, 0x5300, 0x5310}) == 0xffffffffu && guest.last_error() == 10042u);
+            CHECK(socket_host_calls == before_bsp);
+        }
+
         const uint32_t optval = 0x5300, optlen = 0x5310, argp = 0x5320, hbuf = 0x5340;
         mem.w32(optlen, 4); mem.w32(optval, 0);
         CHECK(call("ws2_32.dll", "getsockopt", {s_listen, 0xffffu, 4u, optval, optlen}) == 0 && mem.r32(optval) == 1 && mem.r32(optlen) == 4);
@@ -160,6 +208,15 @@ int main() {
 
         const uint32_t ntoa_ptr = call("ws2_32.dll", "inet_ntoa", {0x0100007fu});
         CHECK(ntoa_ptr != 0 && mem.read_cstr(ntoa_ptr, 32) == "127.0.0.1");
+        // Each guest thread gets its own result buffer, so two threads' inet_ntoa results never overwrite each other.
+        {
+            const uint32_t saved_tid = mem.r32(guest.cur_teb + 0x24);
+            mem.w32(guest.cur_teb + 0x24, 0xAAA1u); const uint32_t t1 = call("ws2_32.dll", "inet_ntoa", {0x0100007fu});
+            mem.w32(guest.cur_teb + 0x24, 0xAAA2u); const uint32_t t2 = call("ws2_32.dll", "inet_ntoa", {0u});
+            CHECK(t1 && t2 && t1 != t2 && mem.read_cstr(t1, 32) == "127.0.0.1" && mem.read_cstr(t2, 32) == "0.0.0.0");
+            mem.w32(guest.cur_teb + 0x24, 0xAAA1u); CHECK(call("ws2_32.dll", "inet_ntoa", {0x0100007fu}) == t1);
+            mem.w32(guest.cur_teb + 0x24, saved_tid);
+        }
         mem.write_bytes(0x5500, "localhost", 10);
         const uint32_t he = call("ws2_32.dll", "gethostbyname", {0x5500});
         CHECK(he != 0 && mem.read_cstr(mem.r32(he), 32) == "localhost" && mem.r(he + 8, 2) == 2 && mem.r(he + 10, 2) == 4);
@@ -177,6 +234,21 @@ int main() {
         CHECK(call("ws2_32.dll", "closesocket", {s_client}) == 0xffffffffu && guest.last_error() == 10038u);
         host.close_open_sockets();
         CHECK(closed_count == 2 && host.socket_handles.empty() && host.native_sockets.empty());
+
+        // WSAStartup refuses an unwritable WSADATA before the host starts up; only the final WSACleanup retires open socket tokens.
+        {
+            const unsigned before_start = socket_host_calls;
+            guest.set_last_error(0);
+            CHECK(call("ws2_32.dll", "WSAStartup", {0x202, 0x60000}) == 10014u && guest.last_error() == 10014u &&
+                  socket_host_calls == before_start && host.wsa_startup_count == 0);
+            CHECK(call("ws2_32.dll", "WSAStartup", {0x202, 0x5600}) == 0 && call("ws2_32.dll", "WSAStartup", {0x202, 0x5600}) == 0 && host.wsa_startup_count == 2);
+            const uint32_t s_open = call("ws2_32.dll", "socket", {2, 1, 6});
+            CHECK(s_open != 0xffffffffu && host.lookup_socket(s_open, resolved));
+            const unsigned closed_before = closed_count;
+            CHECK(call("ws2_32.dll", "WSACleanup", {}) == 0 && host.wsa_startup_count == 1 && host.lookup_socket(s_open, resolved) && closed_count == closed_before);
+            CHECK(call("ws2_32.dll", "WSACleanup", {}) == 0 && host.wsa_startup_count == 0 &&
+                  !host.lookup_socket(s_open, resolved) && closed_count == closed_before + 1 && host.native_sockets.empty());
+        }
         host.socket_call = {};
     }
 

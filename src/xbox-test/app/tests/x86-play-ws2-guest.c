@@ -121,6 +121,13 @@ void WINAPI entry(void) {
         !eq_bytes(rx, "dgram1", 6) || ufromlen != sizeof(ufrom) || ufrom.sin_addr.s_addr != lo) fail(35);
     if (sendto(u2, "dgram2", 6, 0, (const struct sockaddr*)&usa, sizeof(usa)) != 6) fail(36);
     if (recvfrom(u1, rx, sizeof(rx), 0, NULL, NULL) != 6 || !eq_bytes(rx, "dgram2", 6)) fail(37);
+    // A datagram larger than the buffer: WSAEMSGSIZE, but the truncated prefix and the sender address still arrive.
+    if (sendto(u2, "dgram3-long", 11, 0, (const struct sockaddr*)&usa, sizeof(usa)) != 11) fail(41);
+    memset(rx, 0, sizeof(rx));
+    memset(&ufrom, 0, sizeof(ufrom));
+    ufromlen = sizeof(ufrom);
+    if (recvfrom(u1, rx, 4, 0, (struct sockaddr*)&ufrom, &ufromlen) != SOCKET_ERROR || WSAGetLastError() != WSAEMSGSIZE) fail(42);
+    if (!eq_bytes(rx, "dgra", 4) || ufromlen != sizeof(ufrom) || ufrom.sin_addr.s_addr != lo) fail(43);
     if (closesocket(u1) != 0) fail(38);
     // Intentionally leave u2 and the second WSAStartup active so run_image's SocketGuard cleans both up.
 

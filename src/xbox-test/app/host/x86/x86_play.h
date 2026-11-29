@@ -155,7 +155,8 @@ inline void play_socket_call(Host::SocketCall& q) {
         q.supported = true;
         int len = int(q.args[0] > 4096u ? 4096u : q.args[0]);
         std::vector<uint8_t> buf(size_t(len > 0 ? len : 1), 0);
-        const uintptr_t s = fn(q.socket, q.has_addr && len > 0 ? buf.data() : nullptr, q.has_addr ? &len : nullptr);
+        // A caller that passed an address with zero capacity must still hand Winsock a non-null pointer, so it reports WSAEFAULT.
+        const uintptr_t s = fn(q.socket, q.has_addr ? buf.data() : nullptr, q.has_addr ? &len : nullptr);
         if (s == ~uintptr_t(0)) { q.socket = ~uintptr_t(0); q.result = -1; fail_last(10038); }
         else {
             q.socket = s;
@@ -195,7 +196,11 @@ inline void play_socket_call(Host::SocketCall& q) {
         const uint32_t cap = q.args[0] > (16u << 20) ? (16u << 20) : q.args[0];
         q.data.resize(cap ? cap : 1u);
         q.result = fn(q.socket, reinterpret_cast<char*>(q.data.data()), int(cap), int(q.args[1]));
-        if (q.result < 0) { q.data.clear(); fail_last(10038); }
+        if (q.result < 0) {
+            fail_last(10038);
+            // WSAEMSGSIZE still delivers the truncated prefix of the datagram.
+            if (q.last_error == 10040) q.data.resize(cap); else q.data.clear();
+        }
         else q.data.resize(size_t(q.result));
         return;
     }
@@ -220,8 +225,18 @@ inline void play_socket_call(Host::SocketCall& q) {
         int fromlen = int(q.args[2] > 4096u ? 4096u : q.args[2]);
         std::vector<uint8_t> buf(size_t(fromlen > 0 ? fromlen : 1), 0);
         q.result = fn(q.socket, reinterpret_cast<char*>(q.data.data()), int(cap), int(q.args[1]),
-                      q.has_addr && fromlen > 0 ? buf.data() : nullptr, q.has_addr ? &fromlen : nullptr);
-        if (q.result < 0) { q.data.clear(); fail_last(10038); }
+                      q.has_addr ? buf.data() : nullptr, q.has_addr ? &fromlen : nullptr);  // zero capacity stays non-null so Winsock sees the caller's own from/fromlen pair
+        if (q.result < 0) {
+            fail_last(10038);
+            if (q.last_error == 10040) {  // WSAEMSGSIZE: keep the truncated prefix and the sender address
+                q.data.resize(cap);
+                if (q.has_addr) {
+                    q.args[2] = uint32_t(fromlen < 0 ? 0 : fromlen);
+                    buf.resize(fromlen < 0 ? 0u : (fromlen > 4096 ? 4096u : size_t(fromlen)));
+                    q.addr = std::move(buf);
+                }
+            } else q.data.clear();
+        }
         else {
             q.data.resize(size_t(q.result));
             if (q.has_addr) {

@@ -1199,6 +1199,31 @@ int main(int argc, char** argv) {
             uh.window_call = {}; uh.get_dc = {}; uh.release_dc = {};
         }
 
+        // Guest-path BeginPaint / EndPaint (Guest::register_all): the window DC also gets a gdi_dcs entry that EndPaint retires.
+        {
+            const uint32_t ps = 0x19000, hwnd_gp = 0xD0F20002u;
+            uintptr_t released_dc = 0;
+            auto saved_window_call = host.window_call;
+            host.window_handles[hwnd_gp] = 0xBEEF;
+            host.window_call = [](Host::WindowCall& q) {
+                if (q.name == "GetClientRect" && q.args[0] == 0xBEEF) {
+                    const int32_t rc[4] = {0, 0, 200, 100};
+                    q.output.resize(16);
+                    std::memcpy(q.output.data(), rc, 16);
+                    q.supported = true; q.result = 1;
+                }
+            };
+            host.get_dc = [](uintptr_t n) -> uintptr_t { return n == 0xBEEF ? 0xDC02 : 0; };
+            host.release_dc = [&](uintptr_t n, uintptr_t d) { released_dc = d; return n == 0xBEEF && d == 0xDC02; };
+            const uint32_t gp_dc = call("BeginPaint", {hwnd_gp, ps});
+            CHECK(gp_dc != 0 && mem.r32(ps) == gp_dc && mem.r32(ps + 16) == 200 && mem.r32(ps + 20) == 100);
+            CHECK(guest.gdi_dcs.count(gp_dc) && guest.gdi_dcs[gp_dc].window && host.dc_handles.count(gp_dc));
+            CHECK(call("EndPaint", {hwnd_gp, ps}) == 1 && released_dc == 0xDC02 && !guest.gdi_dcs.count(gp_dc) && !host.dc_handles.count(gp_dc));
+            guest.set_last_error(0); CHECK(call("EndPaint", {hwnd_gp, ps}) == 0 && guest.last_error() == 6);
+            host.window_handles.erase(hwnd_gp);
+            host.window_call = saved_window_call; host.get_dc = {}; host.release_dc = {};
+        }
+
         // MsgWaitForMultipleObjects / MsgWaitForMultipleObjectsEx: validation, wake masks, timer wake, Guest sync handles.
         {
             u_set_err(0); CHECK(ucall("MsgWaitForMultipleObjects", {64, 0x19100, 0, 0, 0}) == 0xffffffffu && u_err() == 87);
@@ -1238,7 +1263,30 @@ int main(int argc, char** argv) {
             guest.set_last_error(0);
             mem.w32(0x19208, 0xdeadbeefu);
             CHECK(call("MsgWaitForMultipleObjectsEx", {1, 0x19208, 10, 0x0008u, 1u}) == 0xffffffffu && guest.last_error() == 6u);
+            // MWMO_WAITALL never probes by acquiring: with no message ready the auto-reset signal survives the timeout.
+            const uint32_t ev_auto = kcall("CreateEventA", {0, 0, 1, 0});
+            mem.w32(0x19210, ev_auto);
+            CHECK(call("MsgWaitForMultipleObjectsEx", {1, 0x19210, 0, 0x0008u, 1u}) == 258u);
+            CHECK(kcall("WaitForSingleObject", {ev_auto, 0}) == 0u);   // signal still there
+            CHECK(kcall("WaitForSingleObject", {ev_auto, 0}) == 258u); // and that wait consumed it
+            // Event + semaphore + mutex, message ready: all three are acquired exactly once.
+            const uint32_t ev_all = kcall("CreateEventA", {0, 0, 1, 0});
+            const uint32_t sem_all = kcall("CreateSemaphoreA", {0, 1, 4, 0});
+            const uint32_t mtx_all = kcall("CreateMutexA", {0, 0, 0});
+            mem.w32(0x19220, ev_all); mem.w32(0x19224, sem_all); mem.w32(0x19228, mtx_all);
+            CHECK(call("PostThreadMessageA", {g_tid, 0x8202u, 1, 2}) == 1);
+            CHECK(call("MsgWaitForMultipleObjectsEx", {3, 0x19220, 0, 0x0008u, 1u}) == 0u);
+            CHECK(kcall("WaitForSingleObject", {ev_all, 0}) == 258u && kcall("WaitForSingleObject", {sem_all, 0}) == 258u);
+            CHECK(call("PeekMessageA", {g_msg_out, 0, 0, 0, 1}) == 1);
+            // A message PeekMessage(PM_NOREMOVE) already reported wakes only MWMO_INPUTAVAILABLE waits.
+            CHECK(call("PostThreadMessageA", {g_tid, 0x8203u, 3, 4}) == 1);
+            CHECK(call("PeekMessageA", {g_msg_out, 0, 0, 0, 0}) == 1);
+            CHECK(call("MsgWaitForMultipleObjectsEx", {0, 0, 0, 0x0008u, 0}) == 258u);
+            CHECK(call("MsgWaitForMultipleObjectsEx", {0, 0, 0, 0x0008u, 4u}) == 0u);
+            CHECK(call("PeekMessageA", {g_msg_out, 0, 0, 0, 1}) == 1);
             CHECK(kcall("CloseHandle", {ev_unsig}) == 1 && kcall("CloseHandle", {ev_sig}) == 1);
+            CHECK(kcall("CloseHandle", {ev_auto}) == 1 && kcall("CloseHandle", {ev_all}) == 1);
+            CHECK(kcall("CloseHandle", {sem_all}) == 1 && kcall("CloseHandle", {mtx_all}) == 1);
             host.window_call = std::move(saved_wc);
         }
 
@@ -1261,7 +1309,12 @@ int main(int argc, char** argv) {
             CHECK(fmt_call("%d %i %u %o %#x %#X %08X %%", {uint32_t(-42), uint32_t(-7), 99u, 0755u, 0xabu, 0xabu, 0x1fu}) ==
                   "-42 -7 99 755 0xab 0XAB 0000001F %");
             CHECK(fmt_call("%-6s|%6s|%.3s|%.0u|%p", {ws1, ws1, ws1, 0u, 0x12345678u}) ==
-                  "hello | hello|hel|0|0x12345678");
+                  "hello | hello|hel|0|12345678");
+            CHECK(fmt_call("%p", {0x12ABu}) == "000012AB");  // Win32 x86: 8 uppercase digits, no 0x prefix
+            // %.1ls reads one character: the wide string's second character sits on an unmapped page.
+            um.map(0x60000, 0x1000, PROT_R | PROT_W);
+            um.w(0x60ffe, 'A', 2);
+            CHECK(fmt_call("%.1ls", {0x60ffeu}) == "A");
             CHECK(fmt_call("%c|%lc|%S|%ls|%hd|%I64d|%I64u", {'Z', uint32_t('W'), ws2, ws2, 0x1ffffu, 0xfffffffeu, 0xffffffffu, 5u, 1u}) ==
                   "Z|W|Wide|Wide|-1|-2|4294967301");
 
