@@ -609,6 +609,7 @@ namespace {
 struct Device : d3dshim::Base, ID3D10Device1 {
     d3dshim::Host host;
     UINT creationFlags=0;
+    UINT textFilter[2]{};
     // Wine's d3d11 context does not reference what is bound to it (real D3D11
     // does), so the shim holds those references for as long as the slot is
     // bound. See d3dshim::Held.
@@ -1310,10 +1311,11 @@ struct Device : d3dshim::Base, ID3D10Device1 {
         d3dshim::noteOnce("D3D10 shim: shared resources are not supported on this platform");
         return E_NOTIMPL;
     }
-    void STDMETHODCALLTYPE SetTextFilterSize(UINT,UINT) override {}
+    // D3D11 has no text filter and D3D10 does not clamp it; keep the guest hint.
+    void STDMETHODCALLTYPE SetTextFilterSize(UINT width,UINT height) override { textFilter[0]=width;textFilter[1]=height; }
     void STDMETHODCALLTYPE GetTextFilterSize(UINT* width,UINT* height) override {
-        if(width)*width=0;
-        if(height)*height=0;
+        if(width)*width=textFilter[0];
+        if(height)*height=textFilter[1];
     }
     D3D10_FEATURE_LEVEL1 STDMETHODCALLTYPE GetFeatureLevel() override { return featureLevel1(host.level); }
 
