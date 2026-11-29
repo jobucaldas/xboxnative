@@ -20,21 +20,30 @@ namespace ui_nav {
 // D-pad left from the first grid column moves focus to the sidebar; right
 // from the sidebar returns to the grid. Up/down inside the sidebar moves the
 // active entry; A on an entry switches the view.
-// Item 14: the sidebar is SIX entries — PROFILE (index 0, focusable; A opens
-// the logout confirm sheet), Search (1, opens the search overlay), All games,
-// Installed, the DOWNLOADS block and the DISK widget (item 31: not a list row
-// — the bottom disk-information widget, selectable; A opens the Storage
-// screen and it wears the active look while Storage is shown). main.cpp maps
-// the indexes through sidebar_target; index kSidebarSearch opens the search
-// overlay.
-// Item D11: entry 4 is the Downloads block above the disk widget, not a
+// Item 14: the sidebar is PROFILE (index 0, focusable; A opens the logout
+// confirm sheet), Search (1, opens the search overlay), All games, Installed,
+// the four store tabs (multi-store), the DOWNLOADS block and the DISK widget
+// (item 31: not a list row — the bottom disk-information widget, selectable;
+// A opens the Storage screen and it wears the active look while Storage is
+// shown). main.cpp maps the indexes through sidebar_target; index
+// kSidebarSearch opens the search overlay.
+// Item D11: the Downloads block sits above the disk widget, not a
 // 'Download queue' list row — it shows the running download (name, progress,
 // speed, queued count) or 'No active downloads', and A opens the queue screen.
-constexpr int kSidebarEntries = 6;   // Profile, Search, All games, Installed, Downloads block, disk widget
+// Multi-store: four store tabs (Steam, Epic Games, GOG, Amazon Games) sit
+// between Installed and the Downloads block, so the sidebar is TEN entries and
+// the Downloads block / disk widget moved to 8 / 9. The six library views are
+// the contiguous entries 2..7 (kViewFirst..kViewLast).
+constexpr int kSidebarEntries = 10;  // Profile, Search, All games, Installed, 4 store tabs, Downloads block, disk widget
 constexpr int kSidebarProfile = 0;   // the profile row (A opens the logout confirm sheet)
 constexpr int kSidebarSearch = 1;    // the Search row's index (opens the search overlay)
-constexpr int kSidebarQueue = 4;     // the Downloads block (the queue screen's active entry)
-constexpr int kSidebarStorage = 5;   // the disk widget (item 31: reached by Down from the Downloads block; A opens Storage)
+constexpr int kSidebarStoreFirst = 4;   // the Steam tab; Epic 5, GOG 6, Amazon 7
+constexpr int kSidebarStoreCount = 4;
+constexpr int kSidebarQueue = 8;     // the Downloads block (the queue screen's active entry)
+constexpr int kSidebarStorage = 9;   // the disk widget (item 31: reached by Down from the Downloads block; A opens Storage)
+constexpr int kViewFirst = 2;        // All games
+constexpr int kViewLast = 7;         // Amazon Games
+constexpr int kViewCount = kViewLast - kViewFirst + 1;
 
 enum class Focus { grid, sidebar };
 
@@ -67,6 +76,22 @@ inline bool sidebar_move(int& active, bool down) {
 // the sidebar; the other two draw their own page and B returns to the library.
 inline int sidebar_target(int active) { return active; }
 
+// ---- library views (multi-store) ----
+// A sidebar entry in kViewFirst..kViewLast is a library VIEW: All games (2),
+// Installed (3) or one store tab (4..7). The store index is 0 Steam, 1 Epic,
+// 2 GOG, 3 Amazon (the same order as store::StoreKind), -1 for a non-store view.
+inline bool is_view_entry(int entry) { return entry >= kViewFirst && entry <= kViewLast; }
+inline bool is_store_view(int entry) { return entry >= kSidebarStoreFirst && entry < kSidebarStoreFirst + kSidebarStoreCount; }
+inline int view_store_index(int entry) { return is_store_view(entry) ? entry - kSidebarStoreFirst : -1; }
+inline int store_view_entry(int store_index) { return kSidebarStoreFirst + store_index; }
+// LB / RB cycle the six views with wrap (RB next, LB previous). A non-view
+// entry (profile, search, downloads, disk) falls back to All games.
+inline int view_cycle(int entry, bool next) {
+    if (!is_view_entry(entry)) return kViewFirst;
+    return next ? (entry == kViewLast ? kViewFirst : entry + 1)
+                : (entry == kViewFirst ? kViewLast : entry - 1);
+}
+
 // ---- sort modes (item 25) ----
 // The sort popup's option order AND the model mode indexes are the same
 // numbers: 0 Alphabetical (the startup default), 1 Most played, 2 Recently
@@ -85,20 +110,28 @@ constexpr int kSortOptionCount = 3;
 // Item D16: the action row is 'Log out of Steam' while an account is attached
 // and 'Sign in to Steam' when there is none, so a signed-out player starts the
 // QR flow from this popup. The row count is the same either way.
-inline int accounts_open_sel(int accounts) { return accounts + 1; }   // the Cancel row
-inline bool accounts_move(int& sel, int accounts, bool down) {
-    const int n = (accounts < 0 ? 0 : accounts) + 2;   // the action row + Cancel
+// Multi-store: `extra` store action rows (Epic, GOG, Amazon - kAccountStoreRows)
+// sit between the Steam action row and Cancel. The default 0 keeps the
+// Steam-only layout the older callers use.
+constexpr int kAccountStoreRows = 3;   // Epic Games, GOG, Amazon Games
+inline int accounts_open_sel(int accounts, int extra = 0) { return accounts + 1 + (extra < 0 ? 0 : extra); }   // the Cancel row
+inline bool accounts_move(int& sel, int accounts, bool down, int extra = 0) {
+    const int n = (accounts < 0 ? 0 : accounts) + 2 + (extra < 0 ? 0 : extra);   // the action rows + Cancel
     if (n <= 0) return false;
     sel = down ? (sel + 1) % n : (sel + n - 1) % n;
     return true;
 }
-// A on row `sel` (n = the account-row count): Cancel is row n+1, the Steam
-// action row is row n. main.cpp turns `steam` into log-out or sign-in from the
-// launcher's own signed-in state.
-enum class AccountAction { cancel, steam, none };
-inline AccountAction accounts_activate(int sel, int accounts) {
-    if (sel == accounts + 1) return AccountAction::cancel;
+// A on row `sel` (n = the account-row count): Cancel is the last row, the
+// Steam action row is row n, then Epic / GOG / Amazon. main.cpp turns each
+// store action into log-out or sign-in from that store's own signed-in state.
+enum class AccountAction { cancel, steam, epic, gog, amazon, none };
+inline AccountAction accounts_activate(int sel, int accounts, int extra = 0) {
+    if (extra < 0) extra = 0;
+    if (sel == accounts + 1 + extra) return AccountAction::cancel;
     if (sel == accounts) return AccountAction::steam;
+    if (extra >= 1 && sel == accounts + 1) return AccountAction::epic;
+    if (extra >= 2 && sel == accounts + 2) return AccountAction::gog;
+    if (extra >= 3 && sel == accounts + 3) return AccountAction::amazon;
     return AccountAction::none;
 }
 // Item D16: the account list's row count. `xbox` console users come first,
@@ -108,6 +141,11 @@ inline int account_rows(int xbox_users) { return (xbox_users < 0 ? 0 : xbox_user
 // The action row's label: sign out while an account is attached, offer sign-in
 // when there is none. The row count never changes, only its label.
 inline const char* account_steam_label(bool signed_in) { return signed_in ? "Log out of Steam" : "Sign in to Steam"; }
+// The Epic / GOG / Amazon action rows: the label names the QR sign-in. `name`
+// is the store's label ("Epic Games", "GOG", "Amazon Games").
+inline std::string account_store_label(const char* name, bool signed_in) {
+    return signed_in ? std::string("Log out of ") + name : std::string("Sign in to ") + name + " (QR)";
+}
 // The sidebar profile row's status line (item D16): the background session
 // restore reports itself here, never on a blocking splash.
 //   connecting: "Connecting to Steam..."   (restore in flight)

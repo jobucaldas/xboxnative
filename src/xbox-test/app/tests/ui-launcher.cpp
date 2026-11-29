@@ -345,7 +345,7 @@ int main(int argc, char** argv) {
         sb.queue_count = 3;
         check(sb.free_gb_x10 / 10 == 412 && sb.free_gb_x10 % 10 == 6, "free space reads 412.6 GB");
         // item 14: the view entries start at index 2 (0 profile, 1 search)
-        check(ui_nav::kSidebarEntries == 6, "sidebar VM serves 6 entries");
+        check(ui_nav::kSidebarEntries == 10, "sidebar VM serves 10 entries");
     }
 
     // ---- pure logic: queue row model ----
@@ -594,7 +594,7 @@ int main(int argc, char** argv) {
     {
         const std::vector<QueueRowVM> rows = make_rows(3, false);
         const std::vector<QueueRowVM> ups = make_rows(2, true);
-        SidebarVM sb; sb.all_count = 128; sb.installed_count = 9; sb.queue_count = 1; sb.active = 4;   // item 14: queue is entry 4
+        SidebarVM sb; sb.all_count = 128; sb.installed_count = 9; sb.queue_count = 1; sb.active = ui_nav::kSidebarQueue;   // item 14: the queue is the Downloads block entry
         QueueVM q; q.rows = rows.data(); q.row_count = 3; q.updates = ups.data(); q.update_count = 2;
         q.focus = 0;  // mockup 06: the auto-update pill carries the focus ring
         c.fill(ui::theme::page);
@@ -642,7 +642,7 @@ int main(int argc, char** argv) {
 
     // extras: queue empty
     {
-        SidebarVM sb; sb.active = 4;   // item 14: queue is entry 4
+        SidebarVM sb; sb.active = ui_nav::kSidebarQueue;   // item 14: the queue is the Downloads block entry
         QueueVM q;  // no rows, no updates
         c.fill(ui::theme::page);
         draw_download_queue(c, font, sb, q);
@@ -994,7 +994,7 @@ int main(int argc, char** argv) {
         {
             const std::vector<QueueRowVM> rows = make_rows(2, false);
             const std::vector<QueueRowVM> ups = make_rows(1, true);
-            SidebarVM sb; sb.active = 4;
+            SidebarVM sb; sb.active = ui_nav::kSidebarQueue;
             QueueVM q; q.rows = rows.data(); q.row_count = int(rows.size());
             q.updates = ups.data(); q.update_count = int(ups.size());
             // rows[0] is busy (make_rows sets 62% downloading): PAUSE + CANCEL both show
@@ -1012,7 +1012,7 @@ int main(int argc, char** argv) {
         {
             std::vector<QueueRowVM> rows = make_rows(2, false);
             rows[1].cover = ui::Image{};   // second row: art still loading
-            SidebarVM sb; sb.active = 4;
+            SidebarVM sb; sb.active = ui_nav::kSidebarQueue;
             QueueVM q; q.rows = rows.data(); q.row_count = int(rows.size());
             c.fill(ui::theme::page);
             draw_download_queue(c, font, sb, q, /*draw_hints=*/false);
@@ -1123,7 +1123,7 @@ int main(int argc, char** argv) {
         {
             const std::vector<QueueRowVM> rows = make_rows(8, false);
             const std::vector<QueueRowVM> ups = make_rows(2, true);
-            SidebarVM sb; sb.all_count = 772; sb.installed_count = 4; sb.queue_count = 1; sb.active = 4;
+            SidebarVM sb; sb.all_count = 772; sb.installed_count = 4; sb.queue_count = 1; sb.active = ui_nav::kSidebarQueue;
             QueueVM q; q.rows = rows.data(); q.row_count = int(rows.size());
             q.updates = ups.data(); q.update_count = int(ups.size());
             c.fill(ui::theme::page);
@@ -1132,7 +1132,7 @@ int main(int argc, char** argv) {
         }
         // storage drive list: 2 drives, one the install target
         {
-            SidebarVM sb; sb.active = 5;
+            SidebarVM sb; sb.active = ui_nav::kSidebarStorage;
             StorageDriveVM dv[2] = {
                 {"Internal", "49% used of 476 GB", 49, true, false},
                 {"E:", "12% used of 1.8 TB", 12, false, false},
@@ -1145,7 +1145,7 @@ int main(int argc, char** argv) {
         // storage open drive: 8 games (scrolls) with realistic names; row 0
         // is the caller-supplied action row (empty size -> accent style)
         {
-            SidebarVM sb; sb.active = 5;
+            SidebarVM sb; sb.active = ui_nav::kSidebarStorage;
             std::vector<StorageGameVM> games(8);
             for (size_t i = 0; i < games.size(); ++i) {
                 games[i].name = i == 0 ? "Use for new installs"
@@ -1167,7 +1167,7 @@ int main(int argc, char** argv) {
     // list (72px rows, name/size, action row 0, ring offset 4, empty state,
     // scroll).
     {
-        SidebarVM sb; sb.active = 5;
+        SidebarVM sb; sb.active = ui_nav::kSidebarStorage;
         // drive list: the focused card fills controlDark, the other control
         StorageDriveVM dv[2] = {
             {"Internal", "49% used of 476 GB", 49, true, true},
@@ -1414,14 +1414,15 @@ int main(int argc, char** argv) {
     // widget is the button-like region with focus/active looks.
     {
         SidebarVM sb; sb.all_count = 772; sb.installed_count = 4; sb.queue_count = 1;
-        // no 4th view row: the row area below the 3rd row stays panel
+        // no extra view row: the row area below the last store tab (Amazon Games
+        // ends at y 664) and above the Downloads block stays panel
         c.fill(ui::theme::page);
         draw_sidebar(c, font, sb);
         bool row4 = false;
-        for (int y = 456; y < 520; ++y)
+        for (int y = 676; y < 800; ++y)
             for (int x = 44; x < 431; ++x)
                 if (px[size_t(y) * W + x] == ui::theme::control) { row4 = true; break; }
-        check(!row4, "item 31: no 'Storage management' row — the view rows end at Installed");
+        check(!row4, "item 31: no 'Storage management' row — the store tabs end at Amazon Games");
         // idle widget: no fill, no ring
         check(px[size_t(945) * W + 100] == ui::theme::panel,
               "item 31: the idle disk widget carries no region fill");
@@ -1434,7 +1435,7 @@ int main(int argc, char** argv) {
         // focused widget: control fill + focus ring fully INSIDE the sidebar
         // panel (x 32..443, y 32..1048) with >=8px margin (widget rect
         // 52,940,372,92 -> ring band 43..433 x 931..1041)
-        SidebarVM sbf; sbf = sb; sbf.focus = 5;
+        SidebarVM sbf; sbf = sb; sbf.focus = ui_nav::kSidebarStorage;
         c.fill(ui::theme::page);
         draw_sidebar(c, font, sbf);
         check(px[size_t(945) * W + 100] == ui::theme::control,
@@ -1812,6 +1813,202 @@ int main(int argc, char** argv) {
         }
     }
 
+    // ---- multi-store: sidebar store tabs, tile store pill, empty-state action,
+    // dynamic QR scaling, Epic user code and the store rows of the accounts sheet ----
+    {
+        const auto ink_in = [&](float x0, float y0, float w, float h, uint32_t col) {
+            int n = 0;
+            for (int yy = int(y0); yy < int(y0 + h); ++yy)
+                for (int xx = int(x0); xx < int(x0 + w); ++xx)
+                    if (px[size_t(yy) * W + xx] == col) ++n;
+            return n;
+        };
+        // sidebar: four compact tabs under a divider, between Installed and the Downloads block
+        {
+            SidebarVM sb2; sb2.all_count = 40; sb2.installed_count = 3;
+            sb2.store_counts[1] = 12; sb2.store_counts[3] = 3;   // Epic and Amazon signed in; Steam and GOG signed out
+            sb2.active = ui_nav::store_view_entry(1);
+            c.fill(ui::theme::page);
+            draw_sidebar(c, font, sb2);
+            check(px[size_t(408) * W + 100] == ui::theme::separator, "multi-store: a divider sits above the store tabs");
+            check(px[size_t(430) * W + 45] == ui::theme::panel, "multi-store: an inactive tab draws no fill (Steam)");
+            check(px[size_t(490) * W + 45] == ui::theme::control, "multi-store: the active tab wears the control fill (Epic Games)");
+            check(px[size_t(510) * W + 432] == ui::theme::accent, "multi-store: the active tab wears the green bar");
+            check(ink_in(300, 424, 111, 56, ui::theme::textMuted) > 0, "multi-store: a signed-out tab says Sign in (Steam)");
+            check(ink_in(340, 484, 71, 56, ui::theme::textDim) > 0, "multi-store: a signed-in tab shows its game count (Epic Games)");
+            check(ink_in(64, 424, 200, 56, ui::theme::text2) > 0 && ink_in(64, 484, 200, 56, ui::theme::text) > 0,
+                  "multi-store: tab labels use the row text colours (inactive text2, active text)");
+            check(px[size_t(945) * W + 100] == ui::theme::panel && px[size_t(812) * W + 60] == ui::theme::panel,
+                  "multi-store: the Downloads block and disk widget areas are untouched");
+            snap("launcher-multistore-sidebar");
+            // focus on a tab: control fill + ring, ring stays inside the sidebar panel
+            SidebarVM fo = sb2; fo.active = 2; fo.focus = ui_nav::store_view_entry(2);   // GOG
+            c.fill(ui::theme::page);
+            draw_sidebar(c, font, fo);
+            check(px[size_t(550) * W + 45] == ui::theme::control, "multi-store: the focused tab fills control (GOG)");
+            // (focus is pure white like the label text, so probe only the edge strips beside the row)
+            check(ink_in(32, 560, 12, 24, ui::theme::focus) > 0 && ink_in(432, 560, 12, 24, ui::theme::focus) > 0,
+                  "multi-store: the focused tab wears the focus ring on both sides");
+            int rx0 = W, rx1 = -1;
+            for (int y = 548; y < 596; ++y)
+                for (int x = 32; x < 444; ++x)
+                    if ((x < 56 || x > 424) && px[size_t(y) * W + x] == ui::theme::focus) { rx0 = std::min(rx0, x); rx1 = std::max(rx1, x); }
+            check(rx0 >= 32 && rx1 <= 443, "multi-store: the tab's ring stays inside the sidebar panel (x 32..443)");
+            SidebarVM idle = sb2; idle.active = 2; idle.focus = -1;
+            c.fill(ui::theme::page);
+            draw_sidebar(c, font, idle);
+            check(ink_in(32, 560, 12, 24, ui::theme::focus) == 0, "multi-store: an unfocused tab draws no ring");
+        }
+        // tiles: a store pill above the label, nothing when the tag is empty
+        {
+            TileVM tv; tv.name = "Hades"; tv.no_cover = true;
+            const Rect g = grid_tile(0, 0);
+            c.fill(ui::theme::page);
+            draw_tile(c, font, tv, g, false);
+            const int none = ink_in(g.x + 12, g.y + g.h - 66, 120, 30, ui::theme::text2);
+            tv.store_tag = "Epic Games";
+            c.fill(ui::theme::page);
+            draw_tile(c, font, tv, g, false);
+            check(none == 0, "multi-store: an untagged tile draws no store pill");
+            check(ink_in(g.x + 12, g.y + g.h - 66, 120, 30, ui::theme::text2) > 0, "multi-store: a tagged tile draws its store pill");
+            snap("launcher-multistore-tile");
+        }
+        // empty grid on a signed-out store tab: a call to action that wears the ring with the grid focus
+        {
+            SidebarVM sb2; sb2.active = ui_nav::store_view_entry(2);
+            LibraryVM lib; lib.empty_title = "Sign in to GOG with QR code"; lib.empty_detail = "Press A to sign in";
+            lib.empty_action = "SIGN IN";
+            c.fill(ui::theme::page);
+            draw_library(c, font, sb2, lib);
+            check(ink_in(524, 580, 366, 80, ui::theme::accent) > 1000, "multi-store: the empty state draws its call-to-action button");
+            check(ink_in(512, 600, 12, 40, ui::theme::focus) > 0, "multi-store: the call to action wears the ring while the grid has focus");
+            snap("launcher-multistore-empty-signin");
+            lib.focus_tile = false;
+            c.fill(ui::theme::page);
+            draw_library(c, font, sb2, lib);
+            check(ink_in(512, 600, 12, 40, ui::theme::focus) == 0, "multi-store: no ring while the sidebar has focus");
+            LibraryVM none; none.empty_title = "No games";
+            c.fill(ui::theme::page);
+            draw_library(c, font, sb2, none);
+            check(ink_in(524, 580, 366, 80, ui::theme::accent) == 0, "multi-store: no action, no button");
+        }
+        // sign-in: the QR scales to the white card for 29..57 modules and stays centred
+        {
+            check(qr_module_px(29) == 10.0f, "multi-store: a 29-module Steam QR keeps its 10px modules");
+            check(qr_module_px(33) == 8.0f && qr_module_px(37) == 8.0f, "multi-store: 33/37-module QRs use 8px modules");
+            check(qr_module_px(41) == 7.0f && qr_module_px(45) == 6.0f, "multi-store: 41 -> 7px, 45 -> 6px");
+            check(qr_module_px(0) == 296.0f && qr_module_px(1000) == 4.0f, "multi-store: degenerate sizes clamp (0 -> one module, huge -> 4px floor)");
+            for (int size : {21, 25, 29, 33, 37, 41, 45, 49, 57, 73})
+                check(qr_module_px(size) * float(size) <= 296.0f + 0.01f, "multi-store: the QR leaves a quiet zone inside the 360px card");
+            // 29 modules: the original geometry, origin (467, 415)
+            QrRun top[2] = {{0, 0, 29}, {28, 0, 29}};
+            SignVM sv; sv.qr = top; sv.qr_count = 2;
+            c.fill(ui::theme::page);
+            draw_signin(c, font, sv);
+            check(px[size_t(418) * W + 470] == 0xFF000000 && px[size_t(418) * W + 466] == 0xFFFFFFFF,
+                  "multi-store: the 29x29 QR still starts at (467, 415)");
+            check(px[size_t(700) * W + 470] == 0xFF000000, "multi-store: the 29x29 QR's last row is at y 695..705");
+            // 41 modules: 7px, centred, inside the card
+            QrRun big[2] = {{0, 0, 41}, {40, 0, 41}};
+            SignVM sb41; sb41.qr = big; sb41.qr_count = 2; sb41.qr_size = 41; sb41.store_name = "Epic Games";
+            c.fill(ui::theme::page);
+            draw_signin(c, font, sb41);
+            check(px[size_t(420) * W + 472] == 0xFF000000, "multi-store: the 41x41 QR's first row draws");
+            check(px[size_t(700) * W + 472] == 0xFF000000, "multi-store: the 41x41 QR's last row draws");
+            check(px[size_t(420) * W + 440] == 0xFFFFFFFF && px[size_t(420) * W + 784] == 0xFFFFFFFF,
+                  "multi-store: the 41x41 QR keeps a white quiet zone on both sides");
+            check(ink_in(432, 380, 360, 36, 0xFF000000) == 0 && ink_in(432, 705, 360, 35, 0xFF000000) == 0,
+                  "multi-store: the 41x41 QR never touches the card's top/bottom margins");
+            check(ink_in(136, 80, 400, 30, ui::theme::textMuted) > 0, "multi-store: a non-Steam store names itself beside the persona");
+            snap("launcher-multistore-signin-41");
+            // 45 modules: smallest module of the supported range still fits inside the card
+            QrRun huge[1] = {{44, 0, 45}};
+            SignVM sb45; sb45.qr = huge; sb45.qr_count = 1; sb45.qr_size = 45;
+            c.fill(ui::theme::page);
+            draw_signin(c, font, sb45);
+            check(ink_in(432, 380, 360, 360, 0xFF000000) == 6 * 270, "multi-store: the 45x45 QR draws exactly 270 x 6 dark pixels in its row");
+            // Steam default: no badge, no hint, no source label
+            SignVM steam;
+            c.fill(ui::theme::page);
+            draw_signin(c, font, steam);
+            {   // nothing is drawn right of the persona text: no source label
+                const float pw = font.measure(ui::Face::Regular, 24, "Not signed in");
+                int stray = 0;
+                for (int y = 80; y < 120; ++y)
+                    for (int x = int(136 + pw + 8); x < 700; ++x) if (px[size_t(y) * W + x] != ui::theme::page) ++stray;
+                check(stray == 0, "multi-store: Steam keeps its unlabelled persona pill");
+            }
+            check(ink_in(640, 760, 640, 140, ui::theme::panel) == 0, "multi-store: Steam draws no user-code badge");
+        }
+        // Epic's user code: a prominent badge under the cards; the hint rides beneath it
+        {
+            SignVM ep; ep.store_name = "Epic Games"; ep.qr_size = 37; ep.title = "Sign in to Epic Games";
+            ep.user_code = "ABCD-EFGH"; ep.alt_hint = "X  Browser code fallback";
+            c.fill(ui::theme::page);
+            draw_signin(c, font, ep);
+            check(px[size_t(775) * W + 700] == ui::theme::panel, "multi-store: the user code sits on a panel badge");
+            check(ink_in(680, 780, 560, 80, ui::theme::text) > 200, "multi-store: the user code draws large and bright");
+            check(ink_in(640, 884, 640, 40, ui::theme::textDim) > 0, "multi-store: the hint rides under the badge");
+            snap("launcher-multistore-signin-epic-code");
+            SignVM lan; lan.store_name = "GOG"; lan.qr_size = 33; lan.alt_hint = "Phone & Xbox must be on the same Wi-Fi";
+            c.fill(ui::theme::page);
+            draw_signin(c, font, lan);
+            check(px[size_t(775) * W + 700] == ui::theme::page, "multi-store: a LAN pairing screen has no code badge");
+            check(ink_in(560, 780, 800, 40, ui::theme::textDim) > 0, "multi-store: the LAN hint draws under the cards");
+            snap("launcher-multistore-signin-lan");
+        }
+        // accounts sheet: Xbox, Steam and its action, Epic / GOG / Amazon actions, Cancel (focused)
+        {
+            const char* names[2] = {"Gamer", "SteamPlayer"};
+            const char* sources[2] = {"Xbox", "Steam"};
+            const char* labels[3] = {"Sign in to Epic Games (QR)", "Log out of GOG", "Sign in to Amazon Games (QR)"};
+            const char* status[3] = {"Not signed in", "GogPlayer", "Not signed in"};
+            AccountVM v; v.names = names; v.sources = sources; v.n = 2;
+            v.extra_labels = labels; v.extra_status = status; v.extra = 3;
+            check(account_row_count(v) == 7, "multi-store: the sheet is 2 accounts + Steam + 3 stores + Cancel");
+            v.sel = ui_nav::accounts_open_sel(v.n, v.extra);
+            check(v.sel == 6, "multi-store: the sheet opens on Cancel");
+            c.fill(ui::theme::page);
+            draw_accounts_sheet(c, font, v);
+            const float h = 138.0f + 7.0f * 76.0f - 12.0f + 32.0f, top = (1080.0f - h) * 0.5f;
+            check(top >= 0.0f && top + h <= 1080.0f, "multi-store: the sheet fits inside 1920x1080");
+            check(px[size_t(int(top + 10)) * W + 570] == ui::theme::panel, "multi-store: the sheet panel is centred");
+            const auto row_y = [&](int i) { return top + 138.0f + float(i) * 76.0f; };
+            check(px[size_t(int(row_y(3) + 8)) * W + 600] == ui::theme::chip && px[size_t(int(row_y(5) + 8)) * W + 600] == ui::theme::chip,
+                  "multi-store: the store action rows share the action row's chip fill");
+            check(px[size_t(int(row_y(0) + 8)) * W + 600] == ui::theme::controlDark && px[size_t(int(row_y(6) + 8)) * W + 600] == ui::theme::controlDark,
+                  "multi-store: account rows and Cancel keep the dark control fill");
+            // (focus is pure white like the row text, so probe the strip left of each row, where only a ring can be)
+            const auto ring_at = [&](int row) { return ink_in(578, row_y(row) + 16, 12, 32, ui::theme::focus); };
+            check(ring_at(6) > 0, "multi-store: the focus ring starts on Cancel");
+            check(ring_at(0) == 0 && ring_at(2) == 0 && ring_at(4) == 0,
+                  "multi-store: no ring on the account or store rows while Cancel is focused");
+            check(ink_in(1000, row_y(4), 330, 64, ui::theme::textMuted) > 0, "multi-store: a store row shows its status on the right (GOG)");
+            snap("launcher-multistore-accounts-cancel");
+            v.sel = 4;   // GOG
+            c.fill(ui::theme::page);
+            draw_accounts_sheet(c, font, v);
+            check(ring_at(4) > 0 && ring_at(6) == 0, "multi-store: the ring follows the store row");
+            snap("launcher-multistore-accounts-gog");
+            // without store rows the sheet is the old Steam-only one
+            AccountVM old; old.names = names; old.sources = sources; old.n = 2;
+            check(account_row_count(old) == 4, "multi-store: extra = 0 keeps the 2 accounts + action + Cancel sheet");
+        }
+        // game page: a store game that cannot install yet shows an honest, disabled button
+        {
+            GameVM gm; gm.title = "Hades"; gm.primary_text = "COMING SOON"; gm.primary_hint_text = "Not available yet";
+            c.fill(ui::theme::page);
+            draw_game(c, font, gm);
+            check(px[size_t(392) * W + 100] == ui::theme::controlDark, "multi-store: the disabled store button is not the green install button");
+            check(ink_in(64, 384, 256, 80, ui::theme::text2) > 0, "multi-store: the disabled store button reads its label");
+            GameVM steam; steam.title = "Hades";
+            c.fill(ui::theme::page);
+            draw_game(c, font, steam);
+            check(px[size_t(392) * W + 100] == ui::theme::accent, "multi-store: a Steam game keeps the green install button");
+            snap("launcher-multistore-game-disabled");
+        }
+    }
+
     // ---- item D18: the launch-option picker uses the sheet language ----
     {
         const char* labels[2] = {"Play (DirectX 11)", "Play (32-bit)"};
@@ -1896,7 +2093,7 @@ int main(int argc, char** argv) {
     // row with >=24px right padding (pixel-scan at 1920x1080).
     {
         const std::vector<QueueRowVM> rows = make_rows(2, false);
-        SidebarVM sb; sb.active = 4;
+        SidebarVM sb; sb.active = ui_nav::kSidebarQueue;
         QueueVM q; q.rows = rows.data(); q.row_count = int(rows.size());
         q.focus = 0;
         c.fill(ui::theme::page);
@@ -1988,7 +2185,7 @@ int main(int argc, char** argv) {
         // console double-draw) would show up as 3 discs instead of 0.
         {
             const std::vector<QueueRowVM> rows = make_rows(2, false);
-            SidebarVM sb; sb.active = 4;
+            SidebarVM sb; sb.active = ui_nav::kSidebarQueue;
             QueueVM q; q.rows = rows.data(); q.row_count = int(rows.size());
             c.fill(ui::theme::page);
             draw_download_queue(c, font, sb, q, /*draw_hints=*/false);
@@ -1997,7 +2194,7 @@ int main(int argc, char** argv) {
         // queue with hints on: 3 discs, idempotent
         {
             const std::vector<QueueRowVM> rows = make_rows(2, false);
-            SidebarVM sb; sb.active = 4;
+            SidebarVM sb; sb.active = ui_nav::kSidebarQueue;
             QueueVM q; q.rows = rows.data(); q.row_count = int(rows.size());
             c.fill(ui::theme::page);
             draw_download_queue(c, font, sb, q);
@@ -2008,7 +2205,7 @@ int main(int argc, char** argv) {
         }
         // storage: 2 discs, idempotent
         {
-            SidebarVM sb; sb.active = 5; sb.disk_active = true;
+            SidebarVM sb; sb.active = ui_nav::kSidebarStorage; sb.disk_active = true;
             StorageDriveVM dv[1] = {{"Internal", "49% used of 476 GB", 49, true, false}};
             StorageVM st; st.drives = dv; st.n_drives = 1;
             c.fill(ui::theme::page);
@@ -2302,12 +2499,12 @@ int main(int argc, char** argv) {
             SidebarVM sb; sb.all_count = 12; sb.installed_count = 4; sb.queue_count = 1;
             run_case("sidebar disk widget", rect(52, 940, 372, 92),
                      [&] { SidebarVM s = sb; s.focus = -1; c.fill(ui::theme::page); draw_sidebar(c, font, s); },
-                     [&] { SidebarVM s = sb; s.focus = 5; c.fill(ui::theme::page); draw_sidebar(c, font, s); });
+                     [&] { SidebarVM s = sb; s.focus = ui_nav::kSidebarStorage; c.fill(ui::theme::page); draw_sidebar(c, font, s); });
         }
         // queue auto-update row
         {
             const std::vector<QueueRowVM> rows = make_rows(2, false);
-            SidebarVM sb; sb.active = 4;
+            SidebarVM sb; sb.active = ui_nav::kSidebarQueue;
             const auto draw_q = [&](QueueVM q) {
                 c.fill(ui::theme::page);
                 draw_download_queue(c, font, sb, q, /*draw_hints=*/false);

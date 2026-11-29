@@ -1,7 +1,7 @@
 # Scripting the launcher and a running game with cmd.txt
 
 The launcher consumes a one-shot command file, `LocalState\cmd.txt`, on every
-frame tick (up to 64 lines per file, each at most 40 characters). A tester
+frame tick (up to 64 lines per file, each at most 40 characters; `authcode` lines may be longer). A tester
 writes it over the Device Portal file channel and the launcher deletes it on
 read; every executed line is logged to `LocalState\boot.log` as
 `cmd.txt SYNTHETIC command: '<line>'`. The file is never periodic and never
@@ -17,9 +17,10 @@ the app's `LocalState` works the same way.
 | --- | --- |
 | `open <appid>` | open the game's detail page |
 | `press` / `a`, `back` / `b`, `up`, `down`, `left`, `right` | one pad press on the launcher UI |
-| `lb`, `rb`, `x`, `y`, `l3` | the remaining pad buttons the UI maps |
+| `lb`, `rb`, `x`, `y`, `l3` | the remaining pad buttons the UI maps (`lb` / `rb` cycle the library views: All games, Installed, Steam, Epic Games, GOG, Amazon Games) |
 | `sort`, `filters`, `search`, `profile`, `menu` | open the named UI surface |
 | `type <text>` | replace the on-screen keyboard's query (keyboard must be open) |
+| `authcode <epic\|gog\|amazon> <code_or_url>` | feed a store sign-in code to that store's open QR sign-in (or, for Epic and GOG, complete a sign-in on its own). Amazon needs its QR sign-in open first. The code is never logged |
 | `sleep <seconds>` | pause the command queue (max 600) |
 | `stacks` | dump guest thread stacks to `launch_probe.log` |
 | `gtab <0-2>` | switch the in-game guide overlay's tab |
