@@ -521,12 +521,15 @@ struct Guest {
         if(timeout) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
         return 258u;
     }
-    uint32_t sync_wait_multiple(Cpu& c, uint32_t count, uint32_t handles, bool wait_all, uint32_t timeout, bool allow_empty=false) {
+    // validate_only checks the handle array (unknown handles, wait-all duplicates) and returns 0 or 0xffffffff,
+    // without running guest threads, waiting or acquiring any object.
+    uint32_t sync_wait_multiple(Cpu& c, uint32_t count, uint32_t handles, bool wait_all, uint32_t timeout, bool allow_empty=false, bool validate_only=false) {
         const uint32_t max_count=allow_empty?63u:64u;
         if((!count&&!allow_empty)||count>max_count||(count&&!handles)){set_last_error(87);return 0xffffffffu;}
         Clock::time_point deadline{};
         if(timeout!=0xffffffffu) deadline=Clock::now()+std::chrono::milliseconds(timeout);
-        run_pending_threads(c);
+        if(validate_only&&!count)return 0u;
+        if(!validate_only)run_pending_threads(c);
         if(!count){
             if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
             sleep_until(deadline);
@@ -566,6 +569,7 @@ struct Guest {
                 }
             }
         }
+        if(validate_only)return 0u;
         uint32_t tid=c.fs_base?mem.r32(c.fs_base+0x24):0u; if(!tid)tid=1u;
         auto guest_ready = [&](const WaitEntry& e) -> bool {
             if(e.is_thread)return true;
@@ -1537,6 +1541,12 @@ inline void Guest::register_all() {
     reg.map.clear();
     reg.ordinals.clear();
     register_win32(reg, host);  // the stage-1 allowlist stays the base surface
+    host.sync_wait_multiple_fn = [this](Cpu& c, uint32_t count, uint32_t handles, bool wait_all, uint32_t timeout, bool allow_empty) {
+        return sync_wait_multiple(c, count, handles, wait_all, timeout, allow_empty);
+    };
+    host.sync_validate_handles_fn = [this](Cpu& c, uint32_t count, uint32_t handles, bool wait_all) {
+        return sync_wait_multiple(c, count, handles, wait_all, 0, true, true);
+    };
     host.thread_exists = [this](uint32_t id) { for (const auto& t : thread_ids) if (t.second == id) return true; return false; };  // PostThreadMessage targets
     register_xinput(reg, host);
     register_dinput8(reg, host);
@@ -2496,10 +2506,6 @@ inline void Guest::register_all() {
         return wait_multiple(c,c.arg(3),c.arg(2)!=0); });
     reg.add("kernel32.dll", "WaitForMultipleObjectsEx", Conv::Stdcall, 5, [wait_multiple](Cpu& c) -> uint32_t {
         return wait_multiple(c,c.arg(3),c.arg(2)!=0); });
-    reg.add("user32.dll", "MsgWaitForMultipleObjects", Conv::Stdcall, 5, [wait_multiple](Cpu& c) -> uint32_t {
-        return wait_multiple(c,c.arg(3),c.arg(2)!=0,true); });
-    reg.add("user32.dll", "MsgWaitForMultipleObjectsEx", Conv::Stdcall, 5, [wait_multiple](Cpu& c) -> uint32_t {
-        return wait_multiple(c,c.arg(2),(c.arg(4)&1u)!=0,true); });
     reg.add("kernel32.dll", "GetExitCodeThread", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         // A poll is a yield point: pending bodies run before the code is read.
         run_pending_threads(c);

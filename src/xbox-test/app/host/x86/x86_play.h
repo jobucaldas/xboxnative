@@ -53,16 +53,358 @@ inline void play_locale_call(Host::LocaleCall& q) {
     if(q.succeeded&&output){q.data.resize(size_t(n)*sizeof(wchar_t));memcpy(q.data.data(),out.data(),q.data.size());}
 }
 inline void play_socket_call(Host::SocketCall& q) {
-    using StartupFn=int (WSAAPI*)(WORD,LPWSADATA);using CleanupFn=int (WSAAPI*)();using LastErrorFn=int (WSAAPI*)();
-    static HMODULE module=LoadLibraryExW(L"ws2_32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto startup=module?reinterpret_cast<StartupFn>(GetProcAddress(module,"WSAStartup")):nullptr;
-    auto cleanup=module?reinterpret_cast<CleanupFn>(GetProcAddress(module,"WSACleanup")):nullptr;
-    auto last=module?reinterpret_cast<LastErrorFn>(GetProcAddress(module,"WSAGetLastError")):nullptr;
-    if(q.kind==Host::SocketCall::Kind::Startup){if(!startup){q.result=10091;q.last_error=10091;return;}WSADATA native{};q.result=startup(q.version,&native);if(q.result){q.last_error=uint32_t(q.result);return;}
-        q.data.assign(400,0);memcpy(q.data.data(),&native.wVersion,2);memcpy(q.data.data()+2,&native.wHighVersion,2);
-        memcpy(q.data.data()+4,native.szDescription,std::min<size_t>(257,sizeof(native.szDescription)));memcpy(q.data.data()+261,native.szSystemStatus,std::min<size_t>(129,sizeof(native.szSystemStatus)));
-        memcpy(q.data.data()+390,&native.iMaxSockets,2);memcpy(q.data.data()+392,&native.iMaxUdpDg,2);return;}
-    if(q.kind==Host::SocketCall::Kind::Cleanup){q.result=cleanup?cleanup():-1;if(q.result)q.last_error=last?uint32_t(last()):0;return;}q.result=last?last():10093;
+    struct SockFdSet {
+        uint32_t count = 0;
+        uintptr_t array[1024]{};
+    };
+    struct SockTimeval {
+        int32_t tv_sec = 0;
+        int32_t tv_usec = 0;
+    };
+    struct SockInAddr {
+        uint32_t addr_val = 0;
+    };
+    struct SockHostent {
+        char* h_name;
+        char** h_aliases;
+        short h_addrtype;
+        short h_length;
+        char** h_addr_list;
+    };
+    static HMODULE module = LoadLibraryExW(L"ws2_32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto proc = [](const char* name) -> FARPROC {
+        return module ? GetProcAddress(module, name) : nullptr;
+    };
+    using LastErrorFn = int (WSAAPI*)();
+    auto last = reinterpret_cast<LastErrorFn>(proc("WSAGetLastError"));
+    auto fail_last = [&](int fallback = 0) {
+        q.last_error = last ? uint32_t(last()) : uint32_t(fallback);
+    };
+    switch (q.kind) {
+    case Host::SocketCall::Kind::Startup: {
+        using StartupFn = int (WSAAPI*)(WORD, LPWSADATA);
+        auto startup = reinterpret_cast<StartupFn>(proc("WSAStartup"));
+        q.supported = true;
+        if (!startup) { q.result = 10091; q.last_error = 10091; return; }
+        WSADATA native{};
+        q.result = startup(q.version, &native);
+        if (q.result) { q.last_error = uint32_t(q.result); return; }
+        q.data.assign(400, 0);
+        memcpy(q.data.data(), &native.wVersion, 2);
+        memcpy(q.data.data() + 2, &native.wHighVersion, 2);
+        memcpy(q.data.data() + 4, native.szDescription, std::min<size_t>(257, sizeof(native.szDescription)));
+        memcpy(q.data.data() + 261, native.szSystemStatus, std::min<size_t>(129, sizeof(native.szSystemStatus)));
+        memcpy(q.data.data() + 390, &native.iMaxSockets, 2);
+        memcpy(q.data.data() + 392, &native.iMaxUdpDg, 2);
+        return;
+    }
+    case Host::SocketCall::Kind::Cleanup: {
+        using CleanupFn = int (WSAAPI*)();
+        auto cleanup = reinterpret_cast<CleanupFn>(proc("WSACleanup"));
+        q.supported = true;
+        q.result = cleanup ? cleanup() : -1;
+        if (q.result) fail_last(10093);
+        return;
+    }
+    case Host::SocketCall::Kind::LastError:
+        q.supported = true;
+        q.result = last ? last() : 10093;
+        return;
+    case Host::SocketCall::Kind::Socket: {
+        using Fn = uintptr_t (WSAAPI*)(int, int, int);
+        auto fn = reinterpret_cast<Fn>(proc("socket"));
+        if (!fn) return;
+        q.supported = true;
+        const uintptr_t s = fn(int(q.args[0]), int(q.args[1]), int(q.args[2]));
+        if (s == ~uintptr_t(0)) { q.socket = ~uintptr_t(0); q.result = -1; fail_last(10022); }
+        else { q.socket = s; q.result = 0; }
+        return;
+    }
+    case Host::SocketCall::Kind::CloseSocket: {
+        using Fn = int (WSAAPI*)(uintptr_t);
+        auto fn = reinterpret_cast<Fn>(proc("closesocket"));
+        if (!fn) return;
+        q.supported = true;
+        q.result = fn(q.socket);
+        if (q.result < 0) fail_last(10038);
+        return;
+    }
+    case Host::SocketCall::Kind::Bind:
+    case Host::SocketCall::Kind::Connect: {
+        using Fn = int (WSAAPI*)(uintptr_t, const void*, int);
+        auto fn = reinterpret_cast<Fn>(proc(q.kind == Host::SocketCall::Kind::Bind ? "bind" : "connect"));
+        if (!fn) return;
+        q.supported = true;
+        q.result = fn(q.socket, q.addr.empty() ? nullptr : q.addr.data(), int(q.addr.size()));
+        if (q.result < 0) fail_last(10038);
+        return;
+    }
+    case Host::SocketCall::Kind::Listen: {
+        using Fn = int (WSAAPI*)(uintptr_t, int);
+        auto fn = reinterpret_cast<Fn>(proc("listen"));
+        if (!fn) return;
+        q.supported = true;
+        q.result = fn(q.socket, int(q.args[0]));
+        if (q.result < 0) fail_last(10038);
+        return;
+    }
+    case Host::SocketCall::Kind::Accept: {
+        using Fn = uintptr_t (WSAAPI*)(uintptr_t, void*, int*);
+        auto fn = reinterpret_cast<Fn>(proc("accept"));
+        if (!fn) return;
+        q.supported = true;
+        int len = int(q.args[0] > 4096u ? 4096u : q.args[0]);
+        std::vector<uint8_t> buf(size_t(len > 0 ? len : 1), 0);
+        // A caller that passed an address with zero capacity must still hand Winsock a non-null pointer, so it reports WSAEFAULT.
+        const uintptr_t s = fn(q.socket, q.has_addr ? buf.data() : nullptr, q.has_addr ? &len : nullptr);
+        if (s == ~uintptr_t(0)) { q.socket = ~uintptr_t(0); q.result = -1; fail_last(10038); }
+        else {
+            q.socket = s;
+            q.result = 0;
+            if (q.has_addr) {
+                q.args[0] = uint32_t(len < 0 ? 0 : len);
+                const size_t n = len < 0 ? 0u : (len > 4096 ? 4096u : size_t(len));
+                buf.resize(n);
+                q.addr = std::move(buf);
+            }
+        }
+        return;
+    }
+    case Host::SocketCall::Kind::Shutdown: {
+        using Fn = int (WSAAPI*)(uintptr_t, int);
+        auto fn = reinterpret_cast<Fn>(proc("shutdown"));
+        if (!fn) return;
+        q.supported = true;
+        q.result = fn(q.socket, int(q.args[0]));
+        if (q.result < 0) fail_last(10038);
+        return;
+    }
+    case Host::SocketCall::Kind::Send: {
+        using Fn = int (WSAAPI*)(uintptr_t, const char*, int, int);
+        auto fn = reinterpret_cast<Fn>(proc("send"));
+        if (!fn) return;
+        q.supported = true;
+        q.result = fn(q.socket, q.data.empty() ? "" : reinterpret_cast<const char*>(q.data.data()), int(q.data.size()), int(q.args[0]));
+        if (q.result < 0) fail_last(10038);
+        return;
+    }
+    case Host::SocketCall::Kind::Recv: {
+        using Fn = int (WSAAPI*)(uintptr_t, char*, int, int);
+        auto fn = reinterpret_cast<Fn>(proc("recv"));
+        if (!fn) return;
+        q.supported = true;
+        const uint32_t cap = q.args[0] > (16u << 20) ? (16u << 20) : q.args[0];
+        q.data.resize(cap ? cap : 1u);
+        q.result = fn(q.socket, reinterpret_cast<char*>(q.data.data()), int(cap), int(q.args[1]));
+        if (q.result < 0) {
+            fail_last(10038);
+            // WSAEMSGSIZE still delivers the truncated prefix of the datagram.
+            if (q.last_error == 10040) q.data.resize(cap); else q.data.clear();
+        }
+        else q.data.resize(size_t(q.result));
+        return;
+    }
+    case Host::SocketCall::Kind::SendTo: {
+        using Fn = int (WSAAPI*)(uintptr_t, const char*, int, int, const void*, int);
+        auto fn = reinterpret_cast<Fn>(proc("sendto"));
+        if (!fn) return;
+        q.supported = true;
+        const void* to = (q.has_addr && !q.addr.empty()) ? q.addr.data() : nullptr;
+        const int tolen = q.has_addr ? int(q.addr.size()) : 0;
+        q.result = fn(q.socket, q.data.empty() ? "" : reinterpret_cast<const char*>(q.data.data()), int(q.data.size()), int(q.args[0]), to, tolen);
+        if (q.result < 0) fail_last(10038);
+        return;
+    }
+    case Host::SocketCall::Kind::RecvFrom: {
+        using Fn = int (WSAAPI*)(uintptr_t, char*, int, int, void*, int*);
+        auto fn = reinterpret_cast<Fn>(proc("recvfrom"));
+        if (!fn) return;
+        q.supported = true;
+        const uint32_t cap = q.args[0] > (16u << 20) ? (16u << 20) : q.args[0];
+        q.data.resize(cap ? cap : 1u);
+        int fromlen = int(q.args[2] > 4096u ? 4096u : q.args[2]);
+        std::vector<uint8_t> buf(size_t(fromlen > 0 ? fromlen : 1), 0);
+        q.result = fn(q.socket, reinterpret_cast<char*>(q.data.data()), int(cap), int(q.args[1]),
+                      q.has_addr ? buf.data() : nullptr, q.has_addr ? &fromlen : nullptr);  // zero capacity stays non-null so Winsock sees the caller's own from/fromlen pair
+        if (q.result < 0) {
+            fail_last(10038);
+            if (q.last_error == 10040) {  // WSAEMSGSIZE: keep the truncated prefix and the sender address
+                q.data.resize(cap);
+                if (q.has_addr) {
+                    q.args[2] = uint32_t(fromlen < 0 ? 0 : fromlen);
+                    buf.resize(fromlen < 0 ? 0u : (fromlen > 4096 ? 4096u : size_t(fromlen)));
+                    q.addr = std::move(buf);
+                }
+            } else q.data.clear();
+        }
+        else {
+            q.data.resize(size_t(q.result));
+            if (q.has_addr) {
+                q.args[2] = uint32_t(fromlen < 0 ? 0 : fromlen);
+                const size_t n = fromlen < 0 ? 0u : (fromlen > 4096 ? 4096u : size_t(fromlen));
+                buf.resize(n);
+                q.addr = std::move(buf);
+            }
+        }
+        return;
+    }
+    case Host::SocketCall::Kind::SetSockOpt: {
+        using Fn = int (WSAAPI*)(uintptr_t, int, int, const char*, int);
+        auto fn = reinterpret_cast<Fn>(proc("setsockopt"));
+        if (!fn) return;
+        q.supported = true;
+        q.result = fn(q.socket, int(q.args[0]), int(q.args[1]),
+                      q.data.empty() ? nullptr : reinterpret_cast<const char*>(q.data.data()), int(q.data.size()));
+        if (q.result < 0) fail_last(10038);
+        return;
+    }
+    case Host::SocketCall::Kind::GetSockOpt: {
+        using Fn = int (WSAAPI*)(uintptr_t, int, int, char*, int*);
+        auto fn = reinterpret_cast<Fn>(proc("getsockopt"));
+        if (!fn) return;
+        q.supported = true;
+        int olen = int(q.args[2] > 4096u ? 4096u : q.args[2]);
+        std::vector<uint8_t> buf(size_t(olen > 0 ? olen : 1), 0);
+        q.result = fn(q.socket, int(q.args[0]), int(q.args[1]),
+                      q.has_addr && olen > 0 ? reinterpret_cast<char*>(buf.data()) : nullptr, &olen);
+        if (q.result < 0) { q.data.clear(); fail_last(10038); }
+        else {
+            q.args[2] = uint32_t(olen < 0 ? 0 : olen);
+            const size_t n = olen < 0 ? 0u : (olen > 4096 ? 4096u : size_t(olen));
+            buf.resize(n);
+            q.data = std::move(buf);
+        }
+        return;
+    }
+    case Host::SocketCall::Kind::IoctlSocket: {
+        using Fn = int (WSAAPI*)(uintptr_t, long, unsigned long*);
+        auto fn = reinterpret_cast<Fn>(proc("ioctlsocket"));
+        if (!fn) return;
+        q.supported = true;
+        unsigned long val = q.args[1];
+        q.result = fn(q.socket, long(int32_t(q.args[0])), &val);
+        if (q.result < 0) fail_last(10038);
+        else q.args[1] = uint32_t(val);
+        return;
+    }
+    case Host::SocketCall::Kind::GetSockName:
+    case Host::SocketCall::Kind::GetPeerName: {
+        using Fn = int (WSAAPI*)(uintptr_t, void*, int*);
+        auto fn = reinterpret_cast<Fn>(proc(q.kind == Host::SocketCall::Kind::GetSockName ? "getsockname" : "getpeername"));
+        if (!fn) return;
+        q.supported = true;
+        int len = int(q.args[0] > 4096u ? 4096u : q.args[0]);
+        std::vector<uint8_t> buf(size_t(len > 0 ? len : 1), 0);
+        q.result = fn(q.socket, len > 0 ? buf.data() : nullptr, &len);
+        if (q.result < 0) fail_last(10038);
+        else {
+            q.args[0] = uint32_t(len < 0 ? 0 : len);
+            const size_t n = len < 0 ? 0u : (len > 4096 ? 4096u : size_t(len));
+            buf.resize(n);
+            q.addr = std::move(buf);
+        }
+        return;
+    }
+    case Host::SocketCall::Kind::GetHostName: {
+        using Fn = int (WSAAPI*)(char*, int);
+        auto fn = reinterpret_cast<Fn>(proc("gethostname"));
+        if (!fn) return;
+        q.supported = true;
+        const int cap = int(q.args[0] > 4096u ? 4096u : q.args[0]);
+        std::vector<char> buf(size_t(cap > 0 ? cap : 1), 0);
+        q.result = fn(cap > 0 ? buf.data() : nullptr, cap);
+        if (q.result < 0) fail_last(10014);
+        else if (cap > 0) {
+            size_t len = 0;
+            while (len < size_t(cap) && buf[len]) ++len;
+            q.name.assign(buf.data(), len);
+        }
+        return;
+    }
+    case Host::SocketCall::Kind::Select: {
+        using Fn = int (WSAAPI*)(int, SockFdSet*, SockFdSet*, SockFdSet*, const SockTimeval*);
+        auto fn = reinterpret_cast<Fn>(proc("select"));
+        if (!fn) return;
+        q.supported = true;
+        std::vector<SockFdSet> rbuf, wbuf, ebuf;
+        auto pack = [](const std::vector<uintptr_t>& src, std::vector<SockFdSet>& dst) -> SockFdSet* {
+            if (src.empty()) return nullptr;
+            dst.resize(1);
+            const size_t n = src.size() > 1024u ? 1024u : src.size();
+            dst[0].count = uint32_t(n);
+            for (size_t i = 0; i < n; ++i) dst[0].array[i] = src[i];
+            return dst.data();
+        };
+        SockFdSet* rfds = pack(q.read_fds, rbuf);
+        SockFdSet* wfds = pack(q.write_fds, wbuf);
+        SockFdSet* efds = pack(q.except_fds, ebuf);
+        SockTimeval tv{q.timeout_sec, q.timeout_usec};
+        q.result = fn(int(q.args[0]), rfds, wfds, efds, q.has_timeout ? &tv : nullptr);
+        if (q.result < 0) { fail_last(10022); }
+        else {
+            if (rfds) {
+                const size_t n = rfds->count > 1024u ? 1024u : size_t(rfds->count);
+                q.read_fds.assign(rfds->array, rfds->array + n);
+            }
+            if (wfds) {
+                const size_t n = wfds->count > 1024u ? 1024u : size_t(wfds->count);
+                q.write_fds.assign(wfds->array, wfds->array + n);
+            }
+            if (efds) {
+                const size_t n = efds->count > 1024u ? 1024u : size_t(efds->count);
+                q.except_fds.assign(efds->array, efds->array + n);
+            }
+        }
+        return;
+    }
+    case Host::SocketCall::Kind::InetNtoa: {
+        using Fn = char* (WSAAPI*)(SockInAddr);
+        auto fn = reinterpret_cast<Fn>(proc("inet_ntoa"));
+        if (!fn) return;
+        q.supported = true;
+        SockInAddr in{q.args[0]};
+        const char* s = fn(in);
+        if (!s) { q.result = -1; fail_last(10022); }
+        else { q.name = s; q.result = 0; }
+        return;
+    }
+    case Host::SocketCall::Kind::GetHostByName:
+    case Host::SocketCall::Kind::GetHostByAddr: {
+        const SockHostent* he = nullptr;
+        if (q.kind == Host::SocketCall::Kind::GetHostByName) {
+            using Fn = SockHostent* (WSAAPI*)(const char*);
+            auto fn = reinterpret_cast<Fn>(proc("gethostbyname"));
+            if (!fn) return;
+            q.supported = true;
+            he = fn(q.has_addr ? q.name.c_str() : nullptr);
+        } else {
+            using Fn = SockHostent* (WSAAPI*)(const char*, int, int);
+            auto fn = reinterpret_cast<Fn>(proc("gethostbyaddr"));
+            if (!fn) return;
+            q.supported = true;
+            const char* addr = (q.has_addr && !q.addr.empty()) ? reinterpret_cast<const char*>(q.addr.data()) : nullptr;
+            he = fn(addr, int(q.addr.size()), int(q.args[0]));
+        }
+        if (!he) { q.result = -1; fail_last(11001); return; }
+        q.result = 0;
+        q.name = he->h_name ? he->h_name : "";
+        q.host_addrtype = he->h_addrtype;
+        q.host_length = he->h_length;
+        q.host_aliases.clear();
+        if (he->h_aliases) {
+            for (size_t i = 0; i < 16 && he->h_aliases[i]; ++i)
+                q.host_aliases.emplace_back(he->h_aliases[i]);
+        }
+        q.host_addrs.clear();
+        if (he->h_addr_list && he->h_length > 0 && he->h_length <= 64) {
+            for (size_t i = 0; i < 16 && he->h_addr_list[i]; ++i) {
+                const auto* p = reinterpret_cast<const uint8_t*>(he->h_addr_list[i]);
+                q.host_addrs.emplace_back(p, p + size_t(he->h_length));
+            }
+        }
+        return;
+    }
+    }
 }
 inline void play_file_call(Host::FileCall& q) {
     auto failed=[&](){q.error=GetLastError();};
@@ -415,6 +757,18 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
     PlayResult r;
     try {
         Memory mem; ThunkTable table; Host host; Registry reg;
+        struct SocketGuard {
+            Host& h;
+            ~SocketGuard() {
+                h.close_open_sockets();
+                while (h.wsa_startup_count > 0 && h.socket_call) {
+                    Host::SocketCall q{};
+                    q.kind = Host::SocketCall::Kind::Cleanup;
+                    h.socket_call(q);
+                    --h.wsa_startup_count;
+                }
+            }
+        } socket_guard{host};
         host.destructive_file_guard = destructive_file_guard;
 #if defined(_WIN32)
         host.file_call = play_file_call;

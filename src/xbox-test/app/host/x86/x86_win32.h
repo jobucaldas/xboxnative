@@ -230,9 +230,25 @@ struct Host {
         std::vector<uint8_t> output;
     };
     struct SocketCall {
-        enum class Kind { Startup, Cleanup, LastError } kind;
+        enum class Kind {
+            Startup, Cleanup, LastError,
+            Socket, CloseSocket, Bind, Connect, Listen, Accept, Shutdown,
+            Send, Recv, SendTo, RecvFrom,
+            SetSockOpt, GetSockOpt, IoctlSocket,
+            GetSockName, GetPeerName, GetHostName, Select,
+            InetNtoa, GetHostByName, GetHostByAddr
+        } kind;
         uint16_t version = 0;
-        std::vector<uint8_t> data;
+        uintptr_t socket = ~uintptr_t(0);
+        uint32_t args[4]{};
+        bool has_addr = false, has_timeout = false, supported = false;
+        int32_t timeout_sec = 0, timeout_usec = 0;
+        std::string name;
+        std::vector<uint8_t> addr, data;
+        std::vector<uintptr_t> read_fds, write_fds, except_fds;
+        int16_t host_addrtype = 0, host_length = 0;
+        std::vector<std::string> host_aliases;
+        std::vector<std::vector<uint8_t>> host_addrs;
         int result = 0;
         uint32_t last_error = 0;  // host Winsock error on failure; written to the guest TEB like other host routes
     };
@@ -334,7 +350,7 @@ struct Host {
     std::map<uint32_t, uint32_t> window_threads;  // guest window token -> guest thread id that created it
     struct WindowMeta { std::u16string class_name, title; bool child = false; uint32_t owner = 0; };
     std::map<uint32_t, WindowMeta> window_meta;
-    struct ThreadMessage { uint32_t thread = 0, message = 0, wp = 0, lp = 0, time = 0; };
+    struct ThreadMessage { uint32_t thread = 0, message = 0, wp = 0, lp = 0, time = 0; bool seen = false; };  // seen: reported by PeekMessage(PM_NOREMOVE)
     std::map<uint32_t, std::deque<ThreadMessage>> thread_messages;
     static constexpr size_t thread_message_quota = 10000;  // posted messages per thread queue (Windows: 10000)
     std::set<uint32_t> known_thread_ids;                    // guest thread ids a thread message may be posted to
@@ -804,6 +820,51 @@ struct Host {
     uint32_t unpack_alignment = 4, unpack_row_length = 0, unpack_skip_rows = 0, unpack_skip_pixels = 0;
     bool vertex_buffer_backed = false;
     std::map<std::string, unsigned> calls;        // import -> call count
+    std::map<uint32_t, uintptr_t> socket_handles;
+    std::map<uintptr_t, uint32_t> native_sockets;
+    uint32_t socket_serial = 0x41000000u, wsa_startup_count = 0;
+    std::map<uint32_t, uint32_t> ws_scratch_pages;  // guest thread id -> Winsock result scratch page
+    std::function<uint32_t(Cpu&, uint32_t, uint32_t, bool, uint32_t, bool)> sync_wait_multiple_fn;
+    // Checks a wait handle array (known, no duplicates for wait-all) without waiting, acquiring or running guest threads.
+    std::function<uint32_t(Cpu&, uint32_t, uint32_t, bool)> sync_validate_handles_fn;
+    uint32_t map_native_socket(uintptr_t native) {
+        if (native == ~uintptr_t(0)) return 0xFFFFFFFFu;
+        auto it = native_sockets.find(native);
+        if (it != native_sockets.end()) return it->second;
+        uint32_t token = 0;
+        do {
+            if (++socket_serial < 0x41000001u || socket_serial >= 0x4FFFFFFFu) socket_serial = 0x41000001u;
+            token = socket_serial;
+        } while (socket_handles.count(token));
+        socket_handles[token] = native;
+        native_sockets[native] = token;
+        return token;
+    }
+    bool lookup_socket(uint32_t token, uintptr_t& native) const {
+        if (!token || token == 0xFFFFFFFFu) return false;
+        auto it = socket_handles.find(token);
+        if (it == socket_handles.end()) return false;
+        native = it->second;
+        return true;
+    }
+    void forget_socket(uint32_t token) {
+        auto it = socket_handles.find(token);
+        if (it == socket_handles.end()) return;
+        native_sockets.erase(it->second);
+        socket_handles.erase(it);
+    }
+    void close_open_sockets() {
+        auto handles = std::move(socket_handles);
+        socket_handles.clear();
+        native_sockets.clear();
+        if (!socket_call) return;
+        for (const auto& kv : handles) {
+            SocketCall q{};
+            q.kind = SocketCall::Kind::CloseSocket;
+            q.socket = kv.second;
+            socket_call(q);
+        }
+    }
     static constexpr uint32_t H_STDIN = 3, H_STDOUT = 7, H_STDERR = 11;
 };
 inline void register_win32(Registry& r, Host& h) {
@@ -995,16 +1056,6 @@ inline void register_win32(Registry& r, Host& h) {
             return result;
         });
     };
-    auto unavailable_cdecl = [&r, &h, count](const char* dll, const char* name, unsigned argc, uint32_t result = 0) {
-        if (r.map.count({dll, Registry::key_sym(name)})) return;
-        r.add(dll, name, Conv::Cdecl, argc, [&h, count, name, result](Cpu& c) -> uint32_t {
-            count(name);
-            c.mem.w32(c.fs_base + 0x34, 120);  // ERROR_CALL_NOT_IMPLEMENTED: no host record operation
-            auto& logged = h.calls[std::string("unsupported:") + name];
-            if (!logged++) { const std::string line = std::string("x86 unsupported: ") + name + "\n"; h.err += line; if (h.tee) h.tee(line); }
-            return result;
-        });
-    };
     auto unavailable_stdcall = [&r, &h, count](const char* dll, const char* name, unsigned argc, uint32_t result = 0) {
         if (r.map.count({dll, Registry::key_sym(name)})) return;
         r.add(dll, name, Conv::Stdcall, argc, [&h, count, name, result](Cpu& c) -> uint32_t {
@@ -1089,7 +1140,7 @@ inline void register_win32(Registry& r, Host& h) {
             if (remove) {
                 if (it->message == 0x00ffu) h.raw_input.retire(it->lp);
                 dq.erase(it);
-            }
+            } else it->seen = true;
             return true;
         }
         return false;
@@ -1778,15 +1829,168 @@ inline void register_win32(Registry& r, Host& h) {
         }
         return fail_empty(1814);
     });
-    unavailable("MsgWaitForMultipleObjectsEx", 5, uint32_t(-1));
-    unavailable("BeginPaint", 2);
+    auto msg_wait = [&h, count, pump_timers](Cpu& c, uint32_t n_count, uint32_t handles, bool wait_all, uint32_t timeout, uint32_t wake_mask, uint32_t flags) -> uint32_t {
+        if (n_count > 63u || (n_count && !handles) || (flags & ~7u)) {
+            c.mem.w32(c.fs_base + 0x34, 87);
+            return 0xFFFFFFFFu;
+        }
+        auto wake_ready = [&]() -> bool {
+            if (!wake_mask) return false;
+            pump_timers();
+            const uint32_t tid = c.fs_base ? c.mem.r32(c.fs_base + 0x24) : 0u;
+            if (tid) {
+                auto qit = h.thread_messages.find(tid);
+                if (qit != h.thread_messages.end()) {
+                    for (const auto& m : qit->second) {
+                        // A message PeekMessage(PM_NOREMOVE) already reported is old input: only MWMO_INPUTAVAILABLE wakes for it.
+                        if (m.seen && !(flags & 4u)) continue;
+                        if (m.message == 0x00ffu && (wake_mask & 0x0400u)) return true;
+                        if (m.message == 0x0113u && (wake_mask & 0x0010u)) return true;
+                        if (m.message != 0x00ffu && m.message != 0x0113u && (wake_mask & 0x0108u)) return true;
+                    }
+                }
+            }
+            if (wake_mask & 0x0010u) {
+                for (const auto& timer : h.timers)
+                    if (timer.pending) return true;  // thread and window timers both raise QS_TIMER
+            }
+            if (h.window_call) {
+                Host::WindowCall q{};
+                q.name = "PeekMessageW";
+                q.args[0] = 0; q.args[1] = 0; q.args[2] = 0; q.args[3] = 0;
+                q.args[4] = (wake_mask & 0xffffu) << 16;
+                q.output.resize(32);
+                h.window_call(q);
+                if (q.supported && q.result) return true;
+            }
+            return false;
+        };
+        if (n_count && !h.sync_wait_multiple_fn) {
+            c.mem.w32(c.fs_base + 0x34, 120);
+            return 0xFFFFFFFFu;
+        }
+        if (wait_all && n_count && !wake_mask)
+            return h.sync_wait_multiple_fn(c, n_count, handles, true, timeout, true);
+        if (!wait_all && n_count && !wake_mask)
+            return h.sync_wait_multiple_fn(c, n_count, handles, false, timeout, true);
+        if (n_count == 0) {
+            if (h.sync_wait_multiple_fn) {
+                if (!wake_mask) return h.sync_wait_multiple_fn(c, 0, 0, wait_all, timeout, true);
+                h.sync_wait_multiple_fn(c, 0, 0, false, 0, true);
+            } else if (!wake_mask) {
+                if (timeout == 0xFFFFFFFFu) { c.mem.w32(c.fs_base + 0x34, 120); return 0xFFFFFFFFu; }
+                if (timeout) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+                return 258u;
+            }
+            if (wake_ready()) return 0u;
+            if (!timeout) return 258u;
+            const auto deadline = timeout == 0xFFFFFFFFu ? std::chrono::steady_clock::time_point{} :
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (h.sync_wait_multiple_fn) h.sync_wait_multiple_fn(c, 0, 0, false, 0, true);
+                if (wake_ready()) return 0u;
+                if (timeout != 0xFFFFFFFFu && std::chrono::steady_clock::now() >= deadline) return 258u;
+            }
+        }
+        const auto deadline = timeout == 0xFFFFFFFFu ? std::chrono::steady_clock::time_point{} :
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout);
+        if (wait_all) {
+            // Reject bad or duplicated handles without touching any object: a probing wait would consume
+            // auto-reset events, semaphore counts and mutexes. The mutating wait runs only once the wake
+            // condition already holds, so each object is acquired at most once, and only when all are signaled.
+            if (h.sync_validate_handles_fn && h.sync_validate_handles_fn(c, n_count, handles, true) == 0xFFFFFFFFu) return 0xFFFFFFFFu;
+            for (;;) {
+                h.sync_wait_multiple_fn(c, 0, 0, false, 0, true);  // let pending guest threads run (they may post the message)
+                if (wake_ready()) {
+                    const uint32_t res = h.sync_wait_multiple_fn(c, n_count, handles, true, 0, true);
+                    if (res != 258u) return res;
+                }
+                if (!timeout || (timeout != 0xFFFFFFFFu && std::chrono::steady_clock::now() >= deadline)) return 258u;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+        const uint32_t initial = h.sync_wait_multiple_fn(c, n_count, handles, false, 0, true);
+        if (initial != 258u) return initial;
+        if (wake_ready()) return n_count;
+        if (!timeout) return 258u;
+        for (;;) {
+            uint32_t slice = 1;
+            if (timeout != 0xFFFFFFFFu) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) return 258u;
+                const int64_t rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                slice = uint32_t(std::clamp<int64_t>(rem, 1, 1));
+            }
+            const uint32_t res = h.sync_wait_multiple_fn(c, n_count, handles, false, slice, true);
+            if (res != 258u) return res;
+            if (wake_ready()) return n_count;
+            if (timeout != 0xFFFFFFFFu && std::chrono::steady_clock::now() >= deadline) return 258u;
+        }
+    };
+    r.add("user32.dll", "MsgWaitForMultipleObjects", Conv::Stdcall, 5, [count, msg_wait](Cpu& c) -> uint32_t {
+        count("MsgWaitForMultipleObjects");
+        return msg_wait(c, c.arg(0), c.arg(1), c.arg(2) != 0, c.arg(3), c.arg(4), 0);
+    });
+    r.add("user32.dll", "MsgWaitForMultipleObjectsEx", Conv::Stdcall, 5, [count, msg_wait](Cpu& c) -> uint32_t {
+        count("MsgWaitForMultipleObjectsEx");
+        const uint32_t flags = c.arg(4);
+        return msg_wait(c, c.arg(0), c.arg(1), (flags & 1u) != 0, c.arg(2), c.arg(3), flags);
+    });
+    r.add("user32.dll", "BeginPaint", Conv::Stdcall, 2, [&h, count, native_window](Cpu& c) -> uint32_t {
+        count("BeginPaint");
+        const uint32_t hwnd_tok = c.arg(0), ps = c.arg(1);
+        const uintptr_t native = native_window(hwnd_tok);
+        if (!native) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }
+        if (!ps || uint64_t(ps) + 64 > 0x100000000ull || !c.mem.range_accessible(ps, 64, PROT_W)) {
+            c.mem.w32(c.fs_base + 0x34, 87); return 0;
+        }
+        Host::WindowCall q{}; q.name = "GetClientRect"; q.args[0] = native; q.output.resize(16);
+        if (h.window_call) h.window_call(q);
+        if (!q.supported || !q.result || q.output.size() < 16) {
+            c.mem.w32(c.fs_base + 0x34, !q.supported ? 120 : 1400);
+            return 0;
+        }
+        if (!h.get_dc) { c.mem.w32(c.fs_base + 0x34, 120); return 0; }
+        const uintptr_t ndc = h.get_dc(native);
+        if (!ndc) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
+        do {
+            if (++h.gl_handle_serial < 0xE0000000u) h.gl_handle_serial = 0xE0000000u;
+        } while (h.dc_handles.count(h.gl_handle_serial) || h.gl_contexts.count(h.gl_handle_serial));
+        const uint32_t dc = h.gl_handle_serial;
+        h.dc_handles[dc] = ndc;
+        int32_t rect[4]{};
+        std::memcpy(rect, q.output.data(), 16);
+        const uint8_t zero[64]{};
+        c.mem.write_bytes(ps, zero, 64);
+        c.mem.w32(ps, dc);
+        c.mem.w32(ps + 4, 1);
+        c.mem.w32(ps + 16, uint32_t(rect[2] - rect[0]));
+        c.mem.w32(ps + 20, uint32_t(rect[3] - rect[1]));
+        return dc;
+    });
     unavailable("CheckDlgButton", 3);
     unavailable("CheckMenuItem", 3);
     unavailable("CheckRadioButton", 4);
     unavailable("CreateDialogParamA", 5);
     unavailable("DestroyMenu", 1);
     unavailable("DialogBoxParamA", 5, uint32_t(-1));
-    unavailable("EndPaint", 2);
+    r.add("user32.dll", "EndPaint", Conv::Stdcall, 2, [&h, count, native_window](Cpu& c) -> uint32_t {
+        count("EndPaint");
+        const uint32_t hwnd_tok = c.arg(0), ps = c.arg(1);
+        const uintptr_t native = native_window(hwnd_tok);
+        if (!native) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }
+        if (!ps || uint64_t(ps) + 4 > 0x100000000ull || !c.mem.range_accessible(ps, 4, PROT_R)) {
+            c.mem.w32(c.fs_base + 0x34, 87); return 0;
+        }
+        const uint32_t dc = c.mem.r32(ps);
+        auto it = h.dc_handles.find(dc);
+        if (it == h.dc_handles.end() || !h.release_dc || !h.release_dc(native, it->second)) {
+            c.mem.w32(c.fs_base + 0x34, 6); return 0;
+        }
+        h.dc_handles.erase(it);
+        return 1;
+    });
     r.add("user32.dll", "FindWindowA", Conv::Stdcall, 2, [&h, count](Cpu& c) -> uint32_t {
         count("FindWindowA");
         const uint32_t class_arg = c.arg(0), title_arg = c.arg(1);
@@ -1883,7 +2087,179 @@ inline void register_win32(Registry& r, Host& h) {
         c.mem.w32(rect, c.arg(1)); c.mem.w32(rect + 4, c.arg(2));
         c.mem.w32(rect + 8, c.arg(3)); c.mem.w32(rect + 12, c.arg(4)); return 1;
     });
-    unavailable_cdecl("user32.dll", "wsprintfA", 2);
+    r.add("user32.dll", "wsprintfA", Conv::Cdecl, 2, [&h, count](Cpu& c) -> uint32_t {
+        count("wsprintfA");
+        const uint32_t dst = c.arg(0), fmt_ptr = c.arg(1);
+        if (!dst || !fmt_ptr || !c.mem.range_accessible(fmt_ptr, 1, PROT_R)) {
+            c.mem.w32(c.fs_base + 0x34, 87);
+            return 0;
+        }
+        constexpr size_t limit = 1023;
+        const std::string fmt = c.mem.read_cstr(fmt_ptr, 65536);
+        unsigned arg_idx = 2;
+        auto next = [&]() -> uint32_t { return c.arg(arg_idx++); };
+        auto parse_num = [&](size_t& pos) -> unsigned {
+            unsigned n = 0;
+            while (pos < fmt.size() && fmt[pos] >= '0' && fmt[pos] <= '9')
+                n = std::min(2048u, n * 10u + unsigned(fmt[pos++] - '0'));
+            return n;
+        };
+        auto emit_field = [&](std::string& out, const std::string& text, unsigned width, bool left) {
+            size_t pad = width > text.size() ? width - text.size() : 0;
+            if (!left) while (pad-- && out.size() < limit) out.push_back(' ');
+            if (out.size() < limit) out.append(text.data(), std::min(text.size(), limit - out.size()));
+            if (left) while (width-- > text.size() && out.size() < limit) out.push_back(' ');
+        };
+        auto wide_to_ansi = [&h](const std::vector<uint8_t>& utf16) -> std::string {
+            if (utf16.empty()) return {};
+            if (h.nls_call) {
+                Host::NlsRequest req{};
+                req.operation = Host::NlsOperation::WideCharToMultiByte;
+                req.code_page = 0;
+                req.input = utf16;
+                req.input_length = int32_t(utf16.size() / 2);
+                req.input_null = false;
+                req.output_null = true;
+                req.output_capacity = 0;
+                auto probe = h.nls_call(req);
+                if (probe.result) {
+                    req.output_null = false;
+                    req.output_capacity = probe.result;
+                    auto res = h.nls_call(req);
+                    if (res.result && !res.output.empty())
+                        return std::string(reinterpret_cast<const char*>(res.output.data()), res.output.size());
+                }
+            }
+            std::string s;
+            s.reserve(utf16.size() / 2);
+            for (size_t i = 0; i + 1 < utf16.size(); i += 2) {
+                const uint16_t u = uint16_t(utf16[i]) | (uint16_t(utf16[i + 1]) << 8);
+                s.push_back(u < 0x100u ? char(u) : '?');
+            }
+            return s;
+        };
+        std::string out;
+        size_t pos = 0;
+        while (pos < fmt.size() && out.size() < limit) {
+            if (fmt[pos] != '%') { out.push_back(fmt[pos++]); continue; }
+            ++pos;
+            if (pos < fmt.size() && fmt[pos] == '%') { out.push_back(fmt[pos++]); continue; }
+            bool left = false, alternate = false, zero = false;
+            while (pos < fmt.size() && (fmt[pos] == '-' || fmt[pos] == '#' || fmt[pos] == '0')) {
+                if (fmt[pos] == '-') left = true;
+                else if (fmt[pos] == '#') alternate = true;
+                else if (fmt[pos] == '0') zero = true;
+                ++pos;
+            }
+            const unsigned width = parse_num(pos);
+            int precision = -1;
+            if (pos < fmt.size() && fmt[pos] == '.') { ++pos; precision = int(parse_num(pos)); }
+            char length = 0;
+            bool is64 = false;
+            if (pos < fmt.size() && (fmt[pos] == 'h' || fmt[pos] == 'l' || fmt[pos] == 'I')) {
+                length = fmt[pos++];
+                if (length == 'l' && pos < fmt.size() && fmt[pos] == 'l') { ++pos; is64 = true; }
+                else if (length == 'I') {
+                    if (pos + 1 < fmt.size() && fmt[pos] == '6' && fmt[pos + 1] == '4') { pos += 2; is64 = true; }
+                    else if (pos + 1 < fmt.size() && fmt[pos] == '3' && fmt[pos + 1] == '2') { pos += 2; }
+                }
+            }
+            const char type = pos < fmt.size() ? fmt[pos++] : '\0';
+            if (!type) break;
+            if ((length == 'h' && !std::strchr("cCdiouxXsS", type)) ||
+                (length == 'l' && !std::strchr("cCdiouxXsS", type)) ||
+                (length == 'I' && !std::strchr("diuoxX", type))) continue;
+            if (type == 'c' || type == 'C') {
+                const uint32_t ch = next();
+                if ((length == 'h' || length == 'l') && ch == 0) continue;
+                const bool input_wide = length == 'l' || (length != 'h' && type == 'C');
+                std::string value;
+                if (input_wide) {
+                    const uint16_t u = uint16_t(ch);
+                    value = wide_to_ansi({uint8_t(u & 0xffu), uint8_t(u >> 8)});
+                } else {
+                    value.push_back(char(ch));
+                }
+                emit_field(out, value, width, left);
+                continue;
+            }
+            if (type == 's' || type == 'S') {
+                const uint32_t ptr = next();
+                const bool is_wide = length == 'l' || (length != 'h' && type == 'S');
+                std::string value;
+                if (ptr) {
+                    if (is_wide) {
+                        std::vector<uint8_t> utf16;
+                        // Stop at the requested precision, and never read a character that crosses the 4 GiB guest limit.
+                        for (uint32_t n = 0; n < 2048 && (precision < 0 || n < uint32_t(precision)) && uint64_t(ptr) + uint64_t(n) * 2 + 2 <= 0x100000000ull; ++n) {
+                            const uint16_t u = uint16_t(c.mem.r(ptr + n * 2, 2));
+                            if (!u) break;
+                            utf16.push_back(uint8_t(u & 0xffu));
+                            utf16.push_back(uint8_t(u >> 8));
+                        }
+                        value = wide_to_ansi(utf16);
+                    } else {
+                        for (uint32_t n = 0; n < 2048 && (precision < 0 || n < uint32_t(precision)); ++n) {
+                            const char ch = char(c.mem.r8(ptr + n));
+                            if (!ch) break;
+                            value.push_back(ch);
+                        }
+                    }
+                }
+                if (precision >= 0 && value.size() > size_t(precision)) value.resize(size_t(precision));
+                emit_field(out, value, width, left);
+                continue;
+            }
+            const bool signed_type = type == 'd' || type == 'i';
+            const bool hex = type == 'x' || type == 'X' || type == 'p';
+            if (signed_type || type == 'u' || type == 'o' || hex) {
+                uint64_t value = 0;
+                bool negative = false;
+                const unsigned base = hex ? 16u : (type == 'o' ? 8u : 10u);
+                if (type == 'p') value = next();
+                else if (signed_type) {
+                    int64_t sv = 0;
+                    if (is64) { const uint32_t lo = next(), hi = next(); sv = int64_t((uint64_t(hi) << 32) | lo); }
+                    else if (length == 'h') sv = int16_t(uint16_t(next()));
+                    else sv = int32_t(next());
+                    negative = sv < 0;
+                    value = negative ? uint64_t(-(sv + 1)) + 1u : uint64_t(sv);
+                } else {
+                    if (is64) { const uint32_t lo = next(), hi = next(); value = (uint64_t(hi) << 32) | lo; }
+                    else if (length == 'h') value = uint16_t(next());
+                    else value = next();
+                }
+                // Win32 x86 %p is eight zero-padded uppercase hex digits with no 0x prefix.
+                const int digits = precision < 0 ? (type == 'p' ? 8 : 1) : precision;
+                const char* hex_digits = (type == 'X' || type == 'p') ? "0123456789ABCDEF" : "0123456789abcdef";
+                std::string rev; rev.reserve(65);
+                do { rev.push_back(hex_digits[value % base]); value /= base; } while (value);
+                while (rev.size() < size_t(std::max(digits, 1))) rev.push_back('0');
+                std::string prefix;
+                if (negative) prefix.push_back('-');
+                if (alternate && base == 16 && type != 'p') prefix.append(type == 'X' ? "0X" : "0x");
+                std::string body;
+                body.reserve(rev.size());
+                while (!rev.empty()) { body.push_back(rev.back()); rev.pop_back(); }
+                size_t pad = width > prefix.size() + body.size() ? width - prefix.size() - body.size() : 0;
+                std::string field;
+                const bool zpad = zero && precision < 0;
+                if (!left && !zpad) field.append(pad, ' ');
+                field.append(prefix);
+                if (!left && zpad) field.append(pad, '0');
+                field.append(body);
+                if (left) field.append(pad, ' ');
+                if (out.size() < limit) out.append(field.data(), std::min(field.size(), limit - out.size()));
+            }
+        }
+        if (uint64_t(dst) + out.size() + 1 > 0x100000000ull || !c.mem.range_accessible(dst, uint32_t(out.size() + 1), PROT_W)) {
+            c.mem.w32(c.fs_base + 0x34, 87);
+            return 0;
+        }
+        if (!out.empty()) c.mem.write_bytes(dst, out.data(), uint32_t(out.size()));
+        c.mem.w8(dst + uint32_t(out.size()), 0);
+        return uint32_t(out.size());
+    });
     auto message_box = [&r, &h, count](const char* name, bool wide) {
         r.add("user32.dll", name, Conv::Stdcall, 4, [&h, count, name, wide](Cpu& c) -> uint32_t {
             count(name);
@@ -2740,41 +3116,603 @@ inline void register_gl(Registry& r, Host& h) {
     });
 }
 inline void register_ws2(Registry& r, Host& h) {
-    auto startup=[&h](Cpu& c)->uint32_t {
-        Host::SocketCall q{};q.kind=Host::SocketCall::Kind::Startup;q.version=uint16_t(c.arg(0));
-        if(!h.socket_call){c.mem.w32(c.fs_base+0x34,10093);return 10093;}h.socket_call(q);
-        if(q.result==0){if(q.data.size()!=400)throw Fault(FaultKind::AccessViolation,c.eip,c.arg(1),"WSAStartup host returned malformed WSADATA");c.mem.write_bytes(c.arg(1),q.data.data(),400);}
-        if(q.result&&q.last_error)c.mem.w32(c.fs_base+0x34,q.last_error);
+    static constexpr uint32_t kMaxSockIo = 16u << 20;
+    static constexpr uint32_t kMaxSockMeta = 4096u;
+    static constexpr uint32_t kMaxFdSet = 1024u;
+    auto count = [&h](const char* n) { ++h.calls[n]; };
+    auto fail_err = [](Cpu& c, uint32_t err, uint32_t ret = 0xFFFFFFFFu) -> uint32_t {
+        c.mem.w32(c.fs_base + 0x34, err);
+        return ret;
+    };
+    auto check_range = [](Cpu& c, uint32_t ptr, uint32_t size, uint32_t prot) -> bool {
+        if (!size) return ptr != 0;
+        if (!ptr || uint64_t(ptr) + size > 0x100000000ull) return false;
+        // range_accessible accepts a page that has ANY requested bit: test read and write separately.
+        if ((prot & PROT_R) && !c.mem.range_accessible(ptr, size, PROT_R)) return false;
+        if ((prot & PROT_W) && !c.mem.range_accessible(ptr, size, PROT_W)) return false;
+        return true;
+    };
+    auto call_host = [&h, fail_err](Cpu& c, Host::SocketCall& q, uint32_t fail_ret = 0xFFFFFFFFu) -> bool {
+        if (!h.socket_call) { fail_err(c, 10045, fail_ret); return false; }
+        h.socket_call(q);
+        if (!q.supported) { fail_err(c, 10045, fail_ret); return false; }
+        if (q.result < 0 && q.last_error) c.mem.w32(c.fs_base + 0x34, q.last_error);
+        return true;
+    };
+    auto ensure_scratch = [&h](Cpu& c) -> uint32_t {
+        // One scratch page per guest thread: inet_ntoa/gethostbyname results are thread-local on Windows.
+        const uint32_t tid = c.fs_base ? c.mem.r32(c.fs_base + 0x24) : 0u;
+        uint32_t& slot = h.ws_scratch_pages[tid];
+        if (slot && c.mem.range_accessible(slot, Memory::PAGE, PROT_R) && c.mem.range_accessible(slot, Memory::PAGE, PROT_W))
+            return slot;
+        uint32_t cand = 0x75000000u;
+        for (unsigned attempt = 0; attempt < 4096; ++attempt) {
+            if (c.mem.free_range(cand, Memory::PAGE)) {
+                c.mem.map(cand, Memory::PAGE, PROT_R | PROT_W);
+                slot = cand;
+                return cand;
+            }
+            cand += Memory::PAGE;
+            if (cand < 0x70000000u || cand >= 0xF0000000u) cand = 0x70000000u;
+        }
+        return 0;
+    };
+    auto pack_hostent = [ensure_scratch](Cpu& c, const Host::SocketCall& q) -> uint32_t {
+        const uint32_t scratch = ensure_scratch(c);
+        if (!scratch) return 0;
+        const uint32_t base = scratch + 64u;
+        const uint32_t end = scratch + Memory::PAGE;
+        std::vector<uint8_t> zeros(Memory::PAGE - 64u, 0);
+        c.mem.write_bytes(base, zeros.data(), uint32_t(zeros.size()));
+        const size_t aliases_n = std::min<size_t>(q.host_aliases.size(), 16);
+        const size_t addrs_n = std::min<size_t>(q.host_addrs.size(), 16);
+        uint32_t cur = base + 16u;
+        const uint32_t aliases_arr = cur;
+        cur += uint32_t((aliases_n + 1) * 4);
+        const uint32_t addrs_arr = cur;
+        cur += uint32_t((addrs_n + 1) * 4);
+        auto write_str = [&](const std::string& s) -> uint32_t {
+            if (cur + s.size() + 1 > end) return 0;
+            const uint32_t ptr = cur;
+            if (!s.empty()) c.mem.write_bytes(ptr, s.data(), uint32_t(s.size()));
+            c.mem.w8(ptr + uint32_t(s.size()), 0);
+            cur += uint32_t(s.size() + 1);
+            return ptr;
+        };
+        const uint32_t name_ptr = write_str(q.name);
+        for (size_t i = 0; i < aliases_n; ++i) {
+            const uint32_t p = write_str(q.host_aliases[i]);
+            if (!p) break;
+            c.mem.w32(aliases_arr + uint32_t(i * 4), p);
+        }
+        cur = (cur + 3u) & ~3u;
+        for (size_t i = 0; i < addrs_n; ++i) {
+            const auto& ab = q.host_addrs[i];
+            if (ab.empty() || cur + ab.size() > end) break;
+            c.mem.write_bytes(cur, ab.data(), uint32_t(ab.size()));
+            c.mem.w32(addrs_arr + uint32_t(i * 4), cur);
+            cur += uint32_t((ab.size() + 3u) & ~3u);
+        }
+        c.mem.w32(base + 0, name_ptr);
+        c.mem.w32(base + 4, aliases_arr);
+        c.mem.w(base + 8, uint16_t(q.host_addrtype), 2);
+        c.mem.w(base + 10, uint16_t(q.host_length), 2);
+        c.mem.w32(base + 12, addrs_arr);
+        return base;
+    };
+    auto add_ws = [&r](const char* name, uint16_t ord, unsigned argc, std::function<uint32_t(Cpu&)> fn) {
+        r.add("ws2_32.dll", name, Conv::Stdcall, argc, std::move(fn));
+        r.add_ordinal("ws2_32.dll", ord, name);
+    };
+    auto startup = [&h, count, fail_err, check_range](Cpu& c) -> uint32_t {
+        count("WSAStartup");
+        Host::SocketCall q{}; q.kind = Host::SocketCall::Kind::Startup; q.version = uint16_t(c.arg(0));
+        if (!h.socket_call) { c.mem.w32(c.fs_base + 0x34, 10093); return 10093; }
+        // WSAStartup returns its error code directly; the 400-byte WSADATA must be writable before the host starts up.
+        if (!check_range(c, c.arg(1), 400, PROT_W)) return fail_err(c, 10014, 10014);
+        h.socket_call(q);
+        if (q.result == 0) {
+            ++h.wsa_startup_count;  // counted before any guest write so SocketGuard always pairs the native startup
+            if (q.data.size() != 400) throw Fault(FaultKind::AccessViolation, c.eip, c.arg(1), "WSAStartup host returned malformed WSADATA");
+            c.mem.write_bytes(c.arg(1), q.data.data(), 400);
+        }
+        if (q.result && q.last_error) c.mem.w32(c.fs_base + 0x34, q.last_error);
         return uint32_t(q.result);
     };
-    auto cleanup=[&h](Cpu& c)->uint32_t{Host::SocketCall q{};q.kind=Host::SocketCall::Kind::Cleanup;if(h.socket_call)h.socket_call(q);if(q.result&&q.last_error)c.mem.w32(c.fs_base+0x34,q.last_error);return uint32_t(q.result);};
-    // Winsock errors live in the thread's last-error slot, the same one the failing routes write (unsupported stubs too).
-    auto last_error=[](Cpu& c)->uint32_t{return c.mem.r32(c.fs_base+0x34);};
-    r.add("ws2_32.dll","WSAStartup",Conv::Stdcall,2,startup);r.add("ws2_32.dll","#115",Conv::Stdcall,2,startup);
-    r.add("ws2_32.dll","WSACleanup",Conv::Stdcall,0,cleanup);r.add("ws2_32.dll","#116",Conv::Stdcall,0,cleanup);
-    r.add("ws2_32.dll","WSAGetLastError",Conv::Stdcall,0,last_error);r.add("ws2_32.dll","#111",Conv::Stdcall,0,last_error);
-    auto unavailable=[&r](const char* name,unsigned argc,uint32_t result){
-        r.add("ws2_32.dll",name,Conv::Stdcall,argc, [result](Cpu& c)->uint32_t { c.mem.w32(c.fs_base+0x34,10045); return result; });
+    auto cleanup = [&h, count, fail_err](Cpu& c) -> uint32_t {
+        count("WSACleanup");
+        // Never forward an unmatched WSACleanup to the host process, which may hold its own Winsock session.
+        if (!h.socket_call || h.wsa_startup_count == 0) return fail_err(c, 10093);
+        Host::SocketCall q{}; q.kind = Host::SocketCall::Kind::Cleanup;
+        // The last guest cleanup retires every open socket token first, so a native handle the OS reuses can never hit a stale entry.
+        if (h.wsa_startup_count == 1) h.close_open_sockets();
+        h.socket_call(q);
+        if (q.result == 0 && h.wsa_startup_count > 0) --h.wsa_startup_count;
+        if (q.result && q.last_error) c.mem.w32(c.fs_base + 0x34, q.last_error);
+        return uint32_t(q.result);
     };
-    unavailable("accept",3,uint32_t(-1));r.add_ordinal("ws2_32.dll",1,"accept");
-    unavailable("bind",3,uint32_t(-1));r.add_ordinal("ws2_32.dll",2,"bind");
-    unavailable("closesocket",1,uint32_t(-1));r.add_ordinal("ws2_32.dll",3,"closesocket");
-    unavailable("connect",3,uint32_t(-1));r.add_ordinal("ws2_32.dll",4,"connect");
-    unavailable("inet_addr",1,uint32_t(-1));r.add_ordinal("ws2_32.dll",11,"inet_addr");
-    unavailable("inet_ntoa",1,0);r.add_ordinal("ws2_32.dll",12,"inet_ntoa");
-    unavailable("listen",2,uint32_t(-1));r.add_ordinal("ws2_32.dll",13,"listen");
-    unavailable("recv",4,uint32_t(-1));r.add_ordinal("ws2_32.dll",16,"recv");
-    unavailable("recvfrom",6,uint32_t(-1));r.add_ordinal("ws2_32.dll",17,"recvfrom");
-    unavailable("send",4,uint32_t(-1));r.add_ordinal("ws2_32.dll",19,"send");
-    unavailable("sendto",6,uint32_t(-1));r.add_ordinal("ws2_32.dll",20,"sendto");
-    unavailable("shutdown",2,uint32_t(-1));r.add_ordinal("ws2_32.dll",22,"shutdown");
-    unavailable("socket",3,uint32_t(-1));r.add_ordinal("ws2_32.dll",23,"socket");
-    unavailable("gethostbyaddr",3,0);r.add_ordinal("ws2_32.dll",51,"gethostbyaddr");
-    unavailable("gethostbyname",1,0);r.add_ordinal("ws2_32.dll",52,"gethostbyname");
-    unavailable("WSAAsyncSelect",4,uint32_t(-1));r.add_ordinal("ws2_32.dll",101,"WSAAsyncSelect");
-    r.add("ws2_32.dll","htons",Conv::Stdcall,1,[](Cpu& c)->uint32_t { const uint16_t v=uint16_t(c.arg(0)); return uint32_t(uint16_t((v<<8)|(v>>8))); });
-    r.add_ordinal("ws2_32.dll",9,"htons");
-    r.add("ws2_32.dll","ntohs",Conv::Stdcall,1,[](Cpu& c)->uint32_t { const uint16_t v=uint16_t(c.arg(0)); return uint32_t(uint16_t((v<<8)|(v>>8))); });
-    r.add_ordinal("ws2_32.dll",15,"ntohs");
+    // Winsock errors live in the thread's last-error slot, the same one the failing routes write.
+    auto last_error = [count](Cpu& c) -> uint32_t { count("WSAGetLastError"); return c.mem.r32(c.fs_base + 0x34); };
+    auto set_last_error = [count](Cpu& c) -> uint32_t { count("WSASetLastError"); c.mem.w32(c.fs_base + 0x34, c.arg(0)); return 0; };
+    r.add("ws2_32.dll", "WSAStartup", Conv::Stdcall, 2, startup);
+    r.add("ws2_32.dll", "#115", Conv::Stdcall, 2, startup);
+    r.add_ordinal("ws2_32.dll", 115, "WSAStartup");
+    r.add("ws2_32.dll", "WSACleanup", Conv::Stdcall, 0, cleanup);
+    r.add("ws2_32.dll", "#116", Conv::Stdcall, 0, cleanup);
+    r.add_ordinal("ws2_32.dll", 116, "WSACleanup");
+    r.add("ws2_32.dll", "WSAGetLastError", Conv::Stdcall, 0, last_error);
+    r.add("ws2_32.dll", "#111", Conv::Stdcall, 0, last_error);
+    r.add_ordinal("ws2_32.dll", 111, "WSAGetLastError");
+    r.add("ws2_32.dll", "WSASetLastError", Conv::Stdcall, 1, set_last_error);
+    r.add("ws2_32.dll", "#112", Conv::Stdcall, 1, set_last_error);
+    r.add_ordinal("ws2_32.dll", 112, "WSASetLastError");
+
+    add_ws("WSAAsyncSelect", 101, 4, [count, fail_err](Cpu& c) -> uint32_t {
+        count("WSAAsyncSelect");
+        return fail_err(c, 10045);
+    });
+    add_ws("htons", 9, 1, [count](Cpu& c) -> uint32_t {
+        count("htons");
+        const uint16_t v = uint16_t(c.arg(0));
+        return uint32_t(uint16_t((v << 8) | (v >> 8)));
+    });
+    add_ws("ntohs", 15, 1, [count](Cpu& c) -> uint32_t {
+        count("ntohs");
+        const uint16_t v = uint16_t(c.arg(0));
+        return uint32_t(uint16_t((v << 8) | (v >> 8)));
+    });
+    add_ws("htonl", 8, 1, [count](Cpu& c) -> uint32_t {
+        count("htonl");
+        const uint32_t v = c.arg(0);
+        return ((v & 0xffu) << 24) | ((v & 0xff00u) << 8) | ((v & 0xff0000u) >> 8) | ((v & 0xff000000u) >> 24);
+    });
+    add_ws("ntohl", 14, 1, [count](Cpu& c) -> uint32_t {
+        count("ntohl");
+        const uint32_t v = c.arg(0);
+        return ((v & 0xffu) << 24) | ((v & 0xff00u) << 8) | ((v & 0xff0000u) >> 8) | ((v & 0xff000000u) >> 24);
+    });
+    add_ws("inet_addr", 11, 1, [count, fail_err](Cpu& c) -> uint32_t {
+        count("inet_addr");
+        const uint32_t cp = c.arg(0);
+        if (!cp || !c.mem.range_accessible(cp, 1, PROT_R)) return fail_err(c, 10014);
+        const std::string s = c.mem.read_cstr(cp, 256);
+        if (s.empty()) return 0xFFFFFFFFu;
+        uint32_t parts[4]{};
+        size_t nparts = 0;
+        const char* p = s.c_str();
+        for (;;) {
+            if (nparts >= 4 || !*p) return 0xFFFFFFFFu;
+            int base = 10;
+            if (p[0] == '0') {
+                if (p[1] == 'x' || p[1] == 'X') { base = 16; p += 2; if (!*p) return 0xFFFFFFFFu; }
+                else base = 8;
+            }
+            uint64_t val = 0;
+            bool any = false;
+            while (*p) {
+                unsigned d = 255;
+                if (*p >= '0' && *p <= '9') d = unsigned(*p - '0');
+                else if (base == 16 && *p >= 'a' && *p <= 'f') d = unsigned(*p - 'a' + 10);
+                else if (base == 16 && *p >= 'A' && *p <= 'F') d = unsigned(*p - 'A' + 10);
+                else break;
+                if (d >= unsigned(base)) return 0xFFFFFFFFu;
+                any = true;
+                val = val * unsigned(base) + d;
+                if (val > 0xFFFFFFFFull) return 0xFFFFFFFFu;
+                ++p;
+            }
+            if (!any) return 0xFFFFFFFFu;
+            parts[nparts++] = uint32_t(val);
+            if (*p == '.') { ++p; continue; }
+            if (*p == '\0') break;
+            return 0xFFFFFFFFu;
+        }
+        uint32_t host_addr = 0;
+        if (nparts == 1) host_addr = parts[0];
+        else if (nparts == 2) { if (parts[0] > 0xffu || parts[1] > 0xffffffu) return 0xFFFFFFFFu; host_addr = (parts[0] << 24) | parts[1]; }
+        else if (nparts == 3) { if (parts[0] > 0xffu || parts[1] > 0xffu || parts[2] > 0xffffu) return 0xFFFFFFFFu; host_addr = (parts[0] << 24) | (parts[1] << 16) | parts[2]; }
+        else { if (parts[0] > 0xffu || parts[1] > 0xffu || parts[2] > 0xffu || parts[3] > 0xffu) return 0xFFFFFFFFu; host_addr = (parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]; }
+        return ((host_addr & 0xffu) << 24) | ((host_addr & 0xff00u) << 8) | ((host_addr & 0xff0000u) >> 8) | ((host_addr & 0xff000000u) >> 24);
+    });
+    add_ws("inet_ntoa", 12, 1, [count, call_host, ensure_scratch](Cpu& c) -> uint32_t {
+        count("inet_ntoa");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::InetNtoa;
+        q.args[0] = c.arg(0);
+        if (!call_host(c, q, 0) || q.result < 0) return 0;
+        const uint32_t scratch = ensure_scratch(c);
+        if (!scratch) return 0;
+        const std::string s = q.name.substr(0, 63);
+        if (!s.empty()) c.mem.write_bytes(scratch, s.data(), uint32_t(s.size()));
+        c.mem.w8(scratch + uint32_t(s.size()), 0);
+        return scratch;
+    });
+    add_ws("socket", 23, 3, [&h, count, call_host](Cpu& c) -> uint32_t {
+        count("socket");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::Socket;
+        q.args[0] = c.arg(0);
+        q.args[1] = c.arg(1);
+        q.args[2] = c.arg(2);
+        if (!call_host(c, q) || q.result < 0 || q.socket == ~uintptr_t(0)) return 0xFFFFFFFFu;
+        return h.map_native_socket(q.socket);
+    });
+    add_ws("closesocket", 3, 1, [&h, count, call_host](Cpu& c) -> uint32_t {
+        count("closesocket");
+        const uint32_t token = c.arg(0);
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::CloseSocket;
+        uintptr_t native = ~uintptr_t(0);
+        const bool known = h.lookup_socket(token, native);
+        q.socket = known ? native : ~uintptr_t(0);
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        if (q.result == 0 && known) h.forget_socket(token);
+        return uint32_t(q.result);
+    });
+    auto sock_addr_in = [&h, fail_err, check_range, call_host](Cpu& c, Host::SocketCall::Kind kind) -> uint32_t {
+        Host::SocketCall q{};
+        q.kind = kind;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        const uint32_t name = c.arg(1);
+        const int32_t namelen = int32_t(c.arg(2));
+        if (namelen < 0 || uint32_t(namelen) > kMaxSockMeta || (namelen > 0 && !check_range(c, name, uint32_t(namelen), PROT_R)))
+            return fail_err(c, namelen > int32_t(kMaxSockMeta) ? 10022 : 10014);
+        if (!name && namelen == 0) return fail_err(c, 10014);
+        if (namelen > 0) q.addr = c.mem.read_bytes(name, uint32_t(namelen));
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        return uint32_t(q.result);
+    };
+    add_ws("bind", 2, 3, [count, sock_addr_in](Cpu& c) -> uint32_t { count("bind"); return sock_addr_in(c, Host::SocketCall::Kind::Bind); });
+    add_ws("connect", 4, 3, [count, sock_addr_in](Cpu& c) -> uint32_t { count("connect"); return sock_addr_in(c, Host::SocketCall::Kind::Connect); });
+    add_ws("listen", 13, 2, [&h, count, call_host](Cpu& c) -> uint32_t {
+        count("listen");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::Listen;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        q.args[0] = c.arg(1);
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        return uint32_t(q.result);
+    });
+    add_ws("accept", 1, 3, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("accept");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::Accept;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        const uint32_t addr = c.arg(1), addrlen = c.arg(2);
+        int32_t cap = 0;
+        if (addr) {
+            if (!check_range(c, addrlen, 4, PROT_R | PROT_W)) return fail_err(c, 10014);
+            cap = int32_t(c.mem.r32(addrlen));
+            if (cap < 0) return fail_err(c, 10014);
+            cap = std::min<int32_t>(cap, int32_t(kMaxSockMeta));
+            if (cap > 0 && !check_range(c, addr, uint32_t(cap), PROT_W)) return fail_err(c, 10014);
+            q.has_addr = true;
+            q.args[0] = uint32_t(cap);
+        }
+        if (!call_host(c, q) || q.result < 0 || q.socket == ~uintptr_t(0)) return 0xFFFFFFFFu;
+        const uint32_t guest_sock = h.map_native_socket(q.socket);
+        if (addr) {
+            c.mem.w32(addrlen, q.args[0]);
+            const uint32_t copy_n = uint32_t(std::min<size_t>(q.addr.size(), size_t(cap)));
+            if (copy_n) c.mem.write_bytes(addr, q.addr.data(), copy_n);
+        }
+        return guest_sock;
+    });
+    add_ws("shutdown", 22, 2, [&h, count, call_host](Cpu& c) -> uint32_t {
+        count("shutdown");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::Shutdown;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        q.args[0] = c.arg(1);
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        return uint32_t(q.result);
+    });
+    add_ws("send", 19, 4, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("send");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::Send;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        const uint32_t buf = c.arg(1);
+        const int32_t len = int32_t(c.arg(2));
+        if (len < 0) return fail_err(c, 10022);
+        const uint32_t send_len = std::min(uint32_t(len), kMaxSockIo);
+        if (send_len && !check_range(c, buf, send_len, PROT_R)) return fail_err(c, 10014);
+        if (send_len) q.data = c.mem.read_bytes(buf, send_len);
+        q.args[0] = c.arg(3);
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        return uint32_t(q.result);
+    });
+    add_ws("recv", 16, 4, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("recv");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::Recv;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        const uint32_t buf = c.arg(1);
+        const int32_t len = int32_t(c.arg(2));
+        if (len < 0) return fail_err(c, 10022);
+        const uint32_t recv_len = std::min(uint32_t(len), kMaxSockIo);
+        if (recv_len && !check_range(c, buf, recv_len, PROT_W)) return fail_err(c, 10014);
+        q.args[0] = recv_len;
+        q.args[1] = c.arg(3);
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        if (q.result < 0) {
+            // WSAEMSGSIZE: the truncated prefix still reaches the caller's buffer.
+            if (q.last_error == 10040) {
+                const uint32_t prefix = uint32_t(std::min<size_t>(q.data.size(), recv_len));
+                if (prefix) c.mem.write_bytes(buf, q.data.data(), prefix);
+            }
+            return 0xFFFFFFFFu;
+        }
+        const uint32_t copy_n = uint32_t(std::min<size_t>(size_t(q.result), std::min<size_t>(q.data.size(), recv_len)));
+        if (copy_n) c.mem.write_bytes(buf, q.data.data(), copy_n);
+        return copy_n;
+    });
+    add_ws("sendto", 20, 6, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("sendto");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::SendTo;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        const uint32_t buf = c.arg(1), to = c.arg(4);
+        const int32_t len = int32_t(c.arg(2)), tolen = int32_t(c.arg(5));
+        if (len < 0) return fail_err(c, 10022);
+        const uint32_t send_len = std::min(uint32_t(len), kMaxSockIo);
+        if (send_len && !check_range(c, buf, send_len, PROT_R)) return fail_err(c, 10014);
+        if (to) {
+            if (tolen < 0 || uint32_t(tolen) > kMaxSockMeta || (tolen > 0 && !check_range(c, to, uint32_t(tolen), PROT_R)))
+                return fail_err(c, tolen > int32_t(kMaxSockMeta) ? 10022 : 10014);
+            q.has_addr = true;
+            if (tolen > 0) q.addr = c.mem.read_bytes(to, uint32_t(tolen));
+        }
+        if (send_len) q.data = c.mem.read_bytes(buf, send_len);
+        q.args[0] = c.arg(3);
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        return uint32_t(q.result);
+    });
+    add_ws("recvfrom", 17, 6, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("recvfrom");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::RecvFrom;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        const uint32_t buf = c.arg(1), from = c.arg(4), fromlen = c.arg(5);
+        const int32_t len = int32_t(c.arg(2));
+        if (len < 0) return fail_err(c, 10022);
+        const uint32_t recv_len = std::min(uint32_t(len), kMaxSockIo);
+        if (recv_len && !check_range(c, buf, recv_len, PROT_W)) return fail_err(c, 10014);
+        int32_t cap = 0;
+        if (from) {
+            if (!check_range(c, fromlen, 4, PROT_R | PROT_W)) return fail_err(c, 10014);
+            cap = int32_t(c.mem.r32(fromlen));
+            if (cap < 0) return fail_err(c, 10014);
+            cap = std::min<int32_t>(cap, int32_t(kMaxSockMeta));
+            if (cap > 0 && !check_range(c, from, uint32_t(cap), PROT_W)) return fail_err(c, 10014);
+            q.has_addr = true;
+            q.args[2] = uint32_t(cap);
+        }
+        q.args[0] = recv_len;
+        q.args[1] = c.arg(3);
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        if (q.result < 0) {
+            // WSAEMSGSIZE: the truncated prefix and the sender address still reach the caller.
+            if (q.last_error == 10040) {
+                const uint32_t prefix = uint32_t(std::min<size_t>(q.data.size(), recv_len));
+                if (prefix) c.mem.write_bytes(buf, q.data.data(), prefix);
+                if (from) {
+                    c.mem.w32(fromlen, q.args[2]);
+                    const uint32_t addr_n = uint32_t(std::min<size_t>(q.addr.size(), size_t(cap)));
+                    if (addr_n) c.mem.write_bytes(from, q.addr.data(), addr_n);
+                }
+            }
+            return 0xFFFFFFFFu;
+        }
+        const uint32_t copy_n = uint32_t(std::min<size_t>(size_t(q.result), std::min<size_t>(q.data.size(), recv_len)));
+        if (copy_n) c.mem.write_bytes(buf, q.data.data(), copy_n);
+        if (from) {
+            c.mem.w32(fromlen, q.args[2]);
+            const uint32_t addr_n = uint32_t(std::min<size_t>(q.addr.size(), size_t(cap)));
+            if (addr_n) c.mem.write_bytes(from, q.addr.data(), addr_n);
+        }
+        return copy_n;
+    });
+    add_ws("setsockopt", 21, 5, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("setsockopt");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::SetSockOpt;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        q.args[0] = c.arg(1);
+        q.args[1] = c.arg(2);
+        const uint32_t optval = c.arg(3);
+        const int32_t optlen = int32_t(c.arg(4));
+        if (optlen < 0 || uint32_t(optlen) > kMaxSockMeta || (optlen > 0 && !check_range(c, optval, uint32_t(optlen), PROT_R)))
+            return fail_err(c, optlen > int32_t(kMaxSockMeta) ? 10022 : 10014);
+        if (optlen > 0) q.data = c.mem.read_bytes(optval, uint32_t(optlen));
+        if (!call_host(c, q)) return 0xFFFFFFFFu;
+        return uint32_t(q.result);
+    });
+    add_ws("getsockopt", 7, 5, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("getsockopt");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::GetSockOpt;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        q.args[0] = c.arg(1);
+        q.args[1] = c.arg(2);
+        const uint32_t optval = c.arg(3), optlen = c.arg(4);
+        // SO_BSP_STATE returns a CSADDR_INFO holding native 64-bit pointers: it cannot be copied into 32-bit guest memory.
+        if (c.arg(1) == 0xFFFFu && c.arg(2) == 0x1009u) return fail_err(c, 10042);
+        if (!check_range(c, optlen, 4, PROT_R | PROT_W)) return fail_err(c, 10014);
+        int32_t olen = int32_t(c.mem.r32(optlen));
+        if (olen < 0) return fail_err(c, 10014);
+        olen = std::min<int32_t>(olen, int32_t(kMaxSockMeta));
+        if (olen > 0 && !check_range(c, optval, uint32_t(olen), PROT_W)) return fail_err(c, 10014);
+        q.args[2] = uint32_t(olen);
+        q.has_addr = optval != 0;
+        if (!call_host(c, q) || q.result < 0) return 0xFFFFFFFFu;
+        c.mem.w32(optlen, q.args[2]);
+        const uint32_t copy_n = uint32_t(std::min<size_t>(q.data.size(), size_t(olen)));
+        if (optval && copy_n) c.mem.write_bytes(optval, q.data.data(), copy_n);
+        return uint32_t(q.result);
+    });
+    add_ws("ioctlsocket", 10, 3, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("ioctlsocket");
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::IoctlSocket;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        const uint32_t argp = c.arg(2);
+        if (!check_range(c, argp, 4, PROT_R | PROT_W)) return fail_err(c, 10014);
+        q.args[0] = c.arg(1);
+        q.args[1] = c.mem.r32(argp);
+        if (!call_host(c, q) || q.result < 0) return 0xFFFFFFFFu;
+        c.mem.w32(argp, q.args[1]);
+        return uint32_t(q.result);
+    });
+    auto sock_addr_out = [&h, fail_err, check_range, call_host](Cpu& c, Host::SocketCall::Kind kind) -> uint32_t {
+        Host::SocketCall q{};
+        q.kind = kind;
+        uintptr_t native = ~uintptr_t(0);
+        h.lookup_socket(c.arg(0), native);
+        q.socket = native;
+        const uint32_t name = c.arg(1), namelen = c.arg(2);
+        if (!check_range(c, namelen, 4, PROT_R | PROT_W)) return fail_err(c, 10014);
+        int32_t cap = int32_t(c.mem.r32(namelen));
+        if (cap < 0) return fail_err(c, 10014);
+        cap = std::min<int32_t>(cap, int32_t(kMaxSockMeta));
+        if (!name || (cap > 0 && !check_range(c, name, uint32_t(cap), PROT_W))) return fail_err(c, 10014);
+        q.args[0] = uint32_t(cap);
+        if (!call_host(c, q) || q.result < 0) return 0xFFFFFFFFu;
+        c.mem.w32(namelen, q.args[0]);
+        const uint32_t copy_n = uint32_t(std::min<size_t>(q.addr.size(), size_t(cap)));
+        if (copy_n) c.mem.write_bytes(name, q.addr.data(), copy_n);
+        return uint32_t(q.result);
+    };
+    add_ws("getsockname", 6, 3, [count, sock_addr_out](Cpu& c) -> uint32_t { count("getsockname"); return sock_addr_out(c, Host::SocketCall::Kind::GetSockName); });
+    add_ws("getpeername", 5, 3, [count, sock_addr_out](Cpu& c) -> uint32_t { count("getpeername"); return sock_addr_out(c, Host::SocketCall::Kind::GetPeerName); });
+    add_ws("gethostname", 57, 2, [count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("gethostname");
+        const uint32_t name = c.arg(0);
+        const int32_t namelen = int32_t(c.arg(1));
+        if (!name || namelen < 0) return fail_err(c, 10014);
+        const uint32_t cap = std::min<uint32_t>(uint32_t(namelen), kMaxSockMeta);
+        if (cap && !check_range(c, name, cap, PROT_W)) return fail_err(c, 10014);
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::GetHostName;
+        q.args[0] = cap;
+        if (!call_host(c, q) || q.result < 0) return 0xFFFFFFFFu;
+        if (cap) {
+            const uint32_t copy_n = uint32_t(std::min<size_t>(q.name.size(), size_t(cap - 1)));
+            if (copy_n) c.mem.write_bytes(name, q.name.data(), copy_n);
+            c.mem.w8(name + copy_n, 0);
+        }
+        return uint32_t(q.result);
+    });
+    add_ws("select", 18, 5, [&h, count, fail_err, check_range, call_host](Cpu& c) -> uint32_t {
+        count("select");
+        if (!h.socket_call) return fail_err(c, 10045);
+        const uint32_t readfds = c.arg(1), writefds = c.arg(2), exceptfds = c.arg(3), timeout = c.arg(4);
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::Select;
+        q.args[0] = c.arg(0);
+        std::map<uintptr_t, uint32_t> local_map;
+        auto read_set = [&](uint32_t ptr, std::vector<uintptr_t>& out) -> bool {
+            if (!ptr) return true;
+            if (!check_range(c, ptr, 4, PROT_R | PROT_W)) { fail_err(c, 10014); return false; }
+            const uint32_t n = c.mem.r32(ptr);
+            if (n > kMaxFdSet) { fail_err(c, 10022); return false; }
+            if (n && !check_range(c, ptr, 4 + n * 4, PROT_R | PROT_W)) { fail_err(c, 10014); return false; }
+            out.reserve(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint32_t tok = c.mem.r32(ptr + 4 + i * 4);
+                uintptr_t native = ~uintptr_t(0);
+                if (!h.lookup_socket(tok, native)) { fail_err(c, 10038); return false; }
+                local_map[native] = tok;
+                out.push_back(native);
+            }
+            return true;
+        };
+        if (!read_set(readfds, q.read_fds) || !read_set(writefds, q.write_fds) || !read_set(exceptfds, q.except_fds))
+            return 0xFFFFFFFFu;
+        if (q.read_fds.empty() && q.write_fds.empty() && q.except_fds.empty())
+            return fail_err(c, 10022);
+        if (timeout) {
+            if (!check_range(c, timeout, 8, PROT_R)) return fail_err(c, 10014);
+            q.has_timeout = true;
+            q.timeout_sec = int32_t(c.mem.r32(timeout));
+            q.timeout_usec = int32_t(c.mem.r32(timeout + 4));
+            if (q.timeout_sec < 0 || q.timeout_usec < 0) return fail_err(c, 10022);
+        }
+        if (!call_host(c, q) || q.result < 0) return 0xFFFFFFFFu;
+        auto write_set = [&](uint32_t ptr, const std::vector<uintptr_t>& list) {
+            if (!ptr) return;
+            uint32_t n = 0;
+            for (uintptr_t native : list) {
+                auto it = local_map.find(native);
+                const uint32_t tok = (it != local_map.end()) ? it->second : h.map_native_socket(native);
+                if (tok != 0xFFFFFFFFu) {
+                    c.mem.w32(ptr + 4 + n * 4, tok);
+                    ++n;
+                }
+            }
+            c.mem.w32(ptr, n);
+        };
+        write_set(readfds, q.read_fds);
+        write_set(writefds, q.write_fds);
+        write_set(exceptfds, q.except_fds);
+        return uint32_t(q.result);
+    });
+    add_ws("__WSAFDIsSet", 151, 2, [count, check_range](Cpu& c) -> uint32_t {
+        count("__WSAFDIsSet");
+        const uint32_t fd = c.arg(0), set_ptr = c.arg(1);
+        if (!check_range(c, set_ptr, 4, PROT_R)) return 0;
+        const uint32_t n = std::min<uint32_t>(c.mem.r32(set_ptr), kMaxFdSet);
+        if (!n || !check_range(c, set_ptr, 4 + n * 4, PROT_R)) return 0;
+        for (uint32_t i = 0; i < n; ++i)
+            if (c.mem.r32(set_ptr + 4 + i * 4) == fd) return 1;
+        return 0;
+    });
+    add_ws("gethostbyname", 52, 1, [count, fail_err, check_range, call_host, pack_hostent](Cpu& c) -> uint32_t {
+        count("gethostbyname");
+        const uint32_t name_ptr = c.arg(0);
+        if (name_ptr && !check_range(c, name_ptr, 1, PROT_R)) return fail_err(c, 10014, 0);
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::GetHostByName;
+        q.has_addr = name_ptr != 0;
+        if (name_ptr) q.name = c.mem.read_cstr(name_ptr, 1024);
+        if (!call_host(c, q, 0) || q.result < 0) return 0;
+        return pack_hostent(c, q);
+    });
+    add_ws("gethostbyaddr", 51, 3, [count, fail_err, check_range, call_host, pack_hostent](Cpu& c) -> uint32_t {
+        count("gethostbyaddr");
+        const uint32_t addr = c.arg(0);
+        const int32_t len = int32_t(c.arg(1));
+        if (len < 0 || uint32_t(len) > kMaxSockMeta || (len > 0 && !check_range(c, addr, uint32_t(len), PROT_R)))
+            return fail_err(c, len > int32_t(kMaxSockMeta) ? 10022 : 10014, 0);
+        Host::SocketCall q{};
+        q.kind = Host::SocketCall::Kind::GetHostByAddr;
+        q.args[0] = c.arg(2);
+        q.has_addr = addr != 0;
+        if (addr && len > 0) q.addr = c.mem.read_bytes(addr, uint32_t(len));
+        if (!call_host(c, q, 0) || q.result < 0) return 0;
+        return pack_hostent(c, q);
+    });
 }
 }

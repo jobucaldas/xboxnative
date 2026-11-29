@@ -42,7 +42,13 @@ int main() {
     CHECK(mem.r32(cpu.fs_base + 0x34) == 10093u);
     CHECK(wsa->fn(cpu) == 10093u);
 
-    // Host-backed failing WSACleanup(): SOCKET_ERROR with the host's error.
+    // Unmatched WSACleanup() fails locally with WSANOTINITIALISED (10093) without calling the host.
+    mem.w32(cpu.fs_base + 0x34, 0);
+    CHECK(cleanup->fn(cpu) == 0xFFFFFFFFu);
+    CHECK(wsa->fn(cpu) == 10093u);
+
+    // Host-backed failing WSACleanup() with an active startup: SOCKET_ERROR with the host's error.
+    host.wsa_startup_count = 1;
     mem.w32(cpu.fs_base + 0x34, 0);
     const uint32_t cleaned = cleanup->fn(cpu);
     CHECK(cleaned == 0xFFFFFFFFu);
