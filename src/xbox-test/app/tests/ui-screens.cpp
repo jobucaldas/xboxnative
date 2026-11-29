@@ -24,14 +24,19 @@ int main() {
 
     // ---- the sidebar entries the queue/storage screens hang off ----
     {
-        // item 14's order: Profile(0), Search(1), All games(2), Installed(3),
-        // Download queue(4), Storage management(5)
-        check(sidebar_target(4) == 4, "entry 4 opens the download queue");
-        check(sidebar_target(5) == 5, "entry 5 opens storage management");
-        int a = 4;
-        sidebar_move(a, true);  check(a == 5, "sidebar down 4->5 (queue -> storage)");
-        sidebar_move(a, false); check(a == 4, "sidebar up 5->4");
-        sidebar_move(a, true);  sidebar_move(a, true);  check(a == 0, "sidebar down wraps 5->0 (storage -> profile)");
+        // item 14's order plus the multi-store tabs: Profile(0), Search(1),
+        // All games(2), Installed(3), Steam(4), Epic Games(5), GOG(6),
+        // Amazon Games(7), Download queue(8), Storage management(9)
+        check(sidebar_target(kSidebarQueue) == 8, "entry 8 opens the download queue");
+        check(sidebar_target(kSidebarStorage) == 9, "entry 9 opens storage management");
+        int a = kSidebarQueue;
+        sidebar_move(a, true);  check(a == 9, "sidebar down 8->9 (queue -> storage)");
+        sidebar_move(a, false); check(a == 8, "sidebar up 9->8");
+        sidebar_move(a, true);  sidebar_move(a, true);  check(a == 0, "sidebar down wraps 9->0 (storage -> profile)");
+        // the store tabs sit between Installed and the queue, so the queue is still
+        // reached by walking up from storage and the tabs by walking up from the queue
+        a = kSidebarQueue;
+        sidebar_move(a, false); check(a == 7, "sidebar up 8->7 (queue -> Amazon Games tab)");
     }
 
     // ---- focus walk between the sidebar and the page rows ----

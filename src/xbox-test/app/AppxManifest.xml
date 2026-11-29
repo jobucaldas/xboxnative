@@ -23,6 +23,10 @@
   </Applications>
   <Capabilities>
     <Capability Name="internetClient" />
+    <!-- Enables the temporary LAN QR pairing listener used for off-device store
+         sign-in (GOG and Amazon Games, and Epic's browser-code fallback): the
+         phone opens the page on the local network and posts the code back. -->
+    <Capability Name="privateNetworkClientServer" />
     <Capability Name="codeGeneration" />
     <uap:Capability Name="removableStorage" />
     <!-- The library names the signed-in Xbox user and shows their picture.

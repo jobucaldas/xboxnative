@@ -193,15 +193,17 @@ struct SidebarVM {
     int all_count = 0, installed_count = 0;
     int queue_count = 0;   // item D11: jobs waiting behind the running download
     int free_gb_x10 = 4126, used_pct = 34;
-    // item 31: the view rows are ONLY All games / Installed / Download queue
-    // (indexes 2, 3, 4) — 'Storage management' is NOT a list row any more. The
-    // bottom DISK widget (free GB / % used / donut) is the sidebar entry with
-    // index 5 (profile 0, search 1). Focus still arrives through `focus`:
-    // main.cpp keeps driving it with sidebar_focus_row(), which returns 5 when
-    // the disk widget has the pad focus; `disk_focus`/`disk_active` below carry
-    // the same states for the widget's own drawing.
-    int active = 0;   // 2 All games, 3 Installed, 4 Download queue (view rows only)
-    int focus = -1;   // row with the pad focus (pill fill); 5 = the disk widget;
+    // item 31 + multi-store: the view rows are All games / Installed (indexes
+    // 2, 3) and the four store tabs (4..7); the Downloads block is
+    // ui_nav::kSidebarQueue (8). 'Storage management' is NOT a list row. The
+    // bottom DISK widget (free GB / % used / donut) is the sidebar entry
+    // ui_nav::kSidebarStorage (9; profile 0, search 1). Focus still arrives
+    // through `focus`: main.cpp keeps driving it with sidebar_focus_row(),
+    // which returns kSidebarStorage when the disk widget has the pad focus;
+    // `disk_focus`/`disk_active` below carry the same states for the widget's
+    // own drawing.
+    int active = 0;   // 2 All games, 3 Installed, 4..7 a store tab, 8 Downloads (the queue screen)
+    int focus = -1;   // row with the pad focus (pill fill); kSidebarStorage = the disk widget;
                       // -1 = the sidebar is not focused (mockups: only the
                       // active row is highlighted)
     // item 3: the sidebar's Search row is the search entry — the live query
@@ -218,17 +220,25 @@ struct SidebarVM {
     // the sidebar's profile row; empty falls back to the placeholder circle.
     ui::Image avatar{};
     // Item D11: the DOWNLOADS block at the bottom of the sidebar, above the
-    // disk widget (sidebar entry 4 — the old 'Download queue' list row is
+    // disk widget (sidebar entry ui_nav::kSidebarQueue — the old 'Download queue' list row is
     // gone). Idle: "Downloads" + "No active downloads". Active: the running
     // game's name, a progress bar with its percentage and speed, and the
     // count of queued jobs. Focusable: A opens the Download queue screen.
     const char* dl_name = "";     // the running download's name; empty = idle
     float dl_pct = 0.0f;          // 0..1, the running download's progress
     const char* dl_status = "";   // "12.4 MB/s" while running
+    // Multi-store: the four store tabs (entries 4..7: Steam, Epic Games, GOG,
+    // Amazon Games). A tab's right-hand figure is its game count while that
+    // store is signed in (>= 0), a muted "Sign in" while it is not (-1) and a
+    // muted "Loading" while its session is still connecting (-2).
+    int store_counts[ui_nav::kSidebarStoreCount] = {-1, -1, -1, -1};
 };
 
 struct TileVM {
     const char* name = "";
+    // Multi-store: a small store pill ("Epic Games"...) above the label; empty
+    // draws nothing (Steam tiles and the single-store views stay unmarked).
+    const char* store_tag = "";
     uint32_t art_top = 0xFF1B2A4A, art_mid = 0xFF3E6FA8, art_bot = 0xFF0B1220;
     bool installed = false;
     bool favorite = false;   // item D10: a star badge in the tile's top-right corner
@@ -252,6 +262,9 @@ struct LibraryVM {
     // restored (or when it failed). Empty = draw nothing.
     const char* empty_title = "";
     const char* empty_detail = "";
+    // Multi-store: a focusable call-to-action under the empty state ("Sign in"
+    // on a signed-out store tab); A on the grid runs it. Empty = none.
+    const char* empty_action = "";
     // header selectors (item 1): real controls in the row above the grid
     int header_focus = -1;   // 0 sort, 1 filters, 2 search; -1 grid/sidebar
     bool sort_open = false;  // dropdown is up
@@ -316,6 +329,11 @@ struct GameVM {
     const char* achievement_sub = "";
     float progress_pct = 0.0f;           // 0..1 achievement progress bar
     PrimaryVM primary;
+    // Multi-store: a store game the launcher cannot install yet shows an honest,
+    // disabled button label and A hint instead of INSTALL/PLAY. Empty = the
+    // normal primary_label/primary_hint state machine.
+    const char* primary_text = "";
+    const char* primary_hint_text = "";
     int focus = -1;          // icon id the ring draws: -1 none, 0 primary button,
                              // 1 trash, 2 cloud, 3 cog (ui_nav::icon_for_slot maps
                              // the focus slot to it; main.cpp owns the slot walk)
@@ -384,9 +402,15 @@ struct ProgressSheetVM {
     bool cancel_focus = true; // the Cancel button wears the ring (default)
 };
 
-// sign-in (mockup 04): 29x29 QR module runs at 10px, origin (467,415)
+// sign-in (mockup 04): 29x29 QR module runs at 10px, origin (467,415). Other
+// stores' QRs (33..45 modules) scale to fit the same 360px white card; see
+// qr_module_px / draw_signin.
 struct QrRun { uint8_t row, col, w; };
 struct SignVM {
+    int qr_size = 29;                   // QR side in modules (qrcodegen getSize())
+    const char* store_name = "Steam";   // "Steam", "Epic Games", "GOG", "Amazon Games"
+    const char* user_code = "";         // Epic's XXXX-XXXX activation code; empty hides the badge
+    const char* alt_hint = "";          // one line under the cards ("X  Browser code fallback", "Phone & Xbox must be on the same Wi-Fi")
     const char* title = "Sign in to Steam";
     const char* status = "Waiting for approval";
     const char* timer = "The code refreshes automatically";
@@ -639,6 +663,38 @@ inline void draw_sidebar(ui::Canvas& c, const Font& f, const SidebarVM& sb) {
         }
         y += 64.0f;
     }
+    // Multi-store: the four store tabs (sidebar entries 4..7) sit in the open
+    // area under a subtle divider, in compact 56px rows with the same
+    // focus / active looks as the view rows above. The right-hand figure is
+    // the store's game count, or a muted "Sign in" while it is signed out.
+    // Rows end at y 660, clear of the Downloads block (808) and the disk widget.
+    c.fill_rect(64, 408, 347, 1, ui::theme::separator);
+    {
+        static const char* const kStoreNames[ui_nav::kSidebarStoreCount] = {"Steam", "Epic Games", "GOG", "Amazon Games"};
+        float sy = 424.0f;
+        for (int i = 0; i < ui_nav::kSidebarStoreCount; ++i, sy += 60.0f) {
+            const int entry = ui_nav::kSidebarStoreFirst + i;
+            const bool on = entry == sb.active;
+            const bool focused = entry == sb.focus;
+            if (focused) {
+                c.fill_round_rect(rect(40, sy, 395, 56), radiusControl, ui::theme::control);
+                focus_ring(c, rect(40 - ringOffset, sy - ringOffset, 395 + ringOffset * 2, 56 + ringOffset * 2),
+                           radiusControl + ringRadiusDelta, ringWidth);
+            } else if (on) {
+                c.fill_round_rect(rect(40, sy, 395, 56), radiusControl, ui::theme::control);
+            }
+            if (on) c.fill_rect_in_round_rect(rect(429, sy, 6, 56), rect(40, sy, 395, 56), radiusControl, ui::theme::accent);
+            text(c, f, Face::Regular, 22, 64, sy + 14.5f, kStoreNames[i], on || focused ? ui::theme::text : ui::theme::text2);
+            const int n = sb.store_counts[i];
+            if (n >= 0) {
+                char nb[16];
+                std::snprintf(nb, sizeof nb, "%d", n);
+                text_r(c, f, Face::Regular, 20, 411, sy + 16.0f, nb, ui::theme::textDim);
+            } else {   // -1 signed out, -2 still connecting
+                text_r(c, f, Face::Regular, 18, 411, sy + 17.0f, n == -2 ? "Loading" : "Sign in", ui::theme::textMuted);
+            }
+        }
+    }
     c.fill_rect(64, 920, 347, 1, ui::theme::separator);
     // Item D11: the DOWNLOADS block sits at the bottom of the sidebar, above
     // the disk widget. It replaces the old 'Download queue' list row, so the
@@ -691,7 +747,7 @@ inline void draw_sidebar(ui::Canvas& c, const Font& f, const SidebarVM& sb) {
     //           accent donut stroke;
     //   otherwise: today's plain look (no fill, no ring).
     {
-        const bool focused = sb.focus == 5 || sb.disk_focus;
+        const bool focused = sb.focus == ui_nav::kSidebarStorage || sb.disk_focus;
         const bool active = sb.disk_active;
         // item 31 round-6: the widget rect + its focus ring (offset 6 + 3px
         // width) must lie fully inside the sidebar panel (x 32..443,
@@ -871,6 +927,13 @@ inline void draw_tile(ui::Canvas& c, const Font& f, const TileVM& t, const ui::R
     } else {
         const std::string s = f.ellipsize(Face::Semibold, 22, t.name, label_w);
         text(c, f, Face::Semibold, 22, g.x + 12, label_top, s.c_str(), ui::theme::text);
+    }
+    // Multi-store: a compact store pill sits just above the label, so Epic / GOG
+    // / Amazon tiles read at a glance without touching the cover art's corners.
+    if (t.store_tag && *t.store_tag) {
+        const float tw = f.measure(Face::Bold, 14, t.store_tag);
+        c.fill_round_rect(rect(g.x + 12, label_top - 32.0f, tw + 20.0f, 24), radiusBadge, ui::theme::argb(200, 0, 0, 0));
+        text(c, f, Face::Bold, 14, g.x + 22, label_top - 28.0f, t.store_tag, ui::theme::text2);
     }
     if (t.installed) {
         c.fill_round_rect(rect(g.x + 12, g.y + 12, 94, 26), radiusBadge, ui::theme::accent);
@@ -1111,6 +1174,16 @@ inline void draw_library(ui::Canvas& c, const Font& f, const SidebarVM& sb, cons
         text(c, f, Face::Semibold, 30, 524, 470.0f, lib.empty_title, ui::theme::text2);
         if (lib.empty_detail && *lib.empty_detail)
             text(c, f, Face::Regular, 22, 524, 516.0f, lib.empty_detail, ui::theme::textDim);
+        // Multi-store: the empty state's call to action (a signed-out store tab:
+        // A starts its QR sign-in). It wears the focus ring while the grid has
+        // the pad, like a tile would.
+        if (lib.empty_action && *lib.empty_action) {
+            const Rect b = rect(524, 580, 366, 80);
+            c.fill_round_rect(b, radiusControl, ui::theme::accent);
+            button_label(c, f, Face::Semibold, 26, b, lib.empty_action, ui::theme::onAccent);
+            if (lib.focus_tile && lib.header_focus < 0)
+                focus_ring(c, rect(b.x - 6, b.y - 6, b.w + 12, b.h + 12), radiusControl + ringRadiusDelta, ringWidth);
+        }
     }
     // item 17: ONE hint bar per frame. When any sheet/overlay is up, the base
     // screen's own bar must not remain under the sheet's — the sheet draws
@@ -1301,7 +1374,7 @@ inline void draw_primary_button(ui::Canvas& c, const Font& f, const GameVM& g) {
     const float y = 384.0f;
     const Primary st = primary_state(g.primary);
     const bool focus = g.primary_focus;
-    const char* label = primary_label(g.primary, focus);
+    const char* label = g.primary_text && *g.primary_text ? g.primary_text : primary_label(g.primary, focus);
     if (st == Primary::installing) {
         c.fill_round_rect(rect(64, y, 256, 80), radiusControl, ui::theme::controlDark);
         if (g.install_pct > 0)
@@ -1309,7 +1382,7 @@ inline void draw_primary_button(ui::Canvas& c, const Font& f, const GameVM& g) {
         // mockup 03: the progress label is centred in the button, like the other states
         button_label(c, f, Face::Semibold, 26, rect(64, y, 256, 80), label, ui::theme::text2);
     } else {
-        const bool green = st == Primary::play || st == Primary::install;
+        const bool green = (st == Primary::play || st == Primary::install) && !(g.primary_text && *g.primary_text);
         c.fill_round_rect(rect(64, y, 256, 80), radiusControl, green ? ui::theme::accent : ui::theme::controlDark);
         button_label(c, f, Face::Semibold, 30, rect(64, y, 256, 80), label,
                      green ? ui::theme::onAccent : ui::theme::text2);
@@ -1448,7 +1521,8 @@ inline void draw_game(ui::Canvas& c, const Font& f, const GameVM& g, bool draw_h
     }
 
     // ui::theme::hint bar: the A ui::theme::hint follows the primary state
-    const char* pairs[6] = {"A", primary_hint(g.primary, g.primary_focus), "M", "Manage", "B", "Back"};
+    const char* pairs[6] = {"A", g.primary_hint_text && *g.primary_hint_text ? g.primary_hint_text : primary_hint(g.primary, g.primary_focus),
+                            "M", "Manage", "B", "Back"};
     if (draw_hints) draw_hint_bar(c, f, pairs, 3, 524.0f);   // review fix 5: same x as the library
 }
 
@@ -1471,15 +1545,28 @@ inline void draw_game_note(ui::Canvas& c, const Font& f, const GameVM& /*g*/, co
 // ---- sign-in screen (mockup 04) ----
 constexpr const char* kSignHints[4] = {"A", "Refresh code", "B", "Quit"};
 
+// QR module size in pixels for a code `qr_size` modules wide inside the 360px
+// white card: the largest whole-pixel module that leaves a >= 32px quiet zone
+// (296px of code), never below 4px. A 29-module Steam QR stays 10px (290px,
+// origin 467,415); a 41-module one is 7px (287px).
+inline float qr_module_px(int qr_size) {
+    const float mod = std::floor(296.0f / float(std::max(qr_size, 1)));
+    return mod < 4.0f ? 4.0f : mod;
+}
+
 inline void draw_signin(ui::Canvas& c, const Font& f, const SignVM& s) {
     using namespace ui::theme;
     c.fill(ui::theme::page);
     text_c(c, f, Face::Semibold, 56, 956.5f, 264, s.title, ui::theme::text, -0.4f);
-    // QR card: white, 29x29 modules at 10px, origin (467,415)
+    // QR card: white, centred QR at qr_module_px per module
     c.fill_round_rect(rect(432, 380, 360, 360), radiusCard, 0xFFFFFFFF);
-    for (int i = 0; i < s.qr_count; ++i)
-        c.fill_rect(467.0f + s.qr[i].col * 10.0f, 415.0f + s.qr[i].row * 10.0f, s.qr[i].w * 10.0f, 10.0f,
-                    0xFF000000);
+    {
+        const float mod = qr_module_px(s.qr_size);
+        const float qx = 432.0f + (360.0f - mod * float(s.qr_size)) * 0.5f;
+        const float qy = 380.0f + (360.0f - mod * float(s.qr_size)) * 0.5f;
+        for (int i = 0; i < s.qr_count; ++i)
+            c.fill_rect(qx + s.qr[i].col * mod, qy + s.qr[i].row * mod, s.qr[i].w * mod, mod, 0xFF000000);
+    }
     // status card. Item 18: the status wraps to the card's inner width
     // (648 - 2x32 padding = 584) so a long line can never overflow the card;
     // the block stays vertically centred on the card's text slot.
@@ -1509,10 +1596,24 @@ inline void draw_signin(ui::Canvas& c, const Font& f, const SignVM& s) {
     text(c, f, Face::Regular, 24, 136, 85.5f, s.persona, ui::theme::textDim);
     // item D15: the same small 'Steam' source label the sidebar row carries, so
     // the sign-in screen never implies the console account is the Steam one.
-    if (s.source && *s.source) {
+    // A store other than Steam names itself here the same way.
+    const char* source = s.source && *s.source ? s.source
+                       : s.store_name && *s.store_name && std::strcmp(s.store_name, "Steam") ? s.store_name : "";
+    if (*source) {
         const float pw = f.measure(Face::Regular, 24, s.persona);
-        text(c, f, Face::Regular, 18, 136 + pw + 14.0f, 89.0f, s.source, ui::theme::textMuted);
+        text(c, f, Face::Regular, 18, 136 + pw + 14.0f, 89.0f, source, ui::theme::textMuted);
     }
+    // Epic's activation code: a prominent badge under the cards, so a phone that
+    // cannot read the QR can still type it. The LAN / browser hint rides under it.
+    float below = 780.0f;
+    if (s.user_code && *s.user_code) {
+        const float cw = 560.0f;
+        c.fill_round_rect(rect(960.0f - cw * 0.5f, 770, cw, 96), radiusCard, ui::theme::panel);
+        text_c(c, f, Face::Semibold, 56, 960.0f, 786.0f, s.user_code, ui::theme::text, 6.0f);
+        below = 884.0f;
+    }
+    if (s.alt_hint && *s.alt_hint)
+        text_c(c, f, Face::Regular, 22, 960.0f, below, s.alt_hint, ui::theme::textDim);
     if (s.clock && *s.clock) text_r(c, f, Face::Semibold, 36, 1848, 78, s.clock, ui::theme::text);
     // mockup 04: the prompt pair sits left of centre (A disc at 823.5)
     draw_hint_bar(c, f, kSignHints, 2, 823.5f);
@@ -1720,11 +1821,18 @@ struct AccountVM {
     // attached, 'Sign in to Steam' when there is none (main.cpp picks it from
     // ui_nav::account_steam_label). The row count is the same either way.
     const char* action_label = "Log out of Steam";
-    int sel = 0;                            // 0..n-1 accounts, n action, n+1 cancel
+    // Multi-store: `extra` more action rows (Epic Games, GOG, Amazon Games) sit
+    // between the Steam action row and Cancel. Each carries its action label
+    // ("Sign in to GOG (QR)" / "Log out of GOG") and the account's status on the
+    // right (display name, "Not signed in", "Reconnecting..."). Empty = none.
+    const char* const* extra_labels = nullptr;
+    const char* const* extra_status = nullptr;
+    int extra = 0;
+    int sel = 0;                            // 0..n-1 accounts, n action, n+1..n+extra stores, then cancel
 };
 
-// Total focusable rows: the accounts, Log out, Cancel.
-inline int account_row_count(const AccountVM& v) { return v.n + 2; }
+// Total focusable rows: the accounts, Log out, the store actions, Cancel.
+inline int account_row_count(const AccountVM& v) { return v.n + 2 + (v.extra > 0 ? v.extra : 0); }
 
 inline void draw_accounts_sheet(ui::Canvas& c, const Font& f, const AccountVM& v, bool draw_hints = true) {
     using namespace ui::theme;
@@ -1743,7 +1851,9 @@ inline void draw_accounts_sheet(ui::Canvas& c, const Font& f, const AccountVM& v
         const float ry = top + first + float(i) * (row_h + gap);
         const Rect btn = rect(x + pad, ry, w - pad * 2, row_h);
         const bool info = i < v.n;
-        const bool danger = i == v.n;
+        const int store_row = i - v.n - 1;   // 0.. for the Epic / GOG / Amazon action rows
+        const bool store = store_row >= 0 && store_row < v.extra;
+        const bool danger = i == v.n || store;
         c.fill_round_rect(btn, radiusCard, danger ? chip : ui::theme::controlDark);
         // Item D25: the account's own avatar, circle-masked at the row's left;
         // the label shifts right to make room only when one is drawn.
@@ -1753,11 +1863,15 @@ inline void draw_accounts_sheet(ui::Canvas& c, const Font& f, const AccountVM& v
             c.draw_image(*av, rect(btn.x + 16, btn.y + 8, 48, 48), ui::Fit::Cover, 24.0f);
             label_x = btn.x + 80;
         }
-        const char* label = info ? v.names[i] : danger ? v.action_label : "Cancel";
+        const char* label = info ? v.names[i] : store ? (v.extra_labels ? v.extra_labels[store_row] : "")
+                          : danger ? v.action_label : "Cancel";
         text(c, f, Face::Regular, 26, label_x, btn.y + 17.5f, label,
              danger ? ui::theme::text2 : ui::theme::text);
         if (info && v.sources && v.sources[i] && *v.sources[i])
             text_r(c, f, Face::Regular, 20, btn.x + btn.w - 24, btn.y + 22.0f, v.sources[i], ui::theme::textMuted);
+        if (store && v.extra_status && v.extra_status[store_row] && *v.extra_status[store_row])
+            text_r(c, f, Face::Regular, 20, btn.x + btn.w - 24, btn.y + 22.0f,
+                   f.ellipsize(Face::Regular, 20, v.extra_status[store_row], 260.0f).c_str(), ui::theme::textMuted);
         if (i == v.sel)
             focus_ring(c, rect(btn.x - ringOffset, btn.y - ringOffset, btn.w + ringOffset * 2, btn.h + ringOffset * 2),
                        radiusCard + ringRadiusDelta, ringWidth);

@@ -43,26 +43,55 @@ int main() {
         check(!lateral(f, 0, false) && f == Focus::grid, "right inside the grid does nothing");
     }
 
-    // ---- 6-entry sidebar (item 14): Profile, Search, All games, Installed,
-    // Downloads block (item D11), disk widget ----
+    // ---- 10-entry sidebar (item 14 + multi-store): Profile, Search, All games,
+    // Installed, the four store tabs, Downloads block (item D11), disk widget ----
     {
-        check(ui_nav::kSidebarEntries == 6, "the sidebar has 6 entries (profile + search + 4 views)");
+        check(ui_nav::kSidebarEntries == 10, "the sidebar has 10 entries (profile + search + 6 views + downloads + disk)");
         check(ui_nav::kSidebarProfile == 0, "the profile row is entry 0");
         check(ui_nav::kSidebarSearch == 1, "the Search pill is entry 1");
         int a = 1;
         sidebar_move(a, true);  check(a == 2, "sidebar down 1->2 (search -> all games)");
         sidebar_move(a, true);  check(a == 3, "sidebar down 2->3");
-        sidebar_move(a, true);  check(a == 4, "sidebar down 3->4");
-        sidebar_move(a, true);  check(a == 5, "sidebar down 4->5");
-        sidebar_move(a, true);  check(a == 0, "sidebar down wraps 5->0 (storage -> profile)");
-        sidebar_move(a, false); check(a == 5, "sidebar up wraps 0->5");
-        sidebar_move(a, false); check(a == 4, "sidebar up 5->4");
-        // targets: 0 logout sheet, 1 search overlay, 2/3 library, 4 queue, 5 storage
+        sidebar_move(a, true);  check(a == 4, "sidebar down 3->4 (installed -> Steam tab)");
+        sidebar_move(a, true);  check(a == 5, "sidebar down 4->5 (Epic Games tab)");
+        sidebar_move(a, true);  check(a == 6, "sidebar down 5->6 (GOG tab)");
+        sidebar_move(a, true);  check(a == 7, "sidebar down 6->7 (Amazon Games tab)");
+        sidebar_move(a, true);  check(a == 8, "sidebar down 7->8 (Downloads block)");
+        sidebar_move(a, true);  check(a == 9, "sidebar down 8->9 (disk widget)");
+        sidebar_move(a, true);  check(a == 0, "sidebar down wraps 9->0 (storage -> profile)");
+        sidebar_move(a, false); check(a == 9, "sidebar up wraps 0->9");
+        sidebar_move(a, false); check(a == 8, "sidebar up 9->8");
+        // targets: 0 logout sheet, 1 search overlay, 2..7 library views, 8 queue, 9 storage
         check(sidebar_target(0) == 0, "the Profile row targets the logout sheet");
         check(sidebar_target(1) == 1, "the Search row targets the search overlay");
-        check(sidebar_target(2) == 2 && sidebar_target(3) == 3, "entries 2/3 target the installed/all views");
-        check(sidebar_target(4) == 4, "entry 4 opens the download queue (the Downloads block)");
-        check(sidebar_target(5) == 5, "entry 5 opens storage management");
+        check(sidebar_target(2) == 2 && sidebar_target(3) == 3, "entries 2/3 target the all games/installed views");
+        check(sidebar_target(4) == 4 && sidebar_target(7) == 7, "entries 4..7 target the store views");
+        check(sidebar_target(8) == 8, "entry 8 opens the download queue (the Downloads block)");
+        check(sidebar_target(9) == 9, "entry 9 opens storage management");
+    }
+
+    // ---- multi-store library views: the six views and LB / RB cycling ----
+    {
+        check(ui_nav::kViewFirst == 2 && ui_nav::kViewLast == 7 && ui_nav::kViewCount == 6,
+              "the six library views are the sidebar entries 2..7");
+        check(ui_nav::kSidebarStoreFirst == 4 && ui_nav::kSidebarStoreCount == 4, "the store tabs are entries 4..7");
+        check(ui_nav::is_view_entry(2) && ui_nav::is_view_entry(7), "All games and Amazon Games are views");
+        check(!ui_nav::is_view_entry(0) && !ui_nav::is_view_entry(1) && !ui_nav::is_view_entry(8) && !ui_nav::is_view_entry(9),
+              "profile, search, downloads and disk are not views");
+        check(!ui_nav::is_store_view(2) && !ui_nav::is_store_view(3), "All games / Installed are not store tabs");
+        check(ui_nav::is_store_view(4) && ui_nav::is_store_view(7) && !ui_nav::is_store_view(8), "entries 4..7 are the store tabs");
+        check(ui_nav::view_store_index(4) == 0 && ui_nav::view_store_index(5) == 1 && ui_nav::view_store_index(6) == 2 &&
+              ui_nav::view_store_index(7) == 3, "the store index follows Steam, Epic, GOG, Amazon");
+        check(ui_nav::view_store_index(2) == -1 && ui_nav::view_store_index(3) == -1, "non-store views have no store index");
+        check(ui_nav::store_view_entry(0) == 4 && ui_nav::store_view_entry(3) == 7, "store index maps back to its tab entry");
+        // RB walks All games -> Installed -> Steam -> Epic -> GOG -> Amazon -> All games
+        int v = 2;
+        const int rb[] = {3, 4, 5, 6, 7, 2};
+        for (int want : rb) { v = ui_nav::view_cycle(v, true); check(v == want, "RB cycles to the next library view"); }
+        const int lb[] = {7, 6, 5, 4, 3, 2};
+        for (int want : lb) { v = ui_nav::view_cycle(v, false); check(v == want, "LB cycles to the previous library view"); }
+        check(ui_nav::view_cycle(2, false) == 7, "LB from All games wraps to Amazon Games");
+        check(ui_nav::view_cycle(8, true) == 2 && ui_nav::view_cycle(0, false) == 2, "a non-view entry falls back to All games");
     }
 
     // ---- item D11: the Downloads block's labels ----
@@ -106,6 +135,35 @@ int main() {
               "D16: signed out, A on the Steam row starts sign-in");
         check(ui_nav::accounts_activate(ui_nav::account_rows(2), ui_nav::account_rows(2)) == ui_nav::AccountAction::steam,
               "D16: with Xbox users the Steam row is still the action row");
+    }
+
+    // ---- multi-store accounts sheet: Epic / GOG / Amazon action rows between the
+    // Steam action and Cancel; the sheet still opens on Cancel ----
+    {
+        const int x = ui_nav::kAccountStoreRows;
+        check(x == 3, "three store action rows (Epic, GOG, Amazon)");
+        // 1 Xbox user + the Steam row = 2 account rows
+        const int n = ui_nav::account_rows(1);
+        check(ui_nav::accounts_open_sel(n, x) == n + 1 + x, "multi-store: the sheet opens on Cancel (the last row)");
+        check(ui_nav::accounts_open_sel(n) == n + 1, "multi-store: the Steam-only call keeps its Cancel row");
+        // the full walk: info rows, Steam, Epic, GOG, Amazon, Cancel
+        const ui_nav::AccountAction want[] = {ui_nav::AccountAction::none, ui_nav::AccountAction::none, ui_nav::AccountAction::steam,
+                                              ui_nav::AccountAction::epic, ui_nav::AccountAction::gog, ui_nav::AccountAction::amazon,
+                                              ui_nav::AccountAction::cancel};
+        for (int row = 0; row < 7; ++row)
+            check(ui_nav::accounts_activate(row, n, x) == want[row], "multi-store: A on each row hits its own action");
+        int sel = ui_nav::accounts_open_sel(n, x);
+        check(ui_nav::accounts_move(sel, n, true, x) && sel == 0, "multi-store: down from Cancel wraps to the first account");
+        check(ui_nav::accounts_move(sel, n, false, x) && sel == n + 1 + x, "multi-store: up from the first account wraps to Cancel");
+        int lap = ui_nav::accounts_open_sel(n, x);
+        for (int i = 0; i < n + 2 + x; ++i) ui_nav::accounts_move(lap, n, true, x);
+        check(lap == ui_nav::accounts_open_sel(n, x), "multi-store: a full lap returns to Cancel");
+        // with no store rows the older meaning of the rows is unchanged
+        check(ui_nav::accounts_activate(n + 1, n) == ui_nav::AccountAction::cancel, "multi-store: extra = 0 keeps Cancel at n+1");
+        check(ui_nav::accounts_activate(n + 1, n, 1) == ui_nav::AccountAction::epic && ui_nav::accounts_activate(n + 2, n, 1) == ui_nav::AccountAction::cancel,
+              "multi-store: a one-store sheet is Epic then Cancel");
+        check(ui_nav::account_store_label("Epic Games", false) == "Sign in to Epic Games (QR)", "multi-store: signed-out label offers the QR sign-in");
+        check(ui_nav::account_store_label("GOG", true) == "Log out of GOG", "multi-store: signed-in label offers the log out");
     }
 
     // ---- item D16: the sidebar session hint ----
@@ -210,18 +268,18 @@ int main() {
         check(filters_active(nullptr, 1) == 0, "no rows: count 0");
     }
 
-    // ---- item 31: the disk widget is sidebar entry 5, reached by Down from
-    // the Downloads block (4, item D11); Up from it returns to the block ----
+    // ---- item 31: the disk widget is the last sidebar entry (9), reached by
+    // Down from the Downloads block (8, item D11); Up from it returns to the block ----
     {
-        check(ui_nav::kSidebarEntries == 6, "the sidebar has 6 entries");
-        check(ui_nav::kSidebarQueue == 4 && ui_nav::kSidebarStorage == 5,
-              "queue is row 4, the disk widget is row 5");
-        int a = 4;
-        sidebar_move(a, true);  check(a == 5, "sidebar down 4->5 (queue -> disk widget)");
-        sidebar_move(a, true);  check(a == 0, "sidebar down wraps 5->0 (widget -> profile)");
-        sidebar_move(a, false); check(a == 5, "sidebar up wraps 0->5");
-        sidebar_move(a, false); check(a == 4, "sidebar up 5->4 (widget -> queue)");
-        check(sidebar_target(5) == 5, "the disk widget opens the Storage screen");
+        check(ui_nav::kSidebarEntries == 10, "the sidebar has 10 entries");
+        check(ui_nav::kSidebarQueue == 8 && ui_nav::kSidebarStorage == 9,
+              "queue is row 8, the disk widget is row 9");
+        int a = ui_nav::kSidebarQueue;
+        sidebar_move(a, true);  check(a == 9, "sidebar down 8->9 (queue -> disk widget)");
+        sidebar_move(a, true);  check(a == 0, "sidebar down wraps 9->0 (widget -> profile)");
+        sidebar_move(a, false); check(a == 9, "sidebar up wraps 0->9");
+        sidebar_move(a, false); check(a == 8, "sidebar up 9->8 (widget -> queue)");
+        check(sidebar_target(ui_nav::kSidebarStorage) == ui_nav::kSidebarStorage, "the disk widget opens the Storage screen");
     }
 
     // ---- item 28: the Auto-update row is a real focusable queue row ----
