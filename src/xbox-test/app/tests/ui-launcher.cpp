@@ -1415,7 +1415,7 @@ int main(int argc, char** argv) {
     {
         SidebarVM sb; sb.all_count = 772; sb.installed_count = 4; sb.queue_count = 1;
         // no extra view row: the row area below the last store tab (Amazon Games
-        // ends at y 664) and above the Downloads block stays panel
+        // ends at y 660) and above the Downloads block stays panel
         c.fill(ui::theme::page);
         draw_sidebar(c, font, sb);
         bool row4 = false;

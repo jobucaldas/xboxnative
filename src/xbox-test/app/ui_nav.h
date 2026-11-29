@@ -69,11 +69,12 @@ inline bool sidebar_move(int& active, bool down) {
 }
 
 // Which screen the sidebar's active entry opens: kSidebarProfile (0) opens
-// the logout confirm sheet, kSidebarSearch (1) the search overlay, 2/3
-// library (All games / Installed), 4 download queue, 5 the Storage screen via
-// the disk widget (item 31). Down from the queue row (4) reaches the widget
-// (5); Up from it returns to the queue row. The library screen itself shows
-// the sidebar; the other two draw their own page and B returns to the library.
+// the logout confirm sheet, kSidebarSearch (1) the search overlay, 2..7
+// library views (All games, Installed, the four store tabs), 8 download queue,
+// 9 the Storage screen via the disk widget (item 31). Down from the queue row
+// (8) reaches the widget (9); Up from it returns to the queue row. The library
+// screen itself shows the sidebar; the other two draw their own page and B
+// returns to the library.
 inline int sidebar_target(int active) { return active; }
 
 // ---- library views (multi-store) ----

@@ -208,8 +208,8 @@ static Resp http(bool post, const std::string& url, const std::string& form, con
 }
 // Transport for the Epic / GOG / Amazon clients (store_http.h's HttpFn). It has
 // its OWN per-thread client with no default headers, so the Steam User-Agent
-// above never rides on a store request; each request carries the store's own
-// headers. Any HTTP status comes back with its body (store_epic.h reads
+// above never rides on a store API request; each request carries the store's own
+// headers. (Cover art downloads still go through http() above and use that User-Agent.) Any HTTP status comes back with its body (store_epic.h reads
 // errorCode "authorization_pending" off a 400); only a transport failure sets
 // `error`. Header placement in WinRT: Content-Encoding lives on the content,
 // Content-Type is set by the string content, everything else (Authorization,
@@ -231,16 +231,20 @@ static store::HttpResp http_store(const store::HttpReq& req) {
             if (lname == "content-encoding") { contentHeaders.push_back(h); continue; }
             if (lname == "content-type") continue;   // the string content below sets it
             if (lname == "user-agent") {
-                if (!msg.Headers().UserAgent().TryParseAdd(to_hstring(h.second))) msg.Headers().TryAppendWithoutValidation(L"User-Agent", to_hstring(h.second));
+                if (!msg.Headers().UserAgent().TryParseAdd(to_hstring(h.second)) && !msg.Headers().TryAppendWithoutValidation(L"User-Agent", to_hstring(h.second)))
+                    logf("http store: header User-Agent refused by WinRT");
                 continue;
             }
-            if (!msg.Headers().TryAppendWithoutValidation(to_hstring(h.first), to_hstring(h.second)) && lname == "authorization")
-                msg.Headers().Authorization(Http::Headers::HttpCredentialsHeaderValue::Parse(to_hstring(h.second)));   // a scheme the unvalidated path refused
+            if (!msg.Headers().TryAppendWithoutValidation(to_hstring(h.first), to_hstring(h.second))) {
+                if (lname == "authorization") msg.Headers().Authorization(Http::Headers::HttpCredentialsHeaderValue::Parse(to_hstring(h.second)));   // a scheme the unvalidated path refused
+                else logf("http store: header %s refused by WinRT", h.first.c_str());   // the name only, never the value
+            }
         }
         if (post) {
             Http::HttpStringContent content(to_hstring(req.body), winrt::Windows::Storage::Streams::UnicodeEncoding::Utf8,
                                             to_hstring(req.contentType.empty() ? std::string("application/x-www-form-urlencoded") : req.contentType));
-            for (const auto& h : contentHeaders) content.Headers().TryAppendWithoutValidation(to_hstring(h.first), to_hstring(h.second));
+            for (const auto& h : contentHeaders)
+                if (!content.Headers().TryAppendWithoutValidation(to_hstring(h.first), to_hstring(h.second))) logf("http store: header %s refused by WinRT", h.first.c_str());
             msg.Content(content);
         }
         auto resp = store_client().SendRequestAsync(msg).get();
@@ -717,7 +721,7 @@ static void cover_worker() {
         g->cover = ok ? 1 : 2;
     }
 }
-static void start_covers() { static bool started = false; if (started) return; started = true; for (int i = 0; i < 4; i++) std::thread(cover_worker).detach(); }
+static void start_covers() { static std::atomic<bool> started{false}; if (started.exchange(true, std::memory_order_acq_rel)) return; for (int i = 0; i < 4; i++) std::thread(cover_worker).detach(); }
 
 // Item D21: the download queue's rows show the same tall library art the grid
 // tile uses. The queue is short and its rows are always on screen, so the
@@ -930,12 +934,13 @@ static void demo_library() {
     std::vector<std::shared_ptr<Game>> v; for (auto& e : d) { auto g = std::make_shared<Game>(); g->appid = e.id; g->name = e.n; v.push_back(std::move(g)); }
     g_ownedCount = (int)v.size(); { std::lock_guard<std::mutex> l(g_gm); g_games = std::move(v); }
 }
+static void steam_show_library();   // defined with the store sign-in state below
 static void enter_library(const std::string& access, const std::string& steamid) {
     // Item D16: the library is already on screen — it fills in when the fetch
     // lands, and a failure only sets the error line (the grid stays usable).
-    if (!fetch_library(access, steamid)) { { std::lock_guard<std::mutex> l(g_sm); g_err = "Could not load your games"; } g_screen = S_LIBRARY; return; }
+    if (!fetch_library(access, steamid)) { { std::lock_guard<std::mutex> l(g_sm); g_err = "Could not load your games"; } steam_show_library(); return; }
     { std::lock_guard<std::mutex> l(g_sm); g_err.clear(); }
-    start_covers(); g_screen = S_LIBRARY;
+    start_covers(); steam_show_library();
 }
 // ---- library over the CM session (Player.GetOwnedGames), plus the persistent sessions used by the downloader
 static std::shared_ptr<CmSession> g_cmUser;      // logged-in account session (null until restored/QR-approved)
@@ -967,9 +972,9 @@ static bool fetch_library_cm(CmSession& cm) {
 static void enter_library_cm(CmSession& cm) {
     // Item D16: same as enter_library — the library is already up and fills in;
     // a failure leaves the grid and sets the error line, never a splash.
-    if (!fetch_library_cm(cm)) { { std::lock_guard<std::mutex> l(g_sm); g_err = "Could not load your games"; } g_screen = S_LIBRARY; return; }
+    if (!fetch_library_cm(cm)) { { std::lock_guard<std::mutex> l(g_sm); g_err = "Could not load your games"; } steam_show_library(); return; }
     { std::lock_guard<std::mutex> l(g_sm); g_err.clear(); }
-    start_covers(); g_screen = S_LIBRARY;
+    start_covers(); steam_show_library();
 }
 
 // ---------------------------------------------------------------- multi-store (Epic / GOG / Amazon)
@@ -1035,7 +1040,9 @@ static bool store_fetch_games(store::StoreKind k, const store::StoreSession& s, 
     default: err = "not a store"; return false;
     }
 }
-static bool store_refresh(store::StoreKind k, store::StoreSession& s, std::string& err) {
+// `gen` is the login generation the caller works for: a refresh that finishes after a logout or a
+// new sign-in must not write its session back to disk (it would bring the signed-out account back).
+static bool store_refresh(store::StoreKind k, store::StoreSession& s, std::string& err, int gen) {
     const int64_t now = epoch_now();
     bool ok = false;
     switch (k) {
@@ -1044,15 +1051,19 @@ static bool store_refresh(store::StoreKind k, store::StoreSession& s, std::strin
     case store::StoreKind::Amazon: ok = store::amazon::refresh_session(http_store, s, now, err); break;
     default: err = "not a store"; break;
     }
-    if (ok) store_save_session(s);   // Epic rotates the refresh token: the new one must be on disk
+    if (ok) {   // Epic rotates the refresh token: the new one must be on disk, unless the login ended meanwhile
+        StoreRt& r = store_rt(k);
+        std::lock_guard<std::mutex> l(r.m);
+        if (r.gen == gen) store_save_session(s);
+    }
     return ok;
 }
 // A token that is missing, expired or within five minutes of expiring is refreshed first.
-static bool store_prepare(store::StoreKind k, store::StoreSession& s, std::string& err) {
+static bool store_prepare(store::StoreKind k, store::StoreSession& s, std::string& err, int gen) {
     const bool stale = s.accessToken.empty() || (s.expiresAt > 0 && s.expiresAt - epoch_now() < 300);
     if (!stale) return true;
     if (s.refreshToken.empty()) { err = "no refresh token"; return false; }
-    return store_refresh(k, s, err);
+    return store_refresh(k, s, err, gen);
 }
 static void store_set_games(store::StoreKind k, const std::vector<store::StoreGame>& games) {
     std::vector<std::shared_ptr<Game>> v;
@@ -1079,20 +1090,24 @@ static bool store_load_library(store::StoreKind k, int gen) {
     bool ok = store_fetch_games(k, s, games, err);
     if (!ok && !s.refreshToken.empty()) {
         std::string e2; store::StoreSession s2 = s;
-        if (store_refresh(k, s2, e2)) {
+        if (store_refresh(k, s2, e2, gen)) {
             { std::lock_guard<std::mutex> l(r.m); if (r.gen == gen) r.session = s2; }
             ok = store_fetch_games(k, s2, games, err);
         } else err = e2;
     }
+    // The generation check and every commit below share one r.m hold, so a logout (which bumps the
+    // generation and drops the games under the same lock) cannot slip in between. Lock order is
+    // always r.m -> g_gm.
+    std::lock_guard<std::mutex> l(r.m);
     if (r.gen != gen) return false;   // signed out or in again meanwhile: this result is stale
     if (!ok) {
         logf("store: %s library failed: %s", store::store_id(k), err.c_str());
-        { std::lock_guard<std::mutex> l(r.m); r.error = store_failure_text(err); }
+        r.error = store_failure_text(err);
         r.state = 3;
         return false;
     }
     store_set_games(k, games);
-    { std::lock_guard<std::mutex> l(r.m); r.error.clear(); }
+    r.error.clear();
     r.state = 2;
     logf("store: %s library: %zu game(s)", store::store_id(k), games.size());
     return true;
@@ -1100,20 +1115,20 @@ static bool store_load_library(store::StoreKind k, int gen) {
 static void store_restore(store::StoreKind k) {
     init_apartment(apartment_type::multi_threaded);
     StoreRt& r = store_rt(k);
+    const int gen = r.gen.load();   // taken before any disk or network work: a sign-in or logout meanwhile retires this restore
     store::StoreSession s;
-    if (!store_load_session(k, s)) { r.state = 0; r.signedIn = false; return; }
-    const int gen = r.gen.load();
-    r.state = 1;
+    if (!store_load_session(k, s)) { std::lock_guard<std::mutex> l(r.m); if (r.gen == gen) { r.state = 0; r.signedIn = false; } return; }
+    { std::lock_guard<std::mutex> l(r.m); if (r.gen != gen) return; r.state = 1; }
     std::string err;
-    if (!store_prepare(k, s, err)) {
+    if (!store_prepare(k, s, err, gen)) {
         logf("store: %s session restore failed: %s", store::store_id(k), err.c_str());
-        { std::lock_guard<std::mutex> l(r.m); r.error = store_failure_text(err); }
+        std::lock_guard<std::mutex> l(r.m);
+        if (r.gen != gen) return;
+        r.error = store_failure_text(err);
         r.signedIn = false; r.state = 3;   // the file stays: an offline start can retry, a sign-in replaces it
         return;
     }
-    if (r.gen != gen) return;
-    { std::lock_guard<std::mutex> l(r.m); r.session = s; r.error.clear(); }
-    r.signedIn = true;
+    { std::lock_guard<std::mutex> l(r.m); if (r.gen != gen) return; r.session = s; r.error.clear(); r.signedIn = true; }
     logf("store: %s session restored", store::store_id(k));
     store_load_library(k, gen);
 }
@@ -1138,11 +1153,14 @@ static void store_logout(store::StoreKind k) {
     if (!store_is_other(k)) return;
     StoreRt& r = store_rt(k);
     store::StoreSession old;
-    { std::lock_guard<std::mutex> l(r.m); old = std::move(r.session); r.session = store::StoreSession(); r.error.clear(); }
-    ++r.gen;
-    r.signedIn = false; r.state = 0; r.count = -1;
-    store_delete_session(k);
-    drop_store_games(k);
+    {   // one r.m hold (then g_gm inside drop_store_games): a library load that already passed its generation check finishes first
+        std::lock_guard<std::mutex> l(r.m);
+        old = std::move(r.session); r.session = store::StoreSession(); r.error.clear();
+        ++r.gen;
+        r.signedIn = false; r.state = 0; r.count = -1;
+        store_delete_session(k);
+        drop_store_games(k);
+    }
     logf("store: %s signed out (local session deleted)", store::store_id(k));
     if (k == store::StoreKind::Amazon && old.valid()) {   // best effort: free the device registration on Amazon's side
         std::thread([old]() mutable {
@@ -1189,6 +1207,8 @@ static std::atomic<double> g_storeExpiry{0};             // now_s() the code exp
 static std::atomic<int> g_switchViewReq{0};              // sidebar view entry the UI should switch to after a sign-in
 static std::string g_storeQrUrl, g_storeStatus, g_storeUserCode, g_storeAltHint;   // guarded by g_sm
 static std::mutex g_loginRunM;                           // one flow at a time
+// Steam's library load is done: show the library, unless the user has since opened another store's QR sign-in.
+static void steam_show_library() { if (g_screen.load() == S_LOGIN && g_loginStore.load() != store::StoreKind::Steam) return; g_screen = S_LIBRARY; }
 static std::mutex g_codeM;
 static std::string g_pendingCode[4];                     // guarded by g_codeM: codes fed through cmd.txt
 static bool store_take_pending_code(store::StoreKind k, std::string& out) {
@@ -1199,16 +1219,23 @@ static bool store_take_pending_code(store::StoreKind k, std::string& out) {
     return true;
 }
 
-// A new session: persist it, flip the UI to the store's tab, then load the library.
+// A new session: persist it, flip the UI to the store's tab, then load the library on its own
+// thread (busy-guarded like store_retry, so a retry cannot start a second fetch and the caller,
+// which may hold g_loginRunM, never waits on library pagination).
 static void store_complete_signin(store::StoreKind k, const store::StoreSession& session, bool switch_tab) {
     StoreRt& r = store_rt(k);
-    const int gen = ++r.gen;
-    { std::lock_guard<std::mutex> l(r.m); r.session = session; r.error.clear(); }
-    r.signedIn = true; r.state = 1; r.count = -1;
-    store_save_session(session);
+    int gen;
+    {
+        std::lock_guard<std::mutex> l(r.m);
+        gen = ++r.gen;
+        r.session = session; r.error.clear();
+        r.signedIn = true; r.state = 1; r.count = -1;
+        store_save_session(session);
+    }
     logf("store: %s signed in; library loading", store::store_id(k));
     if (switch_tab) { g_switchViewReq = ui_nav::store_view_entry((int)k); }
-    store_load_library(k, gen);
+    r.busy = true;   // supersedes a stale restore thread (its writes are already gen-guarded)
+    std::thread([k, gen] { init_apartment(apartment_type::multi_threaded); store_load_library(k, gen); store_rt(k).busy = false; }).detach();
 }
 
 static void store_signin_thread(store::StoreKind kind, int gen) {
@@ -1238,7 +1265,7 @@ static void store_signin_thread(store::StoreKind kind, int gen) {
             logf("store: pairing page could not start: %s", err.c_str());
             return wait_retry("Could not start the pairing page") ? 0 : -1;
         }
-        show(pairUrl, msg, "", "Phone & Xbox must be on the same Wi-Fi", 0);
+        show(pairUrl, msg, "", epic_toggle ? "Same Wi-Fi on phone & Xbox.  X  Switch back to activation code" : "Phone & Xbox must be on the same Wi-Fi", 0);
         for (;;) {
             if (cancelled()) return -1;
             if (g_storeRefreshReq.exchange(false)) return 0;
@@ -1713,7 +1740,7 @@ static void net_thread() {
                 }
             }
             // B on the QR screen returns to the library, whatever the outcome
-            if (g_screen == S_LOGIN) { g_screen = S_LIBRARY; logf("sign-in screen closed; back to the library"); }
+            if (g_screen == S_LOGIN && g_loginStore.load() == store::StoreKind::Steam) { g_screen = S_LIBRARY; logf("sign-in screen closed; back to the library"); }   // not another store's QR the user opened meanwhile
             continue;
         }
         // ---- the live screens: reload, logout, session keep-alive
@@ -2168,7 +2195,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     std::shared_ptr<Game> m_dStoreGame;
     void open_store_detail(std::shared_ptr<Game> g, const char* via) {
         if (!g) return;
-        m_dStoreGame = g; m_dApp = 0; m_dName = g->name; m_dNote.clear(); m_dScroll = 0; m_dFocus = 0;
+        m_dStoreGame = g; m_dApp = 0; m_dName = g->name; m_dNote.clear(); m_dScroll = 0; m_dFocus = 0; m_dlWatch = 0;
+        launch_picker::close(m_pick);   // a picker left open belongs to the previous game
         m_sortOpen = false; m_sortFocus = 0; m_hdrFocus = -1; m_filtersOpen = false; m_filtersFocus = 0; m_searchOpen = false;
         m_confirmLogout = false; m_logoutYes = false; m_accountsOpen = false; m_optOpen = false; m_confirmDelete = false; m_cloudOpen = false;
         g_screen = S_DETAIL; logf("detail: open %s game (%s)", store::store_id(g->store), via);
@@ -2206,7 +2234,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         else if (target == ui_nav::kSidebarSearch) { g_screen = S_LIBRARY; m_hdrFocus = -1; m_focus = ui_nav::Focus::grid; ui_nav::popup_exclusive(m_sortOpen, m_filtersOpen, m_searchOpen, 2); m_searchKey = 0; ui_nav::search_clamp_caret(m_search); logf("sidebar: search overlay open (%s)", source); }   // the overlay draws on the library
         else if (ui_nav::is_view_entry(target)) {
             // A on the tab that is already showing a signed-out store jumps straight to its QR sign-in
-            if (ui_nav::is_store_view(target) && m_view == target && !store_signed_in(store::StoreKind(ui_nav::view_store_index(target))) && sign_in_available(store::StoreKind(ui_nav::view_store_index(target)))) {
+            // (from the queue or storage screen it first returns to the library, showing that tab)
+            if (g_screen == S_LIBRARY && ui_nav::is_store_view(target) && m_view == target && !store_signed_in(store::StoreKind(ui_nav::view_store_index(target))) && sign_in_available(store::StoreKind(ui_nav::view_store_index(target)))) {
                 begin_signin(store::StoreKind(ui_nav::view_store_index(target)));
                 logf("sidebar: %s tab -> QR sign-in (%s)", store::store_id(store::StoreKind(ui_nav::view_store_index(target))), source);
                 return;
@@ -2316,7 +2345,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             storage_start_move((size_t)dsti, via);
             return;
         }
-        if (appid != m_dApp) { g_screen = S_DETAIL; m_dApp = appid; m_dName = m_optName; m_dInstT = -10; m_dFocus = 0; }
+        if (appid != m_dApp) { m_dStoreGame.reset(); g_screen = S_DETAIL; m_dApp = appid; m_dName = m_optName; m_dInstT = -10; m_dFocus = 0; }
         if (kind == kOptCloud) { detail_cloud("game options"); return; }
         if (kind == kOptDelete) { detail_delete("game options"); return; }
     }
@@ -3223,7 +3252,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         }
         if (q.empty() || t < holdUntil) return;
         std::string c = q.front(); q.pop_front(); holdUntil = t + 0.6;
-        logf("cmd.txt SYNTHETIC command: '%s' (screen=%d)", c.c_str(), (int)g_screen.load());
+        if (c.rfind("authcode ", 0) == 0) {   // the code or URL after the store id is a credential: log the store only
+            const size_t e = c.find(' ', 9);
+            logf("cmd.txt SYNTHETIC command: 'authcode %s <redacted>' (screen=%d)", c.substr(9, e == std::string::npos ? std::string::npos : e - 9).c_str(), (int)g_screen.load());
+        } else logf("cmd.txt SYNTHETIC command: '%s' (screen=%d)", c.c_str(), (int)g_screen.load());
         if (c.rfind("open ", 0) == 0) { uint32_t id = (uint32_t)strtoul(c.c_str() + 5, nullptr, 10); if (id) open_detail(id, game_name(id), "cmd.txt open (synthetic)"); return; }
         if (c.rfind("sleep ", 0) == 0) { holdUntil = t + std::min(600.0, atof(c.c_str() + 6)); return; }
         if (c.rfind("authcode ", 0) == 0) { store_feed_authcode(c.substr(9)); return; }   // authcode <epic|gog|amazon> <code_or_url>
@@ -3680,6 +3712,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (url.empty() || url.size() > 1000) return;   // a store-supplied URL is never trusted to fit a QR
         qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(url.c_str(), qrcodegen::QrCode::Ecc::MEDIUM);
         int n = qr.getSize();
+        if (n > 45) { logf("sign-in: QR of %d modules does not fit the card; not drawn", n); return; }   // g_qrRuns and the 360 px card are sized for version 7
         g_qrSize = n;
         for (int y = 0; y < n && g_qrRunCount < (int)(sizeof(g_qrRuns) / sizeof(g_qrRuns[0])); y++) {
             for (int x = 0; x < n;) {
@@ -3946,9 +3979,11 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // tile view-models + cover management under g_gm (same lazy load/evict as before)
         static std::vector<ui_launcher::TileVM> tiles;
         static std::vector<ui::Image> arts;   // pixel memory the TileVMs point into
+        std::vector<std::shared_ptr<Game>> frameGames;   // keeps every TileVM name / pixel buffer alive until draw_library returns
         size_t listed = 0; bool loading = false;
         { std::lock_guard<std::mutex> l(g_gm);
           auto list = shown_games();
+          frameGames = list;
           listed = list.size();
           // Item D16: "Loading..." only while the background restore is still
           // running; signed out (or offline) the grid is simply empty.
