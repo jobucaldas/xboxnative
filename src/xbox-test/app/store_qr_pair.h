@@ -5,12 +5,17 @@
 // store, and posts the resulting code/URL back.  One short-lived listener,
 // one unguessable path, one accepted submission.
 //
+// Transport is plain HTTP on the local network.  GOG's OAuth client has no
+// PKCE, so its pasted login URL/code crosses the LAN unencrypted; Epic uses a
+// direct device-code QR and Amazon uses PKCE, so neither depends on this page.
+//
 // Windows: include this header before <windows.h>, or define WIN32_LEAN_AND_MEAN,
 // so winsock2.h does not collide with winsock.h.
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <poll.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
@@ -19,6 +24,7 @@
 #endif
 #include "store_http.h"
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <mutex>
 #include <thread>
@@ -194,18 +200,21 @@ constexpr int kSendFlags = 0;
 #endif
 #endif
 
-// Waits up to `ms` for the socket to become readable.
-inline bool readable(sock_t s, int ms) {
+// Waits up to `ms` for the socket to become readable: >0 readable, 0 timeout, <0 error.
+inline int readable(sock_t s, int ms) {
+#ifdef _WIN32
     fd_set rf;
     FD_ZERO(&rf);
     FD_SET(s, &rf);
     timeval tv;
     tv.tv_sec = 0;
     tv.tv_usec = ms * 1000;
-#ifdef _WIN32
-    return select(0, &rf, nullptr, nullptr, &tv) > 0;
+    return select(0, &rf, nullptr, nullptr, &tv);
 #else
-    return select(s + 1, &rf, nullptr, nullptr, &tv) > 0;
+    pollfd pfd{s, POLLIN, 0};
+    int r = ::poll(&pfd, 1, ms);
+    if (r < 0) return errno == EINTR ? 0 : -1;
+    return r;
 #endif
 }
 
@@ -344,7 +353,9 @@ private:
         detail::Parse st = detail::Parse::NeedMore;
         auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
         while (running_ && st == detail::Parse::NeedMore && std::chrono::steady_clock::now() < deadline) {
-            if (!detail::readable(c, 100)) continue;
+            int rd = detail::readable(c, 100);
+            if (rd < 0) return;
+            if (rd == 0) continue;
             char buf[4096];
             int n = static_cast<int>(recv(c, buf, sizeof buf, 0));
             if (n <= 0) return;
@@ -382,7 +393,7 @@ private:
 
     void serve() {
         while (running_) {
-            if (!detail::readable(listen_, 100)) continue;
+            if (detail::readable(listen_, 100) <= 0) continue;
             detail::sock_t c = accept(listen_, nullptr, nullptr);
             if (c == detail::kBadSock) continue;
             handle(c);

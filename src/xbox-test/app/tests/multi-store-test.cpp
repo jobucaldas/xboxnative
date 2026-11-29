@@ -152,7 +152,7 @@ static void test_epic_device_flow() {
     CHECK_EQ(epic::device_basic(), deviceAuth);
     CHECK_EQ(epic::launcher_basic(), launcherAuth);
 
-    int pollMode = 0;  // 0 pending, 1 expired, 2 success
+    int pollMode = 0;  // 0 pending, 1 expired, 2 success, 3 invalid_client
     Fake f;
     f.route = [&](const HttpReq& r) -> HttpResp {
         if (r.url == epic::kOauthToken) {
@@ -160,6 +160,7 @@ static void test_epic_device_flow() {
             if (has(r.body, "grant_type=device_code")) {
                 if (pollMode == 0) return fail(400, R"({"errorCode":"errors.com.epicgames.account.oauth.authorization_pending"})");
                 if (pollMode == 1) return fail(400, R"({"errorCode":"errors.com.epicgames.not_found"})");
+                if (pollMode == 3) return fail(400, R"({"errorCode":"errors.com.epicgames.account.oauth.invalid_client"})");
                 return ok(R"({"access_token":"user-at","account_id":"acct1","displayName":"Dev"})");
             }
             if (has(r.body, "grant_type=exchange_code"))
@@ -193,6 +194,8 @@ static void test_epic_device_flow() {
     CHECK_EQ(f.log[0].body, "grant_type=device_code&device_code=DC");
     pollMode = 1;
     CHECK(epic::poll_device_auth(f.fn(), da, s, 1000, err) == epic::PollState::Expired);
+    pollMode = 3;
+    CHECK(epic::poll_device_auth(f.fn(), da, s, 1000, err) == epic::PollState::Error);
     pollMode = 2;
     f.log.clear();
     CHECK(epic::poll_device_auth(f.fn(), da, s, 1000, err) == epic::PollState::Authorized);
@@ -446,7 +449,7 @@ static void test_gog() {
         CHECK_EQ(games[0].id, "1");
         CHECK_EQ(games[0].coverUrl, "https://images-1.gog-statics.com/a1_196.jpg");
         CHECK_EQ(games[1].title, "banana Quest");
-        CHECK_EQ(games[1].coverUrl, "https://images-1.gog-statics.com/b1_glx_vertical_cover.jpg");
+        CHECK_EQ(games[1].coverUrl, "https://images-1.gog-statics.com/b1.jpg");
         CHECK_EQ(games[2].title, "Cherry");
         CHECK(games[2].store == StoreKind::Gog);
     }
@@ -455,11 +458,13 @@ static void test_gog() {
     Fake fb;
     fb.route = [](const HttpReq& r) -> HttpResp {
         if (starts_with(r.url, gog::kFilteredProductsUrl)) return fail(500, "oops");
-        if (r.url == gog::kOwnedUrl) return ok(R"({"owned":[11,22,33]})");
-        if (r.url == std::string(gog::kProductsUrl) + "?ids=11,22,33")
+        if (r.url == gog::kOwnedUrl) return ok(R"({"owned":[11,22,33,44,55]})");
+        if (r.url == std::string(gog::kProductsUrl) + "?ids=11,22,33,44,55")
             return ok(R"([{"id":22,"title":"Zed","images":{"logo2x":"//i/z_logo_2x","background":"//i/zbg"}},
                           {"id":11,"title":"Alef","images":{"logo":"//i/a_logo.jpg"}},
-                          {"id":33,"title":"Mid","images":{"background":"//i/mbg.png"}}])");
+                          {"id":33,"title":"Mid","images":{"background":"//i/mbg.png"}},
+                          {"id":44,"title":"Some DLC","game_type":"dlc","images":{"logo":"//i/d"}},
+                          {"id":55,"title":"Mac Only","game_type":"Game","content_system_compatibility":{"windows":false,"osx":true},"images":{"logo":"//i/m"}}])");
         return fail(404, "{}");
     };
     CHECK(gog::fetch_library(fb.fn(), ls, games, err));
@@ -563,8 +568,8 @@ static void test_amazon() {
     CHECK(json_parse(s.extraJson, extra));
     CHECK_EQ(extra.get("device_serial").as_str(), serial);
     CHECK_EQ(extra.get("client_id").as_str(), ch.clientId);
-    CHECK_EQ(extra.get("adp_token").as_str(), "adp");
-    CHECK_EQ(extra.get("device_private_key").as_str(), "key");
+    CHECK(extra.get("adp_token").is_null());
+    CHECK(extra.get("device_private_key").is_null());
 
     CHECK(amazon::refresh_session(f.fn(), s, 5000, err));
     const HttpReq& rr = f.log.back();
@@ -688,7 +693,7 @@ static void test_pair_helpers() {
     CHECK_EQ(extract_form_field("code=x?y#z", "code"), "x?y#z");
 }
 
-static std::string http_exchange(uint16_t port, const std::string& request) {
+static std::string http_exchange(uint16_t port, const std::string& request, size_t splitAt = 0) {
     int s = socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
     a.sin_family = AF_INET;
@@ -697,7 +702,13 @@ static std::string http_exchange(uint16_t port, const std::string& request) {
     if (connect(s, reinterpret_cast<sockaddr*>(&a), sizeof a) != 0) { close(s); return "CONNECT-FAILED"; }
     timeval tv{3, 0};
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-    send(s, request.data(), request.size(), 0);
+    if (splitAt > 0 && splitAt < request.size()) {
+        send(s, request.data(), splitAt, 0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        send(s, request.data() + splitAt, request.size() - splitAt, 0);
+    } else {
+        send(s, request.data(), request.size(), 0);
+    }
     std::string out;
     char buf[4096];
     for (ssize_t n; (n = recv(s, buf, sizeof buf, 0)) > 0;) out.append(buf, size_t(n));
@@ -745,7 +756,9 @@ static void test_pair_server() {
     CHECK(!srv.take_code(code));
 
     const std::string redirect = "https://embed.gog.com/on_login_success?origin=client&code=Ab-1_2";
-    r = http_exchange(srv.port(), req_post(path, "code=" + url_encode(redirect)));
+    // Headers and body arrive in separate segments (exercises the NeedMore read loop).
+    const std::string splitReq = req_post(path, "code=" + url_encode(redirect));
+    r = http_exchange(srv.port(), splitReq, splitReq.find("\r\n\r\n") + 4);
     CHECK(starts_with(r, "HTTP/1.1 200"));
     CHECK(has(r, "Received! Check your Xbox."));
     CHECK(srv.take_code(code));

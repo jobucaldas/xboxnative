@@ -102,8 +102,8 @@ inline bool start_device_auth(const HttpFn& http, DeviceAuth& out, std::string& 
     da.userCode = dj.get("user_code").as_str();
     da.verificationUri = dj.get("verification_uri").as_str();
     da.verificationUriComplete = dj.get("verification_uri_complete").as_str();
-    if (dj.get("interval").as_i64() > 0) da.intervalSec = static_cast<int>(dj.get("interval").as_i64());
-    if (dj.get("expires_in").as_i64() > 0) da.expiresInSec = static_cast<int>(dj.get("expires_in").as_i64());
+    if (dj.get("interval").as_i64() > 0) da.intervalSec = static_cast<int>(std::min<int64_t>(dj.get("interval").as_i64(), 300));
+    if (dj.get("expires_in").as_i64() > 0) da.expiresInSec = static_cast<int>(std::min<int64_t>(dj.get("expires_in").as_i64(), 86400));
     if (da.verificationUriComplete.empty() && !da.verificationUri.empty())
         da.verificationUriComplete = da.verificationUri + "?userCode=" + url_encode(da.userCode);
     out = std::move(da);
@@ -144,7 +144,8 @@ inline PollState poll_device_auth(const HttpFn& http, const DeviceAuth& da, Stor
         if (code.find("authorization_pending") != std::string::npos || code.find("slow_down") != std::string::npos)
             return PollState::Pending;
         if (code.find("not_found") != std::string::npos || code.find("expired") != std::string::npos ||
-            code.find("access_denied") != std::string::npos || code.find("invalid") != std::string::npos ||
+            code.find("access_denied") != std::string::npos || code.find("invalid_grant") != std::string::npos ||
+            code.find("invalid_code") != std::string::npos ||
             code.find("denied") != std::string::npos) {
             err = describe_http_error("epic device code", t);
             return PollState::Expired;

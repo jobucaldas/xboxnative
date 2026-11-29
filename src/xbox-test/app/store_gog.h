@@ -2,6 +2,8 @@
 #pragma once
 // GOG client (gogdl/Heroic protocol): authorization-code sign-in, token
 // refresh, and owned-library listing.  Transport is injected (store::HttpFn).
+// GOG's OAuth client has no PKCE, so the LAN pairing page (store_qr_pair.h)
+// carries the pasted login URL/code over the local network in plain HTTP.
 #include "store_http.h"
 
 namespace store::gog {
@@ -138,7 +140,7 @@ inline bool filtered_products(const HttpFn& http, const std::string& token, std:
             g.id = p.get("id").as_str();
             g.title = p.get("title").as_str();
             if (g.id.empty() || g.title.empty()) continue;
-            g.coverUrl = normalize_image_url(p.get("image").as_str(), true);
+            g.coverUrl = normalize_image_url(p.get("image").as_str(), /*vertical=*/false);
             games.push_back(std::move(g));
         }
     }
@@ -164,6 +166,10 @@ inline bool owned_fallback(const HttpFn& http, const std::string& token, std::ve
         if (!http_ok(r) || !json_parse(r.body, j) || !j.is_arr()) { err = describe_http_error("gog products", r); return false; }
         for (size_t i = 0; i < j.size(); ++i) {
             const JsonVal& p = j.at(i);
+            std::string type = ascii_lower(p.get("game_type").as_str());
+            if (!type.empty() && type != "game") continue;
+            const JsonVal& compat = p.get("content_system_compatibility");
+            if (compat.is_obj() && !compat.get("windows").is_null() && !compat.get("windows").as_bool()) continue;
             StoreGame g;
             g.store = StoreKind::Gog;
             g.id = p.get("id").as_str();

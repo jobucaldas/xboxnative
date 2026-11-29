@@ -144,10 +144,7 @@ inline bool register_device(const HttpFn& http, const AuthChallenge& ch, std::st
     s.accountId = info.get("user_id").as_str();
     s.displayName = info.get("name").as_str();
     std::string extra = "{\"device_serial\":" + json_str(ch.deviceSerial) + ",\"client_id\":" + json_str(ch.clientId);
-    const JsonVal& dms = ok.get("tokens").get("mac_dms");
-    if (!dms.get("adp_token").as_str().empty()) extra += ",\"adp_token\":" + json_str(dms.get("adp_token").as_str());
-    if (!dms.get("device_private_key").as_str().empty())
-        extra += ",\"device_private_key\":" + json_str(dms.get("device_private_key").as_str());
+    // adp_token / device_private_key (mac_dms) are unused here; do not persist them.
     s.extraJson = extra + "}";
     out = std::move(s);
     return true;
