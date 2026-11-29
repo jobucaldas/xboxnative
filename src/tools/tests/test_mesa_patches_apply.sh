@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Every patches/mesa-src/*.patch must apply, in order, with `patch --fuzz=0` (what build-mesa-d3d12.sh and
+# build-mesa-dzn.sh do) to the Mesa tarball pinned in deps.pin. A hunk whose context does not match the pinned
+# source breaks both Mesa builds on any clean tree, and nothing else in CI notices (the recipe tests are dry runs).
+# Uses the build scripts' cached tarball when present, otherwise downloads the pinned one into a temp dir and
+# verifies its SHA-256 first. Only the files the patches touch are extracted.
+set -euo pipefail
+root="$(cd "$(dirname "$0")/../../.." && pwd)"
+read -r url sha < <(awk '$1=="mesa-src"{print $2, $3}' "$root/deps.pin")
+[[ -n ${url:-} && ${sha:-} =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL deps.pin has no mesa-src pin"; exit 1; }
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tar_file="$root/third_party/mesa-d3d12-build/$(basename "$url")"
+if [[ ! -f $tar_file ]]; then
+  tar_file="$tmp/$(basename "$url")"
+  curl -fsSL --proto '=https' -o "$tar_file" "$url"
+fi
+echo "$sha  $tar_file" | sha256sum -c - >/dev/null || { echo "FAIL SHA-256 mismatch for $tar_file"; exit 1; }
+top=$(basename "$url" .tar.xz)
+patches=("$root"/patches/mesa-src/*.patch)
+# Paths each patch edits (the `+++` side), minus the a/ b/ prefix; files a patch creates are not in the tarball.
+mapfile -t files < <(grep -h '^+++ ' "${patches[@]}" | awk '{print $2}' | sed 's#^b/##' | sort -u)
+mkdir "$tmp/src"
+tar -C "$tmp/src" -xf "$tar_file" "${files[@]/#/$top/}" 2>/dev/null || true
+for p in "${patches[@]}"; do
+  patch --batch --fuzz=0 -d "$tmp/src/$top" -p1 <"$p" >"$tmp/patch.log" 2>&1 \
+    || { echo "FAIL $(basename "$p") does not apply to $top with --fuzz=0"; tail -5 "$tmp/patch.log"; exit 1; }
+done
+echo "MESA PATCHES PASS: ${#patches[@]} patches apply in order to $top with --fuzz=0"

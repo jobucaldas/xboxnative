@@ -48,6 +48,7 @@
 #include <dxgi1_6.h>
 #include "../../uwph/host/shaders/triangle_bytecode.h"
 #include "compute_bytecode.h"
+#include "dxil_bytecode.h"
 
 // The device factory interface, hand-declared under fixture-local names: the
 // CI header set (Ubuntu's mingw-w64 13.0.0) predates ID3D12DeviceFactory while
@@ -77,6 +78,244 @@ static const GUID deviceFactoryClsid=
     {0x114863bf,0xc386,0x4aee,{0xb3,0x9d,0x8f,0x0b,0xbb,0x06,0x29,0x55}};
 static const GUID deviceFactoryIid=
     {0x61f307d3,0xd34e,0x4e7c,{0x83,0x74,0x3b,0xa4,0xde,0x23,0xcc,0xcb}};
+}
+
+// ---- the DXIL question (issue #175): does the runtime accept a guest's DXIL PSO? ----
+// Console evidence so far: Mesa's Gallium D3D12 driver and Fields of Mistria both
+// get E_INVALIDARG (0x80070057) from CreateGraphicsPipelineState for SM 6.4 DXIL
+// containers (digest set, PSV runtime info 52 bytes = validator 1.8, i.e. newer
+// than a device whose highest shader model is 6.4) while this fixture's SM 5.0
+// DXBC draws fine. The probe creates the same minimal VS+PS pair, with the same
+// input layout and root signature as the triangle PSO, through BOTH entry points
+// (ID3D12Device::CreateGraphicsPipelineState and the ID3D12Device2::CreatePipelineState
+// stream the console's Gallium takes), for: the SM 5.0 DXBC control, then DXIL
+// SM 6.4 with validator 1.4 and 1.8 (dxil_bytecode.h), each with the DXBC MD5
+// digest (the shape Mesa's patch 0007 writes) and with a zero digest (unsigned).
+// One console run therefore names which axis the runtime refuses: digest,
+// validator version, or the entry point itself. The control gates the DXIL
+// verdict: if it fails on a path the path is the problem, not the DXIL.
+// It is a probe, not a gate: it never changes the exit code (the device's answer
+// is the finding, logged as ACCEPTED/PARTIAL/REJECTED/INCONCLUSIVE and never
+// as a pass of anything else), and it only runs where the triangle already drew.
+namespace fixture_d3d12_dxil {
+static char* put(char* p,const char* s){while(*s)*p++=*s++;return p;}
+static char* putHex(char* p,unsigned long v){
+    static const char hex[]="0123456789abcdef";
+    *p++='0';*p++='x';
+    for(int shift=28;shift>=0;shift-=4)*p++=hex[(v>>shift)&0xfu];
+    return p;}
+static char* putDec(char* p,unsigned v){
+    char t[11];int n=0;
+    do{t[n++]=char('0'+v%10);v/=10;}while(v);
+    while(n)*p++=t[--n];
+    return p;}
+static void emit(char* line,char* end){*end++='\n';*end=0;OutputDebugStringA(line);}
+static unsigned rd32(const unsigned char* p){
+    return unsigned(p[0])|(unsigned(p[1])<<8)|(unsigned(p[2])<<16)|(unsigned(p[3])<<24);}
+// No CRT, so no memcmp: a four-character code compare by hand.
+static bool fourcc(const unsigned char* p,const char* code){
+    return p[0]==(unsigned char)code[0]&&p[1]==(unsigned char)code[1]&&p[2]==(unsigned char)code[2]&&p[3]==(unsigned char)code[3];}
+
+struct Variant {
+    const char* name;
+    const unsigned char* vs;unsigned vsSize;
+    const unsigned char* ps;unsigned psSize;
+    bool zeroDigest;
+};
+static const unsigned kPaths=2;   // 0 = CreateGraphicsPipelineState, 1 = CreatePipelineState (stream)
+static const char* const kPathNames[kPaths]={"classic","stream"};
+static const unsigned kVariants=5;   // [0] is the SM 5.0 DXBC control
+static const HRESULT kNotRun=(HRESULT)0x8000ffff;
+
+// One line per blob so the log is self-contained: what the runtime was handed.
+static void logBlob(const char* name,const unsigned char* blob,unsigned size,bool zeroDigest) {
+    unsigned sm=0,psv=0,sfiLo=0,sfiHi=0;bool sfi=false;
+    const unsigned count=size>=32?rd32(blob+28):0;
+    for(unsigned i=0;i<count&&32+4*i+4<=size;++i) {
+        const unsigned off=rd32(blob+32+4*i);
+        if(off+8>size)continue;
+        const unsigned char* payload=blob+off+8;
+        if(fourcc(blob+off,"DXIL"))sm=rd32(payload);
+        else if(fourcc(blob+off,"PSV0"))psv=rd32(payload);
+        else if(fourcc(blob+off,"SFI0")){sfi=true;sfiLo=rd32(payload);sfiHi=rd32(payload+4);}
+    }
+    char b[256];char* p=b;
+    p=put(p,"PLAY-D3D12 dxil-pso blob ");p=put(p,name);
+    p=put(p," bytes=");p=putDec(p,size);
+    p=put(p,sm?" dxil-sm=":" dxbc-sm=5.0");
+    if(sm){p=putDec(p,(sm>>4)&0xfu);*p++='.';p=putDec(p,sm&0xfu);}
+    p=put(p," parts=");p=putDec(p,count);
+    p=put(p," psv=");p=putDec(p,psv);
+    p=put(p," sfi0=");
+    if(sfi){p=putHex(p,sfiLo);p=put(p," sfi0-hi=");p=putHex(p,sfiHi);} else p=put(p,"none");
+    p=put(p," digest=");p=put(p,zeroDigest?"zero":"md5-or-compiler");
+    emit(b,p);
+}
+
+static void drainInfoQueue(ID3D12InfoQueue* info,const char* name,const char* path) {
+    if(!info)return;
+    alignas(D3D12_MESSAGE) static char buffer[1024];
+    const UINT64 stored=info->GetNumStoredMessagesAllowedByRetrievalFilter();
+    for(UINT64 i=0;i<stored&&i<4;++i) {
+        SIZE_T size=0;
+        info->GetMessage(i,nullptr,&size);
+        if(!size||size>sizeof buffer)continue;
+        auto message=reinterpret_cast<D3D12_MESSAGE*>(buffer);
+        if(FAILED(info->GetMessage(i,message,&size)))continue;
+        char b[256];char* p=b;
+        p=put(p,"PLAY-D3D12 dxil-pso infoqueue ");p=put(p,name);*p++=' ';p=put(p,path);
+        p=put(p," id=");p=putDec(p,unsigned(message->ID));
+        p=put(p," sev=");p=putDec(p,unsigned(message->Severity));*p++=' ';
+        for(SIZE_T n=0;n<message->DescriptionByteLength&&n<100&&message->pDescription[n];++n)*p++=message->pDescription[n];
+        emit(b,p);
+    }
+    info->ClearStoredMessages();
+}
+
+static const D3D12_INPUT_ELEMENT_DESC kLayout[]={
+    {"POSITION",0,DXGI_FORMAT_R32G32_FLOAT,0,0,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0},
+    {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,8,D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,0}};
+
+// The stream layout CD3DX12_PIPELINE_STATE_STREAM uses: a 4-byte type, then the
+// payload at its own alignment, each entry starting pointer-aligned.
+template<class T> struct alignas(void*) StreamEntry {D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type;T payload;};
+template<class T> static size_t pushEntry(unsigned char* stream,size_t at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type,const T& payload) {
+    StreamEntry<T> entry{};entry.type=type;entry.payload=payload;
+    __builtin_memcpy(stream+at,&entry,sizeof entry);
+    return at+sizeof entry;
+}
+
+__attribute__((noinline)) static HRESULT createClassic(ID3D12Device* device,ID3D12RootSignature* root,DXGI_FORMAT format,
+        D3D12_SHADER_BYTECODE vs,D3D12_SHADER_BYTECODE ps,ID3D12PipelineState** pipeline) {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC pso{};
+    pso.pRootSignature=root;pso.VS=vs;pso.PS=ps;
+    pso.BlendState.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
+    pso.SampleMask=UINT_MAX;
+    pso.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;pso.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
+    pso.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    pso.NumRenderTargets=1;pso.RTVFormats[0]=format;pso.SampleDesc.Count=1;
+    pso.InputLayout={kLayout,2};
+    return device->CreateGraphicsPipelineState(&pso,__uuidof(ID3D12PipelineState),(void**)pipeline);
+}
+
+__attribute__((noinline)) static HRESULT createStream(ID3D12Device2* device,ID3D12RootSignature* root,DXGI_FORMAT format,
+        D3D12_SHADER_BYTECODE vs,D3D12_SHADER_BYTECODE ps,ID3D12PipelineState** pipeline) {
+    alignas(void*) static unsigned char stream[768];
+    __builtin_memset(stream,0,sizeof stream);
+    size_t at=0;
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE,root);
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS,vs);
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS,ps);
+    D3D12_BLEND_DESC blend{};blend.RenderTarget[0].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND,blend);
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK,UINT(UINT_MAX));
+    D3D12_RASTERIZER_DESC raster{};raster.FillMode=D3D12_FILL_MODE_SOLID;raster.CullMode=D3D12_CULL_MODE_NONE;
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER,raster);
+    D3D12_DEPTH_STENCIL_DESC depth{};   // DepthEnable=FALSE to match createClassic (omitting defaults DepthEnable=TRUE)
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL,depth);
+    D3D12_INPUT_LAYOUT_DESC layout{kLayout,2};
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT,layout);
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
+    D3D12_RT_FORMAT_ARRAY targets{};targets.NumRenderTargets=1;targets.RTFormats[0]=format;
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS,targets);
+    DXGI_SAMPLE_DESC sample{};sample.Count=1;
+    at=pushEntry(stream,at,D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC,sample);
+    D3D12_PIPELINE_STATE_STREAM_DESC desc{at,stream};
+    return device->CreatePipelineState(&desc,__uuidof(ID3D12PipelineState),(void**)pipeline);
+}
+
+__attribute__((noinline)) static void probe(ID3D12Device* device,ID3D12RootSignature* root,DXGI_FORMAT format,unsigned highestShaderModel) {
+    ID3D12Device2* device2=nullptr;
+    HRESULT hrDevice2=device->QueryInterface(__uuidof(ID3D12Device2),(void**)&device2);
+    ID3D12InfoQueue* info=nullptr;
+    HRESULT hrInfo=device->QueryInterface(__uuidof(ID3D12InfoQueue),(void**)&info);
+    {char b[256];char* p=b;
+     p=put(p,"PLAY-D3D12 dxil-pso begin shader-model=");p=putHex(p,highestShaderModel);
+     p=put(p," device2=");p=putHex(p,(unsigned long)hrDevice2);
+     p=put(p," infoqueue=");p=putHex(p,(unsigned long)hrInfo);
+     emit(b,p);}
+    if(info)info->ClearStoredMessages();
+
+    // The zero-digest copies: the checked-in blobs carry the MD5 digest, an
+    // unsigned container has sixteen zero bytes after the magic.
+    static unsigned char vsZero14[sizeof dxil_vs_v14],psZero14[sizeof dxil_ps_v14];
+    static unsigned char vsZero18[sizeof dxil_vs_v18],psZero18[sizeof dxil_ps_v18];
+    __builtin_memcpy(vsZero14,dxil_vs_v14,sizeof vsZero14);__builtin_memset(vsZero14+4,0,16);
+    __builtin_memcpy(psZero14,dxil_ps_v14,sizeof psZero14);__builtin_memset(psZero14+4,0,16);
+    __builtin_memcpy(vsZero18,dxil_vs_v18,sizeof vsZero18);__builtin_memset(vsZero18+4,0,16);
+    __builtin_memcpy(psZero18,dxil_ps_v18,sizeof psZero18);__builtin_memset(psZero18+4,0,16);
+    const Variant variants[kVariants]={
+        {"sm5-dxbc-control",triangle_vs,sizeof triangle_vs,triangle_ps,sizeof triangle_ps,false},
+        {"dxil-sm6.4-val1.4-md5",dxil_vs_v14,sizeof dxil_vs_v14,dxil_ps_v14,sizeof dxil_ps_v14,false},
+        {"dxil-sm6.4-val1.4-zero",vsZero14,sizeof vsZero14,psZero14,sizeof psZero14,true},
+        {"dxil-sm6.4-val1.8-md5",dxil_vs_v18,sizeof dxil_vs_v18,dxil_ps_v18,sizeof dxil_ps_v18,false},
+        {"dxil-sm6.4-val1.8-zero",vsZero18,sizeof vsZero18,psZero18,sizeof psZero18,true}};
+
+    HRESULT result[kVariants][kPaths];
+    for(unsigned v=0;v<kVariants;++v) {
+        const Variant& variant=variants[v];
+        {char vsName[80];char* q=put(put(vsName,variant.name),"/vs");*q=0;
+         char psName[80];q=put(put(psName,variant.name),"/ps");*q=0;
+         logBlob(vsName,variant.vs,variant.vsSize,variant.zeroDigest);
+         logBlob(psName,variant.ps,variant.psSize,variant.zeroDigest);}
+        const D3D12_SHADER_BYTECODE vs{variant.vs,variant.vsSize},ps{variant.ps,variant.psSize};
+        for(unsigned path=0;path<kPaths;++path) {
+            if(info)info->ClearStoredMessages();
+            ID3D12PipelineState* pipeline=nullptr;
+            HRESULT hr=kNotRun;
+            if(path==0)hr=createClassic(device,root,format,vs,ps,&pipeline);
+            else if(device2)hr=createStream(device2,root,format,vs,ps,&pipeline);
+            if(SUCCEEDED(hr)&&pipeline)pipeline->Release();
+            result[v][path]=hr;
+            char b[192];char* p=b;
+            p=put(p,"PLAY-D3D12 dxil-pso ");p=put(p,variant.name);*p++=' ';p=put(p,kPathNames[path]);
+            p=put(p," hr=");p=putHex(p,(unsigned long)hr);
+            if(hr==kNotRun)p=put(p," (not run: no ID3D12Device2)");
+            emit(b,p);
+            if(FAILED(hr))drainInfoQueue(info,variant.name,kPathNames[path]);
+        }
+    }
+
+    // Verdict per path. The SM 5.0 control must pass first: if it does not, the
+    // path itself is refused and the DXIL result says nothing about DXIL.
+    bool accepted[kPaths][kVariants]{};
+    for(unsigned path=0;path<kPaths;++path) {
+        const bool controlOk=result[0][path]==S_OK;
+        unsigned count=0;
+        for(unsigned v=1;v<kVariants;++v){accepted[path][v]=result[v][path]==S_OK;count+=accepted[path][v];}
+        const char* verdict=!controlOk?"INCONCLUSIVE":count==kVariants-1?"ACCEPTED":count?"PARTIAL":"REJECTED";
+        char b[256];char* p=b;
+        p=put(p,"PLAY-D3D12 dxil-pso VERDICT path=");p=put(p,kPathNames[path]);
+        p=put(p," control=");p=putHex(p,(unsigned long)result[0][path]);
+        p=put(p," dxil-accepted=");p=putDec(p,count);p=put(p,"/4 ");p=put(p,verdict);
+        if(!controlOk)p=put(p," (the SM 5.0 DXBC control failed on this path: not a DXIL finding)");
+        emit(b,p);
+    }
+    // One sentence naming the axis, from the classic path (the stream path when
+    // classic did not run a valid control), so the console log reads without a table.
+    const unsigned path=result[0][0]==S_OK?0:1;
+    const bool* a=accepted[path];
+    const bool anyV14=a[1]||a[2],anyV18=a[3]||a[4],anyMd5=a[1]||a[3],anyZero=a[2]||a[4];
+    const bool controlOk=result[0][path]==S_OK;
+    const char* diagnosis=
+        !controlOk?"no usable control path: the PSO entry points themselves are refused, DXIL not isolated"
+        :(a[1]&&a[2]&&a[3]&&a[4])?"the runtime accepts guest DXIL SM 6.4 (any digest, validator 1.4 or 1.8)"
+        :(!anyV14&&!anyV18)?"every DXIL variant is refused while the SM 5.0 control passes: not the digest and not the validator version; remaining suspects are container validation, SM 6.4 itself, SFI0 flags or the PSV part"
+        :(a[1]&&a[2]&&!anyV18)?"validator 1.4 is accepted (any digest) and 1.8 (PSV runtime info 52) is refused: Mesa must not emit a validator newer than the device shader model"
+        :(a[1]&&!a[2]&&!anyV18)?"validator 1.4 with MD5 digest is accepted; both validator 1.8 (PSV runtime info 52) and zero digest are refused"
+        :(!a[1]&&a[2]&&!anyV18)?"validator 1.4 with zero digest is accepted; both validator 1.8 and MD5 digest are refused"
+        :(!anyV14&&a[3]&&a[4])?"validator 1.8 is accepted (any digest) and 1.4 is refused"
+        :(!anyV14&&a[3]&&!a[4])?"validator 1.8 with MD5 digest is accepted; both validator 1.4 and zero digest are refused"
+        :(!anyV14&&!a[3]&&a[4])?"validator 1.8 with zero digest is accepted; both validator 1.4 and MD5 digest are refused"
+        :(anyMd5&&!anyZero)?"the MD5 digest is accepted and the zero (unsigned) digest is refused"
+        :(anyZero&&!anyMd5)?"the zero (unsigned) digest is accepted and the MD5 digest is refused"
+        :"mixed result: read the per-variant lines";
+    {char b[384];char* p=b;
+     p=put(p,"PLAY-D3D12 dxil-pso DIAGNOSIS (");p=put(p,kPathNames[path]);p=put(p,") ");p=put(p,diagnosis);
+     emit(b,p);}
+    if(info)info->Release();
+    if(device2)device2->Release();
+}
 }
 
 extern "C" {
@@ -749,6 +988,10 @@ DWORD d3d12_entry() {
     bad.Width=32;
     if(!FAILED(device->CreateCommittedResource(&heapProps,D3D12_HEAP_FLAG_NONE,&bad,
             D3D12_RESOURCE_STATE_COMMON,nullptr,__uuidof(ID3D12Resource),(void**)&rejected)))return 31;
+
+    // The DXIL question (see fixture_d3d12_dxil): last, so a refusal or a fault
+    // here cannot hide any earlier stage, and it never changes the exit code.
+    fixture_d3d12_dxil::probe(device,rootSignature,kFormat,(unsigned)model.HighestShaderModel);
 
     CloseHandle(event);
     for(UINT i=0;i<kFrames;++i)targets[i]->Release();
