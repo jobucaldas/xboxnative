@@ -914,15 +914,24 @@ int opengl_entry() {
         glViewport(0, 0, resized.right, resized.bottom);
         glClearColor(0.0f, 0.5f, 0.25f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); glFinish();
         unsigned char resizedGot[4] = {9,9,9,9};   // sentinel: glReadPixels writes nothing outside the framebuffer
+        unsigned char outsideGot[4] = {9,9,9,9};   // pixel just outside the grown client rect must stay untouched
         glReadPixels(resized.right - 1, resized.bottom - 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, resizedGot);
-        {char line[224]; char* p = append(line, "PLAY-OPENGL STAGE resize-framebuffer old=");
+        glReadPixels(resized.right, resized.bottom, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, outsideGot);
+        {char line[256]; char* p = append(line, "PLAY-OPENGL STAGE resize-framebuffer old=");
          p = appendInt(p, before.right); *p++ = 'x'; p = appendInt(p, before.bottom);
          p = append(p, " new="); p = appendInt(p, resized.right); *p++ = 'x'; p = appendInt(p, resized.bottom);
          p = append(p, " got="); p = appendInt(p, resizedGot[0]); *p++ = ','; p = appendInt(p, resizedGot[1]);
          *p++ = ','; p = appendInt(p, resizedGot[2]); *p++ = ','; p = appendInt(p, resizedGot[3]);
-         p = append(p, " want=0,128,64,255\n"); *p = 0; emit(line);}
+         p = append(p, " want=0,128,64,255 outside="); p = appendInt(p, outsideGot[0]); *p++ = ',';
+         p = appendInt(p, outsideGot[1]); *p++ = ','; p = appendInt(p, outsideGot[2]); *p++ = ',';
+         p = appendInt(p, outsideGot[3]); *p++ = '\n'; *p = 0; emit(line);}
         if (resizedGot[0] != 0 || resizedGot[1] != 128 || resizedGot[2] != 64 || resizedGot[3] != 255)
             return stageFailure("resize-framebuffer", 22, "fresh-framebuffer-readback-mismatch");
+        if (outsideGot[0] != 9 || outsideGot[1] != 9 || outsideGot[2] != 9 || outsideGot[3] != 9)
+            return stageFailure("resize-framebuffer", 22, "framebuffer-oversized-past-client-rect");
+        // Restore the initial window and viewport so later stages see 320x240.
+        SetWindowPos(window, nullptr, 0, 0, 320, 240, SWP_NOZORDER | SWP_NOACTIVATE);
+        glViewport(0, 0, before.right, before.bottom);
         stagePass("resize-framebuffer", "client-size-and-readback=0,128,64,255");
 
         // MSAA resolve: a known-colour triangle covering a multisample renderbuffer
@@ -969,8 +978,12 @@ int opengl_entry() {
                     msaaBindRbo(GL_RENDERBUFFER, resolveRbo); rboStorage(GL_RENDERBUFFER, GL_RGBA8, 32, 32);
                     msaaBindFbo(GL_FRAMEBUFFER, resolveFbo);
                     msaaAttachRbo(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolveRbo);
-                    if (!complete || msaaCheckFbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                    if (!complete || msaaCheckFbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+                        msaaBindFbo(GL_FRAMEBUFFER, 0);
+                        msaaDeleteFbos(1, &msaaFbo); msaaDeleteFbos(1, &resolveFbo);
+                        msaaDeleteRbos(1, &msaaRbo); msaaDeleteRbos(1, &resolveRbo);
                         return stageFailure("msaa-resolve-readback", 24, "framebuffer-incomplete");
+                    }
                     msaaBindFbo(GL_FRAMEBUFFER, msaaFbo);
                     glViewport(0, 0, 32, 32);
                     glClearColor(0.0f, 0.0f, 0.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);   // a missed draw resolves to black
@@ -1012,25 +1025,35 @@ int opengl_entry() {
         }
     }
 
-    // Core 4.x: needs a driver that reports GL 4.0 or later (the console's d3d12
-    // reports 4.1). Below that the request cannot be satisfied, so the stage
-    // reports skipped with the detected version, never a pass; a driver that
-    // does report 4.x must create the context and draw, or the run is BLOCKED.
-    if (glMajor < 4) {
+    // Core 4.x: Mesa drivers can expose a lower compatibility profile (e.g. 3.1)
+    // while supporting a 4.1 core profile, so always probe wglCreateContextAttribsARB
+    // for 4.1 then 4.0 when available. If creation fails and the compat context was
+    // below 4.0, report skipped (never a pass); if the driver already advertised 4.x
+    // compat, failure to create the core context is BLOCKED.
+    auto createAttribs41 = (PFN_wglCreateContextAttribsARB)(uintptr_t)
+        wglGetProcAddress("wglCreateContextAttribsARB");
+    int minor41 = (glMajor > 4 || (glMajor == 4 && glMinor >= 1) || glMajor < 4) ? 1 : 0;
+    HANDLE_GL core41 = nullptr;
+    if (createAttribs41) {
+        int attrs41[] = {0x2091, 4, 0x2092, minor41, 0x9126, 1, 0};
+        core41 = createAttribs41(dc, nullptr, attrs41);
+        if (!core41 && minor41 == 1) {
+            minor41 = 0;
+            attrs41[3] = 0;
+            core41 = createAttribs41(dc, nullptr, attrs41);
+        }
+    }
+    if (!core41 && glMajor < 4) {
         char reason[96]; char* p = append(reason, "driver reports GL ");
         const char* v = version;
         if (v) while (*v && *v != ' ') *p++ = *v++; else *p++ = '?';
         p = append(p, ", below 4.0"); *p = 0;
         stageSkip("core41-draw", reason);
+    } else if (!createAttribs41) {
+        return stageFailure("core41-draw", 23, "wglCreateContextAttribsARB-missing");
+    } else if (!core41) {
+        return stageFailure("core41-draw", 23, "request-4.x-core-failed");
     } else {
-    auto createAttribs41 = (PFN_wglCreateContextAttribsARB)(uintptr_t)
-        wglGetProcAddress("wglCreateContextAttribsARB");
-    if (!createAttribs41) return stageFailure("core41-draw", 23, "wglCreateContextAttribsARB-missing");
-    // 4.1 when the driver reports it, else 4.0.
-    const int minor41 = glMinor >= 1 ? 1 : 0;
-    int attrs41[] = {0x2091, 4, 0x2092, minor41, 0x9126, 1, 0};
-    HANDLE_GL core41 = createAttribs41(dc, nullptr, attrs41);
-    if (!core41) return stageFailure("core41-draw", 23, "request-4.x-core-failed");
     if (!wglMakeCurrent(dc, core41)) return stageFailure("core41-draw", 23, "make-current-failed");
     const char* version41 = glGetString(GL_VERSION);
     auto getInteger41 = (PFN_glGetIntegerv)(uintptr_t)GetProcAddress(gl, "glGetIntegerv");
@@ -1081,8 +1104,12 @@ int opengl_entry() {
     unsigned char coreTexel[4] = {64,128,192,255};
     texImage(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, coreTexel);
     texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    const char* coreVs = "#version 410 core\nlayout(location=0) in vec2 pos; out vec2 uv; void main(){uv=pos*0.5+0.5; gl_Position=vec4(pos,0,1);}";
-    const char* sampleFs = "#version 410 core\nin vec2 uv; uniform sampler2D image; out vec4 frag; void main(){frag=texture(image,uv);} ";
+    const char* coreVs = minor41
+        ? "#version 410 core\nlayout(location=0) in vec2 pos; out vec2 uv; void main(){uv=pos*0.5+0.5; gl_Position=vec4(pos,0,1);}"
+        : "#version 400 core\nlayout(location=0) in vec2 pos; out vec2 uv; void main(){uv=pos*0.5+0.5; gl_Position=vec4(pos,0,1);}";
+    const char* sampleFs = minor41
+        ? "#version 410 core\nin vec2 uv; uniform sampler2D image; out vec4 frag; void main(){frag=texture(image,uv);} "
+        : "#version 400 core\nin vec2 uv; uniform sampler2D image; out vec4 frag; void main(){frag=texture(image,uv);} ";
     auto makeProgram = [&](const char* vsText, const char* fsText) -> uint32_t {
         uint32_t vs = createShader(GL_VERTEX_SHADER), fs = createShader(GL_FRAGMENT_SHADER);
         shaderSource(vs, 1, &vsText, nullptr); compileShader(vs);

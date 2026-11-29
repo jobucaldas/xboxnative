@@ -626,9 +626,9 @@ fi
 # patch 0001 clamps Present's interval). A host without the extension reports
 # the skipped line instead — a platform limit, never a pass.
 grep -qE 'PLAY-OPENGL STAGE swap-interval (set=1 got=1|skipped)' "$out/opengl.log"
-# New fixture stages follow every legacy stage above. A capability limitation on
-# Wine is reported explicitly as SKIP (wine), never as a pass; unexpected stage
-# failures remain failures.
+# New fixture stages follow every legacy stage above. Missing driver capabilities
+# are reported explicitly as `skipped (...)` lines, never as a pass; unexpected
+# stage failures remain failures.
 grep '^PLAY-OPENGL STAGE ' "$out/opengl.log"
 # wglShareLists and BC1 need no 4.1 driver, so they run on every host: the shared
 # VBO and texture must draw through the second context, and BC1 must read back its
