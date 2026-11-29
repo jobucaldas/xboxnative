@@ -388,4 +388,106 @@ static_assert(offsetof(D3D11_SO_DECLARATION_ENTRY,ComponentCount)==13,"Component
 static_assert(offsetof(D3D11_SO_DECLARATION_ENTRY,OutputSlot)==14,"OutputSlot offset");
 #endif
 
+// ---- Phase 6: the DXGI interfaces. IDXGIObject heads each vtable (SetPrivateData 3 .. GetParent 6).
+PROVE(IDXGISwapChainVtbl,SetPrivateData,3,4);
+PROVE(IDXGISwapChainVtbl,SetPrivateDataInterface,4,3);
+PROVE(IDXGISwapChainVtbl,GetPrivateData,5,4);
+PROVE(IDXGISwapChainVtbl,GetParent,6,3);
+PROVE(IDXGISwapChainVtbl,GetDevice,7,3);
+PROVE(IDXGISwapChainVtbl,GetContainingOutput,15,2);
+#define PROVE_OBJECT(vtbl) PROVE(vtbl,SetPrivateData,3,4); PROVE(vtbl,SetPrivateDataInterface,4,3); PROVE(vtbl,GetPrivateData,5,4); PROVE(vtbl,GetParent,6,3)
+PROVE_OBJECT(IDXGIFactoryVtbl);
+PROVE(IDXGIFactoryVtbl,EnumAdapters,7,3);
+PROVE(IDXGIFactoryVtbl,MakeWindowAssociation,8,3);
+PROVE(IDXGIFactoryVtbl,GetWindowAssociation,9,2);
+PROVE(IDXGIFactoryVtbl,CreateSwapChain,10,4);
+PROVE(IDXGIFactoryVtbl,CreateSoftwareAdapter,11,3);
+PROVE_OBJECT(IDXGIFactory1Vtbl);
+PROVE(IDXGIFactory1Vtbl,EnumAdapters,7,3);
+PROVE(IDXGIFactory1Vtbl,MakeWindowAssociation,8,3);
+PROVE(IDXGIFactory1Vtbl,GetWindowAssociation,9,2);
+PROVE(IDXGIFactory1Vtbl,CreateSwapChain,10,4);
+PROVE(IDXGIFactory1Vtbl,CreateSoftwareAdapter,11,3);
+PROVE(IDXGIFactory1Vtbl,EnumAdapters1,12,3);
+PROVE(IDXGIFactory1Vtbl,IsCurrent,13,1);
+PROVE_OBJECT(IDXGIAdapterVtbl);
+PROVE(IDXGIAdapterVtbl,EnumOutputs,7,3);
+PROVE(IDXGIAdapterVtbl,GetDesc,8,2);
+PROVE(IDXGIAdapterVtbl,CheckInterfaceSupport,9,3);
+PROVE_OBJECT(IDXGIAdapter1Vtbl);
+PROVE(IDXGIAdapter1Vtbl,EnumOutputs,7,3);
+PROVE(IDXGIAdapter1Vtbl,GetDesc,8,2);
+PROVE(IDXGIAdapter1Vtbl,CheckInterfaceSupport,9,3);
+PROVE(IDXGIAdapter1Vtbl,GetDesc1,10,2);
+PROVE_OBJECT(IDXGIOutputVtbl);
+PROVE(IDXGIOutputVtbl,GetDesc,7,2);
+PROVE(IDXGIOutputVtbl,GetDisplayModeList,8,5);
+PROVE(IDXGIOutputVtbl,FindClosestMatchingMode,9,4);
+PROVE(IDXGIOutputVtbl,WaitForVBlank,10,1);
+PROVE(IDXGIOutputVtbl,TakeOwnership,11,3);
+PROVE(IDXGIOutputVtbl,ReleaseOwnership,12,1);
+PROVE(IDXGIOutputVtbl,GetGammaControlCapabilities,13,2);
+PROVE(IDXGIOutputVtbl,SetGammaControl,14,2);
+PROVE(IDXGIOutputVtbl,GetGammaControl,15,2);
+PROVE(IDXGIOutputVtbl,SetDisplaySurface,16,2);
+PROVE(IDXGIOutputVtbl,GetDisplaySurfaceData,17,2);
+PROVE(IDXGIOutputVtbl,GetFrameStatistics,18,2);
+PROVE_OBJECT(IDXGIDeviceVtbl);
+PROVE(IDXGIDeviceVtbl,GetAdapter,7,2);
+PROVE(IDXGIDeviceVtbl,CreateSurface,8,6);
+PROVE(IDXGIDeviceVtbl,QueryResourceResidency,9,4);
+PROVE(IDXGIDeviceVtbl,SetGPUThreadPriority,10,2);
+PROVE(IDXGIDeviceVtbl,GetGPUThreadPriority,11,2);
+PROVE_OBJECT(IDXGIDevice1Vtbl);
+PROVE(IDXGIDevice1Vtbl,GetAdapter,7,2);
+PROVE(IDXGIDevice1Vtbl,CreateSurface,8,6);
+PROVE(IDXGIDevice1Vtbl,QueryResourceResidency,9,4);
+PROVE(IDXGIDevice1Vtbl,SetGPUThreadPriority,10,2);
+PROVE(IDXGIDevice1Vtbl,GetGPUThreadPriority,11,2);
+PROVE(IDXGIDevice1Vtbl,SetMaximumFrameLatency,12,2);
+PROVE(IDXGIDevice1Vtbl,GetMaximumFrameLatency,13,2);
+// Vtable sizes: the slot of the last method + 1 is the slot count the bridge registers.
+static_assert(sizeof(IDXGIFactoryVtbl)/sizeof(void*)==12,"IDXGIFactory has 12 slots");
+static_assert(sizeof(IDXGIFactory1Vtbl)/sizeof(void*)==14,"IDXGIFactory1 has 14 slots");
+static_assert(sizeof(IDXGIAdapterVtbl)/sizeof(void*)==10,"IDXGIAdapter has 10 slots");
+static_assert(sizeof(IDXGIAdapter1Vtbl)/sizeof(void*)==11,"IDXGIAdapter1 has 11 slots");
+static_assert(sizeof(IDXGIOutputVtbl)/sizeof(void*)==19,"IDXGIOutput has 19 slots");
+static_assert(sizeof(IDXGIDeviceVtbl)/sizeof(void*)==12,"IDXGIDevice has 12 slots");
+static_assert(sizeof(IDXGIDevice1Vtbl)/sizeof(void*)==14,"IDXGIDevice1 has 14 slots");
+// DXGI_MODE_DESC has no pointer: 28 bytes on both ABIs, so GetDisplayModeList and FindClosestMatchingMode copy it whole.
+static_assert(sizeof(DXGI_MODE_DESC)==28,"DXGI_MODE_DESC is seven DWORDs on both ABIs");
+static_assert(sizeof(DXGI_RESIDENCY)==4,"DXGI_RESIDENCY is one DWORD");
+#if defined(__i386__)
+// PE32 layouts the bridge writes field by field (SIZE_T and HMONITOR are 4 bytes here, 8 on x64).
+static_assert(sizeof(SIZE_T)==4 && sizeof(HMONITOR)==4,"PE32 pointer-sized members are 4 bytes");
+static_assert(sizeof(DXGI_ADAPTER_DESC)==292,"DXGI_ADAPTER_DESC is 292 bytes on PE32");
+static_assert(offsetof(DXGI_ADAPTER_DESC,Description)==0,"Description offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC,VendorId)==256,"VendorId offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC,DeviceId)==260,"DeviceId offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC,SubSysId)==264,"SubSysId offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC,Revision)==268,"Revision offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC,DedicatedVideoMemory)==272,"DedicatedVideoMemory offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC,DedicatedSystemMemory)==276,"DedicatedSystemMemory offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC,SharedSystemMemory)==280,"SharedSystemMemory offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC,AdapterLuid)==284,"AdapterLuid offset");
+static_assert(offsetof(LUID,LowPart)==0 && offsetof(LUID,HighPart)==4 && sizeof(LUID)==8,"LUID is {DWORD, LONG}");
+static_assert(sizeof(DXGI_ADAPTER_DESC1)==296,"DXGI_ADAPTER_DESC1 is 296 bytes on PE32");
+static_assert(offsetof(DXGI_ADAPTER_DESC1,Description)==0,"Description1 offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC1,DedicatedVideoMemory)==272,"DedicatedVideoMemory1 offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC1,SharedSystemMemory)==280,"SharedSystemMemory1 offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC1,AdapterLuid)==284,"AdapterLuid1 offset");
+static_assert(offsetof(DXGI_ADAPTER_DESC1,Flags)==292,"Flags offset");
+static_assert(sizeof(DXGI_OUTPUT_DESC)==92,"DXGI_OUTPUT_DESC is 92 bytes on PE32");
+static_assert(offsetof(DXGI_OUTPUT_DESC,DeviceName)==0,"DeviceName offset");
+static_assert(offsetof(DXGI_OUTPUT_DESC,DesktopCoordinates)==64,"DesktopCoordinates offset");
+static_assert(offsetof(DXGI_OUTPUT_DESC,AttachedToDesktop)==80,"AttachedToDesktop offset");
+static_assert(offsetof(DXGI_OUTPUT_DESC,Rotation)==84,"Rotation offset");
+static_assert(offsetof(DXGI_OUTPUT_DESC,Monitor)==88,"Monitor offset");
+#else
+// On x64 the same structs are wider, which is why the bridge cannot copy them whole.
+static_assert(sizeof(DXGI_ADAPTER_DESC)==304,"DXGI_ADAPTER_DESC is 304 bytes on x64");
+static_assert(sizeof(DXGI_ADAPTER_DESC1)==312,"DXGI_ADAPTER_DESC1 is 312 bytes on x64");
+static_assert(sizeof(DXGI_OUTPUT_DESC)==96,"DXGI_OUTPUT_DESC is 96 bytes on x64");
+#endif
+
 int main() { return 0; }

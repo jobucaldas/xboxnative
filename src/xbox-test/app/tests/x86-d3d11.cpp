@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <array>
 #include <cstring>
+#include <cwchar>
 #include <deque>
 #include <iterator>
 #include <map>
@@ -195,6 +196,11 @@ struct Fake {
     uint8_t raw[300] = {}; uint32_t raw_size = 0;       // the descriptor a view or state reports
     std::map<GUID, std::vector<uint8_t>, GuidLess> pdata;
     UINT exception_mode = 0; float min_lod = 0.0f;
+    // Phase 6 (DXGI): what QueryInterface and GetParent hand out (each with a reference), what the enumerators list, and the answers
+    std::vector<std::pair<GUID, Fake*>> qi; Fake* parent = nullptr; Fake* contained = nullptr;
+    std::vector<Fake*> adapters, outputs;
+    DXGI_ADAPTER_DESC1 adesc{}; DXGI_OUTPUT_DESC odesc{}; std::vector<DXGI_MODE_DESC> modes;
+    HWND window = nullptr; BOOL current = TRUE; INT gpu_priority = 0; UINT latency = 3;
 };
 static std::deque<Fake> g_pool;
 static void* vt_dev[std::size(x86::kD3D11DeviceNames)];
@@ -210,6 +216,13 @@ static void* vt_child[std::size(x86::kD3D11ChildNames)];   // shaders and the in
 static void* vt_state[std::size(x86::kD3D11StateNames)];
 static void* vt_dctx[std::size(x86::kD3D11ContextNames)];    // a deferred context: vt_ctx's fakes, but GetType says deferred
 static void* vt_clist[std::size(x86::kD3D11CommandListNames)];
+static void* vt_factory[std::size(x86::kDxgiFactoryNames)];    // a host that predates IDXGIFactory1
+static void* vt_factory1[std::size(x86::kDxgiFactory1Names)];
+static void* vt_adapter[std::size(x86::kDxgiAdapterNames)];
+static void* vt_adapter1[std::size(x86::kDxgiAdapter1Names)];
+static void* vt_output[std::size(x86::kDxgiOutputNames)];
+static void* vt_dxgidev[std::size(x86::kDxgiDeviceNames)];
+static void* vt_dxgidev1[std::size(x86::kDxgiDevice1Names)];
 static Fake* make(void** vt) { g_pool.emplace_back(); Fake* f = &g_pool.back(); f->vtbl = vt; f->id = int(g_pool.size()); return f; }
 static int idof(const void* p) { return p ? static_cast<const Fake*>(p)->id : 0; }
 static std::string boxs(const D3D11_BOX* b) { return b ? F("%u,%u,%u,%u,%u,%u", b->left, b->top, b->front, b->right, b->bottom, b->back) : "null"; }
@@ -326,10 +339,12 @@ static void c_Flush(Fake*) { LOGF("Flush"); }
 static Fake* g_dev_fake = nullptr;   // the device every GetDevice hands out (with the reference COM gives)
 template<class T> static void hand_out(Fake* f, T** out) { if (f) ++f->refs; *out = reinterpret_cast<T*>(f); }
 static void ch_GetDevice(Fake*, ID3D11Device** out) { hand_out(g_dev_fake, out); }
+static Fake* g_dxgi_dev = nullptr; static Fake* g_dxgi_dev1 = nullptr;   // what GetDevice hands out for IDXGIDevice / IDXGIDevice1
 static HRESULT s_GetDevice(Fake*, REFIID riid, void** out) {
-    LOGF("SwapChain GetDevice iid=%s", IsEqualGUID(riid, __uuidof(ID3D11Device)) ? "ID3D11Device" : "other");
+    const bool d1 = IsEqualGUID(riid, __uuidof(IDXGIDevice1)), d0 = IsEqualGUID(riid, __uuidof(IDXGIDevice));
+    LOGF("SwapChain GetDevice iid=%s", IsEqualGUID(riid, __uuidof(ID3D11Device)) ? "ID3D11Device" : d1 ? "IDXGIDevice1" : d0 ? "IDXGIDevice" : "other");
     HRESULT hr = take_hr(); *out = nullptr;
-    if (SUCCEEDED(hr)) hand_out(g_dev_fake, reinterpret_cast<ID3D11Device**>(out));
+    if (SUCCEEDED(hr)) hand_out(d1 ? g_dxgi_dev1 : d0 ? g_dxgi_dev : g_dev_fake, reinterpret_cast<ID3D11Device**>(out));
     return hr;
 }
 static void v_GetResource(Fake* f, ID3D11Resource** out) { hand_out(f->link, out); }
@@ -577,6 +592,94 @@ static void c_OMGetRenderTargetsAndUnorderedAccessViews(Fake*, UINT nr, ID3D11Re
     if (uav) for (UINT i = 0; i < nu; ++i) hand_out(uav_start + i < 4 ? g_bound.uav[uav_start + i] : nullptr, &uav[i]);
 }
 
+// ---- Phase 6 fakes: DXGI factory, adapter, output and device. A fake's QueryInterface and GetParent hand out the objects
+// named in its `qi` / `parent` (each with a reference), so a test builds the object graph a real host would have.
+static const char* iid_name(REFIID iid) {
+    static const struct { GUID id; const char* name; } names[] = {
+        {__uuidof(IUnknown), "IUnknown"}, {__uuidof(IDXGIObject), "IDXGIObject"}, {__uuidof(IDXGIFactory), "IDXGIFactory"},
+        {__uuidof(IDXGIFactory1), "IDXGIFactory1"}, {__uuidof(IDXGIAdapter), "IDXGIAdapter"}, {__uuidof(IDXGIAdapter1), "IDXGIAdapter1"},
+        {__uuidof(IDXGIOutput), "IDXGIOutput"}, {__uuidof(IDXGIDevice), "IDXGIDevice"}, {__uuidof(IDXGIDevice1), "IDXGIDevice1"},
+        {__uuidof(ID3D11Device), "ID3D11Device"}, {__uuidof(IDXGISwapChain), "IDXGISwapChain"}};
+    for (const auto& n : names) if (IsEqualGUID(iid, n.id)) return n.name;
+    return "other";
+}
+static HRESULT qi_lookup(Fake* f, REFIID iid, void** out) {
+    *out = nullptr;
+    for (auto& entry : f->qi) if (IsEqualGUID(iid, entry.first)) { ++entry.second->refs; *out = entry.second; return S_OK; }
+    return E_NOINTERFACE;
+}
+static HRESULT x_QueryInterface(Fake* f, REFIID iid, void** out) { LOGF("QueryInterface id=%d iid=%s", f->id, iid_name(iid)); return qi_lookup(f, iid, out); }
+static HRESULT x_GetParent(Fake* f, REFIID iid, void** out) {
+    LOGF("GetParent id=%d iid=%s", f->id, iid_name(iid));
+    *out = nullptr;
+    return f->parent ? qi_lookup(f->parent, iid, out) : E_NOINTERFACE;
+}
+// Registers `object` as answering every IID in `iids`, itself.
+static void answers(Fake* object, std::initializer_list<GUID> iids) { for (const GUID& g : iids) object->qi.push_back({g, object}); }
+template<class T> static HRESULT enumerate(const std::vector<Fake*>& list, UINT i, T** out) {
+    *out = nullptr;
+    if (i >= list.size()) return HRESULT(0x887A0002u);   // DXGI_ERROR_NOT_FOUND
+    hand_out(list[i], out); return S_OK;
+}
+static HRESULT x_EnumAdapters(Fake* f, UINT i, IDXGIAdapter** out) { LOGF("EnumAdapters id=%d i=%u", f->id, i); return enumerate(f->adapters, i, out); }
+static HRESULT x_EnumAdapters1(Fake* f, UINT i, IDXGIAdapter1** out) { LOGF("EnumAdapters1 id=%d i=%u", f->id, i); return enumerate(f->adapters, i, out); }
+static HRESULT x_EnumOutputs(Fake* f, UINT i, IDXGIOutput** out) { LOGF("EnumOutputs id=%d i=%u", f->id, i); return enumerate(f->outputs, i, out); }
+static HRESULT x_MakeWindowAssociation(Fake* f, HWND w, UINT flags) { LOGF("MakeWindowAssociation id=%d hwnd=%llx flags=%u", f->id, (unsigned long long)uintptr_t(w), flags); f->window = w; return take_hr(); }
+static HRESULT x_GetWindowAssociation(Fake* f, HWND* w) { LOGF("GetWindowAssociation id=%d", f->id); HRESULT hr = take_hr(); if (SUCCEEDED(hr)) *w = f->window; return hr; }
+static Fake* g_chain = nullptr;   // the swap chain the last factory CreateSwapChain made
+static HRESULT x_CreateSwapChain(Fake* f, IUnknown* device, DXGI_SWAP_CHAIN_DESC* d, IDXGISwapChain** out) {
+    LOGF("FactoryCreateSwapChain id=%d device=%d %ux%u buffers=%u hwnd=%llx windowed=%d", f->id, idof(device), d->BufferDesc.Width, d->BufferDesc.Height, d->BufferCount,
+         (unsigned long long)uintptr_t(d->OutputWindow), int(d->Windowed));
+    HRESULT hr = take_hr(); g_chain = nullptr;
+    if (SUCCEEDED(hr)) { g_chain = make(vt_swap); g_chain->parent = f; }
+    return give(hr, g_chain, out);
+}
+static BOOL x_IsCurrent(Fake* f) { LOGF("IsCurrent id=%d", f->id); return f->current; }
+static HRESULT a_GetDesc(Fake* f, DXGI_ADAPTER_DESC* d) {
+    LOGF("AdapterGetDesc id=%d", f->id);
+    HRESULT hr = take_hr(); if (FAILED(hr)) return hr;
+    std::memcpy(d->Description, f->adesc.Description, sizeof d->Description);
+    d->VendorId = f->adesc.VendorId; d->DeviceId = f->adesc.DeviceId; d->SubSysId = f->adesc.SubSysId; d->Revision = f->adesc.Revision;
+    d->DedicatedVideoMemory = f->adesc.DedicatedVideoMemory; d->DedicatedSystemMemory = f->adesc.DedicatedSystemMemory;
+    d->SharedSystemMemory = f->adesc.SharedSystemMemory; d->AdapterLuid = f->adesc.AdapterLuid;
+    return hr;
+}
+static HRESULT a_GetDesc1(Fake* f, DXGI_ADAPTER_DESC1* d) { LOGF("AdapterGetDesc1 id=%d", f->id); HRESULT hr = take_hr(); if (SUCCEEDED(hr)) *d = f->adesc; return hr; }
+static HRESULT a_CheckInterfaceSupport(Fake* f, REFGUID iid, LARGE_INTEGER* version) {
+    LOGF("CheckInterfaceSupport id=%d iid=%s version=%s", f->id, iid_name(iid), version ? "ptr" : "null");
+    HRESULT hr = take_hr(); if (SUCCEEDED(hr) && version) version->QuadPart = 0x000A000900080007ll;
+    return hr;
+}
+static HRESULT o_GetDesc(Fake* f, DXGI_OUTPUT_DESC* d) { LOGF("OutputGetDesc id=%d", f->id); HRESULT hr = take_hr(); if (SUCCEEDED(hr)) *d = f->odesc; return hr; }
+// DXGI's list contract: no array only counts; an array shorter than the list is filled and answers MORE_DATA; *n is left as asked.
+static HRESULT o_GetDisplayModeList(Fake* f, DXGI_FORMAT fmt, UINT flags, UINT* n, DXGI_MODE_DESC* modes) {
+    LOGF("GetDisplayModeList id=%d fmt=%u flags=%u n=%u modes=%s", f->id, unsigned(fmt), flags, *n, modes ? "ptr" : "null");
+    HRESULT hr = take_hr(); if (FAILED(hr)) return hr;
+    if (!modes) { *n = UINT(f->modes.size()); return S_OK; }
+    for (UINT i = 0; i < *n && i < f->modes.size(); ++i) modes[i] = f->modes[i];
+    if (*n < f->modes.size()) return HRESULT(0x887A0003u);   // DXGI_ERROR_MORE_DATA
+    *n = UINT(f->modes.size()); return S_OK;
+}
+static HRESULT o_FindClosestMatchingMode(Fake* f, const DXGI_MODE_DESC* want, DXGI_MODE_DESC* closest, IUnknown* device) {
+    LOGF("FindClosestMatchingMode id=%d %ux%u fmt=%u refresh=%u/%u device=%d", f->id, want->Width, want->Height, unsigned(want->Format), want->RefreshRate.Numerator, want->RefreshRate.Denominator, idof(device));
+    HRESULT hr = take_hr(); if (FAILED(hr)) return hr;
+    *closest = *want; closest->Width = 1920; closest->Height = 1080; closest->RefreshRate = {60000, 1000};
+    return hr;
+}
+static HRESULT o_WaitForVBlank(Fake* f) { LOGF("WaitForVBlank id=%d", f->id); return take_hr(); }
+static HRESULT g_GetAdapter(Fake* f, IDXGIAdapter** out) { LOGF("DeviceGetAdapter id=%d", f->id); HRESULT hr = take_hr(); *out = nullptr; if (SUCCEEDED(hr)) hand_out(f->adapters.at(0), out); return hr; }
+static HRESULT g_QueryResourceResidency(Fake* f, IUnknown* const* res, DXGI_RESIDENCY* status, UINT n) {
+    LOGF("QueryResourceResidency id=%d n=%u r0=%d r1=%d", f->id, n, n > 0 ? idof(res[0]) : 0, n > 1 ? idof(res[1]) : 0);
+    HRESULT hr = take_hr(); if (FAILED(hr)) return hr;
+    for (UINT i = 0; i < n; ++i) status[i] = DXGI_RESIDENCY(1 + i % 3);
+    return hr;
+}
+static HRESULT g_SetGPUThreadPriority(Fake* f, INT p) { LOGF("SetGPUThreadPriority id=%d p=%d", f->id, int(p)); f->gpu_priority = p; return take_hr(); }
+static HRESULT g_GetGPUThreadPriority(Fake* f, INT* p) { LOGF("GetGPUThreadPriority id=%d", f->id); HRESULT hr = take_hr(); if (SUCCEEDED(hr)) *p = f->gpu_priority; return hr; }
+static HRESULT g_SetMaximumFrameLatency(Fake* f, UINT n) { LOGF("SetMaximumFrameLatency id=%d n=%u", f->id, n); f->latency = n; return take_hr(); }
+static HRESULT g_GetMaximumFrameLatency(Fake* f, UINT* n) { LOGF("GetMaximumFrameLatency id=%d", f->id); HRESULT hr = take_hr(); if (SUCCEEDED(hr)) *n = f->latency; return hr; }
+static HRESULT s_GetContainingOutput(Fake* f, IDXGIOutput** out) { LOGF("GetContainingOutput id=%d", f->id); HRESULT hr = take_hr(); *out = nullptr; if (SUCCEEDED(hr)) hand_out(f->contained, out); return hr; }
+
 template<size_t N> static void fill(void* (&vt)[N]) {
     for (auto& s : vt) s = reinterpret_cast<void*>(&f_trap);
     vt[1] = reinterpret_cast<void*>(&f_AddRef); vt[2] = reinterpret_cast<void*>(&f_Release);
@@ -686,6 +789,37 @@ static void init_fakes() {
     put(vt_ctx, cn, "DSGetShaderResources", FN(c_DSGetShaderResources)); put(vt_ctx, cn, "DSGetShader", FN(c_DSGetShader));
     put(vt_ctx, cn, "DSGetSamplers", FN(c_DSGetSamplers)); put(vt_ctx, cn, "DSGetConstantBuffers", FN(c_DSGetConstantBuffers));
     std::memcpy(vt_dctx, vt_ctx, sizeof vt_ctx);   // a deferred context records through the same fakes
+
+    // Phase 6
+    fill(vt_factory); fill(vt_factory1); fill(vt_adapter); fill(vt_adapter1); fill(vt_output); fill(vt_dxgidev); fill(vt_dxgidev1);
+    vt_dev[0] = FN(x_QueryInterface);
+    put(vt_swap, sn, "GetParent", FN(x_GetParent)); put(vt_swap, sn, "GetContainingOutput", FN(s_GetContainingOutput));
+#define DXGI_OBJECT(vt, names) vt[0] = FN(x_QueryInterface); put(vt, names, "GetParent", FN(x_GetParent)); \
+    put(vt, names, "SetPrivateData", FN(pd_SetPrivateData)); put(vt, names, "GetPrivateData", FN(pd_GetPrivateData))
+#define DXGI_FACTORY(vt, names) DXGI_OBJECT(vt, names); put(vt, names, "EnumAdapters", FN(x_EnumAdapters)); \
+    put(vt, names, "MakeWindowAssociation", FN(x_MakeWindowAssociation)); put(vt, names, "GetWindowAssociation", FN(x_GetWindowAssociation)); \
+    put(vt, names, "CreateSwapChain", FN(x_CreateSwapChain))
+#define DXGI_ADAPTER(vt, names) DXGI_OBJECT(vt, names); put(vt, names, "EnumOutputs", FN(x_EnumOutputs)); \
+    put(vt, names, "GetDesc", FN(a_GetDesc)); put(vt, names, "CheckInterfaceSupport", FN(a_CheckInterfaceSupport))
+#define DXGI_DEVICE(vt, names) DXGI_OBJECT(vt, names); put(vt, names, "GetAdapter", FN(g_GetAdapter)); \
+    put(vt, names, "QueryResourceResidency", FN(g_QueryResourceResidency)); put(vt, names, "SetGPUThreadPriority", FN(g_SetGPUThreadPriority)); \
+    put(vt, names, "GetGPUThreadPriority", FN(g_GetGPUThreadPriority))
+    DXGI_FACTORY(vt_factory, x86::kDxgiFactoryNames);
+    DXGI_FACTORY(vt_factory1, x86::kDxgiFactory1Names);
+    put(vt_factory1, x86::kDxgiFactory1Names, "EnumAdapters1", FN(x_EnumAdapters1)); put(vt_factory1, x86::kDxgiFactory1Names, "IsCurrent", FN(x_IsCurrent));
+    DXGI_ADAPTER(vt_adapter, x86::kDxgiAdapterNames);
+    DXGI_ADAPTER(vt_adapter1, x86::kDxgiAdapter1Names);
+    put(vt_adapter1, x86::kDxgiAdapter1Names, "GetDesc1", FN(a_GetDesc1));
+    DXGI_OBJECT(vt_output, x86::kDxgiOutputNames);
+    put(vt_output, x86::kDxgiOutputNames, "GetDesc", FN(o_GetDesc)); put(vt_output, x86::kDxgiOutputNames, "GetDisplayModeList", FN(o_GetDisplayModeList));
+    put(vt_output, x86::kDxgiOutputNames, "FindClosestMatchingMode", FN(o_FindClosestMatchingMode)); put(vt_output, x86::kDxgiOutputNames, "WaitForVBlank", FN(o_WaitForVBlank));
+    DXGI_DEVICE(vt_dxgidev, x86::kDxgiDeviceNames);
+    DXGI_DEVICE(vt_dxgidev1, x86::kDxgiDevice1Names);
+    put(vt_dxgidev1, x86::kDxgiDevice1Names, "SetMaximumFrameLatency", FN(g_SetMaximumFrameLatency)); put(vt_dxgidev1, x86::kDxgiDevice1Names, "GetMaximumFrameLatency", FN(g_GetMaximumFrameLatency));
+#undef DXGI_DEVICE
+#undef DXGI_ADAPTER
+#undef DXGI_FACTORY
+#undef DXGI_OBJECT
 }
 
 // A flat guest: stack, a data window, and a probe window that ends at an unmapped page, so a
@@ -1137,23 +1271,28 @@ static void test_routes() {
     // ---- IDXGISwapChain: SetFullscreenState 10, GetFullscreenState 11, ResizeTarget 14
     r = e.call("IDXGISwapChain", 10, {sw_g, 1, 0}); HR(r, S_OK); LOG("SetFullscreenState fs=1 target=0");
     g_hr = HRESULT(0x887A0022u); r = e.call("IDXGISwapChain", 10, {sw_g, 0, 0}); HR(r, 0x887A0022u); LOG("SetFullscreenState fs=0 target=0");   // the host's HRESULT crosses
-    g_gaps.clear(); r = e.call("IDXGISwapChain", 10, {sw_g, 1, 0x1234});   // an IDXGIOutput has no guest proxy
-    HR(r, x86::D3D11_GAP_HRESULT); LOG();
-    EXPECT(g_gaps.size() == 1 && g_gaps[0] == "x86 D3D11 gap: IDXGISwapChain::SetFullscreenState target output", "gap line %s", g_gaps.empty() ? "(none)" : g_gaps[0].c_str());
+    {   // the target is an IDXGIOutput proxy; any other proxy is refused without asking the host
+        Fake* target = make(vt_output); const uint32_t target_g = e.proxy("IDXGIOutput", target);
+        r = e.call("IDXGISwapChain", 10, {sw_g, 1, target_g}); HR(r, S_OK); LOG(F("SetFullscreenState fs=1 target=%d", target->id));
+        r = e.call("IDXGISwapChain", 10, {sw_g, 1, buf_g}); HR(r, E_INVALIDARG); LOG();
+        e.host.com.guest_release(e.host.com.by_guest(target_g));
+    }
     {
         uint32_t fs = e.words({0xFFFF, 0xDEADBEEFu});
         g_fullscreen = FALSE;   // windowed: S_OK, FALSE, and a null target
         r = e.call("IDXGISwapChain", 11, {sw_g, fs, fs + 4}); HR(r, S_OK); LOG("GetFullscreenState fs=ptr target=ptr");
         EXPECT(e.mem.r32(fs) == 0 && e.mem.r32(fs + 4) == 0, "windowed: fullscreen %u target 0x%08x", e.mem.r32(fs), e.mem.r32(fs + 4));
-        g_fullscreen = TRUE;    // fullscreen: a BOOL-only query is fine, one that asks for the output cannot be answered
+        g_fullscreen = TRUE;    // fullscreen: a BOOL-only query asks for no output; one that asks gets the output as an IDXGIOutput proxy
         e.mem.w32(fs + 4, 0xDEADBEEFu);
         r = e.call("IDXGISwapChain", 11, {sw_g, fs, 0}); HR(r, S_OK); LOG("GetFullscreenState fs=ptr target=null");
         EXPECT(e.mem.r32(fs) == 1, "fullscreen %u", e.mem.r32(fs));
         g_gaps.clear(); g_output = nullptr;
-        r = e.call("IDXGISwapChain", 11, {sw_g, fs, fs + 4}); HR(r, x86::D3D11_GAP_HRESULT); LOG("GetFullscreenState fs=ptr target=ptr");
-        EXPECT(g_output && g_output->refs == 0, "the host output is released (refs %d)", g_output ? g_output->refs : -1);
-        EXPECT(e.mem.r32(fs) == 1 && e.mem.r32(fs + 4) == 0, "fullscreen %u target 0x%08x", e.mem.r32(fs), e.mem.r32(fs + 4));
-        EXPECT(g_gaps.size() == 1 && g_gaps[0] == "x86 D3D11 gap: IDXGISwapChain::GetFullscreenState target output", "gap line %s", g_gaps.empty() ? "(none)" : g_gaps[0].c_str());
+        r = e.call("IDXGISwapChain", 11, {sw_g, fs, fs + 4}); HR(r, S_OK); LOG("GetFullscreenState fs=ptr target=ptr");
+        EXPECT(e.mem.r32(fs) == 1 && std::string(e.iface_of(fs + 4)) == "IDXGIOutput", "fullscreen %u target is %s", e.mem.r32(fs), e.iface_of(fs + 4));
+        EXPECT(g_output && g_output->refs == 1, "the proxy owns the host output's one reference (refs %d)", g_output ? g_output->refs : -1);
+        EXPECT(g_gaps.empty(), "the output is bridged, not a gap");
+        e.host.com.guest_release(e.host.com.by_guest(e.mem.r32(fs + 4)));
+        EXPECT(g_output->refs == 0, "releasing the output proxy releases the host output (refs %d)", g_output->refs);
         r = e.call("IDXGISwapChain", 11, {sw_g, 0, 0}); HR(r, S_OK); LOG("GetFullscreenState fs=ptr target=null");
         g_fullscreen = FALSE;
     }
@@ -1643,7 +1782,7 @@ static void test_phase3() {
 
     // ---- IDXGISwapChain::GetDevice (slot 7): {this, riid, out}
     {
-        const GUID dev_iid = __uuidof(ID3D11Device), unk_iid = __uuidof(IUnknown), other_iid = __uuidof(IDXGIDevice);
+        const GUID dev_iid = __uuidof(ID3D11Device), unk_iid = __uuidof(IUnknown), other_iid = __uuidof(ID3D11DeviceContext);   // a context is not the swap chain's device
         const uint32_t dev_iid_g = e.put(&dev_iid, sizeof dev_iid), unk_iid_g = e.put(&unk_iid, sizeof unk_iid), other_iid_g = e.put(&other_iid, sizeof other_iid);
         const int refs = dev->refs; const unsigned guest = gref(dev_g);
         e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 7, {sw_g, dev_iid_g, out}); HR(r, S_OK); LOG("SwapChain GetDevice iid=ID3D11Device");
@@ -1651,7 +1790,7 @@ static void test_phase3() {
         e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 7, {sw_g, unk_iid_g, out}); HR(r, S_OK); LOG("SwapChain GetDevice iid=ID3D11Device");   // IUnknown is the same device proxy
         EXPECT(e.mem.r32(out) == dev_g && dev->refs == refs && gref(dev_g) == guest + 2, "IUnknown: out 0x%08x host refs %d->%d", e.mem.r32(out), refs, dev->refs);
         e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 7, {sw_g, other_iid_g, out}); HR(r, E_NOINTERFACE); LOG();   // no proxy for it: not asked, nothing leaked
-        EXPECT(e.mem.r32(out) == 0 && dev->refs == refs && gref(dev_g) == guest + 2, "IDXGIDevice: out 0x%08x host refs %d->%d", e.mem.r32(out), refs, dev->refs);
+        EXPECT(e.mem.r32(out) == 0 && dev->refs == refs && gref(dev_g) == guest + 2, "unbridged IID: out 0x%08x host refs %d->%d", e.mem.r32(out), refs, dev->refs);
         r = e.call("IDXGISwapChain", 7, {sw_g, 0, out}); HR(r, E_POINTER);
         r = e.call("IDXGISwapChain", 7, {sw_g, dev_iid_g, 0}); HR(r, E_POINTER); LOG();
         EXPECT(faults([&] { e.call("IDXGISwapChain", 7, {sw_g, dev_iid_g, 0xDEAD0000u}); }), "a bad output pointer faults"); LOG();
@@ -2308,6 +2447,554 @@ static void test_phase5() {
     }
 }
 
+// ---- Phase 6 routes: dxgi.dll exports, the factory/adapter/output/device proxies and their links to the D3D11 proxies
+static void test_phase6() {
+    Env e;
+    x86::Registry reg; x86::register_d3d11(reg, e.host);   // re-registers the interfaces (no proxy exists yet) and adds the exports
+    auto release = [&](uint32_t g) { e.host.com.guest_release(e.host.com.by_guest(g)); };
+    auto gref = [&](uint32_t g) { return e.host.com.by_guest(g).guest_refs; };
+    auto iface_at = [&](uint32_t slot_addr) { return std::string(e.iface_of(slot_addr)); };
+    auto export_call = [&](const char* dll, const char* name, std::initializer_list<uint32_t> args) {
+        const auto& t = reg.map.at({dll, x86::Registry::key_sym(name)});
+        EXPECT(t.argc == args.size(), "%s registered argc %u, call passes %zu", name, t.argc, args.size());
+        e.cpu.reg[x86::ESP] = Env::STACK + 0x800; unsigned i = 0;
+        for (uint32_t a : args) e.mem.w32(e.cpu.reg[x86::ESP] + 4 + 4 * i++, a);
+        return t.fn(e.cpu);
+    };
+    auto guest_equals = [&](uint32_t at, const void* p, size_t n) { auto b = e.mem.read_bytes(at, uint32_t(n)); return std::memcmp(b.data(), p, n) == 0; };
+    auto all_bytes = [&](uint32_t at, uint32_t n, uint8_t v) { auto b = e.mem.read_bytes(at, n); return std::all_of(b.begin(), b.end(), [v](uint8_t x) { return x == v; }); };
+    auto filled = [&](uint32_t n, uint8_t v = 0xEE) { std::vector<uint8_t> bytes(n, v); return e.put(bytes.data(), n); };
+    const GUID I_UNK = __uuidof(IUnknown), I_OBJ = __uuidof(IDXGIObject), I_FAC = __uuidof(IDXGIFactory), I_FAC1 = __uuidof(IDXGIFactory1);
+    const GUID I_AD = __uuidof(IDXGIAdapter), I_AD1 = __uuidof(IDXGIAdapter1), I_OUT = __uuidof(IDXGIOutput);
+    const GUID I_DXD = __uuidof(IDXGIDevice), I_DXD1 = __uuidof(IDXGIDevice1), I_D3D = __uuidof(ID3D11Device), I_CTX = __uuidof(ID3D11DeviceContext);
+    const GUID I_SWAP = __uuidof(IDXGISwapChain);
+    const GUID I_FAC2 = {0x50c83a1c, 0xe072, 0x4c48, {0x87, 0xb0, 0x36, 0x30, 0xfa, 0x36, 0xa6, 0xd0}};   // IDXGIFactory2: no proxy
+    auto guid_g = [&](const GUID& g) { return e.put(&g, sizeof g); };
+    const uint32_t INVALID_CALL = 0x887A0001u, NOT_FOUND = 0x887A0002u, MORE_DATA = 0x887A0003u, UNSUPPORTED = 0x887A0004u;
+
+    // The object graph a real host has: factory <- adapters <- output, device -> adapter, each interface answering for its IIDs.
+    Fake* fac = make(vt_factory1); Fake* fac0 = make(vt_factory);   // fac0 is a host that predates IDXGIFactory1
+    Fake* ad = make(vt_adapter1); Fake* ad2 = make(vt_adapter1); Fake* ad0 = make(vt_adapter);
+    Fake* out0 = make(vt_output); Fake* dev = make(vt_dev); Fake* dx = make(vt_dxgidev); Fake* dx1 = make(vt_dxgidev1);
+    g_dev_fake = dev; g_dxgi_dev = dx; g_dxgi_dev1 = dx1;
+    answers(fac, {I_UNK, I_OBJ, I_FAC, I_FAC1}); answers(fac0, {I_UNK, I_OBJ, I_FAC});
+    answers(ad, {I_UNK, I_OBJ, I_AD, I_AD1}); answers(ad2, {I_UNK, I_OBJ, I_AD, I_AD1}); answers(ad0, {I_UNK, I_OBJ, I_AD});
+    answers(out0, {I_UNK, I_OBJ, I_OUT});
+    auto wire_devices = [&] {
+        dev->qi.clear(); dx->qi.clear(); dx1->qi.clear();
+        answers(dev, {I_UNK, I_D3D}); dev->qi.push_back({I_DXD, dx}); dev->qi.push_back({I_DXD1, dx1});
+        answers(dx, {I_UNK, I_OBJ, I_DXD}); dx->qi.push_back({I_DXD1, dx1}); dx->qi.push_back({I_D3D, dev});
+        answers(dx1, {I_UNK, I_OBJ, I_DXD, I_DXD1}); dx1->qi.push_back({I_D3D, dev});
+    };
+    wire_devices();
+    fac->adapters = {ad, ad2}; fac0->adapters = {ad0};
+    ad->parent = fac; ad2->parent = fac; ad0->parent = fac0; out0->parent = ad; dx->parent = ad; dx1->parent = ad;
+    dx->adapters = {ad}; dx1->adapters = {ad}; ad->outputs = {out0}; ad0->outputs = {out0};
+    DXGI_ADAPTER_DESC1& d1 = ad->adesc;
+    std::wcsncpy(d1.Description, L"Xbox Test GPU", 127);
+    d1.VendorId = 0x1002; d1.DeviceId = 0x73BF; d1.SubSysId = 0xA1B2C3D4u; d1.Revision = 0xC1;
+    d1.DedicatedVideoMemory = 0x180000000ull;                                   // 6 GiB: more than a PE32 SIZE_T holds
+    d1.DedicatedSystemMemory = 0x1234; d1.SharedSystemMemory = 0x200000000ull;  // 8 GiB
+    d1.AdapterLuid.LowPart = 0xAABBCCDDu; d1.AdapterLuid.HighPart = 0x11223344; d1.Flags = 2;
+    ad0->adesc = d1; ad0->adesc.DedicatedVideoMemory = 0x100000000ull;           // exactly 4 GiB is already one past UINT32_MAX
+    ad2->adesc = d1; ad2->adesc.DedicatedVideoMemory = 0x40000000u; ad2->adesc.SharedSystemMemory = 0xFFFFFFFFull;   // fits: copied, not clamped
+    std::wcsncpy(out0->odesc.DeviceName, L"\\\\.\\DISPLAY1", 31);
+    out0->odesc.DesktopCoordinates = {0, 0, 1920, 1080}; out0->odesc.AttachedToDesktop = TRUE;
+    out0->odesc.Rotation = DXGI_MODE_ROTATION_IDENTITY; out0->odesc.Monitor = reinterpret_cast<HMONITOR>(uintptr_t(0x123456789ull));   // wider than a guest HMONITOR
+    for (UINT i = 0; i < 3; ++i) { DXGI_MODE_DESC m{}; m.Width = 1280 + 320 * i; m.Height = 720 + 180 * i; m.RefreshRate = {60 + i, 1}; m.Format = DXGI_FORMAT_R8G8B8A8_UNORM; out0->modes.push_back(m); }
+
+    e.host.window_handles[0x1000] = 0x77AA;
+    e.host.d3d9_window = [&](uint32_t t) -> uintptr_t { auto it = e.host.window_handles.find(t); return it == e.host.window_handles.end() ? 0 : it->second; };
+    e.host.dxgi_create_factory = [&](const void* iid, void** o, bool factory1) -> uint32_t {
+        LOGF("host CreateDXGIFactory%s iid=%s", factory1 ? "1" : "", iid_name(*static_cast<const GUID*>(iid)));
+        HRESULT hr = take_hr(); *o = nullptr;
+        if (SUCCEEDED(hr)) hand_out(fac, o);
+        return uint32_t(hr);
+    };
+    uint32_t r, out = e.alloc(4);
+
+    // ---- dxgi.dll!CreateDXGIFactory / CreateDXGIFactory1 {riid, ppFactory}
+    for (bool one : {false, true}) {
+        const char* name = one ? "CreateDXGIFactory1" : "CreateDXGIFactory";
+        const std::string tag = one ? "1" : "";
+        for (const GUID* iid : {&I_FAC, &I_FAC1, &I_OBJ, &I_UNK}) {
+            const bool wants1 = IsEqualGUID(*iid, I_FAC1);
+            const int refs = fac->refs;
+            e.mem.w32(out, 0x1234); r = export_call("dxgi.dll", name, {guid_g(*iid), out});
+            HR(r, S_OK); LOG(F("host CreateDXGIFactory%s iid=%s", tag.c_str(), wants1 ? "IDXGIFactory1" : "IDXGIFactory"));
+            const uint32_t g = e.mem.r32(out);
+            EXPECT(g && iface_at(out) == (wants1 ? "IDXGIFactory1" : "IDXGIFactory"), "%s(%s): proxy %s", name, iid_name(*iid), g ? iface_at(out).c_str() : "(null)");
+            EXPECT(fac->refs == refs + 1, "%s(%s): the proxy owns one host reference (refs %d -> %d)", name, iid_name(*iid), refs, fac->refs);
+            if (g) release(g);
+            EXPECT(fac->refs == refs, "%s(%s): releasing the proxy returns the host factory (refs %d)", name, iid_name(*iid), fac->refs);
+        }
+        e.mem.w32(out, 0x1234); r = export_call("dxgi.dll", name, {guid_g(I_FAC2), out});   // a newer factory has no proxy: the host is not asked
+        HR(r, E_NOINTERFACE); LOG(); EXPECT(e.mem.r32(out) == 0, "%s IDXGIFactory2 leaves a null out", name);
+        e.mem.w32(out, 0x1234); r = export_call("dxgi.dll", name, {guid_g(I_DXD), out});
+        HR(r, E_NOINTERFACE); LOG(); EXPECT(e.mem.r32(out) == 0, "%s IDXGIDevice leaves a null out", name);
+        r = export_call("dxgi.dll", name, {guid_g(I_FAC), 0}); HR(r, E_POINTER); LOG();
+        e.mem.w32(out, 0x1234); r = export_call("dxgi.dll", name, {0, out}); HR(r, E_INVALIDARG); LOG(); EXPECT(e.mem.r32(out) == 0, "%s null riid zeroes the out", name);
+        g_hr = HRESULT(UNSUPPORTED); e.mem.w32(out, 0x1234); r = export_call("dxgi.dll", name, {guid_g(I_FAC1), out});
+        HR(r, UNSUPPORTED); LOG(F("host CreateDXGIFactory%s iid=IDXGIFactory1", tag.c_str()));
+        EXPECT(e.mem.r32(out) == 0 && fac->refs == 1, "%s: a failed create leaves a null out and no reference", name);
+        // a bad out pointer faults before the host creates a factory, and a short riid faults before the host is asked
+        EXPECT(faults([&] { export_call("dxgi.dll", name, {guid_g(I_FAC), 0xDEAD0000u}); }), "%s: a bad out pointer faults", name); LOG();
+        std::vector<uint8_t> iid_bytes(16, 0);
+        EXPECT(faults([&] { export_call("dxgi.dll", name, {e.at_end(iid_bytes, 1), out}); }), "%s: the riid is read in full", name); LOG();
+        EXPECT(fac->refs == 1, "%s: faults leaked a host reference (refs %d)", name, fac->refs);
+    }
+    {   // no host callback: the export is the named gap, with the output zeroed
+        auto saved = e.host.dxgi_create_factory; e.host.dxgi_create_factory = nullptr; g_gaps.clear();
+        e.mem.w32(out, 0x1234); r = export_call("dxgi.dll", "CreateDXGIFactory1", {guid_g(I_FAC1), out});
+        HR(r, x86::D3D11_GAP_HRESULT);
+        EXPECT(e.mem.r32(out) == 0 && g_gaps.size() == 1 && g_gaps[0] == "x86 D3D11 gap: CreateDXGIFactory1", "no-host gap line %s", g_gaps.empty() ? "(none)" : g_gaps[0].c_str());
+        e.host.dxgi_create_factory = saved;
+    }
+
+    // ---- the proxies under test
+    const uint32_t fac_g = e.proxy("IDXGIFactory", fac), fac1_g = e.proxy("IDXGIFactory1", fac), fac0_g = e.proxy("IDXGIFactory", fac0);
+    const uint32_t ad_g = e.proxy("IDXGIAdapter", ad), ad1_g = e.proxy("IDXGIAdapter1", ad), ad2_g = e.proxy("IDXGIAdapter1", ad2), ad0_g = e.proxy("IDXGIAdapter", ad0);
+    const uint32_t out_g = e.proxy("IDXGIOutput", out0), dev_g = e.proxy("ID3D11Device", dev);
+    const uint32_t dx_g = e.proxy("IDXGIDevice", dx), dx1_g = e.proxy("IDXGIDevice1", dx1);
+    Fake* bufx = make(vt_buf); bufx->dim = D3D11_RESOURCE_DIMENSION_BUFFER; const uint32_t bufx_g = e.proxy("ID3D11Buffer", bufx);
+    Fake* texx = make(vt_tex); texx->dim = D3D11_RESOURCE_DIMENSION_TEXTURE2D; const uint32_t texx_g = e.proxy("ID3D11Texture2D", texx);
+
+    // ---- QueryInterface (slot 0): the proxy itself for the interface and its bases, a proxy of the 1.1 interface when the host has it
+    auto qi = [&](uint32_t g, const GUID& iid) {
+        e.mem.w32(out, 0x1234);
+        return e.call(e.host.com.by_guest(g).iface, 0, {g, guid_g(iid), out});
+    };
+    {
+        const unsigned guest = gref(fac_g);
+        for (const GUID* iid : {&I_UNK, &I_OBJ, &I_FAC}) { r = qi(fac_g, *iid); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == fac_g, "factory QI %s", iid_name(*iid)); }
+        EXPECT(gref(fac_g) == guest + 3, "each self answer takes one guest reference (%u -> %u)", guest, gref(fac_g));
+        const int refs = fac->refs;
+        r = qi(fac_g, I_FAC1); HR(r, S_OK); LOG(F("QueryInterface id=%d iid=IDXGIFactory1", fac->id));
+        EXPECT(e.mem.r32(out) == fac1_g && gref(fac1_g) == 2 && fac->refs == refs, "IDXGIFactory -> IDXGIFactory1: proxy 0x%08x guest refs %u host refs %d->%d", e.mem.r32(out), gref(fac1_g), refs, fac->refs);
+        for (const GUID* iid : {&I_UNK, &I_OBJ, &I_FAC, &I_FAC1}) { r = qi(fac1_g, *iid); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == fac1_g, "factory1 QI %s", iid_name(*iid)); }
+        r = qi(fac0_g, I_FAC1); HR(r, E_NOINTERFACE); LOG(F("QueryInterface id=%d iid=IDXGIFactory1", fac0->id));   // a host without it says so; nothing leaks
+        EXPECT(e.mem.r32(out) == 0 && fac0->refs == 2, "a host without IDXGIFactory1: out 0x%08x host refs %d", e.mem.r32(out), fac0->refs);
+        r = qi(fac_g, I_FAC2); HR(r, E_NOINTERFACE); LOG(); EXPECT(e.mem.r32(out) == 0, "IDXGIFactory2 has no proxy");
+        r = qi(fac_g, I_AD); HR(r, E_NOINTERFACE); LOG();
+        r = e.call("IDXGIFactory", 0, {fac_g, 0, out}); HR(r, E_POINTER); r = e.call("IDXGIFactory", 0, {fac_g, guid_g(I_FAC), 0}); HR(r, E_POINTER);
+        EXPECT(faults([&] { e.call("IDXGIFactory", 0, {fac_g, guid_g(I_FAC), 0xDEAD0000u}); }), "a bad out pointer faults"); LOG();
+        std::vector<uint8_t> iid_bytes(16, 0);
+        EXPECT(faults([&] { e.call("IDXGIFactory", 0, {fac_g, e.at_end(iid_bytes, 1), out}); }), "the riid is read in full"); LOG();
+    }
+    {
+        const unsigned guest = gref(ad_g);
+        for (const GUID* iid : {&I_UNK, &I_OBJ, &I_AD}) { r = qi(ad_g, *iid); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == ad_g, "adapter QI %s", iid_name(*iid)); }
+        EXPECT(gref(ad_g) == guest + 3, "adapter self answers take guest references");
+        r = qi(ad_g, I_AD1); HR(r, S_OK); LOG(F("QueryInterface id=%d iid=IDXGIAdapter1", ad->id)); EXPECT(e.mem.r32(out) == ad1_g, "IDXGIAdapter -> IDXGIAdapter1");
+        for (const GUID* iid : {&I_UNK, &I_OBJ, &I_AD, &I_AD1}) { r = qi(ad1_g, *iid); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == ad1_g, "adapter1 QI %s", iid_name(*iid)); }
+        r = qi(ad0_g, I_AD1); HR(r, E_NOINTERFACE); LOG(F("QueryInterface id=%d iid=IDXGIAdapter1", ad0->id)); EXPECT(e.mem.r32(out) == 0, "an adapter without 1.1");
+        r = qi(ad_g, I_OUT); HR(r, E_NOINTERFACE); LOG();
+        for (const GUID* iid : {&I_UNK, &I_OBJ, &I_OUT}) { r = qi(out_g, *iid); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == out_g, "output QI %s", iid_name(*iid)); }
+        r = qi(out_g, I_AD); HR(r, E_NOINTERFACE); LOG();
+        for (const GUID* iid : {&I_UNK, &I_OBJ, &I_DXD}) { r = qi(dx_g, *iid); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == dx_g, "dxgi device QI %s", iid_name(*iid)); }
+        r = qi(dx_g, I_DXD1); HR(r, S_OK); LOG(F("QueryInterface id=%d iid=IDXGIDevice1", dx->id)); EXPECT(e.mem.r32(out) == dx1_g, "IDXGIDevice -> IDXGIDevice1");
+        for (const GUID* iid : {&I_UNK, &I_OBJ, &I_DXD, &I_DXD1}) { r = qi(dx1_g, *iid); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == dx1_g, "device1 QI %s", iid_name(*iid)); }
+    }
+    // ID3D11Device <-> IDXGIDevice / IDXGIDevice1: the host decides which IDXGIDevice a device is, and the way back is the same proxy
+    {
+        const unsigned guest = gref(dev_g);
+        r = qi(dev_g, I_UNK); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == dev_g, "ID3D11Device QI IUnknown is itself");
+        r = qi(dev_g, I_D3D); HR(r, S_OK); LOG(); EXPECT(e.mem.r32(out) == dev_g && gref(dev_g) == guest + 2, "ID3D11Device QI ID3D11Device is itself");
+        r = qi(dev_g, I_DXD); HR(r, S_OK); LOG(F("QueryInterface id=%d iid=IDXGIDevice", dev->id));
+        EXPECT(e.mem.r32(out) == dx_g && iface_at(out) == "IDXGIDevice", "ID3D11Device -> IDXGIDevice (0x%08x)", e.mem.r32(out));
+        r = qi(dev_g, I_DXD1); HR(r, S_OK); LOG(F("QueryInterface id=%d iid=IDXGIDevice1", dev->id));
+        EXPECT(e.mem.r32(out) == dx1_g && iface_at(out) == "IDXGIDevice1", "ID3D11Device -> IDXGIDevice1 (0x%08x)", e.mem.r32(out));
+        const int refs = dev->refs;
+        r = qi(dx_g, I_D3D); HR(r, S_OK); LOG(F("QueryInterface id=%d iid=ID3D11Device", dx->id));
+        EXPECT(e.mem.r32(out) == dev_g && dev->refs == refs, "IDXGIDevice -> ID3D11Device is the same proxy (0x%08x, host refs %d->%d)", e.mem.r32(out), refs, dev->refs);
+        r = qi(dx1_g, I_D3D); HR(r, S_OK); LOG(F("QueryInterface id=%d iid=ID3D11Device", dx1->id)); EXPECT(e.mem.r32(out) == dev_g, "IDXGIDevice1 -> ID3D11Device is the same proxy");
+        r = qi(dev_g, I_CTX); HR(r, E_NOINTERFACE); LOG(); EXPECT(e.mem.r32(out) == 0, "an unrelated interface is not asked of the host");
+        r = qi(dev_g, I_FAC); HR(r, E_NOINTERFACE); LOG();
+        r = e.call("ID3D11Device", 0, {dev_g, 0, out}); HR(r, E_POINTER);
+        EXPECT(faults([&] { e.call("ID3D11Device", 0, {dev_g, guid_g(I_DXD), 0xDEAD0000u}); }), "a bad out pointer faults"); LOG();
+        dx->qi.clear(); const int dev_refs = dev->refs;   // a host that refuses the way back leaks nothing
+        r = qi(dx_g, I_D3D); HR(r, E_NOINTERFACE); LOG(F("QueryInterface id=%d iid=ID3D11Device", dx->id));
+        EXPECT(e.mem.r32(out) == 0 && dev->refs == dev_refs, "a refused QueryInterface leaks nothing (refs %d -> %d)", dev_refs, dev->refs);
+        wire_devices();
+    }
+
+    // ---- IDXGIObject slots 3/4/5/6 on every DXGI interface: private data crosses, the interface variant is a named gap, GetParent is typed
+    {
+        struct Kind { const char* name; void** vt; };
+        for (const Kind& k : {Kind{"IDXGIFactory", vt_factory}, Kind{"IDXGIFactory1", vt_factory1}, Kind{"IDXGIAdapter", vt_adapter}, Kind{"IDXGIAdapter1", vt_adapter1},
+                              Kind{"IDXGIOutput", vt_output}, Kind{"IDXGIDevice", vt_dxgidev}, Kind{"IDXGIDevice1", vt_dxgidev1}}) {
+            Fake* f = make(k.vt); const uint32_t g = e.proxy(k.name, f); const GUID tag = {0xABCD0001, 1, 2, {3, 4, 5, 6, 7, 8, 9, 10}};
+            const uint32_t data = e.words({0xCAFEF00Du}), size_p = e.words({4}), got = e.alloc(4);
+            r = e.call(k.name, 3, {g, guid_g(tag), 4, data}); HR(r, S_OK); LOG(F("SetPrivateData id=%d size=4 data=ptr", f->id));
+            r = e.call(k.name, 5, {g, guid_g(tag), size_p, got}); HR(r, S_OK); LOG(F("GetPrivateData id=%d data=ptr in=4", f->id));
+            EXPECT(e.mem.r32(got) == 0xCAFEF00Du && e.mem.r32(size_p) == 4, "%s private data round trip 0x%08x", k.name, e.mem.r32(got));
+            r = e.call(k.name, 3, {g, 0, 4, data}); HR(r, E_POINTER); LOG();
+            g_gaps.clear(); r = e.call(k.name, 4, {g, guid_g(tag), 0x1234}); HR(r, x86::D3D11_GAP_HRESULT);
+            EXPECT(g_gaps.size() == 1 && g_gaps[0] == F("x86 D3D11 gap: %s::SetPrivateDataInterface", k.name), "%s SetPrivateDataInterface gap line %s", k.name, g_gaps.empty() ? "(none)" : g_gaps[0].c_str());
+            r = e.call(k.name, 6, {g, 0, out}); HR(r, E_POINTER); r = e.call(k.name, 6, {g, guid_g(I_FAC), 0}); HR(r, E_POINTER); LOG();
+            e.mem.w32(out, 0x1234); r = e.call(k.name, 6, {g, guid_g(I_SWAP), out});   // an interface with no proxy is not asked
+            HR(r, E_NOINTERFACE); LOG(); EXPECT(e.mem.r32(out) == 0, "%s GetParent of an unbridged IID leaves a null out", k.name);
+            release(g); EXPECT(f->refs == 1, "%s: releasing the proxy returns the host object (refs %d)", k.name, f->refs);
+        }
+    }
+
+    // ---- GetParent: adapter -> factory, output -> adapter, device -> adapter
+    {
+        const int refs = fac->refs;
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIAdapter1", 6, {ad1_g, guid_g(I_FAC), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIFactory", ad->id));
+        EXPECT(iface_at(out) == "IDXGIFactory" && e.mem.r32(out) == fac_g && fac->refs == refs, "adapter GetParent(IDXGIFactory): %s host refs %d->%d", iface_at(out).c_str(), refs, fac->refs);
+        r = e.call("IDXGIAdapter1", 6, {ad1_g, guid_g(I_FAC1), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIFactory1", ad->id));
+        EXPECT(iface_at(out) == "IDXGIFactory1" && e.mem.r32(out) == fac1_g, "adapter GetParent(IDXGIFactory1)");
+        r = e.call("IDXGIAdapter1", 6, {ad1_g, guid_g(I_UNK), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIObject", ad->id), F("QueryInterface id=%d iid=IDXGIFactory1", fac->id));
+        EXPECT(iface_at(out) == "IDXGIFactory1" && fac->refs == refs, "adapter GetParent(IUnknown) is the factory's richest proxy (%s, host refs %d->%d)", iface_at(out).c_str(), refs, fac->refs);
+        r = e.call("IDXGIAdapter1", 6, {ad1_g, guid_g(I_OBJ), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIObject", ad->id), F("QueryInterface id=%d iid=IDXGIFactory1", fac->id));
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIAdapter1", 6, {ad1_g, guid_g(I_AD), out}); HR(r, E_NOINTERFACE); LOG(F("GetParent id=%d iid=IDXGIAdapter", ad->id));   // the factory is not an adapter
+        EXPECT(e.mem.r32(out) == 0 && fac->refs == refs, "a failed GetParent leaves a null out and no reference (host refs %d->%d)", refs, fac->refs);
+        r = e.call("IDXGIOutput", 6, {out_g, guid_g(I_AD1), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIAdapter1", out0->id));
+        EXPECT(iface_at(out) == "IDXGIAdapter1" && e.mem.r32(out) == ad1_g, "output GetParent(IDXGIAdapter1)");
+        r = e.call("IDXGIOutput", 6, {out_g, guid_g(I_AD), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIAdapter", out0->id));
+        EXPECT(iface_at(out) == "IDXGIAdapter" && e.mem.r32(out) == ad_g, "output GetParent(IDXGIAdapter)");
+        r = e.call("IDXGIDevice", 6, {dx_g, guid_g(I_AD), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIAdapter", dx->id));
+        EXPECT(e.mem.r32(out) == ad_g, "device GetParent(IDXGIAdapter)");
+        EXPECT(faults([&] { e.call("IDXGIAdapter1", 6, {ad1_g, guid_g(I_FAC), 0xDEAD0000u}); }), "a bad out pointer faults"); LOG();
+    }
+
+    // ---- IDXGIFactory: EnumAdapters (7), EnumAdapters1 (12), IsCurrent (13), CreateSoftwareAdapter (11, a gap)
+    {
+        const int refs = ad->refs;
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIFactory", 7, {fac_g, 0, out}); HR(r, S_OK); LOG(F("EnumAdapters id=%d i=0", fac->id));
+        EXPECT(iface_at(out) == "IDXGIAdapter" && e.mem.r32(out) == ad_g && ad->refs == refs, "EnumAdapters(0): %s host refs %d->%d", iface_at(out).c_str(), refs, ad->refs);
+        r = e.call("IDXGIFactory", 7, {fac_g, 1, out}); HR(r, S_OK); LOG(F("EnumAdapters id=%d i=1", fac->id));
+        EXPECT(iface_at(out) == "IDXGIAdapter" && e.mem.r32(out) != ad_g, "EnumAdapters(1) is another adapter");
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIFactory", 7, {fac_g, 2, out}); HR(r, NOT_FOUND); LOG(F("EnumAdapters id=%d i=2", fac->id)); EXPECT(e.mem.r32(out) == 0, "past the last adapter the out is null");
+        r = e.call("IDXGIFactory", 7, {fac_g, 0, 0}); HR(r, E_POINTER); LOG();
+        { const int before = ad->refs; EXPECT(faults([&] { e.call("IDXGIFactory", 7, {fac_g, 0, 0xDEAD0000u}); }), "a bad out pointer faults"); LOG(F("EnumAdapters id=%d i=0", fac->id)); EXPECT(ad->refs == before, "the faulted adapter is released (refs %d->%d)", before, ad->refs); }
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIFactory1", 12, {fac1_g, 0, out}); HR(r, S_OK); LOG(F("EnumAdapters1 id=%d i=0", fac->id));
+        EXPECT(iface_at(out) == "IDXGIAdapter1" && e.mem.r32(out) == ad1_g, "EnumAdapters1(0): %s", iface_at(out).c_str());
+        r = e.call("IDXGIFactory1", 12, {fac1_g, 1, out}); HR(r, S_OK); LOG(F("EnumAdapters1 id=%d i=1", fac->id)); EXPECT(e.mem.r32(out) == ad2_g, "EnumAdapters1(1)");
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIFactory1", 12, {fac1_g, 9, out}); HR(r, NOT_FOUND); LOG(F("EnumAdapters1 id=%d i=9", fac->id)); EXPECT(e.mem.r32(out) == 0, "EnumAdapters1 past the end");
+        r = e.call("IDXGIFactory1", 12, {fac1_g, 0, 0}); HR(r, E_POINTER); LOG();
+        r = e.call("IDXGIFactory1", 7, {fac1_g, 0, out}); HR(r, S_OK); LOG(F("EnumAdapters id=%d i=0", fac->id)); EXPECT(iface_at(out) == "IDXGIAdapter", "the 1.1 factory still enumerates 1.0 adapters");
+        fac->current = TRUE; r = e.call("IDXGIFactory1", 13, {fac1_g}); HR(r, 1); LOG(F("IsCurrent id=%d", fac->id));
+        fac->current = FALSE; r = e.call("IDXGIFactory1", 13, {fac1_g}); HR(r, 0); LOG(F("IsCurrent id=%d", fac->id));
+        g_gaps.clear(); r = e.call("IDXGIFactory", 11, {fac_g, 0, out}); HR(r, x86::D3D11_GAP_HRESULT);
+        EXPECT(g_gaps.size() == 1 && g_gaps[0] == "x86 D3D11 gap: IDXGIFactory::CreateSoftwareAdapter", "CreateSoftwareAdapter is a gap");
+    }
+
+    // ---- MakeWindowAssociation (8) / GetWindowAssociation (9): the window is a guest token
+    {
+        const uint32_t w = e.alloc(4);
+        r = e.call("IDXGIFactory", 8, {fac_g, 0x1000, 3}); HR(r, S_OK); LOG(F("MakeWindowAssociation id=%d hwnd=77aa flags=3", fac->id));
+        e.mem.w32(w, 0x9999); r = e.call("IDXGIFactory", 9, {fac_g, w}); HR(r, S_OK); LOG(F("GetWindowAssociation id=%d", fac->id));
+        EXPECT(e.mem.r32(w) == 0x1000, "the host window maps back to its guest token (0x%08x)", e.mem.r32(w));
+        r = e.call("IDXGIFactory", 8, {fac_g, 0, 0}); HR(r, S_OK); LOG(F("MakeWindowAssociation id=%d hwnd=0 flags=0", fac->id));   // the null window clears it
+        e.mem.w32(w, 0x9999); r = e.call("IDXGIFactory", 9, {fac_g, w}); HR(r, S_OK); LOG(F("GetWindowAssociation id=%d", fac->id)); EXPECT(e.mem.r32(w) == 0, "no association reads back as the null window");
+        r = e.call("IDXGIFactory", 8, {fac_g, 0x4242, 0}); HR(r, INVALID_CALL); LOG();   // no guest window owns it: refused, the host is not asked
+        fac->window = reinterpret_cast<HWND>(uintptr_t(0x66)); e.mem.w32(w, 0x9999);   // a host window no guest token maps to
+        r = e.call("IDXGIFactory", 9, {fac_g, w}); HR(r, S_OK); LOG(F("GetWindowAssociation id=%d", fac->id)); EXPECT(e.mem.r32(w) == 0, "an unmapped host window reads back as 0");
+        g_hr = HRESULT(INVALID_CALL); e.mem.w32(w, 0x9999); r = e.call("IDXGIFactory1", 9, {fac1_g, w}); HR(r, INVALID_CALL); LOG(F("GetWindowAssociation id=%d", fac->id));
+        EXPECT(e.mem.r32(w) == 0, "a failed read leaves a null window");
+        r = e.call("IDXGIFactory", 9, {fac_g, 0}); HR(r, E_POINTER); LOG();
+        g_hr = HRESULT(INVALID_CALL); r = e.call("IDXGIFactory1", 8, {fac1_g, 0x1000, 0}); HR(r, INVALID_CALL); LOG(F("MakeWindowAssociation id=%d hwnd=77aa flags=0", fac->id));
+    }
+
+    // ---- IDXGIFactory::CreateSwapChain (10) {this, device, desc, out}
+    const std::vector<uint32_t> desc = {1280, 720, 60, 1, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, 1, 0, DXGI_USAGE_RENDER_TARGET_OUTPUT, 2, 0x1000, 1, 0, 0};
+    const uint32_t desc_g = e.words(desc);
+    const std::string chain_log = F("FactoryCreateSwapChain id=%d device=%%d 1280x720 buffers=2 hwnd=77aa windowed=1", fac->id);
+    auto chain_for = [&](const Fake* device) { return F(chain_log.c_str(), device->id); };
+    {
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIFactory", 10, {fac_g, dev_g, desc_g, out}); HR(r, S_OK); LOG(chain_for(dev));
+        const uint32_t sc = e.mem.r32(out);
+        EXPECT(sc && iface_at(out) == "IDXGISwapChain", "CreateSwapChain proxy %s", sc ? iface_at(out).c_str() : "(null)");
+        EXPECT(sc && e.host.com.by_guest(sc).d3d9_focus_window == 0x1000, "the guest's OutputWindow token is kept for GetDesc (0x%08x)", sc ? e.host.com.by_guest(sc).d3d9_focus_window : 0);
+        Fake* chain = g_chain;
+        r = e.call("IDXGISwapChain", 6, {sc, guid_g(I_FAC), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIFactory", chain->id));   // GetParent leads back to the creating factory
+        EXPECT(e.mem.r32(out) == fac_g, "IDXGISwapChain::GetParent(IDXGIFactory) is the creating factory");
+        release(sc); EXPECT(chain->refs == 0, "releasing the chain proxy releases the host chain (refs %d)", chain->refs);
+        // an IDXGIDevice / IDXGIDevice1 proxy is accepted as the device too, and the host receives that object
+        r = e.call("IDXGIFactory1", 10, {fac1_g, dx_g, desc_g, out}); HR(r, S_OK); LOG(chain_for(dx)); release(e.mem.r32(out));
+        r = e.call("IDXGIFactory1", 10, {fac1_g, dx1_g, desc_g, out}); HR(r, S_OK); LOG(chain_for(dx1)); release(e.mem.r32(out));
+        // a null or unmapped OutputWindow reaches the host as the null window
+        std::vector<uint32_t> nowin = desc; nowin[11] = 0; nowin[12] = 0;
+        r = e.call("IDXGIFactory", 10, {fac_g, dev_g, e.words(nowin), out}); HR(r, S_OK);
+        LOG(F("FactoryCreateSwapChain id=%d device=%d 1280x720 buffers=2 hwnd=0 windowed=0", fac->id, dev->id));
+        EXPECT(e.host.com.by_guest(e.mem.r32(out)).d3d9_focus_window == 0, "a null OutputWindow token is kept as 0"); release(e.mem.r32(out));
+        // refusals: the output is zeroed and the host is never asked
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIFactory", 10, {fac_g, 0, desc_g, out}); HR(r, E_INVALIDARG); LOG(); EXPECT(e.mem.r32(out) == 0, "a null device zeroes the out");
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIFactory", 10, {fac_g, dev_g, 0, out}); HR(r, E_INVALIDARG); LOG(); EXPECT(e.mem.r32(out) == 0, "a null desc zeroes the out");
+        r = e.call("IDXGIFactory", 10, {fac_g, dev_g, desc_g, 0}); HR(r, E_INVALIDARG); LOG();
+        e.mem.w32(out, 0x1234); r = e.call("IDXGIFactory", 10, {fac_g, bufx_g, desc_g, out}); HR(r, E_INVALIDARG); LOG(); EXPECT(e.mem.r32(out) == 0, "a buffer is not a device");
+        EXPECT(faults([&] { e.call("IDXGIFactory", 10, {fac_g, 0x12345678u, desc_g, out}); }), "a foreign device pointer is a named fault"); LOG();
+        EXPECT(faults([&] { e.call("IDXGIFactory", 10, {fac_g, dev_g, desc_g, 0xDEAD0000u}); }), "a bad out pointer faults before the host creates a chain"); LOG();
+        std::vector<uint8_t> desc_bytes(60, 0);
+        EXPECT(faults([&] { e.call("IDXGIFactory", 10, {fac_g, dev_g, e.at_end(desc_bytes, 1), out}); }), "the swap chain desc is read in full"); LOG();
+        g_hr = HRESULT(INVALID_CALL); e.mem.w32(out, 0x1234); const unsigned live = e.host.com.live();
+        r = e.call("IDXGIFactory", 10, {fac_g, dev_g, desc_g, out}); HR(r, INVALID_CALL); LOG(chain_for(dev));
+        EXPECT(e.mem.r32(out) == 0 && e.host.com.live() == live, "a failed create leaves a null out and no proxy");
+    }
+
+    // ---- IDXGIAdapter / IDXGIAdapter1: EnumOutputs (7), GetDesc (8), CheckInterfaceSupport (9), GetDesc1 (10)
+    {
+        const int refs = out0->refs;
+        for (const char* name : {"IDXGIAdapter", "IDXGIAdapter1"}) {
+            const uint32_t g = std::strcmp(name, "IDXGIAdapter") == 0 ? ad_g : ad1_g;
+            e.mem.w32(out, 0x1234); r = e.call(name, 7, {g, 0, out}); HR(r, S_OK); LOG(F("EnumOutputs id=%d i=0", ad->id));
+            EXPECT(iface_at(out) == "IDXGIOutput" && e.mem.r32(out) == out_g && out0->refs == refs, "%s EnumOutputs(0): %s host refs %d->%d", name, iface_at(out).c_str(), refs, out0->refs);
+            e.mem.w32(out, 0x1234); r = e.call(name, 7, {g, 1, out}); HR(r, NOT_FOUND); LOG(F("EnumOutputs id=%d i=1", ad->id)); EXPECT(e.mem.r32(out) == 0, "%s past the last output", name);
+            r = e.call(name, 7, {g, 0, 0}); HR(r, E_POINTER); LOG();
+            EXPECT(faults([&] { e.call(name, 7, {g, 0, 0xDEAD0000u}); }), "%s: a bad out pointer faults", name); LOG(F("EnumOutputs id=%d i=0", ad->id));
+            EXPECT(out0->refs == refs, "%s: the faulted output is released (refs %d->%d)", name, refs, out0->refs);
+        }
+        // GetDesc: 292 bytes, SIZE_T narrowed (6 GiB and 8 GiB saturate), the LUID split, nothing written past the struct
+        const uint32_t g292 = filled(320);
+        r = e.call("IDXGIAdapter", 8, {ad_g, g292}); HR(r, S_OK); LOG(F("AdapterGetDesc id=%d", ad->id));
+        EXPECT(guest_equals(g292, d1.Description, 256), "the description is copied whole");
+        EXPECT(e.mem.r32(g292 + 256) == 0x1002 && e.mem.r32(g292 + 260) == 0x73BF && e.mem.r32(g292 + 264) == 0xA1B2C3D4u && e.mem.r32(g292 + 268) == 0xC1,
+               "ids at 256..268: %08x %08x %08x %08x", e.mem.r32(g292 + 256), e.mem.r32(g292 + 260), e.mem.r32(g292 + 264), e.mem.r32(g292 + 268));
+        EXPECT(e.mem.r32(g292 + 272) == 0xFFFFFFFFu, "6 GiB dedicated video memory saturates (0x%08x)", e.mem.r32(g292 + 272));
+        EXPECT(e.mem.r32(g292 + 276) == 0x1234, "dedicated system memory 0x%08x", e.mem.r32(g292 + 276));
+        EXPECT(e.mem.r32(g292 + 280) == 0xFFFFFFFFu, "8 GiB shared system memory saturates (0x%08x)", e.mem.r32(g292 + 280));
+        EXPECT(e.mem.r32(g292 + 284) == 0xAABBCCDDu && e.mem.r32(g292 + 288) == 0x11223344u, "luid %08x:%08x", e.mem.r32(g292 + 288), e.mem.r32(g292 + 284));
+        EXPECT(all_bytes(g292 + 292, 28, 0xEE), "DXGI_ADAPTER_DESC is 292 bytes: nothing is written after it");
+        r = e.call("IDXGIAdapter1", 8, {ad1_g, g292}); HR(r, S_OK); LOG(F("AdapterGetDesc id=%d", ad->id));   // the 1.1 adapter still answers the 1.0 descriptor
+        const uint32_t gdesc0 = filled(320);
+        r = e.call("IDXGIAdapter", 8, {ad0_g, gdesc0}); HR(r, S_OK); LOG(F("AdapterGetDesc id=%d", ad0->id));
+        EXPECT(e.mem.r32(gdesc0 + 272) == 0xFFFFFFFFu, "exactly 4 GiB saturates instead of wrapping to 0 (0x%08x)", e.mem.r32(gdesc0 + 272));
+        const uint32_t gdesc2 = filled(320);
+        r = e.call("IDXGIAdapter1", 8, {ad2_g, gdesc2}); HR(r, S_OK); LOG(F("AdapterGetDesc id=%d", ad2->id));
+        EXPECT(e.mem.r32(gdesc2 + 272) == 0x40000000u && e.mem.r32(gdesc2 + 280) == 0xFFFFFFFFu, "sizes that fit are copied exactly (%08x, %08x)", e.mem.r32(gdesc2 + 272), e.mem.r32(gdesc2 + 280));
+        // GetDesc1: 296 bytes, Flags at 292
+        const uint32_t g296 = filled(320);
+        r = e.call("IDXGIAdapter1", 10, {ad1_g, g296}); HR(r, S_OK); LOG(F("AdapterGetDesc1 id=%d", ad->id));
+        EXPECT(e.mem.read_bytes(g296, 292) == e.mem.read_bytes(g292, 292), "GetDesc1 shares the GetDesc layout for the first 292 bytes");
+        EXPECT(e.mem.r32(g296 + 292) == 2, "Flags at 292 (0x%08x)", e.mem.r32(g296 + 292));
+        EXPECT(all_bytes(g296 + 296, 24, 0xEE), "DXGI_ADAPTER_DESC1 is 296 bytes: nothing is written after it");
+        // refusals and faults
+        r = e.call("IDXGIAdapter", 8, {ad_g, 0}); HR(r, E_POINTER); LOG(); r = e.call("IDXGIAdapter1", 10, {ad1_g, 0}); HR(r, E_POINTER); LOG();
+        const uint32_t untouched = filled(320); g_hr = HRESULT(UNSUPPORTED);
+        r = e.call("IDXGIAdapter", 8, {ad_g, untouched}); HR(r, UNSUPPORTED); LOG(F("AdapterGetDesc id=%d", ad->id)); EXPECT(all_bytes(untouched, 320, 0xEE), "a failed GetDesc writes nothing");
+        g_hr = HRESULT(UNSUPPORTED); r = e.call("IDXGIAdapter1", 10, {ad1_g, untouched}); HR(r, UNSUPPORTED); LOG(F("AdapterGetDesc1 id=%d", ad->id)); EXPECT(all_bytes(untouched, 320, 0xEE), "a failed GetDesc1 writes nothing");
+        EXPECT(faults([&] { e.call("IDXGIAdapter", 8, {ad_g, e.at_end(std::vector<uint8_t>(292, 0), 1)}); }), "the 292-byte descriptor is written in full"); LOG(F("AdapterGetDesc id=%d", ad->id));
+        EXPECT(faults([&] { e.call("IDXGIAdapter1", 10, {ad1_g, e.at_end(std::vector<uint8_t>(296, 0), 1)}); }), "the 296-byte descriptor is written in full"); LOG(F("AdapterGetDesc1 id=%d", ad->id));
+        // CheckInterfaceSupport: the version is a LARGE_INTEGER, written only when asked for and only on success
+        const uint32_t ver = filled(16);
+        for (const char* name : {"IDXGIAdapter", "IDXGIAdapter1"}) {
+            const uint32_t g = std::strcmp(name, "IDXGIAdapter") == 0 ? ad_g : ad1_g;
+            r = e.call(name, 9, {g, guid_g(I_D3D), ver}); HR(r, S_OK); LOG(F("CheckInterfaceSupport id=%d iid=ID3D11Device version=ptr", ad->id));
+            EXPECT(e.mem.r32(ver) == 0x00080007u && e.mem.r32(ver + 4) == 0x000A0009u && all_bytes(ver + 8, 8, 0xEE), "%s UMD version %08x:%08x", name, e.mem.r32(ver + 4), e.mem.r32(ver));
+        }
+        e.mem.write_bytes(ver, std::vector<uint8_t>(16, 0xEE).data(), 16);
+        r = e.call("IDXGIAdapter", 9, {ad_g, guid_g(I_D3D), 0}); HR(r, S_OK); LOG(F("CheckInterfaceSupport id=%d iid=ID3D11Device version=null", ad->id));
+        g_hr = HRESULT(UNSUPPORTED); r = e.call("IDXGIAdapter", 9, {ad_g, guid_g(I_D3D), ver}); HR(r, UNSUPPORTED); LOG(F("CheckInterfaceSupport id=%d iid=ID3D11Device version=ptr", ad->id));
+        EXPECT(all_bytes(ver, 16, 0xEE), "an unsupported interface leaves the version alone");
+        r = e.call("IDXGIAdapter", 9, {ad_g, 0, ver}); HR(r, E_POINTER); LOG();
+        EXPECT(faults([&] { e.call("IDXGIAdapter", 9, {ad_g, e.at_end(std::vector<uint8_t>(16, 0), 1), ver}); }), "the interface GUID is read in full"); LOG();
+    }
+
+    // ---- IDXGIOutput: GetDesc (7), GetDisplayModeList (8), FindClosestMatchingMode (9), WaitForVBlank (10), the gaps (11-18)
+    {
+        const uint32_t g100 = filled(100);
+        r = e.call("IDXGIOutput", 7, {out_g, g100}); HR(r, S_OK); LOG(F("OutputGetDesc id=%d", out0->id));
+        EXPECT(guest_equals(g100, out0->odesc.DeviceName, 64), "the device name is copied whole");
+        EXPECT(e.mem.r32(g100 + 64) == 0 && e.mem.r32(g100 + 68) == 0 && e.mem.r32(g100 + 72) == 1920 && e.mem.r32(g100 + 76) == 1080, "desktop rect %d %d %d %d",
+               int(e.mem.r32(g100 + 64)), int(e.mem.r32(g100 + 68)), int(e.mem.r32(g100 + 72)), int(e.mem.r32(g100 + 76)));
+        EXPECT(e.mem.r32(g100 + 80) == 1 && e.mem.r32(g100 + 84) == uint32_t(DXGI_MODE_ROTATION_IDENTITY), "attached %u rotation %u", e.mem.r32(g100 + 80), e.mem.r32(g100 + 84));
+        EXPECT(e.mem.r32(g100 + 88) == x86::kDxgiGuestMonitor, "a 64-bit host monitor becomes the 32-bit virtual monitor (0x%08x)", e.mem.r32(g100 + 88));
+        EXPECT(all_bytes(g100 + 92, 8, 0xEE), "DXGI_OUTPUT_DESC is 92 bytes: nothing is written after it");
+        out0->odesc.Monitor = nullptr; r = e.call("IDXGIOutput", 7, {out_g, g100}); HR(r, S_OK); LOG(F("OutputGetDesc id=%d", out0->id));
+        EXPECT(e.mem.r32(g100 + 88) == 0, "no monitor stays 0"); out0->odesc.Monitor = reinterpret_cast<HMONITOR>(uintptr_t(0x123456789ull));
+        r = e.call("IDXGIOutput", 7, {out_g, 0}); HR(r, E_POINTER); LOG();
+        const uint32_t untouched = filled(100); g_hr = HRESULT(UNSUPPORTED); r = e.call("IDXGIOutput", 7, {out_g, untouched}); HR(r, UNSUPPORTED); LOG(F("OutputGetDesc id=%d", out0->id));
+        EXPECT(all_bytes(untouched, 100, 0xEE), "a failed GetDesc writes nothing");
+        EXPECT(faults([&] { e.call("IDXGIOutput", 7, {out_g, e.at_end(std::vector<uint8_t>(92, 0), 1)}); }), "the 92-byte descriptor is written in full"); LOG(F("OutputGetDesc id=%d", out0->id));
+
+        // GetDisplayModeList {this, format, flags, num*, modes*}
+        const uint32_t cnt = e.alloc(4), arr = filled(3 * 28 + 28);
+        auto modes_log = [&](unsigned n, const char* modes) { return F("GetDisplayModeList id=%d fmt=%u flags=0 n=%u modes=%s", out0->id, unsigned(DXGI_FORMAT_R8G8B8A8_UNORM), n, modes); };
+        e.mem.w32(cnt, 0); r = e.call("IDXGIOutput", 8, {out_g, DXGI_FORMAT_R8G8B8A8_UNORM, 0, cnt, 0}); HR(r, S_OK); LOG(modes_log(0, "null"));
+        EXPECT(e.mem.r32(cnt) == 3, "a null array only counts (%u)", e.mem.r32(cnt));
+        e.mem.w32(cnt, 8); r = e.call("IDXGIOutput", 8, {out_g, DXGI_FORMAT_R8G8B8A8_UNORM, 0, cnt, arr}); HR(r, S_OK); LOG(modes_log(8, "ptr"));
+        EXPECT(e.mem.r32(cnt) == 3 && guest_equals(arr, out0->modes.data(), 3 * 28) && all_bytes(arr + 84, 28, 0xEE), "the whole list is written, and the count says 3 (%u)", e.mem.r32(cnt));
+        e.mem.write_bytes(arr, std::vector<uint8_t>(112, 0xEE).data(), 112);
+        e.mem.w32(cnt, 2); r = e.call("IDXGIOutput", 8, {out_g, DXGI_FORMAT_R8G8B8A8_UNORM, 0, cnt, arr}); HR(r, MORE_DATA); LOG(modes_log(2, "ptr"));
+        EXPECT(e.mem.r32(cnt) == 2 && guest_equals(arr, out0->modes.data(), 56) && all_bytes(arr + 56, 56, 0xEE), "a short array is filled to capacity with MORE_DATA (count %u)", e.mem.r32(cnt));
+        e.mem.write_bytes(arr, std::vector<uint8_t>(112, 0xEE).data(), 112);
+        e.mem.w32(cnt, 0); r = e.call("IDXGIOutput", 8, {out_g, DXGI_FORMAT_R8G8B8A8_UNORM, 0, cnt, arr}); HR(r, MORE_DATA); LOG(modes_log(0, "ptr"));
+        EXPECT(e.mem.r32(cnt) == 0 && all_bytes(arr, 112, 0xEE), "a zero-capacity array receives nothing");
+        e.mem.w32(cnt, 0xFFFFFFFFu); r = e.call("IDXGIOutput", 8, {out_g, DXGI_FORMAT_R8G8B8A8_UNORM, 0, cnt, arr}); HR(r, S_OK);
+        LOG(modes_log(x86::D3D9_GUEST_SIZE / sizeof(DXGI_MODE_DESC), "ptr"));   // a wild capacity is bounded by the guest window before it sizes a host buffer
+        EXPECT(e.mem.r32(cnt) == 3 && guest_equals(arr, out0->modes.data(), 84), "a wild capacity still reports 3 modes (%u)", e.mem.r32(cnt));
+        r = e.call("IDXGIOutput", 8, {out_g, DXGI_FORMAT_R8G8B8A8_UNORM, 0, 0, arr}); HR(r, E_POINTER); LOG();
+        e.mem.w32(cnt, 8); g_hr = HRESULT(UNSUPPORTED); r = e.call("IDXGIOutput", 8, {out_g, DXGI_FORMAT_R8G8B8A8_UNORM, 0, cnt, arr}); HR(r, UNSUPPORTED); LOG(modes_log(8, "ptr"));
+        EXPECT(e.mem.r32(cnt) == 8, "a failed list leaves the count alone");
+        e.mem.w32(cnt, 8); EXPECT(faults([&] { e.call("IDXGIOutput", 8, {out_g, DXGI_FORMAT_R8G8B8A8_UNORM, 0, cnt, 0xDEAD0000u}); }), "a bad array pointer faults"); LOG(modes_log(8, "ptr"));
+
+        // FindClosestMatchingMode {this, wanted, closest, device}
+        const std::vector<uint32_t> wanted = {800, 600, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM, 1, 2};
+        const uint32_t want_g = e.words(wanted), closest_g = filled(40);
+        auto closest_log = [&](int device) { return F("FindClosestMatchingMode id=%d 800x600 fmt=28 refresh=0/0 device=%d", out0->id, device); };
+        r = e.call("IDXGIOutput", 9, {out_g, want_g, closest_g, 0}); HR(r, S_OK); LOG(closest_log(0));
+        EXPECT(e.mem.r32(closest_g) == 1920 && e.mem.r32(closest_g + 4) == 1080 && e.mem.r32(closest_g + 8) == 60000 && e.mem.r32(closest_g + 12) == 1000
+               && e.mem.r32(closest_g + 16) == 28 && e.mem.r32(closest_g + 20) == 1 && e.mem.r32(closest_g + 24) == 2 && all_bytes(closest_g + 28, 12, 0xEE),
+               "the closest mode is written as 28 bytes (%ux%u)", e.mem.r32(closest_g), e.mem.r32(closest_g + 4));
+        r = e.call("IDXGIOutput", 9, {out_g, want_g, closest_g, dev_g}); HR(r, S_OK); LOG(closest_log(dev->id));
+        r = e.call("IDXGIOutput", 9, {out_g, want_g, closest_g, dx_g}); HR(r, S_OK); LOG(closest_log(dx->id));
+        r = e.call("IDXGIOutput", 9, {out_g, want_g, closest_g, dx1_g}); HR(r, S_OK); LOG(closest_log(dx1->id));
+        r = e.call("IDXGIOutput", 9, {out_g, want_g, closest_g, bufx_g}); HR(r, E_INVALIDARG); LOG();
+        r = e.call("IDXGIOutput", 9, {out_g, 0, closest_g, 0}); HR(r, E_POINTER); r = e.call("IDXGIOutput", 9, {out_g, want_g, 0, 0}); HR(r, E_POINTER); LOG();
+        const uint32_t keep = filled(28); g_hr = HRESULT(UNSUPPORTED); r = e.call("IDXGIOutput", 9, {out_g, want_g, keep, 0}); HR(r, UNSUPPORTED); LOG(closest_log(0));
+        EXPECT(all_bytes(keep, 28, 0xEE), "a failed lookup writes nothing");
+        EXPECT(faults([&] { e.call("IDXGIOutput", 9, {out_g, e.at_end(std::vector<uint8_t>(28, 0), 1), closest_g, 0}); }), "the wanted mode is read in full"); LOG();
+        EXPECT(faults([&] { e.call("IDXGIOutput", 9, {out_g, want_g, e.at_end(std::vector<uint8_t>(28, 0), 1), 0}); }), "the closest mode is written in full"); LOG(closest_log(0));
+
+        r = e.call("IDXGIOutput", 10, {out_g}); HR(r, S_OK); LOG(F("WaitForVBlank id=%d", out0->id));
+        g_hr = HRESULT(UNSUPPORTED); r = e.call("IDXGIOutput", 10, {out_g}); HR(r, UNSUPPORTED); LOG(F("WaitForVBlank id=%d", out0->id));
+        // ownership, gamma, display surface and frame statistics stay named gaps
+        const struct { unsigned slot; const char* name; std::vector<uint32_t> args; } gaps[] = {
+            {11, "TakeOwnership", {out_g, 0, 0}}, {12, "ReleaseOwnership", {out_g}}, {13, "GetGammaControlCapabilities", {out_g, 0}}, {14, "SetGammaControl", {out_g, 0}},
+            {15, "GetGammaControl", {out_g, 0}}, {16, "SetDisplaySurface", {out_g, 0}}, {17, "GetDisplaySurfaceData", {out_g, 0}}, {18, "GetFrameStatistics", {out_g, 0}}};
+        for (const auto& gap : gaps) {
+            g_gaps.clear(); r = 0;
+            const auto& m = e.host.com.by_name("IDXGIOutput").methods.at(gap.slot);
+            EXPECT(m.argc == gap.args.size(), "IDXGIOutput::%s argc %u", gap.name, m.argc);
+            e.cpu.reg[x86::ESP] = Env::STACK + 0x800; for (size_t i = 0; i < gap.args.size(); ++i) e.mem.w32(e.cpu.reg[x86::ESP] + 4 + 4 * uint32_t(i), gap.args[i]);
+            r = m.fn(e.host.com.by_guest(out_g), e.cpu); HR(r, x86::D3D11_GAP_HRESULT);
+            EXPECT(g_gaps.size() == 1 && g_gaps[0] == F("x86 D3D11 gap: IDXGIOutput::%s", gap.name), "IDXGIOutput::%s gap line %s", gap.name, g_gaps.empty() ? "(none)" : g_gaps[0].c_str());
+        }
+    }
+
+    // ---- IDXGIDevice / IDXGIDevice1: GetAdapter (7), CreateSurface (8, gap), QueryResourceResidency (9), GPU thread priority (10, 11), frame latency (12, 13)
+    for (const char* name : {"IDXGIDevice", "IDXGIDevice1"}) {
+        const bool one = std::strcmp(name, "IDXGIDevice1") == 0;
+        Fake* host = one ? dx1 : dx; const uint32_t g = one ? dx1_g : dx_g;
+        const int refs = ad->refs;
+        e.mem.w32(out, 0x1234); r = e.call(name, 7, {g, out}); HR(r, S_OK); LOG(F("DeviceGetAdapter id=%d", host->id));
+        EXPECT(iface_at(out) == "IDXGIAdapter" && e.mem.r32(out) == ad_g && ad->refs == refs, "%s::GetAdapter: %s host refs %d->%d", name, iface_at(out).c_str(), refs, ad->refs);
+        r = e.call(name, 7, {g, 0}); HR(r, E_POINTER); LOG();
+        g_hr = HRESULT(UNSUPPORTED); e.mem.w32(out, 0x1234); r = e.call(name, 7, {g, out}); HR(r, UNSUPPORTED); LOG(F("DeviceGetAdapter id=%d", host->id)); EXPECT(e.mem.r32(out) == 0, "a failed GetAdapter leaves a null out");
+        EXPECT(faults([&] { e.call(name, 7, {g, 0xDEAD0000u}); }), "%s: a bad out pointer faults", name); LOG(F("DeviceGetAdapter id=%d", host->id));
+        EXPECT(ad->refs == refs, "%s: the faulted adapter is released (refs %d->%d)", name, refs, ad->refs);
+        g_gaps.clear(); r = e.call(name, 8, {g, 0, 0, 0, 0, 0}); HR(r, x86::D3D11_GAP_HRESULT);
+        EXPECT(g_gaps.size() == 1 && g_gaps[0] == F("x86 D3D11 gap: %s::CreateSurface", name), "%s CreateSurface gap line", name);
+
+        // QueryResourceResidency {this, resources**, status*, count}: buffers and textures cross, anything else is refused
+        const uint32_t arr = e.words({bufx_g, texx_g}), status = filled(16);
+        r = e.call(name, 9, {g, arr, status, 2}); HR(r, S_OK); LOG(F("QueryResourceResidency id=%d n=2 r0=%d r1=%d", host->id, bufx->id, texx->id));
+        EXPECT(e.mem.r32(status) == 1 && e.mem.r32(status + 4) == 2 && all_bytes(status + 8, 8, 0xEE), "residency statuses %u %u", e.mem.r32(status), e.mem.r32(status + 4));
+        r = e.call(name, 9, {g, 0, 0, 0}); HR(r, S_OK); LOG(F("QueryResourceResidency id=%d n=0 r0=0 r1=0", host->id));
+        r = e.call(name, 9, {g, arr, status, 0x10001}); HR(r, E_INVALIDARG); LOG();
+        r = e.call(name, 9, {g, 0, status, 2}); HR(r, E_POINTER); r = e.call(name, 9, {g, arr, 0, 2}); HR(r, E_POINTER); LOG();
+        r = e.call(name, 9, {g, e.words({bufx_g, 0}), status, 2}); HR(r, E_INVALIDARG); LOG();
+        r = e.call(name, 9, {g, e.words({bufx_g, out_g}), status, 2}); HR(r, E_INVALIDARG); LOG();   // an output is not a resource
+        EXPECT(faults([&] { e.call(name, 9, {g, e.words({bufx_g, 0x12345678u}), status, 2}); }), "a foreign resource pointer is a named fault"); LOG();
+        const uint32_t keep = filled(16); g_hr = HRESULT(UNSUPPORTED);
+        r = e.call(name, 9, {g, arr, keep, 2}); HR(r, UNSUPPORTED); LOG(F("QueryResourceResidency id=%d n=2 r0=%d r1=%d", host->id, bufx->id, texx->id));
+        EXPECT(all_bytes(keep, 16, 0xEE), "a failed query writes no statuses");
+
+        // SetGPUThreadPriority / GetGPUThreadPriority: a signed INT
+        r = e.call(name, 10, {g, uint32_t(-3)}); HR(r, S_OK); LOG(F("SetGPUThreadPriority id=%d p=-3", host->id));
+        const uint32_t pri = filled(4);
+        r = e.call(name, 11, {g, pri}); HR(r, S_OK); LOG(F("GetGPUThreadPriority id=%d", host->id)); EXPECT(e.mem.r32(pri) == uint32_t(-3), "priority reads back as -3 (0x%08x)", e.mem.r32(pri));
+        r = e.call(name, 11, {g, 0}); HR(r, E_POINTER); LOG();
+        e.mem.w32(pri, 0xEEEEEEEEu); g_hr = HRESULT(UNSUPPORTED); r = e.call(name, 11, {g, pri}); HR(r, UNSUPPORTED); LOG(F("GetGPUThreadPriority id=%d", host->id)); EXPECT(e.mem.r32(pri) == 0xEEEEEEEEu, "a failed Get writes nothing");
+        g_hr = HRESULT(UNSUPPORTED); r = e.call(name, 10, {g, 1}); HR(r, UNSUPPORTED); LOG(F("SetGPUThreadPriority id=%d p=1", host->id));
+    }
+    {
+        const uint32_t lat = filled(4);
+        r = e.call("IDXGIDevice1", 13, {dx1_g, lat}); HR(r, S_OK); LOG(F("GetMaximumFrameLatency id=%d", dx1->id)); EXPECT(e.mem.r32(lat) == 3, "the default frame latency is 3 (%u)", e.mem.r32(lat));
+        r = e.call("IDXGIDevice1", 12, {dx1_g, 1}); HR(r, S_OK); LOG(F("SetMaximumFrameLatency id=%d n=1", dx1->id));
+        r = e.call("IDXGIDevice1", 13, {dx1_g, lat}); HR(r, S_OK); LOG(F("GetMaximumFrameLatency id=%d", dx1->id)); EXPECT(e.mem.r32(lat) == 1, "the latency reads back (%u)", e.mem.r32(lat));
+        r = e.call("IDXGIDevice1", 13, {dx1_g, 0}); HR(r, E_POINTER); LOG();
+        e.mem.w32(lat, 0xEEEEEEEEu); g_hr = HRESULT(UNSUPPORTED); r = e.call("IDXGIDevice1", 13, {dx1_g, lat}); HR(r, UNSUPPORTED); LOG(F("GetMaximumFrameLatency id=%d", dx1->id));
+        EXPECT(e.mem.r32(lat) == 0xEEEEEEEEu, "a failed Get writes nothing");
+        g_hr = HRESULT(UNSUPPORTED); r = e.call("IDXGIDevice1", 12, {dx1_g, 99}); HR(r, UNSUPPORTED); LOG(F("SetMaximumFrameLatency id=%d n=99", dx1->id));
+    }
+
+    // ---- IDXGISwapChain links: GetDevice answers the DXGI devices, GetContainingOutput hands out an IDXGIOutput proxy
+    {
+        Fake* sw = make(vt_swap); sw->contained = out0; sw->parent = fac; const uint32_t sw_g = e.proxy("IDXGISwapChain", sw);
+        e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 7, {sw_g, guid_g(I_DXD), out}); HR(r, S_OK); LOG("SwapChain GetDevice iid=IDXGIDevice");
+        EXPECT(e.mem.r32(out) == dx_g && iface_at(out) == "IDXGIDevice", "GetDevice(IDXGIDevice): %s", iface_at(out).c_str());
+        e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 7, {sw_g, guid_g(I_DXD1), out}); HR(r, S_OK); LOG("SwapChain GetDevice iid=IDXGIDevice1");
+        EXPECT(e.mem.r32(out) == dx1_g && iface_at(out) == "IDXGIDevice1", "GetDevice(IDXGIDevice1): %s", iface_at(out).c_str());
+        e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 7, {sw_g, guid_g(I_D3D), out}); HR(r, S_OK); LOG("SwapChain GetDevice iid=ID3D11Device");
+        EXPECT(e.mem.r32(out) == dev_g, "GetDevice(ID3D11Device) is still the device proxy");
+        e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 7, {sw_g, guid_g(I_UNK), out}); HR(r, S_OK); LOG("SwapChain GetDevice iid=ID3D11Device");
+        EXPECT(e.mem.r32(out) == dev_g, "GetDevice(IUnknown) is the device proxy");
+        e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 7, {sw_g, guid_g(I_FAC), out}); HR(r, E_NOINTERFACE); LOG(); EXPECT(e.mem.r32(out) == 0, "a factory is not the chain's device");
+        // GetParent is the shared IDXGIObject one
+        e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 6, {sw_g, guid_g(I_FAC1), out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIFactory1", sw->id));
+        EXPECT(e.mem.r32(out) == fac1_g, "IDXGISwapChain::GetParent(IDXGIFactory1)");
+        e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 6, {sw_g, guid_g(I_AD), out}); HR(r, E_NOINTERFACE); LOG(F("GetParent id=%d iid=IDXGIAdapter", sw->id)); EXPECT(e.mem.r32(out) == 0, "a chain's parent is not an adapter");
+        // GetContainingOutput {this, out}
+        const int refs = out0->refs;
+        e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 15, {sw_g, out}); HR(r, S_OK); LOG(F("GetContainingOutput id=%d", sw->id));
+        EXPECT(iface_at(out) == "IDXGIOutput" && e.mem.r32(out) == out_g && out0->refs == refs, "GetContainingOutput: %s host refs %d->%d", iface_at(out).c_str(), refs, out0->refs);
+        r = e.call("IDXGISwapChain", 15, {sw_g, 0}); HR(r, E_POINTER); LOG();
+        g_hr = HRESULT(UNSUPPORTED); e.mem.w32(out, 0x1234); r = e.call("IDXGISwapChain", 15, {sw_g, out}); HR(r, UNSUPPORTED); LOG(F("GetContainingOutput id=%d", sw->id)); EXPECT(e.mem.r32(out) == 0, "a failed lookup leaves a null out");
+        EXPECT(faults([&] { e.call("IDXGISwapChain", 15, {sw_g, 0xDEAD0000u}); }), "a bad out pointer faults"); LOG(F("GetContainingOutput id=%d", sw->id));
+        EXPECT(out0->refs == refs, "the faulted output is released (refs %d->%d)", refs, out0->refs);
+        // SetFullscreenState with the proxy of the output the chain reported
+        r = e.call("IDXGISwapChain", 10, {sw_g, 1, out_g}); HR(r, S_OK); LOG(F("SetFullscreenState fs=1 target=%d", out0->id));
+    }
+
+    // ---- D3D11CreateDevice / D3D11CreateDeviceAndSwapChain with an explicit adapter (D3D_DRIVER_TYPE_UNKNOWN)
+    {
+        e.host.d3d11_create = [&](x86::D3D11CreateArgs& a) -> uint32_t {
+            LOGF("d3d11_create adapter=%d driver=%u chain=%s", idof(a.adapter), a.driver, a.swapchain_desc ? "yes" : "no");
+            HRESULT hr = take_hr(); if (FAILED(hr)) return uint32_t(hr);
+            a.device = make(vt_dev); a.context = make(vt_ctx); a.feature_level = 0xB000;
+            if (a.swapchain_desc) a.swapchain = make(vt_swap);
+            return uint32_t(hr);
+        };
+        const uint32_t dev_out = filled(4), ctx_out = filled(4), lvl_out = filled(4), sw_out = filled(4);
+        for (uint32_t adapter : {ad_g, ad1_g, ad0_g}) {
+            const Fake* want = adapter == ad0_g ? ad0 : ad;
+            r = export_call("d3d11.dll", "D3D11CreateDevice", {adapter, 0, 0, 0, 0, 0, 7, dev_out, lvl_out, ctx_out}); HR(r, S_OK);
+            LOG(F("d3d11_create adapter=%d driver=0 chain=no", want->id));
+            EXPECT(iface_at(dev_out) == "ID3D11Device" && iface_at(ctx_out) == "ID3D11DeviceContext" && e.mem.r32(lvl_out) == 0xB000, "device %s context %s level 0x%x", iface_at(dev_out).c_str(), iface_at(ctx_out).c_str(), e.mem.r32(lvl_out));
+        }
+        r = export_call("d3d11.dll", "D3D11CreateDevice", {0, 1, 0, 0, 0, 0, 7, dev_out, lvl_out, ctx_out}); HR(r, S_OK); LOG("d3d11_create adapter=0 driver=1 chain=no");   // the default adapter still works
+        // a proxy that is not an adapter is refused with every output zeroed, and nothing is created
+        e.mem.w32(dev_out, 0x1234); e.mem.w32(ctx_out, 0x1234);
+        r = export_call("d3d11.dll", "D3D11CreateDevice", {bufx_g, 0, 0, 0, 0, 0, 7, dev_out, lvl_out, ctx_out}); HR(r, E_INVALIDARG); LOG();
+        EXPECT(e.mem.r32(dev_out) == 0 && e.mem.r32(ctx_out) == 0, "a refused adapter zeroes the outputs");
+        r = export_call("d3d11.dll", "D3D11CreateDevice", {out_g, 0, 0, 0, 0, 0, 7, dev_out, lvl_out, ctx_out}); HR(r, E_INVALIDARG); LOG();   // an output is not an adapter
+        EXPECT(faults([&] { export_call("d3d11.dll", "D3D11CreateDevice", {0x12345678u, 0, 0, 0, 0, 0, 7, dev_out, lvl_out, ctx_out}); }), "a foreign adapter pointer is a named fault"); LOG();
+        g_hr = HRESULT(UNSUPPORTED); r = export_call("d3d11.dll", "D3D11CreateDevice", {ad_g, 0, 0, 0, 0, 0, 7, dev_out, lvl_out, ctx_out}); HR(r, UNSUPPORTED);
+        LOG(F("d3d11_create adapter=%d driver=0 chain=no", ad->id)); EXPECT(e.mem.r32(dev_out) == 0 && e.mem.r32(ctx_out) == 0, "a failed create leaves null outputs");
+        // the chain variant: {adapter, driver, software, flags, levels*, count, sdk, desc*, ppSwapChain, ppDevice, pLevel, ppContext}
+        r = export_call("d3d11.dll", "D3D11CreateDeviceAndSwapChain", {ad1_g, 0, 0, 0, 0, 0, 7, desc_g, sw_out, dev_out, lvl_out, ctx_out}); HR(r, S_OK);
+        LOG(F("d3d11_create adapter=%d driver=0 chain=yes", ad->id));
+        EXPECT(iface_at(sw_out) == "IDXGISwapChain" && e.host.com.by_guest(e.mem.r32(sw_out)).d3d9_focus_window == 0x1000, "the chain proxy keeps the guest window token");
+        r = export_call("d3d11.dll", "D3D11CreateDeviceAndSwapChain", {bufx_g, 0, 0, 0, 0, 0, 7, desc_g, sw_out, dev_out, lvl_out, ctx_out}); HR(r, E_INVALIDARG); LOG();
+        EXPECT(e.mem.r32(sw_out) == 0 && e.mem.r32(dev_out) == 0 && e.mem.r32(ctx_out) == 0, "a refused adapter zeroes the chain variant's outputs too");
+    }
+
+    // ---- the canonical 32-bit D3D11 startup: device -> IDXGIDevice -> adapter -> factory -> swap chain
+    {
+        e.host.d3d11_create = nullptr;
+        const uint32_t a_out = e.alloc(4), f_out = e.alloc(4), d_out = e.alloc(4), c_out = e.alloc(4);
+        r = e.call("ID3D11Device", 0, {dev_g, guid_g(I_DXD), d_out}); HR(r, S_OK); LOG(F("QueryInterface id=%d iid=IDXGIDevice", dev->id));
+        const uint32_t dxgi = e.mem.r32(d_out); EXPECT(dxgi == dx_g, "the device's IDXGIDevice");
+        r = e.call("IDXGIDevice", 7, {dxgi, a_out}); HR(r, S_OK); LOG(F("DeviceGetAdapter id=%d", dx->id));
+        const uint32_t adapter = e.mem.r32(a_out); EXPECT(iface_at(a_out) == "IDXGIAdapter", "GetAdapter: %s", iface_at(a_out).c_str());
+        r = e.call("IDXGIAdapter", 6, {adapter, guid_g(I_FAC), f_out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIFactory", ad->id));
+        const uint32_t factory = e.mem.r32(f_out); EXPECT(iface_at(f_out) == "IDXGIFactory", "GetParent: %s", iface_at(f_out).c_str());
+        r = e.call("IDXGIFactory", 10, {factory, dev_g, desc_g, c_out}); HR(r, S_OK); LOG(chain_for(dev));
+        const uint32_t chain = e.mem.r32(c_out); EXPECT(iface_at(c_out) == "IDXGISwapChain" && e.host.com.by_guest(chain).d3d9_focus_window == 0x1000, "CreateSwapChain: %s", iface_at(c_out).c_str());
+        const Fake* made = g_chain;
+        r = e.call("IDXGISwapChain", 6, {chain, guid_g(I_FAC), f_out}); HR(r, S_OK); LOG(F("GetParent id=%d iid=IDXGIFactory", made->id)); EXPECT(e.mem.r32(f_out) == factory, "the chain's factory is the one that made it");
+    }
+
+    // ---- no host reference survives the proxies: destroying the space returns every fake to the test's own reference
+    e.host.com.destroy_all();
+    for (const Fake* f : {fac, fac0, ad, ad2, ad0, out0, dev, dx, dx1, bufx, texx})
+        EXPECT(f->refs == 1, "fake %d leaked a host reference (refs %d)", f->id, f->refs);
+    LOG();
+}
+
 int main() {
     // PE32 guest layouts: every field the marshallers copy is a DWORD, so these
     // host sizes equal the 32-bit ones. DXGI_SWAP_CHAIN_DESC is read field by
@@ -2325,6 +3012,12 @@ int main() {
     static_assert(sizeof(D3D11_TEXTURE1D_DESC) == 32, "D3D11_TEXTURE1D_DESC is eight DWORDs");
     static_assert(sizeof(D3D11_TEXTURE3D_DESC) == 36, "D3D11_TEXTURE3D_DESC is nine DWORDs");
     static_assert(sizeof(D3D11_UNORDERED_ACCESS_VIEW_DESC) == 20, "D3D11_UNORDERED_ACCESS_VIEW_DESC is five DWORDs");
+    // DXGI_ADAPTER_DESC(1) and DXGI_OUTPUT_DESC hold SIZE_T / HMONITOR members, so the 64-bit host structs are wider than the guest's:
+    // the bridge writes the PE32 layouts field by field at these sizes (x86-d3d11-slots.cpp proves the i686 offsets).
+    static_assert(x86::kDxgiAdapterDescSize == 256 + 7 * 4 + 8 && x86::kDxgiAdapterDesc1Size == x86::kDxgiAdapterDescSize + 4, "PE32 adapter descriptors are 292 and 296 bytes");
+    static_assert(x86::kDxgiOutputDescSize == 64 + 16 + 3 * 4, "the PE32 output descriptor is 92 bytes");
+    static_assert(sizeof(DXGI_ADAPTER_DESC) > x86::kDxgiAdapterDescSize && sizeof(DXGI_OUTPUT_DESC) > x86::kDxgiOutputDescSize, "the 64-bit host structs are wider, so they cannot be copied whole");
+    static_assert(sizeof(DXGI_RESIDENCY) == 4 && sizeof(LUID) == 8, "DXGI_RESIDENCY is a DWORD and LUID is {DWORD, LONG}");
 
     x86::Host host;
     x86::register_d3d11_com(host.com, host);
@@ -2354,7 +3047,14 @@ int main() {
         && audit_iface(host.com, "ID3D11UnorderedAccessView", x86::kD3D11ViewNames, x86::kD3D11ViewArgc)
         && audit_iface(host.com, "ID3D11GeometryShader", x86::kD3D11ChildNames, x86::kD3D11ChildArgc)
         && audit_iface(host.com, "ID3D11ComputeShader", x86::kD3D11ChildNames, x86::kD3D11ChildArgc)
-        && audit_iface(host.com, "ID3D11CommandList", x86::kD3D11CommandListNames, x86::kD3D11CommandListArgc);
+        && audit_iface(host.com, "ID3D11CommandList", x86::kD3D11CommandListNames, x86::kD3D11CommandListArgc)
+        && audit_iface(host.com, "IDXGIFactory", x86::kDxgiFactoryNames, x86::kDxgiFactoryArgc)
+        && audit_iface(host.com, "IDXGIFactory1", x86::kDxgiFactory1Names, x86::kDxgiFactory1Argc)
+        && audit_iface(host.com, "IDXGIAdapter", x86::kDxgiAdapterNames, x86::kDxgiAdapterArgc)
+        && audit_iface(host.com, "IDXGIAdapter1", x86::kDxgiAdapter1Names, x86::kDxgiAdapter1Argc)
+        && audit_iface(host.com, "IDXGIOutput", x86::kDxgiOutputNames, x86::kDxgiOutputArgc)
+        && audit_iface(host.com, "IDXGIDevice", x86::kDxgiDeviceNames, x86::kDxgiDeviceArgc)
+        && audit_iface(host.com, "IDXGIDevice1", x86::kDxgiDevice1Names, x86::kDxgiDevice1Argc);
     ok = ok
         && named("ID3D11Device", x86::kD3D11DeviceNames, 27, "CreateDeferredContext")
         && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 51, "ClearUnorderedAccessViewUint")
@@ -2484,12 +3184,39 @@ int main() {
         && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 97, "HSGetShaderResources")
         && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 98, "HSGetShader")
         && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 102, "DSGetShader")
-        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 104, "DSGetConstantBuffers");
+        && named("ID3D11DeviceContext", x86::kD3D11ContextNames, 104, "DSGetConstantBuffers")
+        // Phase 6
+        && named("IDXGISwapChain", x86::kD3D11SwapChainNames, 6, "GetParent")
+        && named("IDXGISwapChain", x86::kD3D11SwapChainNames, 15, "GetContainingOutput")
+        && named("IDXGIFactory", x86::kDxgiFactoryNames, 6, "GetParent")
+        && named("IDXGIFactory", x86::kDxgiFactoryNames, 7, "EnumAdapters")
+        && named("IDXGIFactory", x86::kDxgiFactoryNames, 8, "MakeWindowAssociation")
+        && named("IDXGIFactory", x86::kDxgiFactoryNames, 9, "GetWindowAssociation")
+        && named("IDXGIFactory", x86::kDxgiFactoryNames, 10, "CreateSwapChain")
+        && named("IDXGIFactory", x86::kDxgiFactoryNames, 11, "CreateSoftwareAdapter")
+        && named("IDXGIFactory1", x86::kDxgiFactory1Names, 12, "EnumAdapters1")
+        && named("IDXGIFactory1", x86::kDxgiFactory1Names, 13, "IsCurrent")
+        && named("IDXGIAdapter", x86::kDxgiAdapterNames, 7, "EnumOutputs")
+        && named("IDXGIAdapter", x86::kDxgiAdapterNames, 8, "GetDesc")
+        && named("IDXGIAdapter", x86::kDxgiAdapterNames, 9, "CheckInterfaceSupport")
+        && named("IDXGIAdapter1", x86::kDxgiAdapter1Names, 10, "GetDesc1")
+        && named("IDXGIOutput", x86::kDxgiOutputNames, 7, "GetDesc")
+        && named("IDXGIOutput", x86::kDxgiOutputNames, 8, "GetDisplayModeList")
+        && named("IDXGIOutput", x86::kDxgiOutputNames, 9, "FindClosestMatchingMode")
+        && named("IDXGIOutput", x86::kDxgiOutputNames, 10, "WaitForVBlank")
+        && named("IDXGIOutput", x86::kDxgiOutputNames, 18, "GetFrameStatistics")
+        && named("IDXGIDevice", x86::kDxgiDeviceNames, 7, "GetAdapter")
+        && named("IDXGIDevice", x86::kDxgiDeviceNames, 9, "QueryResourceResidency")
+        && named("IDXGIDevice", x86::kDxgiDeviceNames, 10, "SetGPUThreadPriority")
+        && named("IDXGIDevice", x86::kDxgiDeviceNames, 11, "GetGPUThreadPriority")
+        && named("IDXGIDevice1", x86::kDxgiDevice1Names, 12, "SetMaximumFrameLatency")
+        && named("IDXGIDevice1", x86::kDxgiDevice1Names, 13, "GetMaximumFrameLatency");
     if (!ok) return 1;
     test_routes();
     test_phase3();
     test_phase5();
+    test_phase6();
     if (failures) { std::fprintf(stderr, "X86-D3D11 FAIL: %d route check(s) failed\n", failures); return 1; }
-    std::puts("X86-D3D11 PASS: 24 interfaces match the SDK slot tables, bridged arities match, PE32 struct sizes hold, Phase 2, 3, 4 and 5 routes marshal");
+    std::puts("X86-D3D11 PASS: 31 interfaces match the SDK slot tables, bridged arities match, PE32 struct sizes hold, Phase 2, 3, 4, 5 and 6 routes marshal");
     return 0;
 }

@@ -151,6 +151,7 @@ struct D3D11CreateArgs {
     uint32_t driver = 0, flags = 0, sdk = 0;
     std::vector<uint32_t> levels;
     const void* swapchain_desc = nullptr;   // host DXGI_SWAP_CHAIN_DESC, or null for CreateDevice
+    void* adapter = nullptr;                // host IDXGIAdapter the guest passed (a bridged proxy's object), or null for the default
     void* swapchain = nullptr; void* device = nullptr; void* context = nullptr;
     uint32_t feature_level = 0;
 };
@@ -792,6 +793,9 @@ struct Host {
     NativeEventBackend native_events;
     std::function<uintptr_t(uint32_t)> d3d9_window;
     std::function<uint32_t(D3D11CreateArgs&)> d3d11_create;   // empty: the bridge reports a D3D11 gap
+    // CreateDXGIFactory (factory1 false) / CreateDXGIFactory1: hands back one host reference to the factory interface `iid`
+    // names (IDXGIFactory or IDXGIFactory1). Empty: the bridge reports a D3D11 gap.
+    std::function<uint32_t(const void* iid, void** out, bool factory1)> dxgi_create_factory;
     ComSpace com;
     uint32_t d3d9_guest_top = 0x7D000000u;
     std::map<std::pair<uint32_t, uint32_t>, std::tuple<void*, uint32_t, uint32_t>> d3d9_locks;

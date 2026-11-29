@@ -7,6 +7,8 @@
 // indirect dispatch, CheckFeatureSupport, the common Get* state readers and GetDevice/GetResource/GetDesc.
 // Phase 4 adds deferred contexts and command lists, UAV clears and the remaining GS/CS Get* readers.
 // Phase 5 adds PrivateData/ExceptionMode, remaining stage/IA/OM getters, stream-out, MinLOD and tessellation (HS/DS).
+// Phase 6 adds dxgi.dll (CreateDXGIFactory/1) and the IDXGIFactory/1, IDXGIAdapter/1, IDXGIOutput and IDXGIDevice/1 proxies,
+// the shared IDXGIObject slots, and the device/adapter/output links between them and ID3D11Device and IDXGISwapChain.
 // Every other vtable slot is a named gap: it logs "x86 D3D11 gap: Interface::Method"
 // and returns E_NOTIMPL, the same rule the D3D9 bridge applies.
 //
@@ -16,6 +18,7 @@
 #pragma once
 #include <algorithm>
 #include <cstring>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <set>
@@ -56,6 +59,27 @@ inline constexpr const char* const kD3D11CommandListNames[] = {"QueryInterface",
 inline constexpr unsigned kD3D11CommandListArgc[] = {3,1,1,2,4,4,3,1};
 inline constexpr const char* const kD3D11StateNames[] = {"QueryInterface","AddRef","Release","GetDevice","GetPrivateData","SetPrivateData","SetPrivateDataInterface","GetDesc"};
 inline constexpr unsigned kD3D11StateArgc[] = {3,1,1,2,4,4,3,2};
+// Phase 6: every DXGI interface starts with IDXGIObject (SetPrivateData, SetPrivateDataInterface, GetPrivateData, GetParent).
+inline constexpr const char* const kDxgiFactoryNames[] = {"QueryInterface","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","EnumAdapters","MakeWindowAssociation","GetWindowAssociation","CreateSwapChain","CreateSoftwareAdapter"};
+inline constexpr unsigned kDxgiFactoryArgc[] = {3,1,1,4,3,4,3,3,3,2,4,3};
+inline constexpr const char* const kDxgiFactory1Names[] = {"QueryInterface","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","EnumAdapters","MakeWindowAssociation","GetWindowAssociation","CreateSwapChain","CreateSoftwareAdapter","EnumAdapters1","IsCurrent"};
+inline constexpr unsigned kDxgiFactory1Argc[] = {3,1,1,4,3,4,3,3,3,2,4,3,3,1};
+inline constexpr const char* const kDxgiAdapterNames[] = {"QueryInterface","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","EnumOutputs","GetDesc","CheckInterfaceSupport"};
+inline constexpr unsigned kDxgiAdapterArgc[] = {3,1,1,4,3,4,3,3,2,3};
+inline constexpr const char* const kDxgiAdapter1Names[] = {"QueryInterface","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","EnumOutputs","GetDesc","CheckInterfaceSupport","GetDesc1"};
+inline constexpr unsigned kDxgiAdapter1Argc[] = {3,1,1,4,3,4,3,3,2,3,2};
+inline constexpr const char* const kDxgiOutputNames[] = {"QueryInterface","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","GetDesc","GetDisplayModeList","FindClosestMatchingMode","WaitForVBlank","TakeOwnership","ReleaseOwnership","GetGammaControlCapabilities","SetGammaControl","GetGammaControl","SetDisplaySurface","GetDisplaySurfaceData","GetFrameStatistics"};
+inline constexpr unsigned kDxgiOutputArgc[] = {3,1,1,4,3,4,3,2,5,4,1,3,1,2,2,2,2,2,2};
+inline constexpr const char* const kDxgiDeviceNames[] = {"QueryInterface","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","GetAdapter","CreateSurface","QueryResourceResidency","SetGPUThreadPriority","GetGPUThreadPriority"};
+inline constexpr unsigned kDxgiDeviceArgc[] = {3,1,1,4,3,4,3,2,6,4,2,2};
+inline constexpr const char* const kDxgiDevice1Names[] = {"QueryInterface","AddRef","Release","SetPrivateData","SetPrivateDataInterface","GetPrivateData","GetParent","GetAdapter","CreateSurface","QueryResourceResidency","SetGPUThreadPriority","GetGPUThreadPriority","SetMaximumFrameLatency","GetMaximumFrameLatency"};
+inline constexpr unsigned kDxgiDevice1Argc[] = {3,1,1,4,3,4,3,2,6,4,2,2,2,2};
+// DXGI_ADAPTER_DESC, DXGI_ADAPTER_DESC1 and DXGI_OUTPUT_DESC hold SIZE_T / HMONITOR members, which the 64-bit host
+// widens, so the PE32 guest's structs are written field by field at these sizes (tests/x86-d3d11-slots.cpp proves them on i686).
+inline constexpr uint32_t kDxgiAdapterDescSize = 292, kDxgiAdapterDesc1Size = 296, kDxgiOutputDescSize = 92;
+// The one virtual monitor the x86 user32 routes report (MonitorFromWindow, GetMonitorInfo): what any host HMONITOR becomes.
+inline constexpr uint32_t kDxgiGuestMonitor = 0xCE000001u;
+inline constexpr uint32_t kDxgiErrorInvalidCall = 0x887A0001u, kDxgiErrorMoreData = 0x887A0003u;
 // CheckFeatureSupport answers the plain-data queries below, each with the host struct's size. Every field is a
 // DWORD (BOOL, UINT, enum or DXGI_FORMAT), so the PE32 guest layout is the host layout. Other features are gaps.
 struct D3d11FeatureSize { D3D11_FEATURE feature; uint32_t size; };
@@ -487,6 +511,117 @@ inline const char* d3d11_resource_iface(D3D11_RESOURCE_DIMENSION dim) {
     }
 }
 
+// ---- Phase 6 helpers (DXGI)
+// A size the PE32 guest holds in 4 bytes: a SIZE_T above 4 GiB saturates, so a 4 GiB+ GPU never wraps to a small number.
+inline uint32_t dxgi_size32(uint64_t v) { return v > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(v); }
+// DXGI_ADAPTER_DESC (292 bytes) / DXGI_ADAPTER_DESC1 (296 bytes, plus Flags) as the PE32 guest lays them out.
+inline void dxgi_write_adapter(Cpu& c, uint32_t guest, const WCHAR* description, UINT vendor, UINT device, UINT subsys, UINT revision,
+                               uint64_t video, uint64_t system, uint64_t shared, LUID luid, const UINT* flags) {
+    uint8_t b[kDxgiAdapterDesc1Size]{};
+    std::memcpy(b, description, 128 * sizeof(WCHAR));
+    const uint32_t v[7] = {vendor, device, subsys, revision, dxgi_size32(video), dxgi_size32(system), dxgi_size32(shared)};
+    std::memcpy(b + 256, v, sizeof v);
+    std::memcpy(b + 284, &luid.LowPart, 4); std::memcpy(b + 288, &luid.HighPart, 4);
+    if (flags) std::memcpy(b + 292, flags, 4);
+    c.mem.write_bytes(guest, b, flags ? kDxgiAdapterDesc1Size : kDxgiAdapterDescSize);
+}
+inline void dxgi_write_adapter_desc(Cpu& c, uint32_t guest, const DXGI_ADAPTER_DESC& d) {
+    dxgi_write_adapter(c, guest, d.Description, d.VendorId, d.DeviceId, d.SubSysId, d.Revision, d.DedicatedVideoMemory, d.DedicatedSystemMemory, d.SharedSystemMemory, d.AdapterLuid, nullptr);
+}
+inline void dxgi_write_adapter_desc1(Cpu& c, uint32_t guest, const DXGI_ADAPTER_DESC1& d) {
+    dxgi_write_adapter(c, guest, d.Description, d.VendorId, d.DeviceId, d.SubSysId, d.Revision, d.DedicatedVideoMemory, d.DedicatedSystemMemory, d.SharedSystemMemory, d.AdapterLuid, &d.Flags);
+}
+// DXGI_OUTPUT_DESC (92 bytes): the HMONITOR is 4 bytes in the guest, and any host monitor is the one virtual monitor.
+inline void dxgi_write_output_desc(Cpu& c, uint32_t guest, const DXGI_OUTPUT_DESC& d) {
+    uint8_t b[kDxgiOutputDescSize]{};
+    std::memcpy(b, d.DeviceName, 32 * sizeof(WCHAR)); std::memcpy(b + 64, &d.DesktopCoordinates, sizeof(RECT));
+    const uint32_t v[3] = {uint32_t(d.AttachedToDesktop), uint32_t(d.Rotation), d.Monitor ? kDxgiGuestMonitor : 0u};
+    std::memcpy(b + 80, v, sizeof v);
+    c.mem.write_bytes(guest, b, sizeof b);
+}
+// A guest window token as the host window the swapchain code uses (0 for a null token or an unmapped one), and back.
+inline uintptr_t dxgi_native_window(Host& h, uint32_t token) { return token && h.d3d9_window ? h.d3d9_window(token) : 0; }
+inline uint32_t dxgi_guest_window(Host& h, uintptr_t native) {
+    if (native) for (const auto& item : h.window_handles) if (item.second == native) return item.first;
+    return 0;
+}
+// A guest device argument (CreateSwapChain, FindClosestMatchingMode): the proxy of an ID3D11Device, IDXGIDevice or
+// IDXGIDevice1, as its host object. Null is allowed and gives a null object; any other proxy is refused.
+inline bool dxgi_device_arg(ComSpace& s, uint32_t guest, IUnknown*& object) {
+    object = nullptr;
+    if (!guest) return true;
+    Proxy& d = s.by_guest(guest);
+    if (std::strcmp(d.iface, "ID3D11Device") != 0 && std::strcmp(d.iface, "IDXGIDevice") != 0 && std::strcmp(d.iface, "IDXGIDevice1") != 0) return false;
+    object = d3d11_as<IUnknown>(d.host);
+    return true;
+}
+// True for the proxy of a buffer or texture, the resources IDXGIDevice::QueryResourceResidency can ask about.
+inline bool dxgi_is_resource(const char* iface) {
+    return !std::strcmp(iface, "ID3D11Buffer") || !std::strcmp(iface, "ID3D11Texture1D") || !std::strcmp(iface, "ID3D11Texture2D") || !std::strcmp(iface, "ID3D11Texture3D");
+}
+// QueryInterface {this, riid, out}. Each answer is the proxy itself (iface null: its vtable already has the interface's
+// slots) or a proxy of `iface` over the host object's own QueryInterface, so a host that lacks the interface says so. An
+// interface with no entry is E_NOINTERFACE with the output zeroed and the host not asked, so nothing is leaked.
+struct DxgiQi { GUID iid; const char* iface; };
+inline uint32_t dxgi_query_interface(ComSpace& s, Proxy& p, Cpu& c, std::initializer_list<DxgiQi> answers) {
+    if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+    const GUID iid = d3d9_read_struct<GUID>(c, c.arg(1));
+    c.mem.w32(c.arg(2), 0);   // a bad output pointer faults here, before a reference is taken
+    for (const DxgiQi& a : answers) {
+        if (!IsEqualGUID(iid, a.iid)) continue;
+        if (!a.iface) { ++p.guest_refs; c.mem.w32(c.arg(2), p.guest); return 0; }
+        void* raw = nullptr;
+        const HRESULT hr = d3d11_as<IUnknown>(p.host)->QueryInterface(iid, &raw);
+        return d3d11_out(s, c, c.arg(2), a.iface, hr, static_cast<IUnknown*>(raw));
+    }
+    return uint32_t(E_NOINTERFACE);
+}
+// IDXGIObject::GetParent {this, riid, out}: a swap chain's, adapter's, output's or device's parent is a factory or an
+// adapter. A factory or adapter IID gets that proxy; IUnknown and IDXGIObject get the proxy of what the host's parent
+// really is. Any other IID has no proxy, so it is E_NOINTERFACE and the host is not asked.
+inline uint32_t dxgi_get_parent(ComSpace& s, Proxy& p, Cpu& c) {
+    if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+    const GUID iid = d3d9_read_struct<GUID>(c, c.arg(1));
+    c.mem.w32(c.arg(2), 0);
+    const struct { GUID iid; const char* iface; } kinds[] = {
+        {__uuidof(IDXGIFactory1), "IDXGIFactory1"}, {__uuidof(IDXGIFactory), "IDXGIFactory"},
+        {__uuidof(IDXGIAdapter1), "IDXGIAdapter1"}, {__uuidof(IDXGIAdapter), "IDXGIAdapter"}};
+    const char* iface = nullptr;
+    for (const auto& k : kinds) if (IsEqualGUID(iid, k.iid)) iface = k.iface;
+    const bool generic = IsEqualGUID(iid, __uuidof(IUnknown)) || IsEqualGUID(iid, __uuidof(IDXGIObject));
+    if (!iface && !generic) return uint32_t(E_NOINTERFACE);
+    void* raw = nullptr;
+    HRESULT hr = d3d11_as<IDXGIObject>(p.host)->GetParent(iface ? iid : __uuidof(IDXGIObject), &raw);
+    IUnknown* parent = static_cast<IUnknown*>(raw);
+    if (SUCCEEDED(hr) && parent && !iface) {
+        IUnknown* refined = nullptr;
+        for (const auto& k : kinds) {
+            void* q = nullptr;
+            if (SUCCEEDED(parent->QueryInterface(k.iid, &q)) && q) { refined = static_cast<IUnknown*>(q); iface = k.iface; break; }
+        }
+        parent->Release(); parent = refined;
+        if (!parent) hr = E_NOINTERFACE;
+    }
+    return d3d11_out(s, c, c.arg(2), iface ? iface : "IDXGIFactory", hr, parent);
+}
+// dxgi.dll!CreateDXGIFactory / CreateDXGIFactory1 {riid, out}. Only the factory interfaces this bridge has a proxy for
+// (and the IIDs every COM object answers) are accepted; a newer factory IID is E_NOINTERFACE without asking the host.
+inline uint32_t dxgi_create_factory_export(Host& h, ComSpace& s, Cpu& c, bool factory1) {
+    const char* api = factory1 ? "CreateDXGIFactory1" : "CreateDXGIFactory";
+    if (!c.arg(1)) return uint32_t(E_POINTER);
+    c.mem.w32(c.arg(1), 0);
+    if (!c.arg(0)) return uint32_t(E_INVALIDARG);
+    const GUID iid = d3d9_read_struct<GUID>(c, c.arg(0));
+    const bool one = IsEqualGUID(iid, __uuidof(IDXGIFactory1));
+    if (!one && !IsEqualGUID(iid, __uuidof(IDXGIFactory)) && !IsEqualGUID(iid, __uuidof(IDXGIObject)) && !IsEqualGUID(iid, __uuidof(IUnknown)))
+        return uint32_t(E_NOINTERFACE);
+    if (!h.dxgi_create_factory) { d3d11_gap_text(h, api); return D3D11_GAP_HRESULT; }
+    const GUID ask = one ? __uuidof(IDXGIFactory1) : __uuidof(IDXGIFactory);
+    void* raw = nullptr;
+    const HRESULT hr = HRESULT(h.dxgi_create_factory(&ask, &raw, factory1));
+    return d3d11_out(s, c, c.arg(1), one ? "IDXGIFactory1" : "IDXGIFactory", hr, static_cast<IUnknown*>(raw));
+}
+
 template<size_t N> inline void d3d11_iface(ComSpace& s, Host& h, const char* iface, const char* const (&names)[N], const unsigned (&argc)[N]) {
     s.interface_(iface, unsigned(N));
     for (unsigned slot = 3; slot < N; ++slot) {
@@ -506,10 +641,17 @@ inline uint32_t d3d11_create_device(Host& h, ComSpace& s, Cpu& c, bool chain) {
         return hr;
     };
     const char* api = chain ? "D3D11CreateDeviceAndSwapChain" : "D3D11CreateDevice";
-    if (c.arg(0)) { d3d11_gap_text(h, (std::string(api) + " non-default adapter").c_str()); return fail(D3D11_GAP_HRESULT); }
+    // A non-default adapter is the proxy of an IDXGIAdapter or IDXGIAdapter1 the guest got from a bridged factory; any other proxy is refused.
+    void* adapter = nullptr;
+    if (c.arg(0)) {
+        Proxy& ap = s.by_guest(c.arg(0));
+        if (std::strcmp(ap.iface, "IDXGIAdapter") != 0 && std::strcmp(ap.iface, "IDXGIAdapter1") != 0) return fail(uint32_t(E_INVALIDARG));
+        adapter = d3d11_as<IDXGIAdapter>(ap.host);
+    }
     if (c.arg(5) > 16 || (c.arg(5) && !c.arg(4))) return fail(uint32_t(E_INVALIDARG));
     if (chain && (!c.arg(desc_slot) || !c.arg(swap_slot))) return fail(uint32_t(E_INVALIDARG));
     x86::D3D11CreateArgs a;
+    a.adapter = adapter;
     a.driver = c.arg(1); a.flags = c.arg(3); a.sdk = c.arg(6);
     for (uint32_t i = 0; i < c.arg(5); ++i) a.levels.push_back(c.mem.r32(c.arg(4) + 4 * i));
     DXGI_SWAP_CHAIN_DESC desc{};
@@ -555,6 +697,13 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     d3d11_iface(s, h, "ID3D11DepthStencilState", kD3D11StateNames, kD3D11StateArgc);
     d3d11_iface(s, h, "ID3D11SamplerState", kD3D11StateNames, kD3D11StateArgc);
     d3d11_iface(s, h, "ID3D11CommandList", kD3D11CommandListNames, kD3D11CommandListArgc);
+    d3d11_iface(s, h, "IDXGIFactory", kDxgiFactoryNames, kDxgiFactoryArgc);
+    d3d11_iface(s, h, "IDXGIFactory1", kDxgiFactory1Names, kDxgiFactory1Argc);
+    d3d11_iface(s, h, "IDXGIAdapter", kDxgiAdapterNames, kDxgiAdapterArgc);
+    d3d11_iface(s, h, "IDXGIAdapter1", kDxgiAdapter1Names, kDxgiAdapter1Argc);
+    d3d11_iface(s, h, "IDXGIOutput", kDxgiOutputNames, kDxgiOutputArgc);
+    d3d11_iface(s, h, "IDXGIDevice", kDxgiDeviceNames, kDxgiDeviceArgc);
+    d3d11_iface(s, h, "IDXGIDevice1", kDxgiDevice1Names, kDxgiDevice1Argc);
     const auto maps = std::make_shared<D3d11MapState>();
 
     // ---- IDXGISwapChain
@@ -583,39 +732,52 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     s.method("IDXGISwapChain", 13, 6, [](Proxy& p, Cpu& c) -> uint32_t {
         return uint32_t(d3d11_as<IDXGISwapChain>(p.host)->ResizeBuffers(c.arg(1), c.arg(2), c.arg(3), DXGI_FORMAT(c.arg(4)), c.arg(5)));
     });
-    // IDXGIOutput has no guest proxy, so a target output cannot cross: only the default (null) one.
-    s.method("IDXGISwapChain", 10, 3, [&h](Proxy& p, Cpu& c) -> uint32_t {
-        if (c.arg(2)) return d3d11_unbridged(h, p, "SetFullscreenState target output");
-        return uint32_t(d3d11_as<IDXGISwapChain>(p.host)->SetFullscreenState(c.arg(1), nullptr));
+    // The target output is null (the default) or the proxy of an IDXGIOutput; any other proxy is refused.
+    s.method("IDXGISwapChain", 10, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        IDXGIOutput* target = nullptr;
+        if (c.arg(2)) {
+            Proxy& output = s.by_guest(c.arg(2));
+            if (std::strcmp(output.iface, "IDXGIOutput") != 0) return uint32_t(E_INVALIDARG);
+            target = d3d11_as<IDXGIOutput>(output.host);
+        }
+        return uint32_t(d3d11_as<IDXGISwapChain>(p.host)->SetFullscreenState(c.arg(1), target));
     });
-    // Windowed answers S_OK with a null target. Fullscreen has a real output that cannot cross, so a
-    // caller that asked for it gets the gap (with the BOOL still written); a BOOL-only query is fine.
-    s.method("IDXGISwapChain", 11, 3, [&h](Proxy& p, Cpu& c) -> uint32_t {
+    // Windowed answers S_OK with a null target; fullscreen hands back the output as a proxy (a BOOL-only query asks for none).
+    s.method("IDXGISwapChain", 11, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
         BOOL fullscreen = FALSE; IDXGIOutput* target = nullptr;
         HRESULT hr = d3d11_as<IDXGISwapChain>(p.host)->GetFullscreenState(&fullscreen, c.arg(2) ? &target : nullptr);
-        if (target) target->Release();
-        if (FAILED(hr)) return uint32_t(hr);
+        if (FAILED(hr)) { if (target) target->Release(); return uint32_t(hr); }
         if (c.arg(1)) c.mem.w32(c.arg(1), uint32_t(fullscreen));
-        if (c.arg(2)) c.mem.w32(c.arg(2), 0);
-        if (c.arg(2) && fullscreen) return d3d11_unbridged(h, p, "GetFullscreenState target output");
-        return uint32_t(hr);
+        return c.arg(2) ? d3d11_out(s, c, c.arg(2), "IDXGIOutput", hr, target) : uint32_t(hr);
+    });
+    s.method("IDXGISwapChain", 15, 2, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        IDXGIOutput* output = nullptr;
+        HRESULT hr = d3d11_as<IDXGISwapChain>(p.host)->GetContainingOutput(&output);
+        return d3d11_out(s, c, c.arg(1), "IDXGIOutput", hr, output);
     });
     s.method("IDXGISwapChain", 14, 2, [](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1)) return uint32_t(E_POINTER);
         DXGI_MODE_DESC mode = d3d9_read_struct<DXGI_MODE_DESC>(c, c.arg(1));
         return uint32_t(d3d11_as<IDXGISwapChain>(p.host)->ResizeTarget(&mode));
     });
-    // GetDevice(riid, out): the proxy of the swap chain's device answers ID3D11Device and IUnknown. Any other
-    // interface has no proxy, so it is E_NOINTERFACE with the output zeroed and the host not asked.
+    // GetDevice(riid, out): the proxy of the swap chain's device answers ID3D11Device, IDXGIDevice, IDXGIDevice1 and IUnknown
+    // (the last as the ID3D11Device proxy). Any other interface has no proxy, so it is E_NOINTERFACE with the output zeroed
+    // and the host not asked.
     s.method("IDXGISwapChain", 7, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
         GUID iid = d3d9_read_struct<GUID>(c, c.arg(1));
         c.mem.w32(c.arg(2), 0);
-        if (!IsEqualGUID(iid, __uuidof(ID3D11Device)) && !IsEqualGUID(iid, __uuidof(IUnknown))) return uint32_t(E_NOINTERFACE);
+        const char* iface = nullptr; GUID ask = __uuidof(ID3D11Device);
+        if (IsEqualGUID(iid, __uuidof(ID3D11Device)) || IsEqualGUID(iid, __uuidof(IUnknown))) iface = "ID3D11Device";
+        else if (IsEqualGUID(iid, __uuidof(IDXGIDevice))) { iface = "IDXGIDevice"; ask = iid; }
+        else if (IsEqualGUID(iid, __uuidof(IDXGIDevice1))) { iface = "IDXGIDevice1"; ask = iid; }
+        if (!iface) return uint32_t(E_NOINTERFACE);
         void* raw = nullptr;
-        HRESULT hr = d3d11_as<IDXGISwapChain>(p.host)->GetDevice(__uuidof(ID3D11Device), &raw);
-        return d3d11_out(s, c, c.arg(2), "ID3D11Device", hr, static_cast<ID3D11Device*>(raw));
+        HRESULT hr = d3d11_as<IDXGISwapChain>(p.host)->GetDevice(ask, &raw);
+        return d3d11_out(s, c, c.arg(2), iface, hr, static_cast<IUnknown*>(raw));
     });
+    s.method("IDXGISwapChain", 6, 3, [&s](Proxy& p, Cpu& c) -> uint32_t { return dxgi_get_parent(s, p, c); });
 
     // ---- ID3D11Device creation (the 2D game set) and feature queries
     // A null output pointer is D3D11's validation-only call: the host checks the arguments and answers
@@ -1593,9 +1755,223 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         return d3d11_get_bound<ID3D11Buffer>(maps, s, c, c.arg(1), c.arg(2), c.arg(3), 14, "ID3D11Buffer",
             [&](UINT start, UINT n, ID3D11Buffer** out) { d3d11_context(p)->DSGetConstantBuffers(start, n, out); });
     });
+
+    // ---- Phase 6: DXGI. QueryInterface links the device proxies both ways (ID3D11Device <-> IDXGIDevice/1) and a factory,
+    // adapter or device to its 1.1 interface when the host has it. The proxies are per interface, so two interfaces of one
+    // host object are two guest pointers (the same trade the swap chain and device proxies already make).
+    s.method("ID3D11Device", 0, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return dxgi_query_interface(s, p, c, {{__uuidof(IUnknown), nullptr}, {__uuidof(ID3D11Device), nullptr},
+            {__uuidof(IDXGIDevice), "IDXGIDevice"}, {__uuidof(IDXGIDevice1), "IDXGIDevice1"}});
+    });
+    s.method("IDXGIFactory", 0, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return dxgi_query_interface(s, p, c, {{__uuidof(IUnknown), nullptr}, {__uuidof(IDXGIObject), nullptr}, {__uuidof(IDXGIFactory), nullptr},
+            {__uuidof(IDXGIFactory1), "IDXGIFactory1"}});
+    });
+    s.method("IDXGIFactory1", 0, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return dxgi_query_interface(s, p, c, {{__uuidof(IUnknown), nullptr}, {__uuidof(IDXGIObject), nullptr}, {__uuidof(IDXGIFactory), nullptr},
+            {__uuidof(IDXGIFactory1), nullptr}});
+    });
+    s.method("IDXGIAdapter", 0, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return dxgi_query_interface(s, p, c, {{__uuidof(IUnknown), nullptr}, {__uuidof(IDXGIObject), nullptr}, {__uuidof(IDXGIAdapter), nullptr},
+            {__uuidof(IDXGIAdapter1), "IDXGIAdapter1"}});
+    });
+    s.method("IDXGIAdapter1", 0, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return dxgi_query_interface(s, p, c, {{__uuidof(IUnknown), nullptr}, {__uuidof(IDXGIObject), nullptr}, {__uuidof(IDXGIAdapter), nullptr},
+            {__uuidof(IDXGIAdapter1), nullptr}});
+    });
+    s.method("IDXGIOutput", 0, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return dxgi_query_interface(s, p, c, {{__uuidof(IUnknown), nullptr}, {__uuidof(IDXGIObject), nullptr}, {__uuidof(IDXGIOutput), nullptr}});
+    });
+    s.method("IDXGIDevice", 0, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return dxgi_query_interface(s, p, c, {{__uuidof(IUnknown), nullptr}, {__uuidof(IDXGIObject), nullptr}, {__uuidof(IDXGIDevice), nullptr},
+            {__uuidof(IDXGIDevice1), "IDXGIDevice1"}, {__uuidof(ID3D11Device), "ID3D11Device"}});
+    });
+    s.method("IDXGIDevice1", 0, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return dxgi_query_interface(s, p, c, {{__uuidof(IUnknown), nullptr}, {__uuidof(IDXGIObject), nullptr}, {__uuidof(IDXGIDevice), nullptr},
+            {__uuidof(IDXGIDevice1), nullptr}, {__uuidof(ID3D11Device), "ID3D11Device"}});
+    });
+
+    // IDXGIObject: SetPrivateData (3), GetPrivateData (5), GetParent (6). SetPrivateDataInterface (4) takes a guest interface
+    // the host cannot hold, so it stays a named gap.
+    for (const char* iface : {"IDXGIFactory", "IDXGIFactory1", "IDXGIAdapter", "IDXGIAdapter1", "IDXGIOutput", "IDXGIDevice", "IDXGIDevice1"}) {
+        s.method(iface, 3, 4, [](Proxy& p, Cpu& c) -> uint32_t { return d3d11_set_private_data<IDXGIObject>(p, c); });
+        s.method(iface, 5, 4, [](Proxy& p, Cpu& c) -> uint32_t { return d3d11_get_private_data<IDXGIObject>(p, c); });
+        s.method(iface, 6, 3, [&s](Proxy& p, Cpu& c) -> uint32_t { return dxgi_get_parent(s, p, c); });
+    }
+
+    // ---- IDXGIFactory (7-11) and IDXGIFactory1 (12-13). CreateSoftwareAdapter (11) needs a guest module: a named gap.
+    for (const char* iface : {"IDXGIFactory", "IDXGIFactory1"}) {
+        s.method(iface, 7, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(2)) return uint32_t(E_POINTER);
+            IDXGIAdapter* adapter = nullptr;
+            HRESULT hr = d3d11_as<IDXGIFactory>(p.host)->EnumAdapters(c.arg(1), &adapter);
+            return d3d11_out(s, c, c.arg(2), "IDXGIAdapter", hr, adapter);
+        });
+        // The window is a guest token: 0 is the null window, a token no guest window owns is refused.
+        s.method(iface, 8, 3, [&h](Proxy& p, Cpu& c) -> uint32_t {
+            const uintptr_t window = dxgi_native_window(h, c.arg(1));
+            if (c.arg(1) && !window) return kDxgiErrorInvalidCall;
+            return uint32_t(d3d11_as<IDXGIFactory>(p.host)->MakeWindowAssociation(reinterpret_cast<HWND>(window), c.arg(2)));
+        });
+        s.method(iface, 9, 2, [&h](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(1)) return uint32_t(E_POINTER);
+            HWND window = nullptr;
+            HRESULT hr = d3d11_as<IDXGIFactory>(p.host)->GetWindowAssociation(&window);
+            c.mem.w32(c.arg(1), SUCCEEDED(hr) ? dxgi_guest_window(h, reinterpret_cast<uintptr_t>(window)) : 0);
+            return uint32_t(hr);
+        });
+        // The device is an ID3D11Device or IDXGIDevice proxy. The output pointer is probed before the host creates anything,
+        // so a bad one faults without leaving a swap chain behind; the guest's OutputWindow token is kept for GetDesc.
+        s.method(iface, 10, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+            if (c.arg(3)) c.mem.w32(c.arg(3), 0);
+            if (!c.arg(1) || !c.arg(2) || !c.arg(3)) return uint32_t(E_INVALIDARG);
+            IUnknown* device = nullptr;
+            if (!dxgi_device_arg(s, c.arg(1), device)) return uint32_t(E_INVALIDARG);
+            DXGI_SWAP_CHAIN_DESC desc = d3d11_read_swapchain_desc(h, c, c.arg(2));
+            IDXGISwapChain* chain = nullptr;
+            HRESULT hr = d3d11_as<IDXGIFactory>(p.host)->CreateSwapChain(device, &desc, &chain);
+            const bool made = SUCCEEDED(hr) && chain;
+            const uint32_t result = d3d11_out(s, c, c.arg(3), "IDXGISwapChain", hr, chain);
+            if (made) if (uint32_t guest = c.mem.r32(c.arg(3))) s.by_guest(guest).d3d9_focus_window = c.mem.r32(c.arg(2) + 44);
+            return result;
+        });
+    }
+    s.method("IDXGIFactory1", 12, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(2)) return uint32_t(E_POINTER);
+        IDXGIAdapter1* adapter = nullptr;
+        HRESULT hr = d3d11_as<IDXGIFactory1>(p.host)->EnumAdapters1(c.arg(1), &adapter);
+        return d3d11_out(s, c, c.arg(2), "IDXGIAdapter1", hr, adapter);
+    });
+    s.method("IDXGIFactory1", 13, 1, [](Proxy& p, Cpu&) -> uint32_t { return uint32_t(d3d11_as<IDXGIFactory1>(p.host)->IsCurrent()); });
+
+    // ---- IDXGIAdapter (7-9) and IDXGIAdapter1 (10): the descriptors are written field by field (PE32 layout)
+    for (const char* iface : {"IDXGIAdapter", "IDXGIAdapter1"}) {
+        s.method(iface, 7, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(2)) return uint32_t(E_POINTER);
+            IDXGIOutput* output = nullptr;
+            HRESULT hr = d3d11_as<IDXGIAdapter>(p.host)->EnumOutputs(c.arg(1), &output);
+            return d3d11_out(s, c, c.arg(2), "IDXGIOutput", hr, output);
+        });
+        s.method(iface, 8, 2, [](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(1)) return uint32_t(E_POINTER);
+            DXGI_ADAPTER_DESC d{};
+            HRESULT hr = d3d11_as<IDXGIAdapter>(p.host)->GetDesc(&d);
+            if (SUCCEEDED(hr)) dxgi_write_adapter_desc(c, c.arg(1), d);
+            return uint32_t(hr);
+        });
+        // The UMD version is optional here; when asked for it is the 8 bytes of a LARGE_INTEGER, written only on success.
+        s.method(iface, 9, 3, [](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(1)) return uint32_t(E_POINTER);
+            const GUID iid = d3d9_read_struct<GUID>(c, c.arg(1));
+            LARGE_INTEGER version{};
+            HRESULT hr = d3d11_as<IDXGIAdapter>(p.host)->CheckInterfaceSupport(iid, c.arg(2) ? &version : nullptr);
+            if (SUCCEEDED(hr) && c.arg(2)) c.mem.write_bytes(c.arg(2), &version, 8);
+            return uint32_t(hr);
+        });
+    }
+    s.method("IDXGIAdapter1", 10, 2, [](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        DXGI_ADAPTER_DESC1 d{};
+        HRESULT hr = d3d11_as<IDXGIAdapter1>(p.host)->GetDesc1(&d);
+        if (SUCCEEDED(hr)) dxgi_write_adapter_desc1(c, c.arg(1), d);
+        return uint32_t(hr);
+    });
+
+    // ---- IDXGIOutput. The gamma, ownership, display-surface and frame-statistics slots (11-18) stay named gaps:
+    // they take guest surfaces or 64-bit-aligned structs the bridge does not marshal.
+    s.method("IDXGIOutput", 7, 2, [](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        DXGI_OUTPUT_DESC d{};
+        HRESULT hr = d3d11_as<IDXGIOutput>(p.host)->GetDesc(&d);
+        if (SUCCEEDED(hr)) dxgi_write_output_desc(c, c.arg(1), d);
+        return uint32_t(hr);
+    });
+    // GetDisplayModeList {this, format, flags, num*, modes*}: a null array only counts. Otherwise *num is the capacity going
+    // in (bounded by the guest window, so a wild count cannot size a host allocation) and the modes returned coming out;
+    // a list longer than the capacity fills it and answers DXGI_ERROR_MORE_DATA. DXGI_MODE_DESC has no pointers: 28 bytes.
+    s.method("IDXGIOutput", 8, 5, [](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t count_ptr = c.arg(3), array = c.arg(4);
+        if (!count_ptr) return uint32_t(E_POINTER);
+        const uint32_t capacity = c.mem.r32(count_ptr);
+        auto* output = d3d11_as<IDXGIOutput>(p.host);
+        if (!array) {
+            UINT count = capacity;
+            HRESULT hr = output->GetDisplayModeList(DXGI_FORMAT(c.arg(1)), c.arg(2), &count, nullptr);
+            if (SUCCEEDED(hr)) c.mem.w32(count_ptr, count);
+            return uint32_t(hr);
+        }
+        const UINT asked = std::min<uint32_t>(capacity, D3D9_GUEST_SIZE / sizeof(DXGI_MODE_DESC));
+        std::vector<DXGI_MODE_DESC> modes(std::max<UINT>(asked, 1));
+        UINT count = asked;
+        HRESULT hr = output->GetDisplayModeList(DXGI_FORMAT(c.arg(1)), c.arg(2), &count, modes.data());
+        if (SUCCEEDED(hr) || uint32_t(hr) == kDxgiErrorMoreData) {
+            const UINT written = uint32_t(hr) == kDxgiErrorMoreData ? asked : std::min(count, asked);
+            if (written) c.mem.write_bytes(array, modes.data(), written * sizeof(DXGI_MODE_DESC));
+            c.mem.w32(count_ptr, written);
+        }
+        return uint32_t(hr);
+    });
+    s.method("IDXGIOutput", 9, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        IUnknown* device = nullptr;
+        if (!dxgi_device_arg(s, c.arg(3), device)) return uint32_t(E_INVALIDARG);
+        const DXGI_MODE_DESC wanted = d3d9_read_struct<DXGI_MODE_DESC>(c, c.arg(1));
+        DXGI_MODE_DESC closest{};
+        HRESULT hr = d3d11_as<IDXGIOutput>(p.host)->FindClosestMatchingMode(&wanted, &closest, device);
+        if (SUCCEEDED(hr)) c.mem.write_bytes(c.arg(2), &closest, sizeof closest);
+        return uint32_t(hr);
+    });
+    s.method("IDXGIOutput", 10, 1, [](Proxy& p, Cpu&) -> uint32_t { return uint32_t(d3d11_as<IDXGIOutput>(p.host)->WaitForVBlank()); });
+
+    // ---- IDXGIDevice (7-11) and IDXGIDevice1 (12-13). CreateSurface (8) makes guest-visible surfaces: a named gap.
+    for (const char* iface : {"IDXGIDevice", "IDXGIDevice1"}) {
+        s.method(iface, 7, 2, [&s](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(1)) return uint32_t(E_POINTER);
+            IDXGIAdapter* adapter = nullptr;
+            HRESULT hr = d3d11_as<IDXGIDevice>(p.host)->GetAdapter(&adapter);
+            return d3d11_out(s, c, c.arg(1), "IDXGIAdapter", hr, adapter);
+        });
+        // {this, resources**, status*, count}: every resource is the proxy of a buffer or texture. The count is bounded
+        // before it sizes anything, and the statuses are written (one DWORD each) only when the host answers.
+        s.method(iface, 9, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+            const uint32_t array = c.arg(1), status_out = c.arg(2), count = c.arg(3);
+            if (count > 0x10000) return uint32_t(E_INVALIDARG);
+            if (count && (!array || !status_out)) return uint32_t(E_POINTER);
+            std::vector<IUnknown*> resources(count, nullptr);
+            for (uint32_t i = 0; i < count; ++i) {
+                const uint32_t guest = c.mem.r32(array + 4 * i);
+                if (!guest) return uint32_t(E_INVALIDARG);
+                Proxy& r = s.by_guest(guest);
+                if (!dxgi_is_resource(r.iface)) return uint32_t(E_INVALIDARG);
+                resources[i] = d3d11_as<IUnknown>(r.host);
+            }
+            std::vector<DXGI_RESIDENCY> status(std::max<uint32_t>(count, 1), DXGI_RESIDENCY(0));
+            HRESULT hr = d3d11_as<IDXGIDevice>(p.host)->QueryResourceResidency(resources.data(), status.data(), count);
+            if (SUCCEEDED(hr)) for (uint32_t i = 0; i < count; ++i) c.mem.w32(status_out + 4 * i, uint32_t(status[i]));
+            return uint32_t(hr);
+        });
+        s.method(iface, 10, 2, [](Proxy& p, Cpu& c) -> uint32_t { return uint32_t(d3d11_as<IDXGIDevice>(p.host)->SetGPUThreadPriority(INT(c.arg(1)))); });
+        s.method(iface, 11, 2, [](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(1)) return uint32_t(E_POINTER);
+            INT priority = 0;
+            HRESULT hr = d3d11_as<IDXGIDevice>(p.host)->GetGPUThreadPriority(&priority);
+            if (SUCCEEDED(hr)) c.mem.w32(c.arg(1), uint32_t(priority));
+            return uint32_t(hr);
+        });
+    }
+    s.method("IDXGIDevice1", 12, 2, [](Proxy& p, Cpu& c) -> uint32_t { return uint32_t(d3d11_as<IDXGIDevice1>(p.host)->SetMaximumFrameLatency(c.arg(1))); });
+    s.method("IDXGIDevice1", 13, 2, [](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return uint32_t(E_POINTER);
+        UINT latency = 0;
+        HRESULT hr = d3d11_as<IDXGIDevice1>(p.host)->GetMaximumFrameLatency(&latency);
+        if (SUCCEEDED(hr)) c.mem.w32(c.arg(1), latency);
+        return uint32_t(hr);
+    });
 }
 inline void register_d3d11(Registry& r, Host& h) {
     register_d3d11_com(h.com, h);
+    r.add("dxgi.dll", "CreateDXGIFactory", Conv::Stdcall, 2, [&h](Cpu& c) -> uint32_t { return dxgi_create_factory_export(h, h.com, c, false); });
+    r.add("dxgi.dll", "CreateDXGIFactory1", Conv::Stdcall, 2, [&h](Cpu& c) -> uint32_t { return dxgi_create_factory_export(h, h.com, c, true); });
     r.add("d3d11.dll", "D3D11CreateDevice", Conv::Stdcall, 10, [&h](Cpu& c) -> uint32_t { return d3d11_create_device(h, h.com, c, false); });
     r.add("d3d11.dll", "D3D11CreateDeviceAndSwapChain", Conv::Stdcall, 12, [&h](Cpu& c) -> uint32_t { return d3d11_create_device(h, h.com, c, true); });
 }

@@ -1452,12 +1452,15 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
             const D3D_FEATURE_LEVEL* levels=reinterpret_cast<const D3D_FEATURE_LEVEL*>(a.levels.data());
             UINT count=UINT(a.levels.size());
             HRESULT hr=a.swapchain_desc
-                ? play_runtime::createDeviceAndSwapChain(nullptr,D3D_DRIVER_TYPE(a.driver),nullptr,a.flags,levels,count,a.sdk,
+                ? play_runtime::createDeviceAndSwapChain(static_cast<IDXGIAdapter*>(a.adapter),D3D_DRIVER_TYPE(a.driver),nullptr,a.flags,levels,count,a.sdk,
                       static_cast<const DXGI_SWAP_CHAIN_DESC*>(a.swapchain_desc),&chain,&device,&level,&context)
-                : play_runtime::createDevice(nullptr,D3D_DRIVER_TYPE(a.driver),nullptr,a.flags,levels,count,a.sdk,&device,&level,&context);
+                : play_runtime::createDevice(static_cast<IDXGIAdapter*>(a.adapter),D3D_DRIVER_TYPE(a.driver),nullptr,a.flags,levels,count,a.sdk,&device,&level,&context);
             a.swapchain=chain; a.device=device; a.context=context; a.feature_level=uint32_t(level);
             return uint32_t(hr);
         };
+        // dxgi.dll!CreateDXGIFactory/1: Play's validated factory, so a swapchain the guest makes with IDXGIFactory::CreateSwapChain
+        // is redirected to the app's CoreWindow, and the adapters it enumerates are the wrappers createDevice unwraps.
+        host.dxgi_create_factory=[](const void* iid,void** out,bool)->uint32_t{return uint32_t(play_graphics::factory(*static_cast<const IID*>(iid),out));};
         using GetDc=HDC(WINAPI*)(HWND);using ReleaseDc=int(WINAPI*)(HWND,HDC);using GetClientRect=BOOL(WINAPI*)(HWND,RECT*);using MapWindowPoint=BOOL(WINAPI*)(HWND,POINT*);
         auto client_to_screen=records?reinterpret_cast<MapWindowPoint>(GetProcAddress(records,"ClientToScreen")):nullptr;
         auto screen_to_client=records?reinterpret_cast<MapWindowPoint>(GetProcAddress(records,"ScreenToClient")):nullptr;
