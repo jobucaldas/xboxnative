@@ -796,8 +796,8 @@ static void test_sse_regressions() {
                 case 11: asm volatile("movl %2, %%eax\n\tbtcl $31, %%eax\n\tsetc %1\n\tmovl %%eax, %0" : "=r"(nv), "=r"(ncf) : "r"(v) : "eax", "cc"); break;
                 default: continue;
                 }
-                // 0F BA /act with modrm C0 (eax) and the immediate bit
-                exec(m, {0x0F, 0xBA, uint8_t(0xC0 | (act << 3)), uint8_t(bit == 0 ? 0 : bit == 4 ? 4 : 31)}, v, 0, 0, false);
+                // 0F BA /4../7 (bt, bts, btr, btc) with modrm C0 (eax) and the immediate bit; /0../3 are undefined opcodes
+                exec(m, {0x0F, 0xBA, uint8_t(0xC0 | ((4 + act) << 3)), uint8_t(bit == 0 ? 0 : bit == 4 ? 4 : 31)}, v, 0, 0, false);
                 EXPECT(m.cpu.reg[EAX] == nv && bool(m.cpu.eflags & CF) == bool(ncf), "bt imm act=%d bit=%u v=%08x: got %08x cf=%d want %08x cf=%d",
                        act, bit, v, m.cpu.reg[EAX], int((m.cpu.eflags & CF) != 0), nv, int(ncf != 0));
                 ++alu_cases;
@@ -2253,6 +2253,7 @@ static void test_fixture(const char* path) {
     EXPECT(!miss.completed && miss.fault.find("unresolved import msvcrt.dll!strlen") != std::string::npos, "unresolved import fault: '%s'", miss.fault.c_str());
 }
 
+#include "x86-core-stage2.h"
 int main(int argc, char** argv) {
     if (argc != 2) { printf("usage: x86-core <fixture.exe>\n"); return 2; }
     struct { const char* name; void (*fn)(); const char* pass; } suites[] = {
@@ -2274,6 +2275,8 @@ int main(int argc, char** argv) {
         {"thunk-selfadd", test_thunk_selfadd, "X86-CORE PASS: a handler that adds thunks mid-call keeps its own storage and captured state"},
     };
     for (auto& s : suites) { int before = failures; s.fn(); if (failures == before) printf("%s\n", s.pass); else printf("X86-CORE FAIL: %s\n", s.name); }
+    { int before = failures; stage2::run_all();
+      if (failures == before) printf("X86-CORE PASS: stage 2 bt/bts/btr/btc (register, memory, signed offsets, imm8), bsf/bsr/tzcnt/lzcnt, xadd/cmpxchg/cmpxchg8b (lock), shld/shrd, bswap, setcc/cmovcc/jcc, pinsrw/pextrw and an MSVC-style corpus match this machine's CPU (%llu differential cases, %llu fault checks, %llu skipped on host CPU)\n", (unsigned long long)stage2::cases, (unsigned long long)stage2::fault_cases, (unsigned long long)stage2::skipped); }
     int dbt_before = failures; test_dbt_counter();
     if (failures != dbt_before) printf("X86-CORE FAIL: dbt-counter\n");
     int seh_before = failures; test_guest_seh();

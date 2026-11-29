@@ -862,15 +862,18 @@ struct Cpu {
         case 0xBE: case 0xBF: { unsigned s = op == 0xBE ? 1 : 2; Rm r = modrm(); setreg(modrm_reg, n, sx(rd(r, s), s) & mask(n)); return; }
         case 0xC8: case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE: case 0xCF: {
             uint32_t v = reg[op & 7]; reg[op & 7] = v >> 24 | (v >> 8 & 0xff00) | (v << 8 & 0xff0000) | v << 24; return; }
-        case 0xBC: case 0xBD: {  // bsf/bsr (and tzcnt/lzcnt under the F3 prefix)
+        case 0xBC: case 0xBD: {  // bsf/bsr, and tzcnt/lzcnt under the F3 prefix
             Rm r = modrm(); uint32_t v = rd(r, n) & mask(n);
-            bool f3 = rep == 0xF3;
-            if (!v) {
-                if (f3) setreg(modrm_reg, n, n == 2 ? 16 : 32);  // tzcnt/lzcnt: no zero flag
-                else { setf(ZF, 1); setreg(modrm_reg, n, 0); }
-                return;
-            }
             unsigned bits = 8 * n, i = 0;
+            if (rep == 0xF3) {  // CF = source is zero, ZF = result is zero; a zero source counts the full width
+                unsigned count = bits;
+                if (v) {
+                    if (op == 0xBC) { while (!((v >> i) & 1)) ++i; count = i; }
+                    else { i = bits - 1; while (!((v >> i) & 1)) --i; count = bits - 1 - i; }
+                }
+                setreg(modrm_reg, n, count); setf(CF, !v); setf(ZF, count == 0); return;
+            }
+            if (!v) { setf(ZF, 1); return; }  // the destination is left alone (undefined by Intel SDM; documented on AMD, observed on Intel)
             if (op == 0xBC) { while (!((v >> i) & 1)) ++i; } else { i = bits - 1; while (!((v >> i) & 1)) --i; }
             setreg(modrm_reg, n, i); setf(ZF, 0); return; }
         case 0xA3: { Rm r = modrm(); bt(r, modrm_reg, n, 0); return; }
@@ -884,7 +887,9 @@ struct Cpu {
         case 0xBA: {  // bt/bts/btr/btc r/m, imm8
             // The bit index is the encoded immediate, not a register: bt() reads
             // a register for the other form, so the immediate gets its own path.
-            Rm r = modrm(); uint32_t bit = fetch(); bt_imm(r, bit, n, modrm_reg & 3); return; }
+            Rm r = modrm(); uint32_t bit = fetch();
+            if (modrm_reg < 4) throw Fault(FaultKind::InvalidOpcode, start, 0, "0f ba /0-3 (undefined)");
+            bt_imm(r, bit, n, modrm_reg & 3); return; }
         case 0xB0: case 0xB1: {  // cmpxchg r/m, r
             unsigned sz = (op & 1) ? n : 1; Rm r = modrm();
             uint32_t dst = rd(r, sz), src = getreg(modrm_reg, sz);
@@ -894,11 +899,19 @@ struct Cpu {
         case 0xC0: case 0xC1: {  // xadd r/m, r
             unsigned sz = (op & 1) ? n : 1; Rm r = modrm();
             uint32_t dst = rd(r, sz), src = getreg(modrm_reg, sz);
-            wr(r, sz, alu(0, dst, src, sz)); setreg(modrm_reg, sz, dst); return; }
+            uint32_t saved_flags = eflags, sum = alu(0, dst, src, sz);
+            // Commit a memory store before updating the source register so a faulting write leaves the register
+            // and flags intact for SEH/CoW retry. For register destinations, write sum last so `xadd eax, eax` doubles eax.
+            if (r.isreg) { setreg(modrm_reg, sz, dst); wr(r, sz, sum); }
+            else {
+                try { wr(r, sz, sum); } catch (...) { eflags = saved_flags; throw; }
+                setreg(modrm_reg, sz, dst);
+            }
+            return; }
         case 0xC7: {  // group 9: cmpxchg8b (and rdrand/rdseed under its prefixes)
             Rm r = modrm();
             if (modrm_reg == 1) {
-                if (r.isreg) unsupported("cmpxchg8b reg");
+                if (r.isreg) throw Fault(FaultKind::InvalidOpcode, start, 0, "cmpxchg8b with a register operand");
                 uint64_t memv = mem.r64(r.ea + seg), cmp = uint64_t(reg[EDX]) << 32 | reg[EAX];
                 if (memv == cmp) { setf(ZF, 1); mem.w64(r.ea + seg, uint64_t(reg[ECX]) << 32 | reg[EBX]); }
                 else { setf(ZF, 0); reg[EDX] = uint32_t(memv >> 32); reg[EAX] = uint32_t(memv); }
@@ -1085,6 +1098,16 @@ struct Cpu {
                     reg[EDX] = (1u << 0) | (1u << 4) | (1u << 15) | (1u << 19) | (1u << 23) | (1u << 24) | (1u << 25) | (1u << 26); return;
                     // fpu tsc cmov clflush mmx fxsr sse sse2
             default: reg[EAX] = reg[EBX] = reg[ECX] = reg[EDX] = 0; return; } }
+        case 0xC4: {  // pinsrw xmm, r32/m16, imm8 (66 form): replaces one 16-bit lane
+            if (!p66) unsupported("0f c4 (MMX pinsrw)");
+            Rm r = modrm(); uint8_t imm = fetch();
+            uint16_t lane = r.isreg ? uint16_t(reg[r.regno]) : uint16_t(mem.r(r.ea + seg, 2));
+            uint16_t w[8]; memcpy(w, xmm.r[modrm_reg], 16); w[imm & 7] = lane; memcpy(xmm.r[modrm_reg], w, 16); return; }
+        case 0xC5: {  // pextrw r32, xmm, imm8 (66 form): zero-extended lane, source must be a register
+            if (!p66) unsupported("0f c5 (MMX pextrw)");
+            Rm r = modrm(); uint8_t imm = fetch();
+            if (!r.isreg) throw Fault(FaultKind::InvalidOpcode, start, 0, "pextrw with a memory source");
+            uint16_t w[8]; memcpy(w, xmm.r[r.regno], 16); setreg(modrm_reg, 4, w[imm & 7]); return; }
         case 0xC3: {  // movnti: 0F C3 r/m32 — a dword store in 32-bit mode; the
                       // m64 form needs REX.W (unreachable here). The 66 prefix has
                       // no MOVNTI form: #UD (verified on real hardware).
@@ -1131,14 +1154,16 @@ struct Cpu {
         uint64_t dst = rd(r, n) & m, src = getreg(regno, n) & m;
         uint32_t out;
         if (right) {
+            // 16-bit counts 17..31 are architecturally undefined; tests skip them.
             if (cnt > bits) { out = 0; setf(CF, 0); }
             else { uint64_t v = (dst >> cnt) | (src << (bits - cnt)); out = uint32_t(v) & m; setf(CF, (dst >> (cnt - 1)) & 1); }
         } else {
+            // 16-bit counts 17..31 are architecturally undefined; tests skip them.
             if (cnt > bits) { out = 0; setf(CF, 0); }
             else { uint64_t v = (dst << cnt) | (src >> (bits - cnt)); out = uint32_t(v) & m; setf(CF, (dst >> (bits - cnt)) & 1); }
         }
         szp(out, n); setf(AF, 0);
-        setf(OF, ((out >> (bits - 1)) & 1) != ((out >> (bits - 2)) & 1));
+        setf(OF, ((out ^ uint32_t(dst)) >> (bits - 1)) & 1);  // a sign change (defined for count 1)
         wr(r, n, out);
     }
     // ---- SSE/SSE2 ----
