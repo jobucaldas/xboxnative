@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * A real PE32 fixture that installs an x86 FS:[0] registration chain and asks
- * RtlUnwind to visit two intermediate handlers plus the target handler. */
+ * RtlUnwind to visit the two intermediate handlers. Like the real x86 routine it stops at
+ * the target frame without calling the target's handler. */
 #include <windows.h>
 #include <winternl.h>
 #include <stdio.h>
@@ -19,7 +20,7 @@ __attribute__((naked, noinline)) static void seh_resume_stub(void) {
 static EXCEPTION_DISPOSITION NTAPI guest_seh_handler(PEXCEPTION_RECORD record, PVOID frame,
                                                        PCONTEXT context, PVOID dispatcher) {
     DWORD slot = g_count++;
-    if (slot >= 3 || !record || !context || !dispatcher || record->ExceptionCode != 0x12345678u)
+    if (slot >= 2 || !record || !context || !dispatcher || record->ExceptionCode != 0x12345678u)
         g_valid = 0;
     if (slot < 3) {
         g_order[slot] = frame == g_inner ? 1u : frame == g_middle ? 2u : frame == g_target ? 3u : 0u;
@@ -50,9 +51,8 @@ resumed:
         if (head != &target) g_valid = 0;
         __asm__ __volatile__("movl %0, %%fs:0" : : "r"(g_old_head) : "memory");
     }
-    return g_valid && !g_fallback && g_count == 3 && g_order[0] == 1 && g_order[1] == 2 && g_order[2] == 3 &&
-           g_flags[0] == EXCEPTION_UNWINDING && g_flags[1] == EXCEPTION_UNWINDING &&
-           g_flags[2] == (EXCEPTION_UNWINDING | EXCEPTION_TARGET_UNWIND) && g_result == 0x87654321u;
+    return g_valid && !g_fallback && g_count == 2 && g_order[0] == 1 && g_order[1] == 2 && g_order[2] == 0 &&
+           g_flags[0] == EXCEPTION_UNWINDING && g_flags[1] == EXCEPTION_UNWINDING && g_result == 0x87654321u;
 }
 
 /* ---- RaiseException / RtlRaiseException / top-level filter ------------------------------------
@@ -134,7 +134,7 @@ static volatile DWORD g_catch_calls, g_catch_unwind, g_cleanup, g_inner_search, 
 static EXCEPTION_DISPOSITION NTAPI catch_handler(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context, PVOID dispatcher) {
     (void)context; (void)dispatcher;
     if (record->ExceptionFlags & EXCEPTION_UNWINDING) {
-        if (record->ExceptionFlags & EXCEPTION_TARGET_UNWIND) g_catch_unwind++;
+        g_catch_unwind++;  /* real x86 RtlUnwind never calls the catching frame's own handler */
         return ExceptionContinueSearch;
     }
     g_catch_calls++;
@@ -179,7 +179,113 @@ static __attribute__((noinline)) int test_throw_catch(void) {
     }
     __asm__ __volatile__("movl %0, %%fs:0" : : "r"(head) : "memory");
     return ok && !g_throw_bad && !g_throw_fallback && g_rounds == THROW_ROUNDS && g_catch_calls == THROW_ROUNDS &&
-           g_catch_unwind == THROW_ROUNDS && g_cleanup == THROW_ROUNDS && g_inner_search == THROW_ROUNDS;
+           g_catch_unwind == 0 && g_cleanup == THROW_ROUNDS && g_inner_search == THROW_ROUNDS;
+}
+
+/* Case A, the MSVC _global_unwind2 shape: the frame's own handler calls RtlUnwind(its frame, 0, ...),
+ * which returns INTO the handler after unwinding only the frames before it, then jumps to the
+ * __except recovery code. Repeated past the host call depth/dispatch limits to catch leaks. */
+static volatile DWORD g_ga_dispatch, g_ga_inner_unwind, g_ga_inner_search, g_ga_inner_flags, g_ga_outer_unwind, g_ga_landed, g_ga_bad, g_ga_fallback;
+
+static EXCEPTION_DISPOSITION NTAPI ga_probe_handler(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context, PVOID dispatcher) {
+    (void)frame; (void)context; (void)dispatcher;
+    if (record->ExceptionFlags & EXCEPTION_UNWINDING) { g_ga_inner_unwind++; g_ga_inner_flags = record->ExceptionFlags; }
+    else g_ga_inner_search++;
+    return ExceptionContinueSearch;
+}
+
+static EXCEPTION_DISPOSITION NTAPI ga_except_handler(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context, PVOID dispatcher) {
+    struct guest_seh_frame* head;
+    (void)context; (void)dispatcher;
+    if (record->ExceptionFlags & EXCEPTION_UNWINDING) { g_ga_outer_unwind++; return ExceptionContinueSearch; }
+    g_ga_dispatch++;
+    RtlUnwind(frame, NULL, record, NULL);  /* target_ip == 0: returns here, in the handler */
+    __asm__ __volatile__("movl %%fs:0, %0" : "=r"(head));
+    if (head != frame || g_ga_inner_unwind != g_ga_dispatch || g_ga_outer_unwind != 0) g_ga_bad = 1;
+    __asm__ __volatile__("movl %0, %%fs:0" : : "r"(((struct guest_seh_frame*)frame)->next) : "memory");
+    seh_resume_all_stub();  /* jump from inside the handler to the __except recovery code */
+    g_ga_bad = 1;
+    return ExceptionContinueSearch;
+}
+
+static __attribute__((noinline)) void ga_round(void) {
+    seh_resume_ip = &&recovered;
+    SEH_SAVE_ALL();
+    raise_wrap(0xE0000A00u, 0, 0, NULL);
+    g_ga_fallback = 1;
+recovered:
+    g_ga_landed++;
+}
+
+static __attribute__((noinline)) int test_global_unwind(void) {
+    struct guest_seh_frame outer, inner, *head, *now;
+    int ok = 1;
+    __asm__ __volatile__("movl %%fs:0, %0" : "=r"(head));
+    outer.next = head; outer.handler = ga_except_handler; inner.next = &outer; inner.handler = ga_probe_handler;
+    for (DWORD round = 0; round < THROW_ROUNDS; ++round) {
+        __asm__ __volatile__("movl %0, %%fs:0" : : "r"(&inner) : "memory");
+        ga_round();
+        __asm__ __volatile__("movl %%fs:0, %0" : "=r"(now));
+        if (now != head) ok = 0;
+    }
+    __asm__ __volatile__("movl %0, %%fs:0" : : "r"(head) : "memory");
+    return ok && !g_ga_bad && !g_ga_fallback && g_ga_landed == THROW_ROUNDS && g_ga_dispatch == THROW_ROUNDS &&
+           g_ga_inner_search == THROW_ROUNDS && g_ga_inner_unwind == THROW_ROUNDS && g_ga_outer_unwind == 0 &&
+           g_ga_inner_flags == (EXCEPTION_UNWINDING);
+}
+
+/* Case B: a handler registers its own frames and unwinds to one of them locally. That resumes inside
+ * the handler (the host dispatch frame stays live); the handler then continues the faulted code. */
+static volatile DWORD g_lu_probe, g_lu_probe_flags, g_lu_target, g_lu_eax, g_lu_resumed, g_lu_bad, g_lu_fallback;
+
+static EXCEPTION_DISPOSITION NTAPI lu_probe_handler(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context, PVOID dispatcher) {
+    (void)frame; (void)context; (void)dispatcher;
+    g_lu_probe++; g_lu_probe_flags = record->ExceptionFlags;
+    return ExceptionContinueSearch;
+}
+
+static EXCEPTION_DISPOSITION NTAPI lu_target_handler(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context, PVOID dispatcher) {
+    (void)record; (void)frame; (void)context; (void)dispatcher;
+    g_lu_target++;
+    return ExceptionContinueSearch;
+}
+
+static EXCEPTION_DISPOSITION NTAPI lu_handler(PEXCEPTION_RECORD record, PVOID frame, PCONTEXT context, PVOID dispatcher) {
+    struct guest_seh_frame target, inner, *saved, *head;
+    EXCEPTION_RECORD local;
+    DWORD eax;
+    (void)frame; (void)dispatcher;
+    if (record->ExceptionFlags & EXCEPTION_UNWINDING) { g_lu_bad = 1; return ExceptionContinueSearch; }
+    memset(&local, 0, sizeof local);
+    local.ExceptionCode = 0xE0000B01u;
+    __asm__ __volatile__("movl %%fs:0, %0" : "=r"(saved));
+    target.next = saved; target.handler = lu_target_handler; inner.next = &target; inner.handler = lu_probe_handler;
+    __asm__ __volatile__("movl %0, %%fs:0" : : "r"(&inner) : "memory");
+    seh_resume_ip = &&local_resume;
+    SEH_SAVE_ALL();
+    RtlUnwind(&target, (PVOID)(uintptr_t)seh_resume_all_stub, &local, (PVOID)(uintptr_t)0x11223344u);
+    g_lu_fallback = 1;
+local_resume:
+    __asm__ __volatile__("movl %%eax, %0" : "=m"(eax));
+    g_lu_eax = eax;
+    __asm__ __volatile__("movl %%fs:0, %0" : "=r"(head));
+    if (head != &target) g_lu_bad = 1;
+    __asm__ __volatile__("movl %0, %%fs:0" : : "r"(saved) : "memory");
+    g_lu_resumed++;
+    context->Eax = 0xCAFE000Bu;
+    return ExceptionContinueExecution;
+}
+
+static __attribute__((noinline)) int test_local_unwind(DWORD* result_out) {
+    struct guest_seh_frame frame, *head, *now;
+    __asm__ __volatile__("movl %%fs:0, %0" : "=r"(head));
+    frame.next = head; frame.handler = lu_handler;
+    __asm__ __volatile__("movl %0, %%fs:0" : : "r"(&frame) : "memory");
+    *result_out = raise_wrap(0xE0000B00u, 0, 0, NULL);
+    __asm__ __volatile__("movl %%fs:0, %0" : "=r"(now));
+    __asm__ __volatile__("movl %0, %%fs:0" : : "r"(head) : "memory");
+    return now == &frame && !g_lu_bad && !g_lu_fallback && g_lu_resumed == 1 && g_lu_probe == 1 && g_lu_target == 0 &&
+           g_lu_probe_flags == EXCEPTION_UNWINDING && g_lu_eax == 0x11223344u && *result_out == 0xCAFE000Bu;
 }
 
 static volatile DWORD g_filter_calls, g_filter_verdict, g_filter_expect, g_filter_valid = 1;
@@ -283,11 +389,17 @@ int main(void) {
            (unsigned long)g_catch_calls, (unsigned long)g_cleanup, (unsigned long)g_rounds,
            (unsigned long)filter_continue, (unsigned long)filter_execute, (unsigned long)resumed,
            (unsigned long)(g_raise_fallback + g_throw_fallback));
-    ok = ok && raise_ok && throw_ok && filter_ok;
-    printf("seh: handlers=%lu order=%lu,%lu,%lu flags=%lu,%lu,%lu transfer=%08lx fallback=%lu api=%lu\n",
+    DWORD local_result = 0;
+    int global_ok = test_global_unwind();
+    int local_ok = test_local_unwind(&local_result);
+    printf("seh-unwind: global=%lu/%lu/%lu outer=%lu local=%08lx probe=%lu target=%lu eax=%08lx\n",
+           (unsigned long)g_ga_landed, (unsigned long)g_ga_inner_unwind, (unsigned long)g_ga_dispatch, (unsigned long)g_ga_outer_unwind,
+           (unsigned long)local_result, (unsigned long)g_lu_probe, (unsigned long)g_lu_target, (unsigned long)g_lu_eax);
+    ok = ok && raise_ok && throw_ok && filter_ok && global_ok && local_ok;
+    printf("seh: handlers=%lu order=%lu,%lu flags=%lu,%lu transfer=%08lx fallback=%lu api=%lu\n",
            (unsigned long)g_count, (unsigned long)g_order[0], (unsigned long)g_order[1],
-           (unsigned long)g_order[2], (unsigned long)g_flags[0], (unsigned long)g_flags[1],
-           (unsigned long)g_flags[2], (unsigned long)g_result, (unsigned long)g_fallback, (unsigned long)api_ok);
+           (unsigned long)g_flags[0], (unsigned long)g_flags[1],
+           (unsigned long)g_result, (unsigned long)g_fallback, (unsigned long)api_ok);
     return ok ? 42 : 43;
 }
 #endif

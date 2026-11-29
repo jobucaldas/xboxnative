@@ -83,17 +83,23 @@ struct Cpu {
     std::unordered_map<uint32_t, DbtUnsupported> dbt_unsupported;
     std::unordered_map<std::string, uint64_t> dbt_fallbacks;
     unsigned depth = 0;
-    // Win32 <excpt.h> _EXCEPTION_DISPOSITION values a guest SEH handler returns.
-    enum : uint32_t { ExceptionContinueExecution = 0, ExceptionContinueSearch = 1, ExceptionNestedException = 2, ExceptionCollidedUnwind = 3 };
+    // Win32 <excpt.h> _EXCEPTION_DISPOSITION values a guest SEH handler returns. Named SEH_* because
+    // MinGW's <excpt.h> defines ExceptionContinueExecution etc. as macros.
+    static constexpr uint32_t SEH_CONTINUE_EXECUTION = 0, SEH_CONTINUE_SEARCH = 1, SEH_NESTED_EXCEPTION = 2, SEH_COLLIDED_UNWIND = 3;
     // Thrown by RtlUnwind after it set the recovery state from inside a handler that
-    // dispatch_exception called. It abandons every host call() frame between the handler
-    // and the dispatcher, so recovery code that later returns to the shared sentinel is
-    // never mistaken for the handler returning a disposition.
+    // dispatch_exception called, when the target lies outside that handler's own stack. It
+    // abandons every host call() frame between the handler and the dispatcher, so recovery code
+    // that later returns to the shared sentinel is never mistaken for the handler returning.
     struct SehTransfer {};
-    std::vector<unsigned> seh_depths;  // call depth of each active dispatch_exception
-    uint32_t unhandled_filter = 0;     // SetUnhandledExceptionFilter's guest top-level filter
+    // One active dispatch_exception: its call depth, the ESP its handlers' frames grow below
+    // (guest frames at or above it belong to the faulting code), and the entry ESP of the host
+    // call() that enclosed the dispatch (0 at top level).
+    struct ActiveSeh { unsigned depth; uint32_t esp; uint32_t outer_call_esp; };
+    std::vector<ActiveSeh> seh_frames;
+    std::vector<uint32_t> call_entry_esps;  // entry ESP of each live call()
+    uint32_t unhandled_filter = 0;          // SetUnhandledExceptionFilter's guest top-level filter
     bool unhandled_filter_active = false;
-    bool in_seh_handler() const { return !seh_depths.empty() && depth > seh_depths.back(); }
+    bool in_seh_handler() const { return !seh_frames.empty() && depth > seh_frames.back().depth; }
     bool trace_fault_context = false;
     std::function<std::string(uint32_t)> format_eip;
     std::array<uint32_t, 12> recent_eip{};
@@ -179,9 +185,9 @@ struct Cpu {
         if (depth >= 64) throw Fault(FaultKind::Unsupported, eip, fn, "guest callback nesting too deep");
         uint32_t saved_eip = eip, saved_esp = reg[ESP], keep[8]; memcpy(keep, reg, sizeof keep);
         for (auto it = args.end(); it != args.begin();) push(*--it);
-        push(thunks.sentinel()); eip = fn; ++depth;
-        try { run(thunks.sentinel()); } catch (...) { --depth; throw; }
-        --depth; uint32_t r = reg[EAX];
+        push(thunks.sentinel()); eip = fn; ++depth; call_entry_esps.push_back(saved_esp);
+        try { run(thunks.sentinel()); } catch (...) { --depth; call_entry_esps.pop_back(); throw; }
+        --depth; call_entry_esps.pop_back(); uint32_t r = reg[EAX];
         for (int i : {EBX, EBP, ESI, EDI}) reg[i] = keep[i];
         reg[ESP] = saved_esp; eip = saved_eip; reg[ECX] = keep[ECX]; reg[EDX] = keep[EDX];
         return r;
@@ -192,7 +198,8 @@ struct Cpu {
     // guest state. Returns false when nothing handled it. caller_esp is the ESP the CONTEXT
     // resumes with, exception_eip both ExceptionAddress and the resume EIP.
     bool dispatch_exception(uint32_t code, uint32_t flags, uint32_t exception_eip, uint32_t nparams, const uint32_t* params, uint32_t caller_esp) {
-        if (!fs_base || seh_depths.size() >= 16) return false;
+        if (!fs_base) return false;
+        if (seh_frames.size() >= 16) throw Fault(FaultKind::Unsupported, exception_eip, code, "SEH dispatch nesting limit exceeded (16 active dispatches) for exception " + hex32(code));
         const uint32_t saved_esp = reg[ESP], scratch = (saved_esp - 1024 - 864) & ~15u;
         if (!mem.range_accessible(scratch, 864, PROT_W)) return false;
         const uint32_t record = scratch, context = scratch + 96, dispatcher = scratch + 816, pointers = scratch + 852;
@@ -216,8 +223,8 @@ struct Cpu {
             reg[EBP] = mem.r32(context + 180); eip = mem.r32(context + 184);
             eflags = mem.r32(context + 192); reg[ESP] = mem.r32(context + 196);
         };
-        seh_depths.push_back(depth);
-        struct Pop { std::vector<unsigned>& v; ~Pop() { v.pop_back(); } } pop{seh_depths};
+        seh_frames.push_back({depth, scratch, call_entry_esps.empty() ? 0u : call_entry_esps.back()});
+        struct Pop { std::vector<ActiveSeh>& v; ~Pop() { v.pop_back(); } } pop{seh_frames};
         try {
             reg[ESP] = scratch;  // handler frames grow below the record/CONTEXT, never over them
             uint32_t frame = mem.r32(fs_base);
@@ -228,8 +235,8 @@ struct Cpu {
                 mem.w32(dispatcher + 20, context); mem.w32(dispatcher + 24, handler);
                 uint32_t disposition = call(handler, {record, frame, context, dispatcher});
                 if (exited) return true;
-                if (disposition == ExceptionContinueExecution) { resume(); return true; }
-                if (disposition != ExceptionContinueSearch)
+                if (disposition == SEH_CONTINUE_EXECUTION) { resume(); return true; }
+                if (disposition != SEH_CONTINUE_SEARCH)
                     throw Fault(FaultKind::Unsupported, exception_eip, handler, "guest SEH handler returned unsupported disposition " + std::to_string(disposition) + " (nested/collided unwind) for exception " + hex32(code));
                 frame = next;
             }

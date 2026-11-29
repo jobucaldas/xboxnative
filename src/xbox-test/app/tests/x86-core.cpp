@@ -2216,7 +2216,7 @@ static void test_guest_seh_fault(bool dbt, bool chain = false, bool divide = fal
     bool recovered = false; uint32_t got_eip = 0, got_eax = 0, got_addr = 0; FaultKind got_kind = FaultKind::InvalidOpcode;
     try { m.cpu.run(0); }
     catch (const Fault& f) { got_kind = f.kind; got_eip = f.eip; got_addr = f.addr; got_eax = m.cpu.reg[EAX]; recovered = f.kind == FaultKind::Unsupported && f.eip == want_eip && m.cpu.reg[EAX] == want_eax; }
-    EXPECT(recovered && m.cpu.seh_depths.empty(), "guest SEH %s%s%s did not recover: kind=%d eip=%08x addr=%08x eax=%08x", dbt ? "DBT" : "interpreter", chain ? " chain" : "", divide ? " #DE" : "", int(got_kind), got_eip, got_addr, got_eax);
+    EXPECT(recovered && m.cpu.seh_frames.empty(), "guest SEH %s%s%s did not recover: kind=%d eip=%08x addr=%08x eax=%08x", dbt ? "DBT" : "interpreter", chain ? " chain" : "", divide ? " #DE" : "", int(got_kind), got_eip, got_addr, got_eax);
 }
 static void test_guest_seh() {
     for (bool dbt : {false, true}) {

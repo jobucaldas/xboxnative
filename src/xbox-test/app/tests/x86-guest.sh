@@ -99,9 +99,14 @@ sout=$("$tmp/x86-guest" "$tmp/fixture-seh.exe"); src=$?
 set -e
 [[ $src -eq 42 ]] || { echo "X86-GUEST FAIL: SEH fixture exit $src (want 42)"; echo "$sout"; exit 1; }
 grep -Eq '^guest: .*imports=[1-9][0-9]* bound=[1-9][0-9]* ' <<<"$sout" || { echo "X86-GUEST FAIL: SEH imports were not bound"; echo "$sout"; exit 1; }
-grep -q '^seh: handlers=3 order=1,2,3 flags=2,2,34 transfer=87654321 fallback=0 api=1$' <<<"$sout" || {
+grep -q '^seh: handlers=2 order=1,2 flags=2,2 transfer=87654321 fallback=0 api=1$' <<<"$sout" || {
   echo "X86-GUEST FAIL: RtlUnwind or kernel32 route family did not meet its guest contract"; echo "$sout"; exit 1; }
-echo "X86-GUEST PASS: RtlUnwind called each guest SEH handler with unwind flags, resumed at target, and kernel32 routes worked"
+echo "X86-GUEST PASS: RtlUnwind called each guest SEH handler before the target with unwind flags, left the target's handler uncalled, resumed at target, and kernel32 routes worked"
+# An SEH handler may unwind to its own frame and return into itself (_global_unwind2, target_ip 0), 70 times;
+# a handler may also unwind locally to frames it registered and keep returning a disposition.
+grep -q '^seh-unwind: global=70/70/70 outer=0 local=cafe000b probe=1 target=0 eax=11223344$' <<<"$sout" || {
+  echo "X86-GUEST FAIL: handler-side RtlUnwind (global target_ip 0 / local frames) did not meet its guest contract"; echo "$sout"; exit 1; }
+echo "X86-GUEST PASS: RtlUnwind inside a handler resumed in the handler for global and local targets"
 # RaiseException/RtlRaiseException walk the same chain with real Win32 dispositions (0 = continue,
 # 1 = search); an MSVC-style throw unwinds into its catch 70 times in one function; the top-level
 # filter is stored, returned, invoked directly and reached by an unhandled RaiseException.
