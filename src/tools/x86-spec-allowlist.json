@@ -1,0 +1,564 @@
+{
+  "wine": "wine-10.0 (deps.pin wine-src)",
+  "modules": {
+    "gdi32.dll": {
+      "spec": "dlls/gdi32/gdi32.spec",
+      "functions": {
+        "BitBlt": {
+          "ret": "bool",
+          "names": [
+            "dest",
+            "x",
+            "y",
+            "width",
+            "height",
+            "source",
+            "sourceX",
+            "sourceY",
+            "rop"
+          ],
+          "bind": true
+        },
+        "CreateCompatibleBitmap": {
+          "ret": "handle"
+        },
+        "CreateCompatibleDC": {
+          "ret": "handle"
+        },
+        "CreateFontA": {
+          "ret": "handle"
+        },
+        "CreateFontW": {
+          "ret": "handle"
+        },
+        "CreatePen": {
+          "ret": "handle"
+        },
+        "CreateSolidBrush": {
+          "ret": "handle"
+        },
+        "DeleteDC": {
+          "ret": "bool"
+        },
+        "DeleteObject": {
+          "ret": "bool"
+        },
+        "GetDeviceCaps": {
+          "ret": "u32"
+        },
+        "GetObjectA": {
+          "ret": "u32"
+        },
+        "GetObjectW": {
+          "ret": "u32"
+        },
+        "GetStockObject": {
+          "ret": "handle"
+        },
+        "GetTextMetricsA": {
+          "ret": "bool"
+        },
+        "GetTextMetricsW": {
+          "ret": "bool"
+        },
+        "SelectObject": {
+          "ret": "handle"
+        },
+        "SetBkMode": {
+          "ret": "u32"
+        },
+        "SetDIBitsToDevice": {
+          "ret": "u32"
+        },
+        "SetTextColor": {
+          "ret": "u32"
+        },
+        "StretchBlt": {
+          "ret": "bool"
+        },
+        "StretchDIBits": {
+          "ret": "u32"
+        },
+        "TextOutA": {
+          "ret": "bool"
+        },
+        "TextOutW": {
+          "ret": "bool"
+        }
+      }
+    },
+    "kernel32.dll": {
+      "spec": "dlls/kernel32/kernel32.spec",
+      "functions": {
+        "BaseGetNamedObjectDirectory": {
+          "ret": "u32"
+        },
+        "CloseHandle": {
+          "ret": "bool"
+        },
+        "CreateEventW": {
+          "ret": "handle"
+        },
+        "CreateFileA": {
+          "ret": "handle"
+        },
+        "CreateFileW": {
+          "ret": "handle"
+        },
+        "CreateThread": {
+          "ret": "handle"
+        },
+        "ExitProcess": {
+          "ret": "void"
+        },
+        "FreeLibrary": {
+          "ret": "bool"
+        },
+        "GetCurrentProcessId": {
+          "ret": "u32"
+        },
+        "GetCurrentThreadId": {
+          "ret": "u32"
+        },
+        "GetFileSize": {
+          "ret": "u32"
+        },
+        "GetFileSizeEx": {
+          "ret": "bool"
+        },
+        "GetLastError": {
+          "ret": "u32"
+        },
+        "GetModuleFileNameA": {
+          "ret": "u32"
+        },
+        "GetModuleFileNameW": {
+          "ret": "u32"
+        },
+        "GetModuleHandleA": {
+          "ret": "handle"
+        },
+        "GetModuleHandleW": {
+          "ret": "handle"
+        },
+        "GetProcAddress": {
+          "ret": "ptr"
+        },
+        "GetProcessHeap": {
+          "ret": "handle"
+        },
+        "GetSystemInfo": {
+          "ret": "void"
+        },
+        "GetTickCount": {
+          "ret": "u32"
+        },
+        "GetTickCount64": {
+          "ret": "i64",
+          "names": [],
+          "bind": true
+        },
+        "GetVersionExA": {
+          "ret": "bool"
+        },
+        "GetVersionExW": {
+          "ret": "bool"
+        },
+        "HeapFree": {
+          "ret": "bool"
+        },
+        "LoadLibraryA": {
+          "ret": "handle"
+        },
+        "LoadLibraryExW": {
+          "ret": "handle"
+        },
+        "LoadLibraryW": {
+          "ret": "handle"
+        },
+        "MultiByteToWideChar": {
+          "ret": "u32"
+        },
+        "OutputDebugStringA": {
+          "ret": "void"
+        },
+        "QueryPerformanceCounter": {
+          "ret": "bool",
+          "names": [
+            "counter"
+          ],
+          "bind": true
+        },
+        "QueryPerformanceFrequency": {
+          "ret": "bool"
+        },
+        "RaiseException": {
+          "ret": "void"
+        },
+        "ReadFile": {
+          "ret": "bool"
+        },
+        "ResetEvent": {
+          "ret": "bool"
+        },
+        "SetEvent": {
+          "ret": "bool"
+        },
+        "SetFilePointer": {
+          "ret": "u32"
+        },
+        "SetFilePointerEx": {
+          "ret": "bool"
+        },
+        "SetLastError": {
+          "ret": "void"
+        },
+        "SetUnhandledExceptionFilter": {
+          "ret": "ptr"
+        },
+        "Sleep": {
+          "ret": "void",
+          "names": [
+            "dwMilliseconds"
+          ],
+          "bind": true
+        },
+        "TlsAlloc": {
+          "ret": "u32"
+        },
+        "TlsFree": {
+          "ret": "bool"
+        },
+        "TlsGetValue": {
+          "ret": "ptr"
+        },
+        "TlsSetValue": {
+          "ret": "bool"
+        },
+        "VirtualAlloc": {
+          "ret": "ptr",
+          "names": [
+            "address",
+            "size",
+            "allocationType",
+            "protect"
+          ],
+          "bind": true
+        },
+        "VirtualFree": {
+          "ret": "bool"
+        },
+        "VirtualProtect": {
+          "ret": "bool"
+        },
+        "VirtualQuery": {
+          "ret": "u32"
+        },
+        "WaitForMultipleObjects": {
+          "ret": "u32"
+        },
+        "WaitForSingleObject": {
+          "ret": "u32"
+        },
+        "WideCharToMultiByte": {
+          "ret": "u32"
+        },
+        "WriteFile": {
+          "ret": "bool"
+        }
+      }
+    },
+    "msvcrt.dll": {
+      "spec": "dlls/msvcrt/msvcrt.spec",
+      "functions": {
+        "_filelengthi64": {
+          "ret": "i64"
+        },
+        "_lseeki64": {
+          "ret": "i64",
+          "names": [
+            "fd",
+            "offset",
+            "origin"
+          ],
+          "bind": true
+        },
+        "atoi": {
+          "ret": "u32"
+        },
+        "calloc": {
+          "ret": "ptr"
+        },
+        "free": {
+          "ret": "void"
+        },
+        "malloc": {
+          "ret": "ptr"
+        },
+        "memchr": {
+          "ret": "ptr"
+        },
+        "memcmp": {
+          "ret": "u32"
+        },
+        "memcpy": {
+          "ret": "ptr",
+          "names": [
+            "destination",
+            "source",
+            "count"
+          ],
+          "bind": true
+        },
+        "memmove": {
+          "ret": "ptr"
+        },
+        "memset": {
+          "ret": "ptr"
+        },
+        "printf": {
+          "ret": "u32"
+        },
+        "qsort": {
+          "ret": "void"
+        },
+        "realloc": {
+          "ret": "ptr"
+        },
+        "sprintf": {
+          "ret": "u32"
+        },
+        "strcat": {
+          "ret": "ptr"
+        },
+        "strchr": {
+          "ret": "ptr"
+        },
+        "strcmp": {
+          "ret": "u32"
+        },
+        "strcpy": {
+          "ret": "ptr"
+        },
+        "strlen": {
+          "ret": "u32"
+        },
+        "strncmp": {
+          "ret": "u32"
+        },
+        "strncpy": {
+          "ret": "ptr"
+        },
+        "strrchr": {
+          "ret": "ptr"
+        },
+        "strstr": {
+          "ret": "ptr"
+        },
+        "wcslen": {
+          "ret": "u32"
+        }
+      }
+    },
+    "ntdll.dll": {
+      "spec": "dlls/ntdll/ntdll.spec",
+      "functions": {
+        "RtlDllShutdownInProgress": {
+          "ret": "bool"
+        },
+        "RtlRaiseException": {
+          "ret": "void"
+        },
+        "RtlTimeToSecondsSince1970": {
+          "ret": "bool"
+        },
+        "RtlUnwind": {
+          "ret": "void"
+        },
+        "RtlWaitOnAddress": {
+          "ret": "u32"
+        },
+        "RtlWakeAddressAll": {
+          "ret": "void"
+        },
+        "RtlWakeAddressSingle": {
+          "ret": "void"
+        }
+      }
+    },
+    "user32.dll": {
+      "spec": "dlls/user32/user32.spec",
+      "functions": {
+        "AdjustWindowRectEx": {
+          "ret": "bool"
+        },
+        "BeginPaint": {
+          "ret": "handle"
+        },
+        "CallWindowProcA": {
+          "ret": "u32"
+        },
+        "CallWindowProcW": {
+          "ret": "u32",
+          "names": [
+            "proc",
+            "hwnd",
+            "message",
+            "wParam",
+            "lParam"
+          ],
+          "bind": true
+        },
+        "ClientToScreen": {
+          "ret": "bool"
+        },
+        "CreateWindowExA": {
+          "ret": "handle"
+        },
+        "CreateWindowExW": {
+          "ret": "handle",
+          "names": [
+            "exStyle",
+            "className",
+            "windowName",
+            "style",
+            "x",
+            "y",
+            "width",
+            "height",
+            "parent",
+            "menu",
+            "instance",
+            "param"
+          ],
+          "bind": true
+        },
+        "DestroyWindow": {
+          "ret": "bool"
+        },
+        "DispatchMessageA": {
+          "ret": "u32"
+        },
+        "DispatchMessageW": {
+          "ret": "u32"
+        },
+        "EndPaint": {
+          "ret": "bool"
+        },
+        "GetAsyncKeyState": {
+          "ret": "u32"
+        },
+        "GetClientRect": {
+          "ret": "bool"
+        },
+        "GetCursorPos": {
+          "ret": "bool"
+        },
+        "GetDC": {
+          "ret": "handle"
+        },
+        "GetKeyState": {
+          "ret": "u32"
+        },
+        "GetMessageA": {
+          "ret": "u32"
+        },
+        "GetMessageW": {
+          "ret": "u32"
+        },
+        "GetSystemMetrics": {
+          "ret": "u32"
+        },
+        "GetWindowLongA": {
+          "ret": "u32"
+        },
+        "GetWindowLongW": {
+          "ret": "u32"
+        },
+        "GetWindowRect": {
+          "ret": "bool"
+        },
+        "IsWindowVisible": {
+          "ret": "bool"
+        },
+        "KillTimer": {
+          "ret": "bool"
+        },
+        "MoveWindow": {
+          "ret": "bool"
+        },
+        "PeekMessageA": {
+          "ret": "bool"
+        },
+        "PeekMessageW": {
+          "ret": "bool"
+        },
+        "PostMessageA": {
+          "ret": "bool"
+        },
+        "PostMessageW": {
+          "ret": "bool"
+        },
+        "PostQuitMessage": {
+          "ret": "void"
+        },
+        "RegisterClassExA": {
+          "ret": "u32"
+        },
+        "RegisterClassExW": {
+          "ret": "u32"
+        },
+        "RegisterClassW": {
+          "ret": "u32"
+        },
+        "ReleaseDC": {
+          "ret": "u32"
+        },
+        "ScreenToClient": {
+          "ret": "bool"
+        },
+        "SendMessageA": {
+          "ret": "u32"
+        },
+        "SendMessageW": {
+          "ret": "u32"
+        },
+        "SetTimer": {
+          "ret": "u32"
+        },
+        "SetWindowLongA": {
+          "ret": "u32"
+        },
+        "SetWindowLongW": {
+          "ret": "u32"
+        },
+        "SetWindowPos": {
+          "ret": "bool"
+        },
+        "SetWindowTextA": {
+          "ret": "bool"
+        },
+        "SetWindowTextW": {
+          "ret": "bool"
+        },
+        "ShowWindow": {
+          "ret": "bool"
+        },
+        "TranslateMessage": {
+          "ret": "bool"
+        },
+        "UpdateWindow": {
+          "ret": "bool"
+        },
+        "wsprintfA": {
+          "ret": "u32",
+          "names": [
+            "buffer",
+            "format"
+          ],
+          "bind": true
+        }
+      }
+    }
+  }
+}

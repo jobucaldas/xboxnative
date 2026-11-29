@@ -24,6 +24,7 @@ static DWORD window_start;
 static void fail(unsigned code) { ExitProcess(code); }
 static LRESULT CALLBACK window_proc(HWND h, UINT message, WPARAM wp, LPARAM lp) {
     (void)h; (void)wp; (void)lp;
+    if (message == WM_NCCREATE) return TRUE;  /* a WndProc that answers FALSE here fails CreateWindowEx */
     if (message == WM_TIMER) {
         ++window_ticks;
         if (GetTickCount() - window_start >= 200) PostQuitMessage(0);

@@ -870,6 +870,8 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
             }
         };
         init_process(mem, cpu, img);
+        guest.image_entry = img.entry;
+        guest.sync_ldr();  // PEB.Ldr lists the executable and the preloaded DLLs before any DllMain runs
         guest.tls_images.clear();
         for (const auto& module : guest.dll_order) {
             auto it = guest.dlls.find(module);
@@ -901,6 +903,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         }
         // DLL TLS callbacks and DllMain have run above; run the executable's
         // process-attach callback, then its entry point.
+        guest.sync_ldr();  // the attached DLLs now carry LDRP_PROCESS_ATTACH_CALLED
         if (on_loaded) on_loaded(r);
         try {
             if (guest.tls_images.empty()) run_entry(cpu, img);

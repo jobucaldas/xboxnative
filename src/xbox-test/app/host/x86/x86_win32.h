@@ -1226,6 +1226,10 @@ inline void register_win32(Registry& r, Host& h) {
                     h.raw_input.forget(c.arg(3));
                     return 0;
                 }
+                // Creation and destruction notices carry a guest CREATESTRUCT pointer or nothing the native
+                // window knows: answer their defaults here (NCCREATE continues, the rest return 0).
+                if (c.arg(1) == 0x0081u) return 1;
+                if (c.arg(1) == 0x0001u || c.arg(1) == 0x0002u || c.arg(1) == 0x0082u) return 0;
                 auto q=call_window(c,name,{hwnd,c.arg(1),c.arg(2),c.arg(3)}); return uint32_t(q.result);
             }
             if (!strcmp(name,"PeekMessageA") || !strcmp(name,"PeekMessageW") || !strcmp(name,"GetMessageA") || !strcmp(name,"GetMessageW")) {
@@ -2445,6 +2449,38 @@ inline void register_gl(Registry& r, Host& h) {
     dialog_route("CreateDialogParamA", 0);
     dialog_route("DialogBoxParamA", uint32_t(-1));
     auto map_window = [&h](uintptr_t native, uint32_t thread) { return h.map_native_window(native, thread); };
+    // Guest WndProc delivery for window creation and destruction. The WndProc is the
+    // class's (or SetWindowLong's) 32-bit guest function; Cpu::call runs it as a stdcall
+    // callback (4 pushed arguments, callee cleans them, EBX/ESI/EDI/EBP/ESP restored).
+    auto send_to_wndproc = [&h](Cpu& c, uint32_t token, uint32_t message, uint32_t wp, uint32_t lp) -> uint32_t {
+        auto p = h.window_procs.find(token);
+        return p == h.window_procs.end() || !p->second ? 0u : c.call(p->second, {token, message, wp, lp});
+    };
+    auto release_window = [&h](uint32_t token) {
+        h.window_handles.erase(token); h.window_procs.erase(token); h.window_longs.erase(token); h.window_threads.erase(token);
+        h.window_meta.erase(token); h.raw_input.on_destroy_window(token);
+        h.timers.erase(std::remove_if(h.timers.begin(), h.timers.end(), [token](const auto& timer) { return timer.hwnd == token; }), h.timers.end());
+    };
+    // CreateWindowEx tells the class's WndProc about the new window before it returns: WM_NCCREATE
+    // (FALSE vetoes creation: only WM_NCDESTROY follows), then WM_CREATE (-1 vetoes: WM_DESTROY and
+    // WM_NCDESTROY follow), both with lParam = a CREATESTRUCT the guest can read. The structure lives
+    // just below the guest stack pointer for the duration of the calls. A class with no guest
+    // WndProc (a native class) has nobody to tell. Returns false when creation was vetoed.
+    auto create_notify = [&h, send_to_wndproc](Cpu& c, uint32_t token, const uint32_t (&a)[12]) -> bool {
+        auto proc = h.window_procs.find(token);
+        if (proc == h.window_procs.end() || !proc->second) return true;
+        struct EspScope { Cpu& cpu; uint32_t saved; ~EspScope() { cpu.reg[ESP] = saved; } } scope{c, c.reg[ESP]};
+        const uint32_t cs = c.reg[ESP] - 0x40;
+        // CREATESTRUCT: lpCreateParams, hInstance, hMenu, hwndParent, cy, cx, y, x, style, lpszName, lpszClass, dwExStyle
+        const uint32_t fields[12] = {a[11], a[10], a[9], a[8], a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0]};
+        for (unsigned i = 0; i < 12; ++i) c.mem.w32(cs + i * 4, fields[i]);
+        c.reg[ESP] = cs;
+        if (!send_to_wndproc(c, token, 0x0081u, 0, cs)) { send_to_wndproc(c, token, 0x0082u, 0, 0); return false; }
+        if (int32_t(send_to_wndproc(c, token, 0x0001u, 0, cs)) == -1) {
+            send_to_wndproc(c, token, 0x0002u, 0, 0); send_to_wndproc(c, token, 0x0082u, 0, 0); return false;
+        }
+        return true;
+    };
     auto register_class = [&h](std::u16string name) -> uint32_t {
         if (!h.register_window_class || !h.register_window_class(name)) return 0;
         if (++h.window_class_serial > 0xffffu) h.window_class_serial = 0xc001u;
@@ -2471,7 +2507,7 @@ inline void register_gl(Registry& r, Host& h) {
         if (atom) h.window_class_procs[cls] = c.mem.r32(wc + 8);
         return atom;
     });
-    r.add("user32.dll", "CreateWindowExA", Conv::Stdcall, 12, [&h, count, read_class_a, read_astr, map_window, window](Cpu& c) -> uint32_t {
+    r.add("user32.dll", "CreateWindowExA", Conv::Stdcall, 12, [&h, count, read_class_a, read_astr, map_window, window, create_notify, release_window](Cpu& c) -> uint32_t {
         count("CreateWindowExA");
         if (!h.create_window) { c.mem.w32(c.fs_base + 0x34, 120); return 0; }
         Host::WindowCreate q{};
@@ -2485,6 +2521,14 @@ inline void register_gl(Registry& r, Host& h) {
             h.window_longs[token][-4] = h.window_procs[token];
             // WS_CHILD windows are not top-level; a WS_POPUP window's parent argument is its owner.
             h.window_meta[token] = {q.class_name, q.title, (q.style & 0x40000000u) != 0, (q.style & 0x80000000u) && c.arg(8) != 0xfffffffdu ? c.arg(8) : 0u};
+            uint32_t args[12]; for (unsigned i = 0; i < 12; ++i) args[i] = c.arg(i);
+            if (!create_notify(c, token, args)) {
+                auto nh = h.window_handles.find(token);
+                const uintptr_t native = nh != h.window_handles.end() ? nh->second : 0;
+                release_window(token);
+                if (native && h.destroy_window) h.destroy_window(native);
+                return 0;
+            }
         }
         return token;
     });
@@ -2522,7 +2566,7 @@ inline void register_gl(Registry& r, Host& h) {
         if (atom) h.window_class_procs[cls] = c.mem.r32(wc + 8);
         return atom;
     });
-    r.add("user32.dll", "CreateWindowExW", Conv::Stdcall, 12, [&h, count, read_class_w, read_wstr, map_window, window](Cpu& c) -> uint32_t {
+    r.add("user32.dll", "CreateWindowExW", Conv::Stdcall, 12, [&h, count, read_class_w, read_wstr, map_window, window, create_notify, release_window](Cpu& c) -> uint32_t {
         count("CreateWindowExW");
         if (!h.create_window) { c.mem.w32(c.fs_base + 0x34, 120); return 0; }
         Host::WindowCreate q{};
@@ -2536,9 +2580,26 @@ inline void register_gl(Registry& r, Host& h) {
             h.window_longs[token][-4] = h.window_procs[token];
             // WS_CHILD windows are not top-level; a WS_POPUP window's parent argument is its owner.
             h.window_meta[token] = {q.class_name, q.title, (q.style & 0x40000000u) != 0, (q.style & 0x80000000u) && c.arg(8) != 0xfffffffdu ? c.arg(8) : 0u};
+            uint32_t args[12]; for (unsigned i = 0; i < 12; ++i) args[i] = c.arg(i);
+            if (!create_notify(c, token, args)) {
+                auto nh = h.window_handles.find(token);
+                const uintptr_t native = nh != h.window_handles.end() ? nh->second : 0;
+                release_window(token);
+                if (native && h.destroy_window) h.destroy_window(native);
+                return 0;
+            }
         }
         return token;
     });
+    // CallWindowProc: runs `proc` (a guest WndProc, usually the one SetWindowLong replaced) as a
+    // stdcall callback with (hwnd, message, wParam, lParam) and returns its LRESULT.
+    auto call_window_proc = [count](Cpu& c, const char* name) -> uint32_t {
+        count(name);
+        if (!c.arg(0)) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }  // ERROR_INVALID_PARAMETER: nothing to call
+        return c.call(c.arg(0), {c.arg(1), c.arg(2), c.arg(3), c.arg(4)});
+    };
+    r.add("user32.dll", "CallWindowProcA", Conv::Stdcall, 5, [call_window_proc](Cpu& c) -> uint32_t { return call_window_proc(c, "CallWindowProcA"); });
+    r.add("user32.dll", "CallWindowProcW", Conv::Stdcall, 5, [call_window_proc](Cpu& c) -> uint32_t { return call_window_proc(c, "CallWindowProcW"); });
     r.add("user32.dll", "RegisterDeviceNotificationW", Conv::Stdcall, 3, [count](Cpu& c) -> uint32_t {
         count("RegisterDeviceNotificationW");
         return c.arg(0) && c.arg(1) ? 0xD1000001u : 0;
@@ -2551,12 +2612,14 @@ inline void register_gl(Registry& r, Host& h) {
         count("UnregisterDeviceNotification");
         return c.arg(0) == 0xD1000001u;
     });
-    r.add("user32.dll", "DestroyWindow", Conv::Stdcall, 1, [&h, count](Cpu& c) -> uint32_t {
+    r.add("user32.dll", "DestroyWindow", Conv::Stdcall, 1, [&h, count, send_to_wndproc, release_window](Cpu& c) -> uint32_t {
         count("DestroyWindow"); uint32_t token = c.arg(0); auto it = h.window_handles.find(token);
-        if (it == h.window_handles.end() || !h.destroy_window || !h.destroy_window(it->second)) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
-        h.window_handles.erase(it); h.window_procs.erase(token); h.window_longs.erase(token); h.window_threads.erase(token);
-        h.window_meta.erase(token); h.raw_input.on_destroy_window(token);
-        h.timers.erase(std::remove_if(h.timers.begin(), h.timers.end(), [token](const auto& timer) { return timer.hwnd == token; }), h.timers.end());
+        if (it == h.window_handles.end() || !h.destroy_window) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
+        // The WndProc sees WM_DESTROY then WM_NCDESTROY while the window handle is still valid.
+        send_to_wndproc(c, token, 0x0002u, 0, 0); send_to_wndproc(c, token, 0x0082u, 0, 0);
+        it = h.window_handles.find(token);  // a handler may already have destroyed it
+        if (it == h.window_handles.end() || !h.destroy_window(it->second)) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
+        release_window(token);
         return 1;
     });
     auto get_window_long = [&h, count, window](Cpu& c, bool pointer) -> uint32_t {

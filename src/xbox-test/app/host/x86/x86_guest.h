@@ -207,6 +207,7 @@ struct Guest {
     uint32_t initenv = 0, commode = 0, fmode = 0, mb_cur_max = 0, errno_ptr = 0;
     uint32_t startupinfo = 0, cmdline_ptr = 0, env_ptr = 0, env_w_ptr = 0, module_name_ptr = 0;
     uint32_t image_base = 0, image_size = 0;  // image_size 0 = unknown: FROM_ADDRESS falls back to a 16 MiB window
+    uint32_t image_entry = 0;                 // the executable's absolute entry point, for its PEB.Ldr entry
     bool in_exe_image(uint32_t p) const { return p >= image_base && p - image_base < (image_size ? image_size : 0x1000000u); }
     std::map<std::string, std::string> guest_environment;
     std::map<std::string, std::string> guest_environment_names;
@@ -1128,6 +1129,66 @@ struct Guest {
     bool os_served(const std::string& dll) const {
         return dll == "kernel32.dll" || dll == "ntdll.dll" || dll == "msvcrt.dll" || registry_serves(dll);
     }
+    // PEB.Ldr: rebuilds the three module lists from the loader's tables. The
+    // executable comes first, then the OS-served modules that have an image (in
+    // the order they were first asked for), then guest DLLs in load order, so
+    // InInitializationOrder (everything but the executable) lists a DLL after
+    // the DLLs it imports. A harness that never ran init_process has no Ldr
+    // region and nothing is written.
+    Ldr ldr;
+    void sync_ldr() {
+        if (!mem.mapped(LDR_ADDR)) return;
+        auto base_of = [](const std::string& path) {
+            size_t sep = path.find_last_of("\\/");
+            return sep == std::string::npos ? path : path.substr(sep + 1);
+        };
+        std::string dir = exe_path.substr(0, exe_path.size() - base_of(exe_path).size());
+        std::vector<LdrModule> list;
+        if (image_base) {
+            LdrModule exe;
+            exe.base_name = utf8_to_utf16(base_of(exe_path)); exe.full_name = utf8_to_utf16(exe_path);
+            exe.base = image_base; exe.size = image_size; exe.entry = image_entry;
+            exe.flags = LDRP_ENTRY_PROCESSED; exe.load_count = 0xFFFF; exe.init_rank = -1;
+            list.push_back(std::move(exe));
+        }
+        std::vector<std::pair<uint32_t, std::string>> os;
+        for (const auto& kv : os_modules) os.push_back({kv.second, kv.first});
+        std::sort(os.begin(), os.end());
+        int rank = 0;
+        for (const auto& module : os) {
+            LdrModule m;
+            m.init_rank = rank++;
+            m.base_name = utf8_to_utf16(module.second); m.full_name = utf8_to_utf16("C:\\Windows\\SysWOW64\\" + module.second);
+            m.base = module.first; m.size = kOsModuleStride;
+            m.flags = LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED | LDRP_PROCESS_ATTACH_CALLED; m.load_count = 0xFFFF;
+            list.push_back(std::move(m));
+        }
+        // Guest DLLs: dll_order is the init (DllMain) order, dependencies first;
+        // the load order is the order load_dll mapped them in.
+        std::vector<LdrModule> guest_dlls;
+        std::vector<uint64_t> map_index;
+        for (const auto& name : dll_order) {
+            auto dll = dlls.find(name);
+            if (dll == dlls.end()) continue;
+            auto path = module_paths.find(name);
+            LdrModule m;
+            m.init_rank = rank++;
+            m.base_name = utf8_to_utf16(name);
+            m.full_name = utf8_to_utf16(path != module_paths.end() ? path->second : dir + name);
+            m.base = dll->second.image.base; m.size = dll->second.image.size;
+            m.entry = dll->second.image.entry_rva ? dll->second.image.entry : 0;
+            m.flags = LDRP_IMAGE_DLL | LDRP_ENTRY_PROCESSED;
+            auto attach = attached.find(name);
+            if (attach != attached.end() && attach->second) m.flags |= LDRP_PROCESS_ATTACH_CALLED;
+            m.load_count = uint16_t(std::min<unsigned>(dll->second.refs, 0xFFFFu));
+            guest_dlls.push_back(std::move(m)); map_index.push_back(dll->second.map_index);
+        }
+        std::vector<size_t> by_map(guest_dlls.size());
+        for (size_t i = 0; i < by_map.size(); ++i) by_map[i] = i;
+        std::stable_sort(by_map.begin(), by_map.end(), [&](size_t a, size_t b) { return map_index[a] < map_index[b]; });
+        for (size_t i : by_map) list.push_back(std::move(guest_dlls[i]));
+        ldr.sync(mem, list);
+    }
     uint32_t os_module_handle(const std::string& dll, ThunkTable& table) {
         auto it = os_modules.find(dll);
         if (it != os_modules.end()) return it->second;
@@ -1135,6 +1196,7 @@ struct Guest {
         map_os_module_image(dll, h, table);
         os_modules[dll] = h;
         add_module(dll, h);  // GetModuleHandleA("ntdll.dll") answers it too
+        sync_ldr();
         return h;
     }
     // The GetModuleHandleA/W/ExW lookup (MSDN GetModuleHandleA): case-insensitive;
@@ -1194,7 +1256,7 @@ struct Guest {
         std::string lower = module_key(requested);
         if (host.route_trace) host.route_trace("LoadLibrary " + lower);
         auto it = dlls.find(lower);
-        if (it != dlls.end()) { it->second.refs++; return it->second.image.base; }
+        if (it != dlls.end()) { it->second.refs++; sync_ldr(); return it->second.image.base; }
         if (os_served(lower)) return os_module_handle(lower, table);
         if (!dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         std::vector<uint8_t> bytes = dll_source(lower);
@@ -1221,11 +1283,14 @@ struct Guest {
         // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
         // the decision tests the RVA (Bugbot 4559749424).
         if (dlls[lower].image.entry_rva) dll_entries[lower] = dlls[lower].image.entry;  // absolute
+        // The module lists name the new modules before any DllMain runs, so an
+        // attach routine that walks PEB.Ldr finds its own module.
+        sync_ldr();
         // DllMain(DLL_PROCESS_ATTACH) for every module this call newly mapped,
         // dependencies first (load_dll pushed them onto dll_order in that
         // order), then the requested module — as the Windows loader attaches
         // each module as it maps it (Bugbot 4559267301).
-        if (cpu) run_new_dll_mains(*cpu);
+        if (cpu) { run_new_dll_mains(*cpu); sync_ldr(); }
         return base;
     }
     uint32_t resolve_delay_loaded(Cpu& c) {
@@ -1272,7 +1337,7 @@ struct Guest {
     bool free_library(Cpu& c, uint32_t h) {
         if (h == image_base) return true;
         for (auto it = dlls.begin(); it != dlls.end(); ++it) if (it->second.image.base == h) {
-            if (it->second.refs > 1) { --it->second.refs; return true; }
+            if (it->second.refs > 1) { --it->second.refs; sync_ldr(); return true; }
             uint32_t base = it->second.image.base, size = it->second.image.size;
             auto entry = dll_entries.find(it->first);
             if (entry != dll_entries.end()) c.call(entry->second, {base, static_cast<uint32_t>(0 /*DLL_PROCESS_DETACH*/), 0});
@@ -1287,6 +1352,7 @@ struct Guest {
             attached.erase(it->first);
             dll_order.erase(std::remove(dll_order.begin(), dll_order.end(), it->first), dll_order.end());
             dlls.erase(it);
+            sync_ldr();
             return true;
         }
         for (const auto& m : modules) if (m.second == h) return true;
@@ -4777,7 +4843,7 @@ inline void Guest::register_all() {
         // fpos_t on i386 msvcrt is a 64-bit value; a console stream has no position.
         if (c.arg(1)) { mem.w32(c.arg(1), 0); mem.w32(c.arg(1) + 4, 0); } return 0; });
     reg.add("msvcrt.dll", "fsetpos", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });  // EBADF
-    reg.add("msvcrt.dll", "_lseeki64", Conv::Cdecl, 4, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });
+    reg.add("msvcrt.dll", "_lseeki64", Conv::Cdecl, 4, [this](Cpu& c) -> uint32_t { set_last_error(9); c.reg[EDX] = 0xFFFFFFFFu; return 0xFFFFFFFFu; });  // -1LL in EDX:EAX
     reg.add("msvcrt.dll", "_read", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t { (void)c; return 0xFFFFFFFFu; });
     reg.add("msvcrt.dll", "_write", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t {
         uint32_t fd = c.arg(0), buf = c.arg(1), n = c.arg(2);
@@ -4792,7 +4858,7 @@ inline void Guest::register_all() {
     reg.add("msvcrt.dll", "_fstati64", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });
     reg.add("msvcrt.dll", "_fstat64", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });
     reg.add("msvcrt.dll", "_fstat", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });
-    reg.add("msvcrt.dll", "_filelengthi64", Conv::Cdecl, 1, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });
+    reg.add("msvcrt.dll", "_filelengthi64", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t { set_last_error(9); c.reg[EDX] = 0xFFFFFFFFu; return 0xFFFFFFFFu; });  // -1LL in EDX:EAX
     // wide ctype / collation: the "C" locale answers ASCII-only tables.
     reg.add("msvcrt.dll", "iswctype", Conv::Cdecl, 2, [this](Cpu& c) -> uint32_t {
         uint16_t w = uint16_t(c.arg(0)); uint32_t t = c.arg(1);
@@ -5015,7 +5081,8 @@ inline void Guest::register_all() {
 
     // kernel32/ntdll bridge: the CRT startup asks for the named-object
     // directory handle; a fake handle keeps the caller off the real path.
-    reg.add("kernel32.dll", "BaseGetNamedObjectDirectory", Conv::Stdcall, 0, [this](Cpu&) -> uint32_t { return 0x60000100u; });
+    // NTSTATUS BaseGetNamedObjectDirectory(HANDLE *directory): one stdcall argument (Wine kernel32.spec).
+    reg.add("kernel32.dll", "BaseGetNamedObjectDirectory", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { if (c.arg(0)) mem.w32(c.arg(0), 0x60000100u); return 0; });
 }
 
 }

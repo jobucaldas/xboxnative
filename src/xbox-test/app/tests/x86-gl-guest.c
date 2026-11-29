@@ -12,7 +12,7 @@ static int streq(const char *a, const char *b) {
 }
 
 static LRESULT CALLBACK guest_window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lparam) {
-    (void)window; (void)message; (void)wparam; (void)lparam; return 0;
+    (void)window; (void)wparam; (void)lparam; return message == WM_NCCREATE;  /* FALSE here fails CreateWindowEx */
 }
 
 void WINAPI entry(void) {
