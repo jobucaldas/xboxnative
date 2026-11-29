@@ -77,6 +77,10 @@ def parse_spec(text):
         if not match:
             raise SpecError(f"line {number}: cannot parse {raw.strip()!r}")
         kind = match["kind"]
+        # An unclosed argument list would otherwise parse as a no-argument export whose
+        # "target" is the leftover text, silently yielding a zero-slot signature.
+        if match["args"] is None and "(" in line:
+            raise SpecError(f"line {number}: unbalanced parenthesis in {raw.strip()!r}")
         if kind not in KNOWN_EXPORT_TYPES:
             raise SpecError(f"line {number}: unknown export type {kind!r}")
         args = tuple(match["args"].split()) if match["args"] is not None else ()

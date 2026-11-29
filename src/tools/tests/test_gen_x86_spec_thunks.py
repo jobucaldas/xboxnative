@@ -77,6 +77,10 @@ class GenX86SpecThunksTests(unittest.TestCase):
             gen.parse_spec("@ stdcall Foo(weirdtype)\n")
         with self.assertRaises(gen.SpecError):
             gen.parse_spec("not a spec line\n")
+        # An unclosed argument list must not parse as a zero-argument export.
+        with self.assertRaisesRegex(gen.SpecError, "unbalanced parenthesis"):
+            gen.parse_spec("@ stdcall Foo(long\n")
+        self.assertEqual(gen.parse_spec("@ stdcall Foo()\n")[0].args, ())
 
     def test_rejects_non_marshallable_entries(self):
         entries = gen.parse_spec(SAMPLE_SPEC)
