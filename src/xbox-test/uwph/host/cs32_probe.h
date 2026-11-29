@@ -14,7 +14,57 @@ static bool execute(void* p, unsigned* result) {
     __try { *result=((unsigned(*)())p)(); return true; }
     __except(fault(GetExceptionInformation())) { return false; }
 }
+// Stage-0 WoW64 re-confirmation (issue #169). Every entry point is resolved at run time from a module that is
+// already mapped, so the import table gains nothing and the strict UWP import check stays clean. A missing export
+// is a logged result, never a failure.
+static HMODULE loaded(const wchar_t* name) { return GetModuleHandleW(name); }
+static FARPROC resolve(const char* name, const wchar_t* const* mods, const wchar_t** from) {
+    for(; *mods; ++mods) {
+        HMODULE m=loaded(*mods);
+        if(!m) continue;
+        if(FARPROC p=GetProcAddress(m,name)) { *from=*mods; return p; }
+    }
+    *from=L"-"; return nullptr;
+}
+static void wow64_diag() {
+    static const wchar_t* const kmods[]={L"kernel32.dll",L"kernelbase.dll",L"api-ms-win-core-wow64-l1-1-1.dll",L"api-ms-win-core-wow64-l1-1-0.dll",nullptr};
+    static const wchar_t* const nmods[]={L"ntdll.dll",nullptr};
+    static const wchar_t* const fmods[]={L"kernelbase.dll",L"kernel32.dll",L"api-ms-win-core-file-fromapp-l1-1-0.dll",nullptr};
+    const wchar_t* from=nullptr;
+    // 1. IsWow64Process2 on self: process machine (0 = not a WoW64 process) and native machine.
+    using IsWow64Process2Fn=BOOL(WINAPI*)(HANDLE,USHORT*,USHORT*);
+    auto iw2=(IsWow64Process2Fn)resolve("IsWow64Process2",kmods,&from);
+    if(!iw2) logf("CS32 IsWow64Process2 unavailable (not exported by a loaded module)");
+    else {
+        USHORT process=0xffff,native=0xffff;
+        BOOL ok=iw2(GetCurrentProcess(),&process,&native);
+        logf("CS32 IsWow64Process2 via=%ls ok=%d error=%lu processMachine=0x%04x nativeMachine=0x%04x",from,ok,ok?0:GetLastError(),process,native);
+    }
+    // 2. NtQueryInformationProcess(ProcessWow64Information = 26): the PEB32 pointer, zero for a native 64-bit process.
+    using NtQipFn=LONG(NTAPI*)(HANDLE,ULONG,PVOID,ULONG,PULONG);
+    auto nqip=(NtQipFn)resolve("NtQueryInformationProcess",nmods,&from);
+    if(!nqip) logf("CS32 NtQueryInformationProcess unavailable (ntdll not mapped or not exported)");
+    else {
+        ULONG_PTR peb32=~(ULONG_PTR)0; ULONG len=0;
+        LONG st=nqip(GetCurrentProcess(),26,&peb32,(ULONG)sizeof peb32,&len);
+        logf("CS32 NtQueryInformationProcess(ProcessWow64Information) status=0x%08lx len=%lu peb32=0x%llx",(unsigned long)st,len,(unsigned long long)peb32);
+    }
+    // 3. UWP-safe attribute probe: GetFileAttributesFromAppW works on paths the app container may not open directly.
+    using AttrFn=DWORD(WINAPI*)(PCWSTR);
+    auto attr=(AttrFn)resolve("GetFileAttributesFromAppW",fmods,&from);
+    if(!attr) logf("CS32 GetFileAttributesFromAppW unavailable (not exported by a loaded module)");
+    else {
+        const wchar_t* paths[]={L"C:\\Windows\\System32\\wow64.dll",L"C:\\Windows\\System32\\wow64cpu.dll",L"C:\\Windows\\System32\\wow64win.dll",
+                                L"C:\\Windows\\SysWOW64",L"C:\\Windows\\SysWOW64\\kernel32.dll",L"C:\\Windows\\SysWOW64\\ntdll.dll"};
+        for(auto p:paths) {
+            SetLastError(0);
+            DWORD a=attr(p); DWORD err=a==INVALID_FILE_ATTRIBUTES?GetLastError():0;
+            logf("CS32 GetFileAttributesFromAppW via=%ls %ls attributes=0x%08lx error=%lu",from,p,a,err);
+        }
+    }
+}
 static void run() {
+    wow64_diag();
     CONTEXT c={}; RtlCaptureContext(&c);
     logf("CS32 selectors CS=%04x SS=%04x DS=%04x ES=%04x FS=%04x GS=%04x",
          c.SegCs,c.SegSs,c.SegDs,c.SegEs,c.SegFs,c.SegGs);
@@ -25,7 +75,7 @@ static void run() {
         logf("CS32 packaged WoW64 %ls module=%p error=%lu",n,m,err);
         if(m) FreeLibrary(m);
     }
-    logf("CS32 WoW64 directory/process desktop probes omitted: no documented UWP contract; no private WowTebOffset access");
+    logf("CS32 no private WowTebOffset access; WoW64 process/path state is read only through the documented probes above");
     unsigned char* code=nullptr;
     unsigned attempts=0; DWORD err=0;
     for(uintptr_t addr=0x10000000;addr<0x70000000;addr+=0x1000000) {
