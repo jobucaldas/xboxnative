@@ -16,7 +16,7 @@
        }
 --- a/src/gallium/drivers/d3d12/d3d12_compiler.cpp
 +++ b/src/gallium/drivers/d3d12/d3d12_compiler.cpp
-@@ -133,7 +133,11 @@
+@@ -133,7 +133,14 @@
     opts.shader_model_max = screen->max_shader_model;
     opts.advanced_texture_ops = screen->opts14.AdvancedTextureOpsSupported;
  #ifdef _WIN32
@@ -24,6 +24,9 @@
 +   enum dxil_validator_version validator_max = dxil_get_validator_version(ctx->dxil_validator);
 +   enum dxil_validator_version model_validator_max = static_cast<dxil_validator_version>(
 +      DXIL_VALIDATOR_1_0 + screen->max_shader_model - SHADER_MODEL_6_0);
++   /* nir_to_dxil() refuses a validator older than 1.4, whatever the shader model. */
++   if (model_validator_max < DXIL_VALIDATOR_1_4)
++      model_validator_max = DXIL_VALIDATOR_1_4;
 +   opts.validator_version_max = validator_max && validator_max < model_validator_max ?
 +      validator_max : model_validator_max;
  #endif

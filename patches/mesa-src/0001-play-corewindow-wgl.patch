@@ -138,7 +138,7 @@ diff -ruN a/src/gallium/targets/libgl-gdi/stw_wgl.c b/src/gallium/targets/libgl-
 diff -ruN a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
 --- a/src/gallium/targets/wgl/wgl.c	2026-11-08 16:43:05.172809101 -0300
 +++ b/src/gallium/targets/wgl/wgl.c	2026-11-08 16:43:05.186745644 -0300
-@@ -120,8 +120,15 @@
+@@ -120,10 +120,17 @@
     if (!winsys)
        return NULL;
  
@@ -152,8 +152,11 @@ diff -ruN a/src/gallium/targets/wgl/wgl.c b/src/gallium/targets/wgl/wgl.c
        debug_get_option("GALLIUM_DRIVER", ""),
 +#endif
  #ifdef GALLIUM_D3D12
-       "",
+-      sw_only ? "" : "d3d12",
++      "",
  #endif
+ #ifdef GALLIUM_ZINK
+       sw_only ? "" : "zink",
 diff -ruN a/src/gallium/winsys/d3d12/wgl/d3d12_wgl_framebuffer.cpp b/src/gallium/winsys/d3d12/wgl/d3d12_wgl_framebuffer.cpp
 --- a/src/gallium/winsys/d3d12/wgl/d3d12_wgl_framebuffer.cpp	2026-11-08 16:24:36.782193740 -0300
 +++ b/src/gallium/winsys/d3d12/wgl/d3d12_wgl_framebuffer.cpp	2026-11-08 16:24:49.990499706 -0300

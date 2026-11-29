@@ -52,6 +52,7 @@ jobs:
           bash src/xbox-test/app/tests/play-d3d11-gs-halo.sh
           bash src/xbox-test/app/tests/play-d3d12-order.sh
           bash src/xbox-test/app/tests/d3d12-readback-contract.sh
+          bash src/xbox-test/app/tests/d3d12-validator-cap.sh
           bash src/xbox-test/app/tests/d3d10-readback-contract.sh
           bash src/xbox-test/app/tests/steam-app-ticket.sh
           bash src/xbox-test/app/tests/steam-client-package.sh
@@ -138,6 +139,7 @@ jobs:
           bash src/tools/fetch-boxedwine.sh --dry-run
           bash src/tools/build-mesa-d3d12.sh --dry-run
           bash src/tools/tests/test_build_mesa_d3d12.sh
+          bash src/tools/tests/test_mesa_patches_apply.sh
           bash src/xbox-test/app/tests/mesa-dxil-package.sh
           bash src/tools/build-vulkan-loader.sh --dry-run
           bash src/tools/tests/test_build_vulkan_loader.sh
