@@ -262,9 +262,12 @@ struct Memory {
     }
     // Host-side marshalling helpers used by thunks: bounds and permission checked.
     std::vector<uint8_t> read_bytes(uint32_t a, uint32_t n) {
+        // A range that crosses 4 GiB would wrap `a + i` to low memory: fault instead of wrapping.
+        if (uint64_t(a) + n > ADDRESS_SPACE_SIZE) fail(FaultKind::AccessViolation, uint32_t(ADDRESS_SPACE_SIZE - 1), "read access violation");
         std::vector<uint8_t> v(n); for (uint32_t i = 0; i < n; ++i) v[i] = r8(a + i); return v;
     }
     void write_bytes(uint32_t a, const void* src, uint32_t n) {
+        if (uint64_t(a) + n > ADDRESS_SPACE_SIZE) fail(FaultKind::AccessViolation, uint32_t(ADDRESS_SPACE_SIZE - 1), "write access violation", true);
         for (uint32_t i = 0; i < n; ++i) at(a + i, PROT_W, FaultKind::AccessViolation);
         touch(a, n);
         for (uint32_t i = 0; i < n; ++i) *at(a + i, PROT_W, FaultKind::AccessViolation) = static_cast<const uint8_t*>(src)[i];

@@ -1542,7 +1542,9 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
             else if(q.name=="SetFocus"){using Fn=HWND(WINAPI*)(HWND);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0]));}
             else if(q.name=="PostMessageA"||q.name=="PostMessageW"){using Fn=BOOL(WINAPI*)(HWND,UINT,WPARAM,LPARAM);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0],UINT(q.args[1]),WPARAM(q.args[2]),LPARAM(q.args[3])));}
             else if(q.name=="PostQuitMessage"){using Fn=void(WINAPI*)(int);if(p){reinterpret_cast<Fn>(p)(int(q.args[0]));q.result=0;q.supported=true;}}
-            else if(q.name=="PeekMessageA"||q.name=="PeekMessageW"||q.name=="GetMessageA"||q.name=="GetMessageW"){MSG m{};BOOL ok=FALSE;if(q.name.find("Peek")==0){using Fn=BOOL(WINAPI*)(MSG*,HWND,UINT,UINT,UINT);if(p)ok=reinterpret_cast<Fn>(p)(&m,(HWND)q.args[1],UINT(q.args[2]),UINT(q.args[3]),UINT(q.args[4]));}else{using Fn=BOOL(WINAPI*)(MSG*,HWND,UINT,UINT);if(p)ok=reinterpret_cast<Fn>(p)(&m,(HWND)q.args[1],UINT(q.args[2]),UINT(q.args[3]));}if(p){struct GuestMsg{uintptr_t hwnd;uint32_t message,wp,lp,time;int32_t x,y;} gm{uintptr_t(m.hwnd),m.message,uint32_t(m.wParam),uint32_t(m.lParam),m.time,m.pt.x,m.pt.y};bytes(&gm,sizeof(gm));q.result=ok;q.supported=true;}}
+            else if(q.name=="PeekMessageA"||q.name=="PeekMessageW"||q.name=="GetMessageA"||q.name=="GetMessageW"){MSG m{};BOOL ok=FALSE;if(q.name.find("Peek")==0){using Fn=BOOL(WINAPI*)(MSG*,HWND,UINT,UINT,UINT);if(p)ok=reinterpret_cast<Fn>(p)(&m,(HWND)q.args[1],UINT(q.args[2]),UINT(q.args[3]),UINT(q.args[4]));}else{using Fn=BOOL(WINAPI*)(MSG*,HWND,UINT,UINT);if(p)ok=reinterpret_cast<Fn>(p)(&m,(HWND)q.args[1],UINT(q.args[2]),UINT(q.args[3]));}if(p){struct GuestMsg{uintptr_t hwnd;uint32_t message,wp,lp,time;int32_t x,y;} gm{uintptr_t(m.hwnd),m.message,uint32_t(m.wParam),uint32_t(m.lParam),m.time,m.pt.x,m.pt.y};bytes(&gm,sizeof(gm));q.result=ok;q.supported=true;
+                // WM_INPUT's lParam is a native HRAWINPUT: the 32-byte guest message truncates it, so it travels whole in raw_lparam.
+                if(ok&&m.message==0x00ffu)q.raw_lparam=uintptr_t(m.lParam);}}
             else if(q.name=="TranslateMessage"){using Fn=BOOL(WINAPI*)(const MSG*);MSG m{};if(p){m.hwnd=(HWND)q.args[0];m.message=UINT(q.args[1]);m.wParam=WPARAM(q.args[2]);m.lParam=LPARAM(q.args[3]);result(reinterpret_cast<Fn>(p)(&m));}}
             else if(q.name=="DefWindowProcA"||q.name=="DefWindowProcW"){using Fn=LRESULT(WINAPI*)(HWND,UINT,WPARAM,LPARAM);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0],UINT(q.args[1]),WPARAM(q.args[2]),LPARAM(q.args[3])));}
             else if(q.name=="EnableWindow"){using Fn=BOOL(WINAPI*)(HWND,BOOL);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0],BOOL(q.args[1])));}
@@ -1592,6 +1594,54 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
                         if(need>0)WideCharToMultiByte(CP_ACP,0,key.c_str(),n,text.data(),need,nullptr,nullptr);
                         const size_t kept=std::min(text.size(),units-1);memcpy(q.output.data(),text.data(),kept);result(kept);
                     }
+                }
+            }
+            // RawInput belongs to u32c, which owns the live CoreWindow keyboard/mouse feed and the XInput pads as HID
+            // devices (uwph_u32c_raw_key, uwph_u32c_raw_mouse, RIDEV_NOLEGACY). The guest sends Win64 layouts; a call's
+            // in/out count or size is q.args[...] and comes back updated, and a failure reports GetLastError in q.last_error.
+            // RIDI_DEVICENAME sizes are bytes for the W export as well; the guest converts them to characters.
+            else if(q.name=="RegisterRawInputDevices"){
+                using Fn=BOOL(WINAPI*)(const void*,UINT,UINT);
+                if(p){
+                    if(q.input.size()!=size_t(q.args[0])*size_t(q.args[1])){q.last_error=ERROR_INVALID_PARAMETER;result(0);}
+                    else{SetLastError(ERROR_SUCCESS);const BOOL ok=reinterpret_cast<Fn>(p)(q.input.data(),UINT(q.args[0]),UINT(q.args[1]));q.last_error=ok?0:GetLastError();result(ok);}
+                }
+            }
+            else if(q.name=="GetRegisteredRawInputDevices"||q.name=="GetRawInputDeviceList"){
+                // Registered devices: args = {count, hasBuffer, size}. Device list: args = {hasBuffer, count, size}.
+                using Fn=UINT(WINAPI*)(void*,PUINT,UINT);
+                const size_t count_at=q.name=="GetRegisteredRawInputDevices"?0:1,flag_at=1-count_at;
+                if(p){
+                    UINT n=UINT(q.args[count_at]);uint8_t none=0;
+                    void* data=q.args[flag_at]?(q.output.empty()?static_cast<void*>(&none):static_cast<void*>(q.output.data())):nullptr;
+                    SetLastError(ERROR_SUCCESS);const UINT r=reinterpret_cast<Fn>(p)(data,&n,UINT(q.args[2]));
+                    q.args[count_at]=n;q.last_error=r==UINT(-1)?GetLastError():0;result(r);
+                }
+            }
+            else if(q.name=="GetRawInputData"){
+                using Fn=UINT(WINAPI*)(HANDLE,UINT,LPVOID,PUINT,UINT);
+                if(p){
+                    UINT sz=UINT(q.args[3]);LPVOID data=q.args[2]&&!q.output.empty()?q.output.data():nullptr;
+                    SetLastError(ERROR_SUCCESS);const UINT r=reinterpret_cast<Fn>(p)((HANDLE)q.args[0],UINT(q.args[1]),data,&sz,UINT(q.args[4]));
+                    q.args[3]=sz;q.last_error=r==UINT(-1)?GetLastError():0;result(r);
+                }
+            }
+            else if(q.name=="GetRawInputBuffer"){
+                // args = {hasBuffer, size, headerSize}; a buffer of size 0 only probes and never consumes a packet.
+                using Fn=INT(WINAPI*)(LPVOID,PUINT,UINT);
+                if(p){
+                    UINT sz=UINT(q.args[1]);uint8_t none=0;
+                    LPVOID data=q.args[0]?(q.output.empty()?static_cast<LPVOID>(&none):static_cast<LPVOID>(q.output.data())):nullptr;
+                    SetLastError(ERROR_SUCCESS);const INT r=reinterpret_cast<Fn>(p)(data,&sz,UINT(q.args[2]));
+                    q.args[1]=sz;q.last_error=r<0?GetLastError():0;result(r);
+                }
+            }
+            else if(q.name=="GetRawInputDeviceInfoW"||q.name=="GetRawInputDeviceInfoA"){
+                using Fn=UINT(WINAPI*)(HANDLE,UINT,LPVOID,PUINT);
+                if(p){
+                    UINT sz=UINT(q.args[3]);LPVOID data=q.args[2]&&!q.output.empty()?q.output.data():nullptr;
+                    SetLastError(ERROR_SUCCESS);const UINT r=reinterpret_cast<Fn>(p)((HANDLE)q.args[0],UINT(q.args[1]),data,&sz);
+                    q.args[3]=sz;q.last_error=r==UINT(-1)?GetLastError():0;result(r);
                 }
             }
         };

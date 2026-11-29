@@ -5,13 +5,146 @@
 // handful of kernel32 calls and two cdecl msvcrt calls, one of which calls back
 // into guest code. Generated thunks for the wider surface come later (see plan).
 #pragma once
+#include <algorithm>
 #include <chrono>
+#include <deque>
 #include <functional>
+#include <map>
+#include <set>
 #include <thread>
+#include "../../../uwph/user32/raw_input.h"
 #include "x86_pe.h"
 #include "x86_gl_generated.h"
 #include "x86com.h"
 namespace x86 {
+// Win32 x86 (32-bit) RawInput ABI structures.
+struct RawInputDevice32 {
+    uint16_t usUsagePage;
+    uint16_t usUsage;
+    uint32_t dwFlags;
+    uint32_t hwndTarget;
+};
+static_assert(sizeof(RawInputDevice32) == 12, "RAWINPUTDEVICE x86 layout");
+static_assert(offsetof(RawInputDevice32, usUsagePage) == 0 &&
+              offsetof(RawInputDevice32, usUsage) == 2 &&
+              offsetof(RawInputDevice32, dwFlags) == 4 &&
+              offsetof(RawInputDevice32, hwndTarget) == 8,
+              "RAWINPUTDEVICE x86 offsets");
+
+struct RawInputDeviceList32 {
+    uint32_t hDevice;
+    uint32_t dwType;
+};
+static_assert(sizeof(RawInputDeviceList32) == 8, "RAWINPUTDEVICELIST x86 layout");
+static_assert(offsetof(RawInputDeviceList32, hDevice) == 0 &&
+              offsetof(RawInputDeviceList32, dwType) == 4,
+              "RAWINPUTDEVICELIST x86 offsets");
+
+struct RawInputHeader32 {
+    uint32_t dwType;
+    uint32_t dwSize;
+    uint32_t hDevice;
+    uint32_t wParam;
+};
+static_assert(sizeof(RawInputHeader32) == 16, "RAWINPUTHEADER x86 layout");
+static_assert(offsetof(RawInputHeader32, dwType) == 0 &&
+              offsetof(RawInputHeader32, dwSize) == 4 &&
+              offsetof(RawInputHeader32, hDevice) == 8 &&
+              offsetof(RawInputHeader32, wParam) == 12,
+              "RAWINPUTHEADER x86 offsets");
+
+struct RawHidHeader32 {
+    uint32_t dwSizeHid;
+    uint32_t dwCount;
+};
+static_assert(sizeof(RawHidHeader32) == 8, "RAWHID header x86 layout");
+
+struct RidDeviceInfoHid32 {
+    uint32_t dwVendorId;
+    uint32_t dwProductId;
+    uint32_t dwVersionNumber;
+    uint16_t usUsagePage;
+    uint16_t usUsage;
+};
+static_assert(sizeof(RidDeviceInfoHid32) == 16, "RID_DEVICE_INFO_HID x86 layout");
+
+struct RidDeviceInfo32 {
+    uint32_t cbSize;
+    uint32_t dwType;
+    union {
+        u32c_raw_input::RidDeviceInfoMouse mouse;
+        u32c_raw_input::RidDeviceInfoKeyboard keyboard;
+        RidDeviceInfoHid32 hid;
+    };
+};
+static_assert(sizeof(RidDeviceInfo32) == 32, "RID_DEVICE_INFO x86 layout");
+
+inline constexpr uint32_t raw_input_struct_size_32 = 40; // sizeof(RAWINPUT) on 32-bit x86 (16 + 24)
+inline constexpr uint32_t raw_mouse_packet_size_32 = sizeof(RawInputHeader32) + sizeof(u32c_raw_input::RawMouse);
+inline constexpr uint32_t raw_keyboard_packet_size_32 = sizeof(RawInputHeader32) + sizeof(u32c_raw_input::RawKeyboard);
+static_assert(raw_mouse_packet_size_32 == 40 && raw_keyboard_packet_size_32 == 32, "RAWINPUT x86 packet sizes");
+
+// Bounds-checked walk of a PE32 resource directory in guest memory. Offsets are relative to the resource
+// root; every table, name, data entry and payload is checked against the directory size (IMAGE_DATA_DIRECTORY
+// Size), the image size and the guest page permissions in 64-bit arithmetic, so a malformed image fails
+// closed: no guest fault, and no 32-bit wrap past 4 GiB.
+struct PeResources {
+    Memory& mem;
+    uint32_t base = 0;
+    uint64_t rva = 0, size = 0, image = 0;
+    bool ok = false;
+    PeResources(Memory& m, uint32_t module) : mem(m), base(module) {
+        if (!base || uint64_t(base) + 0x40 > 0x100000000ull || !mem.range_accessible(base, 0x40, PROT_R)) return;
+        const uint64_t nt = uint64_t(base) + mem.r32(base + 0x3c);
+        if (nt + 24 + 120 > 0x100000000ull || !mem.range_accessible(uint32_t(nt), 24 + 120, PROT_R)) return;
+        if (mem.r32(uint32_t(nt)) != 0x00004550u) return;
+        const uint32_t opt = uint32_t(nt) + 24;
+        if (mem.r32(opt + 92) <= 2) return;  // NumberOfRvaAndSizes: no resource directory entry
+        image = mem.r32(opt + 56); rva = mem.r32(opt + 112); size = mem.r32(opt + 116);
+        ok = rva && size && image && rva + size <= image;
+    }
+    bool span(uint64_t rel, uint64_t n) const {
+        if (!ok || rel + n > size || uint64_t(base) + rva + rel + n > 0x100000000ull) return false;
+        return mem.range_accessible(uint32_t(uint64_t(base) + rva + rel), uint32_t(n), PROT_R);
+    }
+    bool get16(uint64_t rel, uint32_t& v) { if (!span(rel, 2)) return false; v = mem.r(uint32_t(uint64_t(base) + rva + rel), 2); return true; }
+    bool get32(uint64_t rel, uint32_t& v) { if (!span(rel, 4)) return false; v = mem.r32(uint32_t(uint64_t(base) + rva + rel)); return true; }
+    // A directory: its 16-byte header and the whole entry table (named entries first, then ID entries).
+    bool table(uint64_t dir, uint32_t& named, uint32_t& ids) {
+        if (!get16(dir + 12, named) || !get16(dir + 14, ids)) return false;
+        return span(dir, 16 + (uint64_t(named) + ids) * 8);
+    }
+    // Offset of the entry for `id` (or the named entry equal to `wanted` when `by_name`); 0 when absent or malformed.
+    uint64_t find(uint64_t dir, bool by_name, uint32_t id, const std::string& wanted) {
+        uint32_t named = 0, ids = 0;
+        if (!table(dir, named, ids)) return 0;
+        for (uint32_t i = 0; i < named + ids; ++i) {
+            const uint64_t e = dir + 16 + uint64_t(i) * 8; uint32_t key = 0;
+            if (!get32(e, key)) return 0;
+            if (by_name) {
+                if (!(key & 0x80000000u)) continue;
+                const uint64_t at = key & 0x7fffffffu; uint32_t len = 0;
+                if (!get16(at, len) || !span(at, 2 + uint64_t(len) * 2)) return 0;
+                std::string found; for (uint32_t j = 0; j < len; ++j) { uint32_t ch = 0; get16(at + 2 + uint64_t(j) * 2, ch); found.push_back(char(ch)); }
+                if (found == wanted) return e;
+            } else if (!(key & 0x80000000u) && key == id) return e;
+        }
+        return 0;
+    }
+    bool subdir(uint64_t entry, uint64_t& dir) {
+        uint32_t v = 0; if (!get32(entry + 4, v) || !(v & 0x80000000u)) return false;
+        dir = v & 0x7fffffffu; return true;
+    }
+    // The data entry a leaf entry points at, with its payload range checked against the image and guest memory.
+    bool leaf(uint64_t entry, uint32_t& data, uint32_t& n) {
+        uint32_t v = 0, data_rva = 0;
+        if (!get32(entry + 4, v) || (v & 0x80000000u) || !get32(v, data_rva) || !get32(uint64_t(v) + 4, n)) return false;
+        if (uint64_t(data_rva) + n > image || uint64_t(base) + data_rva + n > 0x100000000ull) return false;
+        if (!mem.range_accessible(base + data_rva, n, PROT_R)) return false;
+        data = base + data_rva; return true;
+    }
+};
+
 // Host-side D3D11 creation request: the bridge fills the inputs, the host
 // factory fills the out pointers (host COM references the bridge then wraps).
 struct D3D11CreateArgs {
@@ -149,6 +282,8 @@ struct Host {
         std::vector<uint8_t> input, output;
         uintptr_t result = 0;
         bool supported = false;
+        uint32_t last_error = 0;   // host GetLastError() after a RawInput call; written to the guest TEB on failure
+        uintptr_t raw_lparam = 0;  // full-width lParam of a WM_INPUT message (an HRAWINPUT is a native pointer-sized handle)
     };
     struct XInputCall {
         enum class Kind { GetState, GetStateEx, SetState, GetCapabilities, GetCapabilitiesEx, Enable, GetBatteryInformation, GetKeystroke } kind;
@@ -196,6 +331,419 @@ struct Host {
     std::function<void(const std::string&)> route_trace;
     std::map<uint32_t, uintptr_t> window_handles, dc_handles, gl_contexts, user_handles;
     std::map<uint32_t, uint32_t> window_threads;  // guest window token -> guest thread id that created it
+    struct WindowMeta { std::u16string class_name, title; bool child = false; uint32_t owner = 0; };
+    std::map<uint32_t, WindowMeta> window_meta;
+    struct ThreadMessage { uint32_t thread = 0, message = 0, wp = 0, lp = 0, time = 0; };
+    std::map<uint32_t, std::deque<ThreadMessage>> thread_messages;
+    static constexpr size_t thread_message_quota = 10000;  // posted messages per thread queue (Windows: 10000)
+    std::set<uint32_t> known_thread_ids;                    // guest thread ids a thread message may be posted to
+    std::function<bool(uint32_t)> thread_exists;            // the guest's own thread table, when it keeps one
+    // Native 64-bit RawInput handles (hDevice, HRAWINPUT) reach the guest as stable 32-bit tokens. The tables are
+    // bounded: the oldest token is retired once `cap` are live.
+    struct RawHandleMap {
+        uint32_t base = 0, next = 0; size_t cap = 0;
+        std::map<uint32_t, uintptr_t> to_native; std::map<uintptr_t, uint32_t> to_guest; std::deque<uint32_t> order;
+        RawHandleMap(uint32_t b, size_t c) : base(b), cap(c) {}
+        uint32_t guest(uintptr_t native) {
+            if (!native) return 0;
+            auto it = to_guest.find(native); if (it != to_guest.end()) return it->second;
+            while (to_native.size() >= cap && !order.empty()) forget(order.front());
+            uint32_t token; do { next = (next + 1) & 0x00ffffffu; token = base | (next ? next : 1u); } while (to_native.count(token));
+            to_native[token] = native; to_guest[native] = token; order.push_back(token); return token;
+        }
+        uintptr_t native(uint32_t token) const { auto it = to_native.find(token); return it == to_native.end() ? 0 : it->second; }
+        void forget(uint32_t token) {
+            auto it = to_native.find(token); if (it == to_native.end()) return;
+            to_guest.erase(it->second); to_native.erase(it); order.erase(std::remove(order.begin(), order.end(), token), order.end());
+        }
+    };
+    RawHandleMap raw_device_handles{0xC4000000u, 256}, raw_input_handles{0xC5000000u, 1024};
+    struct RawInputState {
+        static constexpr size_t ring_capacity = u32c_raw_input::State::ring_capacity;
+        struct VirtualDevice {
+            uint32_t handle = 0;
+            uint32_t type = 0;
+            std::u16string name;
+            RidDeviceInfo32 info{};
+            std::vector<uint8_t> preparsed_data;
+        };
+        struct Packet {
+            uint32_t handle = 0;
+            uint32_t hwnd = 0;
+            uint32_t thread = 0;
+            bool inBuffer = false;
+            RawInputHeader32 header{};
+            std::vector<uint8_t> bytes;
+        };
+        struct TargetResolution {
+            bool deliver = false;
+            bool noLegacy = false;
+            uint32_t target = 0;
+            uint32_t rimCode = uint32_t(u32c_raw_input::rim_input);
+        };
+        std::vector<VirtualDevice> virtual_devices;
+        std::vector<RawInputDevice32> devices;
+        std::deque<Packet> ring;
+        uint32_t nextHandle = 1;
+        std::function<void(uint32_t)> on_remove;  // a packet left the ring without being read: drop its queued WM_INPUT
+
+        void add_virtual_keyboard(uint32_t handle = 1) {
+            RidDeviceInfo32 info{};
+            info.cbSize = sizeof(RidDeviceInfo32);
+            info.dwType = u32c_raw_input::rim_type_keyboard;
+            info.keyboard = {4, 0, 1, 12, 3, 101};
+            virtual_devices.push_back({handle, u32c_raw_input::rim_type_keyboard, u32c_raw_input::keyboard_device_name, info, {}});
+        }
+        void add_virtual_mouse(uint32_t handle = 2) {
+            RidDeviceInfo32 info{};
+            info.cbSize = sizeof(RidDeviceInfo32);
+            info.dwType = u32c_raw_input::rim_type_mouse;
+            info.mouse = {256, 5, 100, 1};
+            virtual_devices.push_back({handle, u32c_raw_input::rim_type_mouse, u32c_raw_input::mouse_device_name, info, {}});
+        }
+        void add_virtual_hid(uint32_t handle, std::u16string name, RidDeviceInfoHid32 hid, std::vector<uint8_t> preparsed = {}) {
+            RidDeviceInfo32 info{};
+            info.cbSize = sizeof(RidDeviceInfo32);
+            info.dwType = u32c_raw_input::rim_type_hid;
+            info.hid = hid;
+            virtual_devices.push_back({handle, u32c_raw_input::rim_type_hid, std::move(name), info, std::move(preparsed)});
+        }
+
+        template <class IsWindowFn>
+        bool register_devices(const RawInputDevice32* devs, uint32_t count, uint32_t size,
+                              IsWindowFn isWindow, uint32_t& outError) {
+            if (!devs || size != sizeof(RawInputDevice32)) {
+                outError = u32c_raw_input::err_invalid_parameter;
+                return false;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& d = devs[i];
+                if (d.dwFlags & u32c_raw_input::ridev_remove) {
+                    if (d.hwndTarget != 0) {
+                        outError = u32c_raw_input::err_invalid_parameter;
+                        return false;
+                    }
+                    continue;
+                }
+                if ((d.dwFlags & u32c_raw_input::ridev_exmodemask) == u32c_raw_input::ridev_pageonly && d.usUsage != 0) {
+                    outError = u32c_raw_input::err_invalid_parameter;
+                    return false;
+                }
+                if ((d.dwFlags & u32c_raw_input::ridev_nolegacy) == u32c_raw_input::ridev_nolegacy &&
+                    (d.usUsagePage != u32c_raw_input::usage_page_generic ||
+                     (d.usUsage != u32c_raw_input::usage_mouse && d.usUsage != u32c_raw_input::usage_keyboard))) {
+                    outError = u32c_raw_input::err_invalid_parameter;
+                    return false;
+                }
+                if ((d.dwFlags & u32c_raw_input::ridev_inputsink) && d.hwndTarget == 0) {
+                    outError = u32c_raw_input::err_invalid_parameter;
+                    return false;
+                }
+                if (d.hwndTarget != 0 && !isWindow(d.hwndTarget)) {
+                    outError = u32c_raw_input::err_invalid_window_handle;
+                    return false;
+                }
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                const auto& d = devs[i];
+                devices.erase(std::remove_if(devices.begin(), devices.end(),
+                    [&](const RawInputDevice32& reg) {
+                        return reg.usUsagePage == d.usUsagePage && reg.usUsage == d.usUsage;
+                    }),
+                    devices.end());
+                if (!(d.dwFlags & u32c_raw_input::ridev_remove)) {
+                    devices.push_back(d);
+                }
+            }
+            return true;
+        }
+
+        uint32_t get_registered_devices(RawInputDevice32* outDevices, uint32_t* count,
+                                        uint32_t size, uint32_t& outError) const {
+            if (size != sizeof(RawInputDevice32) || !count || (outDevices && !*count)) {
+                outError = u32c_raw_input::err_invalid_parameter;
+                return ~0u;
+            }
+            const size_t capacity = size_t(*count) * size;
+            *count = uint32_t(devices.size());
+            const size_t needed = size_t(size) * devices.size();
+            if (!outDevices) return 0;
+            if (capacity < needed) {
+                outError = u32c_raw_input::err_insufficient_buffer;
+                return ~0u;
+            }
+            if (needed) std::memcpy(outDevices, devices.data(), needed);
+            return *count;
+        }
+
+        template <class IsWindowFn, class GetRootFn>
+        TargetResolution resolve_target(uint16_t usage, uint32_t fallback, uint32_t focus, uint32_t fg,
+                                        IsWindowFn isWindow, GetRootFn getRoot) const {
+            TargetResolution res;
+            const RawInputDevice32* matched = nullptr;
+            for (const auto& d : devices) {
+                if (d.usUsagePage == u32c_raw_input::usage_page_generic && d.usUsage == usage) {
+                    matched = &d;
+                    break;
+                }
+            }
+            if (matched) {
+                if ((matched->dwFlags & u32c_raw_input::ridev_exmodemask) == u32c_raw_input::ridev_exclude) {
+                    return res;
+                }
+            } else {
+                for (const auto& d : devices) {
+                    if (d.usUsagePage == u32c_raw_input::usage_page_generic && d.usUsage == 0 &&
+                        (d.dwFlags & u32c_raw_input::ridev_exmodemask) == u32c_raw_input::ridev_pageonly) {
+                        matched = &d;
+                        break;
+                    }
+                }
+                if (!matched) return res;
+            }
+            const bool wantNoLegacy = (matched->dwFlags & u32c_raw_input::ridev_nolegacy) == u32c_raw_input::ridev_nolegacy;
+            const bool wantInputSink = (matched->dwFlags & u32c_raw_input::ridev_inputsink) != 0;
+            if (matched->hwndTarget != 0) {
+                if (!isWindow(matched->hwndTarget)) return res;
+                res.target = matched->hwndTarget;
+                const bool isFg = (fg != 0 && (res.target == fg || getRoot(res.target) == fg)) ||
+                                  (fg == 0 && res.target == fallback);
+                if (isFg) {
+                    res.rimCode = uint32_t(u32c_raw_input::rim_input);
+                    res.deliver = true;
+                } else if (wantInputSink) {
+                    res.rimCode = uint32_t(u32c_raw_input::rim_inputsink);
+                    res.deliver = true;
+                }
+            } else {
+                uint32_t target = 0;
+                if (focus && isWindow(focus)) target = focus;
+                else if (fg && isWindow(fg)) target = fg;
+                else if (fallback && isWindow(fallback)) target = fallback;
+                if (target) {
+                    res.target = target;
+                    res.rimCode = uint32_t(u32c_raw_input::rim_input);
+                    res.deliver = true;
+                }
+            }
+            res.noLegacy = wantNoLegacy && (res.deliver || matched->hwndTarget == 0);
+            return res;
+        }
+
+        uint32_t push_packet(uint32_t thread, uint32_t hwnd, RawInputHeader32 header, const void* payload, size_t payload_size) {
+            if (nextHandle == 0) nextHandle = 1;
+            const uint32_t h = nextHandle++;
+            header.dwSize = uint32_t(sizeof(RawInputHeader32) + payload_size);
+            std::vector<uint8_t> bytes(header.dwSize);
+            std::memcpy(bytes.data(), &header, sizeof(RawInputHeader32));
+            if (payload && payload_size) std::memcpy(bytes.data() + sizeof(RawInputHeader32), payload, payload_size);
+            if (ring.size() >= ring_capacity) { const uint32_t evicted = ring.front().handle; ring.pop_front(); if (on_remove) on_remove(evicted); }
+            ring.push_back(Packet{h, hwnd, thread, true, header, std::move(bytes)});
+            return h;
+        }
+        uint32_t push_mouse(uint32_t thread, uint32_t hwnd, uint32_t device_handle, uint32_t wparam, const u32c_raw_input::RawMouse& mouse) {
+            return push_packet(thread, hwnd, {u32c_raw_input::rim_type_mouse, raw_mouse_packet_size_32, device_handle, wparam}, &mouse, sizeof(mouse));
+        }
+        uint32_t push_keyboard(uint32_t thread, uint32_t hwnd, uint32_t device_handle, uint32_t wparam, const u32c_raw_input::RawKeyboard& kbd) {
+            return push_packet(thread, hwnd, {u32c_raw_input::rim_type_keyboard, raw_keyboard_packet_size_32, device_handle, wparam}, &kbd, sizeof(kbd));
+        }
+        uint32_t push_hid(uint32_t thread, uint32_t hwnd, uint32_t device_handle, uint32_t wparam,
+                          uint32_t size_hid, uint32_t hid_count, const void* raw_data, size_t raw_bytes) {
+            RawHidHeader32 hh{size_hid, hid_count};
+            std::vector<uint8_t> payload(sizeof(RawHidHeader32) + raw_bytes);
+            std::memcpy(payload.data(), &hh, sizeof(hh));
+            if (raw_data && raw_bytes) std::memcpy(payload.data() + sizeof(hh), raw_data, raw_bytes);
+            return push_packet(thread, hwnd, {u32c_raw_input::rim_type_hid, uint32_t(sizeof(RawInputHeader32) + payload.size()), device_handle, wparam},
+                               payload.data(), payload.size());
+        }
+
+        // A destroyed window takes its packets, and their queued WM_INPUT, with it.
+        void on_destroy_window(uint32_t hwnd) {
+            if (!hwnd) return;
+            for (auto it = ring.begin(); it != ring.end();) {
+                if (it->hwnd != hwnd) { ++it; continue; }
+                const uint32_t handle = it->handle;
+                it = ring.erase(it);
+                if (on_remove) on_remove(handle);
+            }
+        }
+        // The WM_INPUT message left the queue: GetRawInputBuffer no longer returns the packet, GetRawInputData still reads it.
+        void retire(uint32_t handle) {
+            for (auto& p : ring) {
+                if (p.handle == handle) {
+                    p.inBuffer = false;
+                    return;
+                }
+            }
+        }
+        // DefWindowProc(WM_INPUT) frees the packet: its handle is invalid from here on.
+        void forget(uint32_t handle) {
+            ring.erase(std::remove_if(ring.begin(), ring.end(), [handle](const Packet& p) { return p.handle == handle; }), ring.end());
+        }
+
+        uint32_t get_data(uint32_t handle, uint32_t command, void* data,
+                          uint32_t* size, uint32_t headerSize, uint32_t& outError) {
+            if (!size || headerSize != sizeof(RawInputHeader32)) {
+                outError = u32c_raw_input::err_invalid_parameter;
+                return ~0u;
+            }
+            if (command != u32c_raw_input::rid_input && command != u32c_raw_input::rid_header) {
+                outError = u32c_raw_input::err_invalid_parameter;
+                return ~0u;
+            }
+            Packet* found = nullptr;
+            for (auto& p : ring) {
+                if (p.handle == handle) { found = &p; break; }
+            }
+            if (!found) {
+                outError = u32c_raw_input::err_invalid_handle;
+                return ~0u;
+            }
+            const uint32_t needed = (command == u32c_raw_input::rid_header) ? uint32_t(sizeof(RawInputHeader32)) : found->header.dwSize;
+            if (!data) {
+                *size = needed;
+                return 0;
+            }
+            if (*size < needed) {
+                *size = needed;
+                outError = u32c_raw_input::err_insufficient_buffer;
+                return ~0u;
+            }
+            std::memcpy(data, found->bytes.data(), needed);
+            *size = needed;
+            if (command == u32c_raw_input::rid_input) found->inBuffer = false;
+            return needed;
+        }
+
+        uint32_t get_buffer(uint32_t thread, void* data, uint32_t* size,
+                            uint32_t headerSize, uint32_t& outError,
+                            std::vector<uint32_t>& consumed,
+                            uint32_t* outWritten = nullptr) {
+            if (!size || headerSize != sizeof(RawInputHeader32)) {
+                outError = u32c_raw_input::err_invalid_parameter;
+                return ~0u;
+            }
+            const Packet* first = nullptr;
+            for (const auto& p : ring) {
+                if (p.inBuffer && p.thread == thread) { first = &p; break; }
+            }
+            if (!data) {
+                *size = first ? first->header.dwSize : 0;  // nothing pending: no size to report
+                return 0;
+            }
+            if (!first) { if (outWritten) *outWritten = 0; return 0; }
+            const uint32_t capacity = *size;
+            if (capacity < first->header.dwSize) {
+                *size = first->header.dwSize;
+                outError = u32c_raw_input::err_insufficient_buffer;
+                return ~0u;
+            }
+            uint32_t offset = 0;
+            uint32_t touched = 0;
+            uint32_t count = 0;
+            auto* outBytes = static_cast<uint8_t*>(data);
+            for (auto& p : ring) {
+                if (!p.inBuffer || p.thread != thread) continue;
+                const uint32_t pktSize = p.header.dwSize;
+                const uint32_t aligned = (pktSize + 3u) & ~3u; // 32-bit RAWINPUT_ALIGN
+                if (offset + pktSize > capacity) break;
+                std::memcpy(outBytes + offset, p.bytes.data(), pktSize);
+                if (offset + aligned <= capacity) {
+                    for (uint32_t z = pktSize; z < aligned; ++z) outBytes[offset + z] = 0;
+                    touched = offset + aligned;
+                } else {
+                    touched = offset + pktSize;
+                }
+                p.inBuffer = false;
+                consumed.push_back(p.handle);
+                offset += aligned;
+                ++count;
+            }
+            if (outWritten) *outWritten = touched;
+            return count;
+        }
+
+        uint32_t device_list(RawInputDeviceList32* outList, uint32_t* count, uint32_t size, uint32_t& outError) const {
+            if (!count || size != sizeof(RawInputDeviceList32)) {
+                outError = u32c_raw_input::err_invalid_parameter;
+                return ~0u;
+            }
+            const uint32_t n = uint32_t(virtual_devices.size());
+            if (!outList) {
+                *count = n;
+                return 0;
+            }
+            if (*count < n) {
+                *count = n;
+                outError = u32c_raw_input::err_insufficient_buffer;
+                return ~0u;
+            }
+            for (uint32_t i = 0; i < n; ++i) {
+                outList[i] = {virtual_devices[i].handle, virtual_devices[i].type};
+            }
+            return n;  // a list that fits leaves the caller's capacity as it was
+        }
+
+        // `info_cbsize` is the caller's RID_DEVICE_INFO.cbSize, checked when RIDI_DEVICEINFO has a buffer.
+        // RIDI_DEVICENAME sizes are characters, as Win32 reports them (UTF-16 units for W, ANSI bytes for A).
+        uint32_t device_info(uint32_t handle, uint32_t command, bool wide, void* data,
+                             uint32_t* size, uint32_t& outError, uint32_t info_cbsize = sizeof(RidDeviceInfo32)) const {
+            if (!size) {
+                outError = u32c_raw_input::err_invalid_parameter;
+                return ~0u;
+            }
+            const VirtualDevice* dev = nullptr;
+            if (handle) {
+                for (const auto& d : virtual_devices) {
+                    if (d.handle == handle) { dev = &d; break; }
+                }
+            }
+            if (!dev) {
+                outError = u32c_raw_input::err_invalid_handle;
+                return ~0u;
+            }
+            if (command == u32c_raw_input::ridi_device_info) {
+                const uint32_t needed = sizeof(RidDeviceInfo32);
+                if (!data) { *size = needed; return 0; }
+                if (*size < needed) { *size = needed; outError = u32c_raw_input::err_insufficient_buffer; return ~0u; }
+                if (info_cbsize != sizeof(RidDeviceInfo32)) { outError = u32c_raw_input::err_invalid_parameter; return ~0u; }
+                RidDeviceInfo32 info = dev->info;
+                info.cbSize = sizeof(RidDeviceInfo32);
+                info.dwType = dev->type;
+                std::memcpy(data, &info, needed);
+                *size = needed;
+                return needed;
+            }
+            if (command == u32c_raw_input::ridi_device_name) {
+                const uint32_t chars = uint32_t(dev->name.size() + 1);
+                const uint32_t needed = chars;
+                if (!data) { *size = needed; return 0; }
+                if (*size < needed) { *size = needed; outError = u32c_raw_input::err_insufficient_buffer; return ~0u; }
+                if (wide) {
+                    std::memcpy(data, dev->name.c_str(), size_t(chars) * 2);
+                } else {
+                    auto* out = static_cast<uint8_t*>(data);
+                    for (size_t i = 0; i < dev->name.size(); ++i) out[i] = dev->name[i] <= 0x7fu ? uint8_t(dev->name[i]) : '?';
+                    out[dev->name.size()] = 0;
+                }
+                *size = needed;
+                return needed;
+            }
+            if (command == u32c_raw_input::ridi_preparsed_data) {
+                const uint32_t needed = uint32_t(dev->preparsed_data.size());
+                if (!needed) { *size = 0; return 0; }
+                if (!data) { *size = needed; return 0; }
+                if (*size < needed) { *size = needed; outError = u32c_raw_input::err_insufficient_buffer; return ~0u; }
+                std::memcpy(data, dev->preparsed_data.data(), needed);
+                *size = needed;
+                return needed;
+            }
+            outError = u32c_raw_input::err_invalid_parameter;
+            return ~0u;
+        }
+    };
+    RawInputState raw_input;
+    uint32_t image_base = 0;
     std::map<std::u16string, uint32_t> window_class_procs;
     std::map<uint32_t, uint32_t> window_procs;
     std::map<uint32_t, std::map<int32_t, uint32_t>> window_longs;
@@ -256,6 +804,13 @@ struct Host {
 };
 inline void register_win32(Registry& r, Host& h) {
     auto count = [&h](const char* n) { ++h.calls[n]; };
+    // A packet that leaves the ring unread (ring overflow, its window destroyed) takes its queued WM_INPUT with it.
+    h.raw_input.on_remove = [&h](uint32_t handle) {
+        for (auto& kv : h.thread_messages) {
+            auto& dq = kv.second;
+            dq.erase(std::remove_if(dq.begin(), dq.end(), [handle](const Host::ThreadMessage& m) { return m.message == 0x00ffu && m.lp == handle; }), dq.end());
+        }
+    };
     r.add("kernel32.dll", "GetStdHandle", Conv::Stdcall, 1, [&h, count](Cpu& c) -> uint32_t {
         count("GetStdHandle"); switch (int32_t(c.arg(0))) { case -10: return Host::H_STDIN; case -11: return Host::H_STDOUT; case -12: return Host::H_STDERR; }
         return 0xFFFFFFFFu; });
@@ -501,11 +1056,42 @@ inline void register_win32(Registry& r, Host& h) {
     // is empty, so posted messages keep their order. Filters follow GetMessage: a NULL or (HWND)-1
     // hwnd admits thread messages, any window excludes them, and a range admits WM_TIMER only if
     // it contains 0x113 (both bounds 0 means no range).
+    auto thread_msg_admitted = [](uint32_t filter, uint32_t min_msg, uint32_t max_msg, uint32_t msg) {
+        return (!filter || filter == 0xFFFFFFFFu) && (!(min_msg || max_msg) || (min_msg <= msg && msg <= max_msg));
+    };
     auto thread_timer_admitted = [](uint32_t filter, uint32_t min_msg, uint32_t max_msg) {
         return (!filter || filter == 0xFFFFFFFFu) && (!(min_msg || max_msg) || (min_msg <= 0x0113u && 0x0113u <= max_msg));
     };
-    auto thread_timer_message = [&h, timer_now, thread_timer_admitted](Host::WindowCall& q, uint32_t filter, uint32_t min_msg, uint32_t max_msg) {
-        if (!thread_timer_admitted(filter, min_msg, max_msg)) return false;
+    // PeekMessage's PM_QS_* flags (the QS_* mask in the high word) restrict which queue the call looks at:
+    // a posted thread message needs QS_POSTMESSAGE, WM_INPUT needs QS_RAWINPUT (QS_INPUT includes it), and
+    // the thread timer needs QS_TIMER. Zero means no restriction.
+    auto qs_admits = [](uint32_t qs, uint32_t msg) {
+        if (!qs) return true;
+        if (msg == 0x00ffu) return (qs & 0x0400u) != 0;
+        if (msg == 0x0113u) return (qs & 0x0010u) != 0;
+        return (qs & 0x0008u) != 0;
+    };
+    auto take_thread_message = [&h, thread_msg_admitted, qs_admits](Host::WindowCall& q, uint32_t tid, uint32_t filter, uint32_t min_msg, uint32_t max_msg, bool remove, uint32_t qs = 0) {
+        if (!tid) return false;
+        auto qit = h.thread_messages.find(tid);
+        if (qit == h.thread_messages.end() || qit->second.empty()) return false;
+        auto& dq = qit->second;
+        for (auto it = dq.begin(); it != dq.end(); ++it) {
+            if (!thread_msg_admitted(filter, min_msg, max_msg, it->message) || !qs_admits(qs, it->message)) continue;
+            q.output.assign(32, 0);
+            const uint32_t fields[6] = {it->message, it->wp, it->lp, it->time, 0, 0};
+            memcpy(q.output.data() + 8, fields, sizeof(fields));
+            q.supported = true; q.result = 1;
+            if (remove) {
+                if (it->message == 0x00ffu) h.raw_input.retire(it->lp);
+                dq.erase(it);
+            }
+            return true;
+        }
+        return false;
+    };
+    auto thread_timer_message = [&h, timer_now, thread_timer_admitted, qs_admits](Host::WindowCall& q, uint32_t filter, uint32_t min_msg, uint32_t max_msg, uint32_t qs = 0) {
+        if (!thread_timer_admitted(filter, min_msg, max_msg) || !qs_admits(qs, 0x0113u)) return false;
         for (const auto& timer : h.timers) {
             if (timer.hwnd || !timer.pending) continue;
             q.output.assign(32, 0);
@@ -544,7 +1130,7 @@ inline void register_win32(Registry& r, Host& h) {
     };
     auto window_route = [&](const char* name, unsigned argc, const char* native_name = nullptr) {
         if (registered(name)) return;
-        r.add("user32.dll", name, Conv::Stdcall, argc, [&h, count, native_window, guest_window, user_handle, call_window, guest_rect, guest_point, call_wndproc, read_window_wstr, pump_timers, thread_timer_message, thread_timer_admitted, timer_now, name, native_name, argc](Cpu& c) -> uint32_t {
+        r.add("user32.dll", name, Conv::Stdcall, argc, [&h, count, native_window, guest_window, user_handle, call_window, guest_rect, guest_point, call_wndproc, read_window_wstr, pump_timers, take_thread_message, thread_timer_message, thread_timer_admitted, timer_now, name, native_name, argc](Cpu& c) -> uint32_t {
             count(name);
             const bool first_hwnd = !strcmp(name,"ShowWindow")||!strcmp(name,"UpdateWindow")||!strcmp(name,"SetWindowPos")||!strcmp(name,"MoveWindow")||!strcmp(name,"GetClientRect")||!strcmp(name,"GetWindowRect")||!strcmp(name,"ClientToScreen")||!strcmp(name,"ScreenToClient")||!strcmp(name,"SetWindowTextA")||!strcmp(name,"SetWindowTextW")||!strcmp(name,"GetWindowLongA")||!strcmp(name,"GetWindowLongW")||!strcmp(name,"SetWindowLongA")||!strcmp(name,"SetWindowLongW")||!strcmp(name,"IsWindowVisible")||!strcmp(name,"IsIconic")||!strcmp(name,"GetParent")||!strcmp(name,"SetFocus")||!strcmp(name,"SetForegroundWindow")||!strcmp(name,"PostMessageA")||!strcmp(name,"PostMessageW")||!strcmp(name,"SendMessageA")||!strcmp(name,"SendMessageW")||!strcmp(name,"DefWindowProcA")||!strcmp(name,"DefWindowProcW");
             const uint32_t token = argc&&first_hwnd ? c.arg(0) : 0; uintptr_t hwnd = native_window(token);
@@ -575,11 +1161,25 @@ inline void register_win32(Registry& r, Host& h) {
             if (!strcmp(name,"PostQuitMessage")) { auto q = call_window(c,name,{c.arg(0)}); return uint32_t(q.result); }
             if (!strcmp(name,"SendMessageA") || !strcmp(name,"SendMessageW")) return call_wndproc(c,token,c.arg(1),c.arg(2),c.arg(3));
             if (!strcmp(name,"DefWindowProcA") || !strcmp(name,"DefWindowProcW")) {
+                if (c.arg(1) == 0x00ffu) {
+                    // DefWindowProc frees the RAWINPUT: a host packet is released through the host, a local one is erased.
+                    if (const uintptr_t native_input = h.raw_input_handles.native(c.arg(3))) {
+                        auto q = call_window(c, name, {hwnd, c.arg(1), c.arg(2), native_input});
+                        h.raw_input_handles.forget(c.arg(3));
+                        return uint32_t(q.result);
+                    }
+                    h.raw_input.forget(c.arg(3));
+                    return 0;
+                }
                 auto q=call_window(c,name,{hwnd,c.arg(1),c.arg(2),c.arg(3)}); return uint32_t(q.result);
             }
             if (!strcmp(name,"PeekMessageA") || !strcmp(name,"PeekMessageW") || !strcmp(name,"GetMessageA") || !strcmp(name,"GetMessageW")) {
                 const bool get = name[0]=='G'; const uint32_t out=c.arg(0), filter=c.arg(1); uintptr_t native_filter=filter==0xFFFFFFFFu?static_cast<uintptr_t>(-1):native_window(filter);
                 if(filter&&!native_filter)return uint32_t(-1);
+                if (!out) { c.mem.w32(c.fs_base + 0x34, 87); return get ? uint32_t(-1) : 0u; }
+                const uint32_t tid = c.fs_base ? c.mem.r32(c.fs_base + 0x24) : 0u;
+                if (tid) h.known_thread_ids.insert(tid);  // a thread that pumps messages has a queue PostThreadMessage can reach
+                const uint32_t qs = get ? 0u : (c.arg(4) >> 16) & 0xffffu;  // PM_QS_*
                 const size_t size=32; Host::WindowCall q{};
                 // Poll only for timers this call can deliver: a window timer, or a thread timer the
                 // caller's filter admits. Otherwise the call is a native GetMessage, as with no timers.
@@ -599,6 +1199,7 @@ inline void register_win32(Registry& r, Host& h) {
                             h.window_call(quit);
                             if (quit.supported && quit.result) { q = quit; break; }
                         }
+                        if (!q.result && take_thread_message(q, tid, filter, c.arg(2), c.arg(3), true)) break;
                         if (!q.result && thread_timer_message(q, filter, c.arg(2), c.arg(3))) break;
                         if (q.result) {
                             q = call_window(c,name,{uintptr_t(out),native_filter,c.arg(2),c.arg(3),1u},{},size);
@@ -607,11 +1208,28 @@ inline void register_win32(Registry& r, Host& h) {
                         if (h.timers.empty()) { q = call_window(c,name,{uintptr_t(out),native_filter,c.arg(2),c.arg(3),0u},{},size); break; }
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
                     }
-                    if (!q.supported) q = call_window(c,name,{uintptr_t(out),native_filter,c.arg(2),c.arg(3),0u},{},size);
+                    if (!q.supported && !take_thread_message(q, tid, filter, c.arg(2), c.arg(3), true))
+                        q = call_window(c,name,{uintptr_t(out),native_filter,c.arg(2),c.arg(3),0u},{},size);
+                } else if (h.window_call) {
+                    pump_timers();
+                    if (get) {
+                        // A blocking native GetMessage would sit on an empty native queue while a matching thread
+                        // message is already queued here: poll the native queue, then ours, and block only if both are empty.
+                        const char* peek_name = !strcmp(name,"GetMessageA") ? "PeekMessageA" : "PeekMessageW";
+                        q = call_window(c,peek_name,{uintptr_t(out),native_filter,c.arg(2),c.arg(3),1u},{},size);
+                        if (q.supported && !q.result) take_thread_message(q, tid, filter, c.arg(2), c.arg(3), true);
+                        if (q.supported && !q.result) q = call_window(c,name,{uintptr_t(out),native_filter,c.arg(2),c.arg(3),0u},{},size);
+                    } else {
+                        q = call_window(c,name,{uintptr_t(out),native_filter,c.arg(2),c.arg(3),c.arg(4)}, {},size);
+                        if (q.supported && !q.result) {
+                            if (!take_thread_message(q, tid, filter, c.arg(2), c.arg(3), (c.arg(4) & 1) != 0, qs))
+                                thread_timer_message(q, filter, c.arg(2), c.arg(3), qs);
+                        }
+                    }
                 } else {
                     pump_timers();
-                    q = call_window(c,name,{uintptr_t(out),native_filter,c.arg(2),c.arg(3),get?0u:c.arg(4)}, {},size);
-                    if (q.supported && !q.result) thread_timer_message(q, filter, c.arg(2), c.arg(3));
+                    if (!take_thread_message(q, tid, filter, c.arg(2), c.arg(3), get || (c.arg(4) & 1), qs))
+                        thread_timer_message(q, filter, c.arg(2), c.arg(3), qs);
                 }
                 const bool quit=get&&q.supported&&!q.result&&q.output.size()>=size&&[&]{uint32_t m=0;memcpy(&m,q.output.data()+8,4);return m==0x0012u;}();
                 if(q.supported && (q.result || quit) && q.output.size()>=size) {
@@ -621,6 +1239,11 @@ inline void register_win32(Registry& r, Host& h) {
                     const uint32_t message=c.mem.r32(out+4), id=c.mem.r32(out+8), proc=c.mem.r32(out+12);
                     if ((get || (c.arg(4)&1)) && message==0x0113u)
                         for(auto& timer:h.timers)if(timer.hwnd==guest_hwnd&&timer.id==id&&timer.proc==proc){timer.pending=false;break;}
+                    if (message==0x00ffu && q.raw_lparam) {
+                        // The host's HRAWINPUT is a native handle: the guest MSG carries a 32-bit token for it, never a truncation.
+                        c.mem.w32(out+12, h.raw_input_handles.guest(q.raw_lparam));
+                    } else if ((get || (c.arg(4)&1)) && message==0x00ffu)
+                        h.raw_input.retire(proc);
                     if (get && message==0x0012u) return 0;
                 }
                 return uint32_t(q.result);
@@ -638,6 +1261,7 @@ inline void register_win32(Registry& r, Host& h) {
             if(first_hwnd) a[0]=hwnd;
             if(!strcmp(name,"SetWindowPos")&&a[1]){const uint32_t after_token=uint32_t(a[1]);if(after_token==1u||after_token==0xFFFFFFFFu||after_token==0xFFFFFFFEu)a[1]=uintptr_t(int32_t(after_token));else{uintptr_t after=native_window(after_token);if(!after)return bad_window();a[1]=after;}}
             std::vector<uint8_t> bytes; size_t out_size=0; uint32_t output_address=0;
+            bool is_set_title = false; std::u16string set_title;
             if(!strcmp(name,"GetClientRect")||!strcmp(name,"GetWindowRect")){out_size=16;output_address=uint32_t(a[1]);}
             else if(!strcmp(name,"ClientToScreen")||!strcmp(name,"ScreenToClient")){out_size=8;output_address=uint32_t(a[1]);bytes=guest_point(c,output_address);}
             else if(!strcmp(name,"AdjustWindowRect")||!strcmp(name,"AdjustWindowRectEx")){out_size=16;output_address=uint32_t(a[0]);bytes=guest_rect(c,output_address);a[0]=0;}
@@ -645,13 +1269,18 @@ inline void register_win32(Registry& r, Host& h) {
             else if(!strcmp(name,"GetClipCursor")){out_size=16;output_address=uint32_t(a[0]);a[0]=0;}
             else if(!strcmp(name,"ClipCursor")){if(a[0])bytes=guest_rect(c,uint32_t(a[0]));a[0]=0;}
             else if(!strcmp(name,"SetWindowTextA")||!strcmp(name,"SetWindowTextW")) {
-                if(a[1]) { if(!strcmp(name,"SetWindowTextW")){auto s=read_window_wstr(c,uint32_t(a[1]));bytes.resize((s.size()+1)*2);memcpy(bytes.data(),s.data(),s.size()*2);}else{auto s=c.mem.read_cstr(uint32_t(a[1]),32768);bytes.assign(s.begin(),s.end());bytes.push_back(0);} }
+                is_set_title = true;
+                if(a[1]) {
+                    if(!strcmp(name,"SetWindowTextW")){set_title=read_window_wstr(c,uint32_t(a[1]));bytes.resize((set_title.size()+1)*2);memcpy(bytes.data(),set_title.data(),set_title.size()*2);}
+                    else{auto s=c.mem.read_cstr(uint32_t(a[1]),32768);set_title.assign(s.begin(),s.end());bytes.assign(s.begin(),s.end());bytes.push_back(0);}
+                }
                 a[1]=0;
             }
             const char* operation=native_name?native_name:name;
             if(!strcmp(name,"GetClientRect")||!strcmp(name,"GetWindowRect")||!strcmp(name,"ClientToScreen")||!strcmp(name,"ScreenToClient")) a[1]=0;
             auto q=call_window(c,operation,{a[0],a[1],a[2],a[3],a[4],a[5],a[6]},bytes,out_size);
             if(q.supported && out_size && q.output.size()>=out_size) c.mem.write_bytes(output_address,q.output.data(),uint32_t(out_size));
+            if(is_set_title && q.supported && q.result) h.window_meta[token].title = std::move(set_title);
             return uint32_t(q.result);
         });
     };
@@ -791,7 +1420,15 @@ inline void register_win32(Registry& r, Host& h) {
     // Other frequent user32 imports in the ranked gap reports. These remain
     // explicit unsupported results until their input/output contracts can be
     // backed by the UWP record layer.
-    unavailable("GetKeyboardType", 1);
+    r.add("user32.dll", "GetKeyboardType", Conv::Stdcall, 1, [count](Cpu& c) -> uint32_t {
+        count("GetKeyboardType");
+        switch (int32_t(c.arg(0))) {
+            case 0: return 4;
+            case 1: return 0;
+            case 2: return 12;
+            default: return 0;
+        }
+    });
     unavailable("GetDlgItem", 2);
     r.add("user32.dll", "AllowSetForegroundWindow", Conv::Stdcall, 1, [&h, count](Cpu& c) -> uint32_t {
         count("AllowSetForegroundWindow"); Host::WindowCall q{}; q.name="AllowSetForegroundWindow"; q.args[0]=c.arg(0);
@@ -799,17 +1436,344 @@ inline void register_win32(Registry& r, Host& h) {
         if (!q.supported) c.mem.w32(c.fs_base + 0x34, 120);
         return q.supported ? uint32_t(q.result) : 0;
     });
-    unavailable("CallNextHookEx", 4);
-    unavailable("DialogBoxParamW", 5, uint32_t(-1));
-    unavailable("EndDialog", 2);
-    r.add("user32.dll", "GetRawInputDeviceList", Conv::Stdcall, 3, [count](Cpu& c) -> uint32_t {
-        count("GetRawInputDeviceList");
-        if (!c.arg(1)) { c.mem.w32(c.fs_base + 0x34, 87); return uint32_t(-1); }
-        c.mem.w32(c.arg(1), 0);  // The console has no Raw Input devices.
+    r.add("user32.dll", "CallNextHookEx", Conv::Stdcall, 4, [count](Cpu&) -> uint32_t {
+        count("CallNextHookEx");
         return 0;
     });
-    unavailable("GetRawInputData", 5, uint32_t(-1));
-    unavailable("LoadStringW", 4);
+    unavailable("DialogBoxParamW", 5, uint32_t(-1));
+    unavailable("EndDialog", 2);
+    // RawInput. The host's user32 records own the live input feed (CoreWindow keyboard and mouse, XInput pads
+    // as HID devices), so each call goes to host.window_call first in the host's Win64 layouts. The guest's
+    // 32-bit layouts are translated here, and native hDevice / HRAWINPUT handles reach the guest as 32-bit
+    // tokens (Host::RawHandleMap), so a handle above 4 GiB round-trips whole. A host without the records
+    // (supported == false) falls back to the local virtual devices and packet ring.
+    // The window_call contract follows uwph-u32c.dll: the in/out count or size of a call travels in args[]
+    // (the host writes it back), failures report through q.last_error, and RIDI_DEVICENAME sizes are bytes
+    // for the W form too; the guest-facing W size is converted to characters here.
+    auto raw_call = [&h](const char* name, std::initializer_list<uintptr_t> args, const std::vector<uint8_t>& input = {}, size_t output_size = 0) {
+        Host::WindowCall q{}; q.name = name; size_t i = 0; for (auto a : args) q.args[i++] = a;
+        q.input = input; q.output.resize(output_size); if (h.window_call) h.window_call(q);
+        return q;
+    };
+    auto raw_fail = [](Cpu& c, uint32_t error) -> uint32_t { c.mem.w32(c.fs_base + 0x34, error); return ~0u; };
+    auto raw_err = [](const Host::WindowCall& q) { return q.last_error ? q.last_error : u32c_raw_input::err_invalid_parameter; };
+    // A Win64 RAWINPUT (or RAWINPUTHEADER) as the 32-bit guest sees it: the header's pointer-sized fields
+    // shrink, so the packet is 8 bytes shorter. The payload (RAWMOUSE, RAWKEYBOARD, RAWHID) is identical.
+    auto raw_packet_to_guest = [&h](const uint8_t* src, size_t size) {
+        if (size < sizeof(u32c_raw_input::RawInputHeader)) return std::vector<uint8_t>();  // callers check this; never underflow below
+        u32c_raw_input::RawInputHeader native{}; std::memcpy(&native, src, sizeof native);
+        const RawInputHeader32 header{native.dwType, native.dwSize >= 8 ? native.dwSize - 8 : 0,
+            h.raw_device_handles.guest(native.hDevice), uint32_t(native.wParam)};
+        std::vector<uint8_t> out(size - 8);
+        std::memcpy(out.data(), &header, sizeof header);
+        std::memcpy(out.data() + sizeof header, src + sizeof native, size - sizeof native);
+        return out;
+    };
+    r.add("user32.dll", "GetRawInputDeviceList", Conv::Stdcall, 3, [&h, count, raw_call, raw_fail, raw_err](Cpu& c) -> uint32_t {
+        count("GetRawInputDeviceList");
+        const uint32_t list_ptr = c.arg(0), num_ptr = c.arg(1), size = c.arg(2);
+        if (!num_ptr || size != sizeof(RawInputDeviceList32)) return raw_fail(c, u32c_raw_input::err_invalid_parameter);
+        constexpr uint32_t native_size = sizeof(u32c_raw_input::RawInputDeviceList);
+        const uint32_t guest_count = c.mem.r32(num_ptr);
+        auto probe = raw_call("GetRawInputDeviceList", {0, 0, native_size});
+        if (probe.supported) {
+            if (uint32_t(probe.result) == ~0u) return raw_fail(c, raw_err(probe));
+            const uint32_t n = uint32_t(probe.args[1]);
+            if (!list_ptr) { c.mem.w32(num_ptr, n); return 0; }
+            if (guest_count < n) { c.mem.w32(num_ptr, n); return raw_fail(c, u32c_raw_input::err_insufficient_buffer); }
+            if (!n) return 0;
+            auto q = raw_call("GetRawInputDeviceList", {1, n, native_size}, {}, size_t(n) * native_size);
+            if (!q.supported || uint32_t(q.result) == ~0u || q.output.size() < size_t(n) * native_size) return raw_fail(c, raw_err(q));
+            std::vector<RawInputDeviceList32> out(n);
+            for (uint32_t i = 0; i < n; ++i) {
+                u32c_raw_input::RawInputDeviceList d{}; std::memcpy(&d, q.output.data() + size_t(i) * native_size, native_size);
+                out[i] = {h.raw_device_handles.guest(d.hDevice), d.dwType};
+            }
+            c.mem.write_bytes(list_ptr, out.data(), uint32_t(n * sizeof(RawInputDeviceList32)));
+            return n;
+        }
+        uint32_t num = guest_count, err = 0;
+        std::vector<RawInputDeviceList32> out(std::max<size_t>(1, h.raw_input.virtual_devices.size()));
+        const uint32_t res = h.raw_input.device_list(list_ptr ? out.data() : nullptr, &num, size, err);
+        c.mem.w32(num_ptr, num);
+        if (res == ~0u) return raw_fail(c, err);
+        if (list_ptr && res > 0) c.mem.write_bytes(list_ptr, out.data(), uint32_t(res * sizeof(RawInputDeviceList32)));
+        return res;
+    });
+    r.add("user32.dll", "RegisterRawInputDevices", Conv::Stdcall, 3, [&h, count, native_window, raw_call, raw_err](Cpu& c) -> uint32_t {
+        count("RegisterRawInputDevices");
+        const uint32_t devs_ptr = c.arg(0), num = c.arg(1), size = c.arg(2);
+        if (!devs_ptr || !num || size != sizeof(RawInputDevice32) || num > 4096u ||
+            uint64_t(devs_ptr) + uint64_t(num) * size > 0x100000000ull ||
+            !c.mem.range_accessible(devs_ptr, num * size, PROT_R)) {
+            c.mem.w32(c.fs_base + 0x34, u32c_raw_input::err_invalid_parameter);
+            return 0;
+        }
+        std::vector<RawInputDevice32> devs(num);
+        const auto bytes = c.mem.read_bytes(devs_ptr, num * size);
+        std::memcpy(devs.data(), bytes.data(), bytes.size());
+        // A window token the guest invented maps to an invalid native handle, so the host reports it as it would
+        // (ERROR_INVALID_WINDOW_HANDLE, or ERROR_INVALID_PARAMETER for a RIDEV_REMOVE that names a window).
+        std::vector<uint8_t> packed(size_t(num) * sizeof(u32c_raw_input::RawInputDevice));
+        for (uint32_t i = 0; i < num; ++i) {
+            const uintptr_t target = devs[i].hwndTarget ? (native_window(devs[i].hwndTarget) ? native_window(devs[i].hwndTarget) : ~uintptr_t(0)) : 0;
+            const u32c_raw_input::RawInputDevice d{devs[i].usUsagePage, devs[i].usUsage, devs[i].dwFlags, target};
+            std::memcpy(packed.data() + size_t(i) * sizeof d, &d, sizeof d);
+        }
+        auto q = raw_call("RegisterRawInputDevices", {num, sizeof(u32c_raw_input::RawInputDevice)}, packed);
+        if (q.supported) {
+            if (!q.result) c.mem.w32(c.fs_base + 0x34, raw_err(q));
+            return q.result ? 1u : 0u;
+        }
+        uint32_t err = 0;
+        if (!h.raw_input.register_devices(devs.data(), num, size,
+                [&native_window](uint32_t hwnd) { return native_window(hwnd) != 0; }, err)) {
+            c.mem.w32(c.fs_base + 0x34, err);
+            return 0;
+        }
+        return 1;
+    });
+    r.add("user32.dll", "GetRegisteredRawInputDevices", Conv::Stdcall, 3, [&h, count, raw_call, raw_fail, raw_err, guest_window](Cpu& c) -> uint32_t {
+        count("GetRegisteredRawInputDevices");
+        const uint32_t devs_ptr = c.arg(0), num_ptr = c.arg(1), size = c.arg(2);
+        if (!num_ptr || size != sizeof(RawInputDevice32)) return raw_fail(c, u32c_raw_input::err_invalid_parameter);
+        constexpr uint32_t native_size = sizeof(u32c_raw_input::RawInputDevice);
+        uint32_t num = c.mem.r32(num_ptr), err = 0;
+        const uint32_t host_num = std::min(num, 4096u);
+        auto q = raw_call("GetRegisteredRawInputDevices", {host_num, devs_ptr ? 1u : 0u, native_size}, {}, devs_ptr ? size_t(host_num) * native_size : 0);
+        if (q.supported) {
+            c.mem.w32(num_ptr, uint32_t(q.args[0]));
+            if (uint32_t(q.result) == ~0u) return raw_fail(c, raw_err(q));
+            const uint32_t n = uint32_t(q.result);
+            if (devs_ptr && n && q.output.size() >= size_t(n) * native_size) {
+                std::vector<RawInputDevice32> out(n);
+                for (uint32_t i = 0; i < n; ++i) {
+                    u32c_raw_input::RawInputDevice d{}; std::memcpy(&d, q.output.data() + size_t(i) * native_size, native_size);
+                    out[i] = {d.usUsagePage, d.usUsage, d.dwFlags, guest_window(d.hwndTarget)};
+                }
+                c.mem.write_bytes(devs_ptr, out.data(), uint32_t(n * sizeof(RawInputDevice32)));
+            }
+            return n;
+        }
+        std::vector<RawInputDevice32> out(std::max<size_t>(1, h.raw_input.devices.size()));
+        const uint32_t res = h.raw_input.get_registered_devices(devs_ptr ? out.data() : nullptr, &num, size, err);
+        c.mem.w32(num_ptr, num);
+        if (res == ~0u) return raw_fail(c, err);
+        if (devs_ptr && res > 0) c.mem.write_bytes(devs_ptr, out.data(), uint32_t(res * sizeof(RawInputDevice32)));
+        return res;
+    });
+    r.add("user32.dll", "GetRawInputData", Conv::Stdcall, 5, [&h, count, raw_call, raw_fail, raw_err, raw_packet_to_guest](Cpu& c) -> uint32_t {
+        count("GetRawInputData");
+        const uint32_t handle = c.arg(0), cmd = c.arg(1), data_ptr = c.arg(2), size_ptr = c.arg(3), header_size = c.arg(4);
+        if (!size_ptr || header_size != sizeof(RawInputHeader32)) return raw_fail(c, u32c_raw_input::err_invalid_parameter);
+        const uint32_t guest_size = c.mem.r32(size_ptr);
+        constexpr uint32_t native_header = sizeof(u32c_raw_input::RawInputHeader);
+        if (const uintptr_t native = h.raw_input_handles.native(handle)) {
+            auto q = raw_call("GetRawInputData", {native, cmd, 0, 0, native_header});
+            if (!q.supported) return raw_fail(c, 120);  // the host lost its records since it issued this handle
+            if (uint32_t(q.result) == ~0u) return raw_fail(c, raw_err(q));
+            const uint32_t native_size = uint32_t(q.args[3]), needed = native_size >= 8 ? native_size - 8 : 0;
+            if (!data_ptr) { c.mem.w32(size_ptr, needed); return 0; }
+            if (guest_size < needed) { c.mem.w32(size_ptr, needed); return raw_fail(c, u32c_raw_input::err_insufficient_buffer); }
+            auto got = raw_call("GetRawInputData", {native, cmd, 1, native_size, native_header}, {}, native_size);
+            if (!got.supported || uint32_t(got.result) == ~0u || native_size < native_header || got.output.size() < native_size) return raw_fail(c, raw_err(got));
+            const auto packet = raw_packet_to_guest(got.output.data(), native_size);
+            c.mem.write_bytes(data_ptr, packet.data(), uint32_t(packet.size()));
+            c.mem.w32(size_ptr, uint32_t(packet.size()));
+            return uint32_t(packet.size());
+        }
+        uint32_t size = guest_size, err = 0;
+        size_t buf_size = sizeof(RawInputHeader32);
+        for (const auto& p : h.raw_input.ring) {
+            if (p.handle == handle) { buf_size = std::max(buf_size, p.bytes.size()); break; }
+        }
+        std::vector<uint8_t> buf(buf_size);
+        const uint32_t res = h.raw_input.get_data(handle, cmd, data_ptr ? buf.data() : nullptr, &size, header_size, err);
+        if (res == ~0u) {
+            if (err == u32c_raw_input::err_insufficient_buffer) c.mem.w32(size_ptr, size);
+            return raw_fail(c, err);
+        }
+        c.mem.w32(size_ptr, size);
+        if (data_ptr && res > 0) c.mem.write_bytes(data_ptr, buf.data(), res);
+        return res;
+    });
+    r.add("user32.dll", "GetRawInputBuffer", Conv::Stdcall, 3, [&h, count, raw_call, raw_fail, raw_err, raw_packet_to_guest](Cpu& c) -> uint32_t {
+        count("GetRawInputBuffer");
+        const uint32_t data_ptr = c.arg(0), size_ptr = c.arg(1), header_size = c.arg(2);
+        if (!size_ptr || header_size != sizeof(RawInputHeader32)) return raw_fail(c, u32c_raw_input::err_invalid_parameter);
+        const uint32_t capacity = c.mem.r32(size_ptr);
+        constexpr uint32_t native_header = sizeof(u32c_raw_input::RawInputHeader);
+        // A host probe (capacity 0) never consumes: it reports ERROR_INSUFFICIENT_BUFFER with the next packet's
+        // size, or succeeds with nothing when the queue is empty. Packets are then taken one at a time, so the
+        // guest's 4-byte-aligned buffer, not the host's 8-byte stride, decides how many are consumed.
+        auto probe = [&]() { return raw_call("GetRawInputBuffer", {1, 0, native_header}); };
+        auto first = probe();
+        if (first.supported) {
+            const bool pending = int32_t(first.result) < 0 && first.last_error == u32c_raw_input::err_insufficient_buffer;
+            if (int32_t(first.result) < 0 && !pending) return raw_fail(c, raw_err(first));
+            if (!data_ptr) {
+                const uint32_t native_size = pending ? uint32_t(first.args[1]) : 0;
+                c.mem.w32(size_ptr, native_size >= 8 ? native_size - 8 : 0);
+                return 0;
+            }
+            // The destination must be writable before any packet is consumed.
+            if (uint64_t(data_ptr) + capacity > 0x100000000ull || !c.mem.range_accessible(data_ptr, capacity, PROT_W))
+                return raw_fail(c, 998);  // ERROR_NOACCESS
+            std::vector<uint8_t> staged; uint32_t packets = 0;
+            for (auto p = first; int32_t(p.result) < 0; p = probe()) {
+                if (p.last_error != u32c_raw_input::err_insufficient_buffer) { if (!packets) return raw_fail(c, raw_err(p)); break; }
+                const uint32_t native_size = uint32_t(p.args[1]), guest_packet = native_size >= native_header ? native_size - 8 : 0;
+                if (!guest_packet) break;
+                if (guest_packet > capacity || staged.size() > capacity - guest_packet) {
+                    if (!packets) { c.mem.w32(size_ptr, guest_packet); return raw_fail(c, u32c_raw_input::err_insufficient_buffer); }
+                    break;
+                }
+                auto got = raw_call("GetRawInputBuffer", {1, native_size, native_header}, {}, native_size);
+                if (!got.supported || int32_t(got.result) != 1 || got.output.size() < native_size) break;
+                const auto packet = raw_packet_to_guest(got.output.data(), native_size);
+                staged.insert(staged.end(), packet.begin(), packet.end());
+                const size_t aligned = (staged.size() + 3u) & ~size_t(3);  // 32-bit RAWINPUT_ALIGN
+                if (aligned <= capacity) staged.resize(aligned, 0);
+                ++packets;
+            }
+            if (!staged.empty()) c.mem.write_bytes(data_ptr, staged.data(), uint32_t(staged.size()));
+            return packets;
+        }
+        uint32_t size = capacity, err = 0, written = 0;
+        const uint32_t tid = c.fs_base ? c.mem.r32(c.fs_base + 0x24) : 0u;
+        // The destination must be writable before any packet leaves the ring.
+        if (data_ptr && (uint64_t(data_ptr) + capacity > 0x100000000ull || !c.mem.range_accessible(data_ptr, capacity, PROT_W)))
+            return raw_fail(c, 998);  // ERROR_NOACCESS
+        size_t max_bytes = 1;
+        for (const auto& p : h.raw_input.ring) {
+            if (p.inBuffer && p.thread == tid) max_bytes += (p.header.dwSize + 3u) & ~3u;
+        }
+        std::vector<uint8_t> buf(data_ptr ? std::max<size_t>(1, std::min<size_t>(size, max_bytes)) : 1);
+        std::vector<uint32_t> consumed;
+        const uint32_t res = h.raw_input.get_buffer(tid, data_ptr ? buf.data() : nullptr, &size, header_size, err, consumed, &written);
+        if (res == ~0u) {
+            if (err == u32c_raw_input::err_insufficient_buffer) c.mem.w32(size_ptr, size);
+            return raw_fail(c, err);
+        }
+        if (!data_ptr) c.mem.w32(size_ptr, size);
+        if (data_ptr && written > 0) c.mem.write_bytes(data_ptr, buf.data(), written);
+        if (!consumed.empty()) {
+            auto qit = h.thread_messages.find(tid);
+            if (qit != h.thread_messages.end()) {
+                auto& dq = qit->second;
+                dq.erase(std::remove_if(dq.begin(), dq.end(), [&](const Host::ThreadMessage& m) {
+                    return m.message == 0x00ffu && std::find(consumed.begin(), consumed.end(), m.lp) != consumed.end();
+                }), dq.end());
+            }
+        }
+        return res;
+    });
+    for (bool wide : {false, true}) {
+        const char* name = wide ? "GetRawInputDeviceInfoW" : "GetRawInputDeviceInfoA";
+        r.add("user32.dll", name, Conv::Stdcall, 4, [&h, count, name, wide, raw_call, raw_fail, raw_err](Cpu& c) -> uint32_t {
+            count(name);
+            const uint32_t handle = c.arg(0), cmd = c.arg(1), data_ptr = c.arg(2), size_ptr = c.arg(3);
+            if (!size_ptr) return raw_fail(c, u32c_raw_input::err_invalid_parameter);
+            const uint32_t guest_size = c.mem.r32(size_ptr);
+            // RIDI_DEVICENAME sizes count characters (UTF-16 units for W, ANSI bytes for A) and include the NUL;
+            // every other command counts bytes.
+            const bool name_command = cmd == u32c_raw_input::ridi_device_name;
+            const uint32_t unit = wide && name_command ? 2u : 1u;
+            if (const uintptr_t native = h.raw_device_handles.native(handle)) {
+                auto q = raw_call(name, {native, cmd, 0, 0});
+                if (!q.supported) return raw_fail(c, 120);  // the host lost its records since it issued this handle
+                if (uint32_t(q.result) == ~0u) return raw_fail(c, raw_err(q));
+                const uint32_t native_bytes = uint32_t(q.args[3]), units = native_bytes / unit;
+                if (!data_ptr) { c.mem.w32(size_ptr, units); return 0; }
+                if (guest_size < units) { c.mem.w32(size_ptr, units); return raw_fail(c, u32c_raw_input::err_insufficient_buffer); }
+                if (!units) { c.mem.w32(size_ptr, 0); return 0; }
+                if (cmd == u32c_raw_input::ridi_device_info && c.mem.r32(data_ptr) != sizeof(RidDeviceInfo32))
+                    return raw_fail(c, u32c_raw_input::err_invalid_parameter);
+                auto got = raw_call(name, {native, cmd, 1, native_bytes}, {}, native_bytes);
+                if (!got.supported || uint32_t(got.result) == ~0u || got.output.size() < native_bytes) return raw_fail(c, raw_err(got));
+                if (cmd == u32c_raw_input::ridi_device_info && native_bytes >= 4) { const uint32_t cb = sizeof(RidDeviceInfo32); std::memcpy(got.output.data(), &cb, 4); }
+                c.mem.write_bytes(data_ptr, got.output.data(), native_bytes);
+                c.mem.w32(size_ptr, units);
+                return units;
+            }
+            uint32_t size = guest_size, err = 0;
+            // The caller's RID_DEVICE_INFO.cbSize is read only once the buffer is known to be large enough to hold it.
+            uint32_t info_cbsize = sizeof(RidDeviceInfo32);
+            if (data_ptr && cmd == u32c_raw_input::ridi_device_info && size >= sizeof(RidDeviceInfo32)) info_cbsize = c.mem.r32(data_ptr);
+            size_t max_bytes = sizeof(RidDeviceInfo32);
+            for (const auto& d : h.raw_input.virtual_devices) {
+                if (d.handle == handle) {
+                    max_bytes = std::max<size_t>(max_bytes, (d.name.size() + 1) * (wide ? 2u : 1u));
+                    max_bytes = std::max<size_t>(max_bytes, d.preparsed_data.size());
+                    break;
+                }
+            }
+            std::vector<uint8_t> buf(max_bytes);
+            const uint32_t res = h.raw_input.device_info(handle, cmd, wide, data_ptr ? buf.data() : nullptr, &size, err, info_cbsize);
+            c.mem.w32(size_ptr, size);
+            if (res == ~0u) return raw_fail(c, err);
+            if (data_ptr && res > 0) c.mem.write_bytes(data_ptr, buf.data(), size_t(res) * unit);
+            return res;
+        });
+    }
+    r.add("user32.dll", "LoadStringW", Conv::Stdcall, 4, [&h, count](Cpu& c) -> uint32_t {
+        count("LoadStringW");
+        const uint32_t base = c.arg(0) ? c.arg(0) : h.image_base;
+        const uint32_t id = c.arg(1), buffer = c.arg(2), capacity = c.arg(3);
+        if (!buffer || int32_t(capacity) < 0 || id > 0xffffu) {
+            c.mem.w32(c.fs_base + 0x34, 87);
+            return 0;
+        }
+        auto fail_empty = [&](uint32_t err) -> uint32_t {
+            if (int32_t(capacity) > 0 && c.mem.range_accessible(buffer, 2, PROT_W)) c.mem.w(buffer, 0, 2);
+            c.mem.w32(c.fs_base + 0x34, err);
+            return 0;
+        };
+        PeResources pe(c.mem, base);
+        if (!pe.ok) return fail_empty(1813);
+        const uint64_t te = pe.find(0, false, 6, {});
+        uint64_t types = 0;
+        if (!te || !pe.subdir(te, types)) return fail_empty(1813);
+        const uint64_t ne = pe.find(types, false, id / 16u + 1u, {});
+        uint64_t langs = 0;
+        if (!ne || !pe.subdir(ne, langs)) return fail_empty(1814);
+        uint32_t named = 0, ids = 0;
+        if (!pe.table(langs, named, ids)) return fail_empty(1814);
+        uint64_t chosen = 0, neutral = 0, english = 0, first = 0;
+        for (uint32_t i = 0; i < named + ids; ++i) {
+            const uint64_t e = langs + 16 + uint64_t(i) * 8; uint32_t lid = 0;
+            if (!pe.get32(e, lid) || (lid & 0x80000000u)) continue;
+            const uint16_t lang = uint16_t(lid);
+            if (!first) first = e;
+            if (lang == 0) neutral = e;
+            if (lang == 0x0409u) english = e;
+        }
+        chosen = neutral ? neutral : (english ? english : first);
+        uint32_t data = 0, size = 0;
+        if (!chosen || !pe.leaf(chosen, data, size)) return fail_empty(1814);
+        uint32_t offset = 0;
+        for (uint32_t i = 0; i < 16; ++i) {
+            if (uint64_t(offset) + 2 > size) return fail_empty(1814);
+            const uint32_t length = uint32_t(c.mem.r(data + offset, 2));
+            offset += 2;
+            if (uint64_t(offset) + uint64_t(length) * 2 > size) return fail_empty(1814);
+            if (i == (id % 16u)) {
+                if (!capacity) {
+                    c.mem.w32(buffer, data + offset);
+                    c.mem.w32(c.fs_base + 0x34, 0);
+                    return length;
+                }
+                const uint32_t copied = std::min<uint32_t>(length, capacity - 1);
+                for (uint32_t j = 0; j < copied; ++j)
+                    c.mem.w(buffer + j * 2, c.mem.r(data + offset + j * 2, 2), 2);
+                c.mem.w(buffer + copied * 2, 0, 2);
+                c.mem.w32(c.fs_base + 0x34, 0);
+                return copied;
+            }
+            offset += length * 2;
+        }
+        return fail_empty(1814);
+    });
     unavailable("MsgWaitForMultipleObjectsEx", 5, uint32_t(-1));
     unavailable("BeginPaint", 2);
     unavailable("CheckDlgButton", 3);
@@ -819,15 +1783,95 @@ inline void register_win32(Registry& r, Host& h) {
     unavailable("DestroyMenu", 1);
     unavailable("DialogBoxParamA", 5, uint32_t(-1));
     unavailable("EndPaint", 2);
-    unavailable("FindWindowA", 2);
+    r.add("user32.dll", "FindWindowA", Conv::Stdcall, 2, [&h, count](Cpu& c) -> uint32_t {
+        count("FindWindowA");
+        const uint32_t class_arg = c.arg(0), title_arg = c.arg(1);
+        bool have_class = false;
+        std::u16string wanted_class;
+        if (class_arg) {
+            have_class = true;
+            if (class_arg <= 0xffffu) {
+                auto it = h.window_class_atoms.find(class_arg);
+                if (it == h.window_class_atoms.end()) return 0;
+                wanted_class = it->second;
+            } else {
+                const std::string cls = c.mem.read_cstr(class_arg, 32768);
+                wanted_class.assign(cls.begin(), cls.end());
+            }
+        }
+        bool have_title = false;
+        std::u16string wanted_title;
+        if (title_arg) {
+            have_title = true;
+            const std::string ttl = c.mem.read_cstr(title_arg, 32768);
+            wanted_title.assign(ttl.begin(), ttl.end());
+        }
+        auto ieq = [](const std::u16string& a, const std::u16string& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t i = 0; i < a.size(); ++i) {
+                char16_t ca = a[i], cb = b[i];
+                if (ca >= u'A' && ca <= u'Z') ca = char16_t(ca + 32);
+                if (cb >= u'A' && cb <= u'Z') cb = char16_t(cb + 32);
+                if (ca != cb) return false;
+            }
+            return true;
+        };
+        static const std::u16string empty_u16;
+        for (const auto& kv : h.window_handles) {
+            if (!kv.second) continue;
+            auto mit = h.window_meta.find(kv.first);
+            const std::u16string& wcls = (mit != h.window_meta.end()) ? mit->second.class_name : empty_u16;
+            const std::u16string& wttl = (mit != h.window_meta.end()) ? mit->second.title : empty_u16;
+            if (mit != h.window_meta.end() && mit->second.child) continue;  // FindWindow searches top-level windows only
+            if (have_class && !ieq(wcls, wanted_class)) continue;
+            if (have_title && !ieq(wttl, wanted_title)) continue;
+            return kv.first;
+        }
+        return 0;
+    });
     unavailable("GetDlgCtrlID", 1);
     unavailable("GetDlgItemTextA", 4);
-    unavailable("GetLastActivePopup", 1);
+    // The host's records answer when they have the call; otherwise the last active popup is the newest live popup
+    // the window owns (a window token grows with creation order), and the window itself when it owns none.
+    r.add("user32.dll", "GetLastActivePopup", Conv::Stdcall, 1, [&h, count, native_window, guest_window](Cpu& c) -> uint32_t {
+        count("GetLastActivePopup");
+        const uint32_t token = c.arg(0);
+        const uintptr_t native = native_window(token);
+        if (!native) {
+            c.mem.w32(c.fs_base + 0x34, 1400);
+            return 0;
+        }
+        Host::WindowCall q{}; q.name = "GetLastActivePopup"; q.args[0] = native;
+        if (h.window_call) h.window_call(q);
+        if (q.supported) { const uint32_t popup = guest_window(q.result); return popup ? popup : token; }
+        uint32_t last = 0;
+        for (const auto& kv : h.window_meta)
+            if (kv.second.owner == token && !kv.second.child && h.window_handles.count(kv.first) && kv.first > last) last = kv.first;
+        return last ? last : token;
+    });
     unavailable("GetMenuState", 3);
     unavailable("GetSubMenu", 2);
     unavailable("IsDlgButtonChecked", 2);
     unavailable("LoadMenuA", 2);
-    unavailable("PostThreadMessageA", 4);
+    r.add("user32.dll", "PostThreadMessageA", Conv::Stdcall, 4, [&h, count, timer_now](Cpu& c) -> uint32_t {
+        count("PostThreadMessageA");
+        const uint32_t target_tid = c.arg(0);
+        const uint32_t current_tid = c.fs_base ? c.mem.r32(c.fs_base + 0x24) : 0u;
+        // A known guest thread: the caller, one that already pumps messages, one that owns a window, or one the guest created.
+        bool known = target_tid && (target_tid == current_tid || h.known_thread_ids.count(target_tid) || (h.thread_exists && h.thread_exists(target_tid)));
+        for (const auto& kv : h.window_threads) if (kv.second == target_tid) known = true;
+        if (!known) {
+            c.mem.w32(c.fs_base + 0x34, 1444); // ERROR_INVALID_THREAD_ID
+            return 0;
+        }
+        auto& queue = h.thread_messages[target_tid];
+        if (queue.size() >= Host::thread_message_quota) {
+            c.mem.w32(c.fs_base + 0x34, 1816); // ERROR_NOT_ENOUGH_QUOTA
+            return 0;
+        }
+        queue.push_back({target_tid, c.arg(1), c.arg(2), c.arg(3), uint32_t(timer_now())});
+        return 1;
+    });
     unavailable("SendDlgItemMessageA", 5);
     unavailable("SetDlgItemTextA", 3);
     r.add("user32.dll", "SetRect", Conv::Stdcall, 5, [count](Cpu& c) -> uint32_t {
@@ -1056,7 +2100,12 @@ inline void register_gl(Registry& r, Host& h) {
         q.parent = c.arg(8) == 0xfffffffdu ? uintptr_t(int32_t(c.arg(8))) : c.arg(8) ? window(c.arg(8)) : 0; q.menu = c.arg(9); q.instance = c.arg(10);
         if ((c.arg(8) && c.arg(8) != 0xfffffffdu && !q.parent) || !q.class_name.size()) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
         uint32_t token = map_window(h.create_window(q), c.mem.r32(c.fs_base + 0x24));
-        if (token) { h.window_procs[token] = h.window_class_procs[q.class_name]; h.window_longs[token][-4] = h.window_procs[token]; }
+        if (token) {
+            h.window_procs[token] = h.window_class_procs[q.class_name];
+            h.window_longs[token][-4] = h.window_procs[token];
+            // WS_CHILD windows are not top-level; a WS_POPUP window's parent argument is its owner.
+            h.window_meta[token] = {q.class_name, q.title, (q.style & 0x40000000u) != 0, (q.style & 0x80000000u) && c.arg(8) != 0xfffffffdu ? c.arg(8) : 0u};
+        }
         return token;
     });
     r.add("user32.dll", "RegisterClassW", Conv::Stdcall, 1, [&h, count, read_wstr, register_class](Cpu& c) -> uint32_t {
@@ -1102,7 +2151,12 @@ inline void register_gl(Registry& r, Host& h) {
         q.parent = c.arg(8) == 0xfffffffdu ? uintptr_t(int32_t(c.arg(8))) : c.arg(8) ? window(c.arg(8)) : 0; q.menu = c.arg(9); q.instance = c.arg(10);
         if ((c.arg(8) && c.arg(8) != 0xfffffffdu && !q.parent) || !q.class_name.size()) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
         uint32_t token = map_window(h.create_window(q), c.mem.r32(c.fs_base + 0x24));
-        if (token) { h.window_procs[token] = h.window_class_procs[q.class_name]; h.window_longs[token][-4] = h.window_procs[token]; }
+        if (token) {
+            h.window_procs[token] = h.window_class_procs[q.class_name];
+            h.window_longs[token][-4] = h.window_procs[token];
+            // WS_CHILD windows are not top-level; a WS_POPUP window's parent argument is its owner.
+            h.window_meta[token] = {q.class_name, q.title, (q.style & 0x40000000u) != 0, (q.style & 0x80000000u) && c.arg(8) != 0xfffffffdu ? c.arg(8) : 0u};
+        }
         return token;
     });
     r.add("user32.dll", "RegisterDeviceNotificationW", Conv::Stdcall, 3, [count](Cpu& c) -> uint32_t {
@@ -1121,6 +2175,7 @@ inline void register_gl(Registry& r, Host& h) {
         count("DestroyWindow"); uint32_t token = c.arg(0); auto it = h.window_handles.find(token);
         if (it == h.window_handles.end() || !h.destroy_window || !h.destroy_window(it->second)) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
         h.window_handles.erase(it); h.window_procs.erase(token); h.window_longs.erase(token); h.window_threads.erase(token);
+        h.window_meta.erase(token); h.raw_input.on_destroy_window(token);
         h.timers.erase(std::remove_if(h.timers.begin(), h.timers.end(), [token](const auto& timer) { return timer.hwnd == token; }), h.timers.end());
         return 1;
     });

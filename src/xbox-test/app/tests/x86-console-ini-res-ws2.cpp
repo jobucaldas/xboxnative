@@ -155,7 +155,7 @@ int main() {
 
     // Minimal mapped PE32 resource tree: type 10 / name 101 / LANGID 0x0409.
     uint32_t base=g.image_base,nt=base+0x80,opt=nt+24,root=base+0x1000;
-    mem.w32(base+0x3c,0x80);mem.w32(nt,0x4550);mem.w32(opt+112,0x1000);
+    mem.w32(base+0x3c,0x80);mem.w32(nt,0x4550);mem.w32(opt+56,0x3000);mem.w32(opt+92,16);mem.w32(opt+112,0x1000);mem.w32(opt+116,0x100);
     mem.w(root+12,0,2);mem.w(root+14,1,2);mem.w32(root+16,10);mem.w32(root+20,0x80000020);
     mem.w(root+0x20+12,0,2);mem.w(root+0x20+14,1,2);mem.w32(root+0x20+16,101);mem.w32(root+0x20+20,0x80000040);
     mem.w(root+0x40+12,0,2);mem.w(root+0x40+14,1,2);mem.w32(root+0x40+16,0x409);mem.w32(root+0x40+20,0x60);

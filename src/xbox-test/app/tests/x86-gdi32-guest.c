@@ -109,7 +109,7 @@ void WINAPI entry(void) {
         GetWindowTextA(window,(LPSTR)&rect,sizeof(rect)) || GetWindowTextW(window,(LPWSTR)&rect,sizeof(rect)) ||
         GetWindowTextLengthA(window) || GetWindowTextLengthW(window) || GetKeyState(VK_RETURN) ||
         GetAsyncKeyState(VK_RETURN) || GetKeyNameTextA(0,(LPSTR)&rect,sizeof(rect)) ||
-        GetKeyNameTextW(0,(LPWSTR)&rect,sizeof(rect)) || GetKeyboardType(0) || MapVirtualKeyA(0,MAPVK_VK_TO_VSC) ||
+        GetKeyNameTextW(0,(LPWSTR)&rect,sizeof(rect)) || GetKeyboardType(0) != 4 || GetKeyboardType(1) != 0 || GetKeyboardType(2) != 12 || MapVirtualKeyA(0,MAPVK_VK_TO_VSC) ||
         MapVirtualKeyW(0,MAPVK_VK_TO_VSC) || GetWindowThreadProcessId(window,&process_id) || GetParent(window) ||
         GetDesktopWindow() || GetDlgItem(window,1) || IsWindow(window)) fail(14);
     if (AllowSetForegroundWindow(0) || CallNextHookEx(NULL,0,0,0)) fail(17);
