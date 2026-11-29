@@ -146,6 +146,9 @@ typedef void (WINAPI* PFN_glEnableClientState)(uint32_t);
 typedef void (WINAPI* PFN_glDisableClientState)(uint32_t);
 typedef void (WINAPI* PFN_glVertexPointer)(int, uint32_t, int, const void*);
 typedef void (WINAPI* PFN_glTexCoordPointer)(int, uint32_t, int, const void*);
+typedef void (WINAPI* PFN_glColor4f)(float, float, float, float);
+typedef void (WINAPI* PFN_glGetIntegerv)(uint32_t, int*);
+typedef void (WINAPI* PFN_glRenderbufferStorage)(uint32_t, uint32_t, int, int);
 
 enum : uint32_t { GL_VENDOR = 0x1F00, GL_RENDERER = 0x1F01, GL_VERSION = 0x1F02,
                   GL_COLOR_BUFFER_BIT = 0x00004000 };
@@ -177,7 +180,9 @@ enum : uint32_t { GL_PIXEL_PACK_BUFFER = 0x88EB,
 enum : uint32_t { GL_COMPRESSED_RGB_S3TC_DXT1_EXT = 0x83F0,
                   GL_RENDERBUFFER = 0x8D41,
                   GL_TEXTURE_MAG_FILTER = 0x2800,
-                  GL_VERTEX_ARRAY = 0x8074, GL_TEXTURE_COORD_ARRAY = 0x8078 };
+                  GL_VERTEX_ARRAY = 0x8074, GL_TEXTURE_COORD_ARRAY = 0x8078,
+                  GL_MAJOR_VERSION = 0x821B, GL_MAX_SAMPLES = 0x8D57,
+                  GL_READ_FRAMEBUFFER = 0x8CA8, GL_DRAW_FRAMEBUFFER = 0x8CA9 };
 
 int opengl_anchor;
 void* opengl_relocation = &opengl_anchor;
@@ -717,12 +722,7 @@ int opengl_entry() {
     auto stageFailure = [&](const char* name, int code, const char* reason) -> int {
         char line[224]; char* p = append(line, "PLAY-OPENGL STAGE ");
         p = append(p, name); p = append(p, " exit=43 stage-code="); p = appendInt(p, code);
-        p = append(p, " ");
-        if (reason[0] == 'w' && reason[1] == 'i' && reason[2] == 'n' && reason[3] == 'e' && reason[4] == '-') {
-            p = append(p, "SKIP (wine): "); p = append(p, reason + 5);
-        } else {
-            p = append(p, "BLOCKED "); p = append(p, reason);
-        }
+        p = append(p, " BLOCKED "); p = append(p, reason);
         p = append(p, "\n"); *p = 0;
         emit(line);
         return 43;
@@ -741,6 +741,13 @@ int opengl_entry() {
     const char* compatExtensions = glGetString(0x1F03);
     bool hasS3tc = contains(compatExtensions, "GL_EXT_texture_compression_s3tc") ||
                    contains(compatExtensions, "GL_EXT_texture_compression_dxt1");
+    // "MAJOR.MINOR ..." as the compat context reports it; 0.0 when unparseable,
+    // which every version gate below treats as "too old", never as a pass.
+    int glMajor = 0, glMinor = 0;
+    if (version && version[0] >= '0' && version[0] <= '9' && version[1] == '.' &&
+        version[2] >= '0' && version[2] <= '9') {
+        glMajor = version[0] - '0'; glMinor = version[2] - '0';
+    }
 
     // wglShareLists and BC1 run on plain compatibility contexts through the
     // fixed-function path, ahead of the 4.1 core request below: neither needs a
@@ -885,18 +892,152 @@ int opengl_entry() {
             stagePass("bc1-sampled-readback", "format=BC1 internal=0x83F0 rows=4");
             deleteTextures(1, &bc1);
         }
+
+        // Resize + fresh framebuffer: grow the window past its creation size, then
+        // clear and read back the outermost pixel, which the old framebuffer did
+        // not have. Needs nothing beyond GL 1.1, so it runs on every host; a
+        // framebuffer that kept its old size writes nothing there and reads back
+        // as the sentinel, which fails the stage. Like a game's WM_SIZE handler,
+        // one frame is presented at the new size first: a drawable adopts the
+        // new size at the next present (measured under Wine/llvmpipe, where the
+        // pixel is never written without it), and the verdict readback is taken
+        // before the following swap.
+        RECT before{}, resized{};
+        GetClientRect(window, &before);
+        if (!SetWindowPos(window, nullptr, 0, 0, 400, 300, SWP_NOZORDER | SWP_NOACTIVATE))
+            return stageFailure("resize-framebuffer", 22, "SetWindowPos-failed");
+        if (!GetClientRect(window, &resized) || resized.right <= before.right || resized.bottom <= before.bottom)
+            return stageFailure("resize-framebuffer", 22, "client-rect-did-not-grow");
+        glViewport(0, 0, resized.right, resized.bottom);
+        glClear(GL_COLOR_BUFFER_BIT);
+        if (!swapBuffers(dc)) return fail(16, "wglSwapBuffers (resize)", GetLastError());
+        glViewport(0, 0, resized.right, resized.bottom);
+        glClearColor(0.0f, 0.5f, 0.25f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); glFinish();
+        unsigned char resizedGot[4] = {9,9,9,9};   // sentinel: glReadPixels writes nothing outside the framebuffer
+        glReadPixels(resized.right - 1, resized.bottom - 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, resizedGot);
+        {char line[224]; char* p = append(line, "PLAY-OPENGL STAGE resize-framebuffer old=");
+         p = appendInt(p, before.right); *p++ = 'x'; p = appendInt(p, before.bottom);
+         p = append(p, " new="); p = appendInt(p, resized.right); *p++ = 'x'; p = appendInt(p, resized.bottom);
+         p = append(p, " got="); p = appendInt(p, resizedGot[0]); *p++ = ','; p = appendInt(p, resizedGot[1]);
+         *p++ = ','; p = appendInt(p, resizedGot[2]); *p++ = ','; p = appendInt(p, resizedGot[3]);
+         p = append(p, " want=0,128,64,255\n"); *p = 0; emit(line);}
+        if (resizedGot[0] != 0 || resizedGot[1] != 128 || resizedGot[2] != 64 || resizedGot[3] != 255)
+            return stageFailure("resize-framebuffer", 22, "fresh-framebuffer-readback-mismatch");
+        stagePass("resize-framebuffer", "client-size-and-readback=0,128,64,255");
+
+        // MSAA resolve: a known-colour triangle covering a multisample renderbuffer
+        // is resolved with glBlitFramebuffer into a single-sample renderbuffer and
+        // read back. Needs GL 3.0 or GL_ARB_framebuffer_object and at least 2
+        // samples; without them the stage reports skipped, never a pass. On a
+        // host that advertises the capability, anything short of the resolved
+        // colour is BLOCKED.
+        {
+            auto getIntegerv = (PFN_glGetIntegerv)core("glGetIntegerv");
+            auto color4f = (PFN_glColor4f)core("glColor4f");
+            auto msaaGenFbos = (PFN_glGenFramebuffers)ext("glGenFramebuffers");
+            auto msaaBindFbo = (PFN_glBindFramebuffer)ext("glBindFramebuffer");
+            auto msaaCheckFbo = (PFN_glCheckFramebufferStatus)ext("glCheckFramebufferStatus");
+            auto msaaGenRbos = (PFN_glGenRenderbuffers)ext("glGenRenderbuffers");
+            auto msaaBindRbo = (PFN_glBindRenderbuffer)ext("glBindRenderbuffer");
+            auto msaaStorage = (PFN_glRenderbufferStorageMultisample)ext("glRenderbufferStorageMultisample");
+            auto rboStorage = (PFN_glRenderbufferStorage)ext("glRenderbufferStorage");
+            auto msaaAttachRbo = (PFN_glFramebufferRenderbuffer)ext("glFramebufferRenderbuffer");
+            auto msaaBlit = (PFN_glBlitFramebuffer)ext("glBlitFramebuffer");
+            auto msaaDeleteFbos = (PFN_glDeleteFramebuffers)ext("glDeleteFramebuffers");
+            auto msaaDeleteRbos = (PFN_glDeleteRenderbuffers)ext("glDeleteRenderbuffers");
+            if (!getIntegerv || !color4f) return stageFailure("msaa-resolve-readback", 24, "gl-1.1-entry-point-missing");
+            if (glMajor < 3 && !contains(compatExtensions, "GL_ARB_framebuffer_object")) {
+                stageSkip("msaa-resolve-readback", "GL 3.0 and GL_ARB_framebuffer_object absent");
+            } else if (!msaaGenFbos || !msaaBindFbo || !msaaCheckFbo || !msaaGenRbos || !msaaBindRbo ||
+                       !msaaStorage || !rboStorage || !msaaAttachRbo || !msaaBlit || !msaaDeleteFbos || !msaaDeleteRbos) {
+                return stageFailure("msaa-resolve-readback", 24, "framebuffer-entry-point-missing");
+            } else {
+                int maxSamples = 0; getIntegerv(GL_MAX_SAMPLES, &maxSamples);
+                if (maxSamples < 2) {
+                    char reason[64]; char* p = append(reason, "GL_MAX_SAMPLES=");
+                    p = appendInt(p, maxSamples); p = append(p, " below 2"); *p = 0;
+                    stageSkip("msaa-resolve-readback", reason);
+                } else {
+                    const int samples = maxSamples >= 4 ? 4 : 2;
+                    uint32_t msaaFbo = 0, resolveFbo = 0, msaaRbo = 0, resolveRbo = 0;
+                    msaaGenFbos(1, &msaaFbo); msaaGenFbos(1, &resolveFbo);
+                    msaaGenRbos(1, &msaaRbo); msaaGenRbos(1, &resolveRbo);
+                    msaaBindRbo(GL_RENDERBUFFER, msaaRbo); msaaStorage(GL_RENDERBUFFER, samples, GL_RGBA8, 32, 32);
+                    msaaBindFbo(GL_FRAMEBUFFER, msaaFbo);
+                    msaaAttachRbo(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msaaRbo);
+                    bool complete = msaaCheckFbo(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE;
+                    msaaBindRbo(GL_RENDERBUFFER, resolveRbo); rboStorage(GL_RENDERBUFFER, GL_RGBA8, 32, 32);
+                    msaaBindFbo(GL_FRAMEBUFFER, resolveFbo);
+                    msaaAttachRbo(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, resolveRbo);
+                    if (!complete || msaaCheckFbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+                        return stageFailure("msaa-resolve-readback", 24, "framebuffer-incomplete");
+                    msaaBindFbo(GL_FRAMEBUFFER, msaaFbo);
+                    glViewport(0, 0, 32, 32);
+                    glClearColor(0.0f, 0.0f, 0.0f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);   // a missed draw resolves to black
+                    color4f(0.25f, 0.5f, 0.75f, 1.0f);
+                    enableClient(GL_VERTEX_ARRAY);
+                    vertexPointer(2, GL_FLOAT, 16, triangle);
+                    drawArrays(GL_TRIANGLES, 0, 3);
+                    disableClient(GL_VERTEX_ARRAY);
+                    msaaBindFbo(GL_READ_FRAMEBUFFER, msaaFbo); msaaBindFbo(GL_DRAW_FRAMEBUFFER, resolveFbo);
+                    msaaBlit(0, 0, 32, 32, 0, 0, 32, 32, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+                    msaaBindFbo(GL_FRAMEBUFFER, resolveFbo); glFinish();
+                    unsigned char resolved[2][4] = {{0,0,0,0}, {0,0,0,0}};
+                    glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, resolved[0]);
+                    glReadPixels(31, 31, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, resolved[1]);
+                    msaaBindFbo(GL_FRAMEBUFFER, 0);
+                    msaaDeleteFbos(1, &msaaFbo); msaaDeleteFbos(1, &resolveFbo);
+                    msaaDeleteRbos(1, &msaaRbo); msaaDeleteRbos(1, &resolveRbo);
+                    // 0.25/0.5/0.75 -> 64/128/191 (127.5 rounds either way): one count of slack.
+                    bool match = true;
+                    static const int wantPixel[4] = {64, 128, 191, 255};
+                    for (int i = 0; i < 2; ++i)
+                        for (int c = 0; c < 4; ++c) {
+                            int d = (int)resolved[i][c] - wantPixel[c];
+                            if (d < -1 || d > 1) match = false;
+                        }
+                    {char line[256]; char* p = append(line, "PLAY-OPENGL STAGE msaa-resolve-readback samples=");
+                     p = appendInt(p, samples); p = append(p, " got=");
+                     for (int i = 0; i < 2; ++i) {
+                         if (i) *p++ = '/';
+                         p = appendInt(p, resolved[i][0]); *p++ = ','; p = appendInt(p, resolved[i][1]); *p++ = ',';
+                         p = appendInt(p, resolved[i][2]); *p++ = ','; p = appendInt(p, resolved[i][3]);
+                     }
+                     p = append(p, " want=64,128,191,255\n"); *p = 0; emit(line);}
+                    if (!match) return stageFailure("msaa-resolve-readback", 24, "resolved-pixel-mismatch");
+                    {char result[64]; char* p = append(result, "samples="); p = appendInt(p, samples);
+                     p = append(p, " resolved=64,128,191,255"); *p = 0; stagePass("msaa-resolve-readback", result);}
+                }
+            }
+        }
     }
 
+    // Core 4.x: needs a driver that reports GL 4.0 or later (the console's d3d12
+    // reports 4.1). Below that the request cannot be satisfied, so the stage
+    // reports skipped with the detected version, never a pass; a driver that
+    // does report 4.x must create the context and draw, or the run is BLOCKED.
+    if (glMajor < 4) {
+        char reason[96]; char* p = append(reason, "driver reports GL ");
+        const char* v = version;
+        if (v) while (*v && *v != ' ') *p++ = *v++; else *p++ = '?';
+        p = append(p, ", below 4.0"); *p = 0;
+        stageSkip("core41-draw", reason);
+    } else {
     auto createAttribs41 = (PFN_wglCreateContextAttribsARB)(uintptr_t)
         wglGetProcAddress("wglCreateContextAttribsARB");
-    if (!createAttribs41) return stageFailure("core41-draw", 23, "wine-unavailable:missing-create-context-attribs");
-    int attrs41[] = {0x2091, 4, 0x2092, 1, 0x9126, 1, 0};
+    if (!createAttribs41) return stageFailure("core41-draw", 23, "wglCreateContextAttribsARB-missing");
+    // 4.1 when the driver reports it, else 4.0.
+    const int minor41 = glMinor >= 1 ? 1 : 0;
+    int attrs41[] = {0x2091, 4, 0x2092, minor41, 0x9126, 1, 0};
     HANDLE_GL core41 = createAttribs41(dc, nullptr, attrs41);
-    if (!core41) return stageFailure("core41-draw", 23, "wine-unavailable:request-4.1-core-failed");
+    if (!core41) return stageFailure("core41-draw", 23, "request-4.x-core-failed");
     if (!wglMakeCurrent(dc, core41)) return stageFailure("core41-draw", 23, "make-current-failed");
     const char* version41 = glGetString(GL_VERSION);
-    if (!version41 || version41[0] < '4' || (version41[0] == '4' && version41[2] < '1'))
-        return stageFailure("core41-draw", 23, "requested-4.1-core-version-not-reported");
+    auto getInteger41 = (PFN_glGetIntegerv)(uintptr_t)GetProcAddress(gl, "glGetIntegerv");
+    int major41 = 0;
+    if (getInteger41) getInteger41(GL_MAJOR_VERSION, &major41);
+    if (!version41 || version41[0] < '4' || major41 < 4 || (version41[0] == '4' && version41[2] < '0' + minor41))
+        return stageFailure("core41-draw", 23, "requested-4.x-core-version-not-reported");
 
     auto lookup = [&](const char* name) -> uintptr_t { return (uintptr_t)(void*)wglGetProcAddress(name); };
     auto genBuffers = (PFN_glGenBuffers)lookup("glGenBuffers");
@@ -923,21 +1064,11 @@ int opengl_entry() {
     auto bindTexture = (PFN_glBindTexture)(uintptr_t)GetProcAddress(gl, "glBindTexture");
     auto texImage = (PFN_glTexImage2D)(uintptr_t)GetProcAddress(gl, "glTexImage2D");
     auto texParameteri = (PFN_glTexParameteri)(uintptr_t)GetProcAddress(gl, "glTexParameteri");
-    auto genFbos = (PFN_glGenFramebuffers)lookup("glGenFramebuffers");
-    auto bindFbo = (PFN_glBindFramebuffer)lookup("glBindFramebuffer");
-    auto checkFbo = (PFN_glCheckFramebufferStatus)lookup("glCheckFramebufferStatus");
-    auto genRbos = (PFN_glGenRenderbuffers)lookup("glGenRenderbuffers");
-    auto bindRbo = (PFN_glBindRenderbuffer)lookup("glBindRenderbuffer");
-    auto msaaStorage = (PFN_glRenderbufferStorageMultisample)lookup("glRenderbufferStorageMultisample");
-    auto attachRbo = (PFN_glFramebufferRenderbuffer)lookup("glFramebufferRenderbuffer");
-    auto blitFbo = (PFN_glBlitFramebuffer)lookup("glBlitFramebuffer");
-    auto deleteRbos = (PFN_glDeleteRenderbuffers)lookup("glDeleteRenderbuffers");
     if (!genBuffers || !bindBuffer || !bufferData || !genVAOs || !bindVAO || !attribPointer ||
         !enableAttrib || !createShader || !shaderSource || !compileShader || !getShaderiv ||
         !createProgram || !attachShader || !linkProgram || !getProgramiv || !deleteShader ||
         !useProgram || !getUniform || !uniform1i || !drawArrays || !genTextures || !bindTexture ||
-        !texImage || !texParameteri || !genFbos || !bindFbo || !checkFbo ||
-        !genRbos || !bindRbo || !msaaStorage || !attachRbo || !blitFbo || !deleteRbos)
+        !texImage || !texParameteri)
         return stageFailure("core41-draw", 23, "required-core-entry-point-missing");
 
     // The buffer and texture the 4.1 core draw samples (wglShareLists and BC1
@@ -973,60 +1104,21 @@ int opengl_entry() {
     };
     uint32_t sampleProgram = makeProgram(coreVs, sampleFs);
 
-    // Resize the guest window before a fresh default framebuffer clear/readback.
-    if (!SetWindowPos(window, nullptr, 0, 0, 400, 300, SWP_NOZORDER | SWP_NOACTIVATE))
-        return stageFailure("resize-framebuffer", 22, "SetWindowPos-failed");
-    RECT resized{};
-    if (!GetClientRect(window, &resized) || resized.right <= 0 || resized.bottom <= 0)
-        return stageFailure("resize-framebuffer", 22, "empty-client-rect");
-    glViewport(0, 0, resized.right, resized.bottom);
-    glClearColor(0.0f, 0.5f, 0.25f, 1.0f); glClear(GL_COLOR_BUFFER_BIT); glFinish();
-    unsigned char resizedGot[4] = {0,0,0,0};
-    glReadPixels(resized.right/2, resized.bottom/2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, resizedGot);
-    if (resizedGot[0] != 0 || resizedGot[1] != 128 || resizedGot[2] != 64 || resizedGot[3] != 255)
-        return stageFailure("resize-framebuffer", 22, "fresh-framebuffer-readback-mismatch");
-    stagePass("resize-framebuffer", "client-size-and-readback=0,128,64,255");
-
-    // The 4.1 core context was requested above; prove it with a shader draw and
+    // The core 4.x context was requested above; prove it with a shader draw and
     // sampled readback rather than treating context creation alone as coverage.
     if (!wglMakeCurrent(dc, core41)) return stageFailure("core41-draw", 23, "make-current-failed");
     unsigned char core41Got[4] = {0,0,0,0};
     if (!sampleProgram || !drawSample(sampleProgram, coreVbo, coreTex, core41Got) ||
         core41Got[0] != 64 || core41Got[1] != 128 || core41Got[2] != 192 || core41Got[3] != 255)
-        return stageFailure("core41-draw", 23, "4.1-core-draw-readback-mismatch");
-    {char line[192]; char* p = append(line, "PLAY-OPENGL STAGE core41-draw exit=0 requested=4.1 version=\"");
-     p = append(p, version41); p = append(p, "\" got=64,128,192,255\n"); *p = 0; emit(line);}
-
-    // Render to a 4x multisample renderbuffer, resolve into a single-sample
-    // texture-backed FBO, then verify the resolved pixel.
-    uint32_t msaaFbo = 0, resolveFbo = 0, msaaRbo = 0, resolveTex = 0;
-    genFbos(1, &msaaFbo); genFbos(1, &resolveFbo); genRbos(1, &msaaRbo);
-    bindFbo(GL_FRAMEBUFFER, msaaFbo); bindRbo(GL_RENDERBUFFER, msaaRbo);
-    msaaStorage(GL_RENDERBUFFER, 4, GL_RGBA8, 32, 32);
-    attachRbo(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, msaaRbo);
-    if (checkFbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-        return stageFailure("msaa-resolve-readback", 24, "wine-unavailable:4x-framebuffer-incomplete");
-    genTextures(1, &resolveTex); bindTexture(GL_TEXTURE_2D, resolveTex);
-    texImage(GL_TEXTURE_2D, 0, GL_RGBA8, 32, 32, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
-    texParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    bindFbo(GL_FRAMEBUFFER, resolveFbo);
-    auto attachTexture = (PFN_glFramebufferTexture)(uintptr_t)lookup("glFramebufferTexture");
-    if (!attachTexture) return stageFailure("msaa-resolve-readback", 24, "framebuffer-texture-entry-point-missing");
-    attachTexture(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, resolveTex, 0);
-    if (checkFbo(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-        return stageFailure("msaa-resolve-readback", 24, "resolve-framebuffer-incomplete");
-    bindFbo(0x8CA8, msaaFbo); bindFbo(0x8CA9, msaaFbo);
-    glViewport(0, 0, 32, 32); glClearColor(0.25f, 0.5f, 0.75f, 1.0f); glClear(GL_COLOR_BUFFER_BIT);
-    bindFbo(0x8CA9, resolveFbo);
-    blitFbo(0, 0, 32, 32, 0, 0, 32, 32, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    bindFbo(GL_FRAMEBUFFER, resolveFbo); glFinish();
-    unsigned char resolved[4] = {0,0,0,0}; glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, resolved);
-    if (resolved[0] != 64 || resolved[1] != 128 || resolved[2] != 191 || resolved[3] != 255)
-        return stageFailure("msaa-resolve-readback", 24, "resolved-pixel-mismatch");
-    stagePass("msaa-resolve-readback", "samples=4 got=64,128,191,255");
+        return stageFailure("core41-draw", 23, "4.x-core-draw-readback-mismatch");
+    {char line[192]; char* p = append(line, "PLAY-OPENGL STAGE core41-draw exit=0 requested=4.");
+     p = appendInt(p, minor41); p = append(p, " version=\"");
+     p = append(p, version41); p = append(p, "\" got=64,128,192,255 GL_MAJOR_VERSION=");
+     p = appendInt(p, major41); p = append(p, "\n"); *p = 0; emit(line);}
     wglMakeCurrent(nullptr, nullptr);
     wglDeleteContext(core41);
     if (!wglMakeCurrent(dc, context)) return fail(18, "restore compat context", GetLastError());
+    }   // core 4.x
 
     wglMakeCurrent(nullptr, nullptr);
     wglDeleteContext(context);
