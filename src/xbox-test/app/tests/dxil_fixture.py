@@ -1,0 +1,150 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Checked-in minimal DXIL fixture (tests/dxil_bytecode.h): digest fill, header emit and shape check.
+
+  dxil_fixture.py emit DIR OUT.h   read DIR/{vs,ps}_v{14,18}.dxil (dxc -Vd output), fill the DXBC digest
+                                   the way patches/mesa-src/0007 does, write the C header
+  dxil_fixture.py check HEADER     assert every blob in the header is a well-formed, digest-correct container
+  dxil_fixture.py digest FILE      print the digest of a container file (for cross-checking against Mesa's C)
+"""
+import math
+import re
+import struct
+import sys
+
+SETS = ("v14", "v18")
+STAGES = ("vs", "ps")
+# DXC validator 1.4 writes a 36-byte PSV runtime info, 1.8 a 52-byte one (the "psv52" the console trace shows).
+PSV_SIZE = {"v14": 36, "v18": 52}
+SHADER_KIND = {"vs": 1, "ps": 0}
+
+
+def _md5_block(state, p):
+    k = [int(abs(math.sin(i + 1)) * 2**32) & 0xFFFFFFFF for i in range(64)]
+    r = [7, 12, 17, 22] * 4 + [5, 9, 14, 20] * 4 + [4, 11, 16, 23] * 4 + [6, 10, 15, 21] * 4
+    w = struct.unpack("<16I", p)
+    a, b, c, d = state
+    for i in range(64):
+        if i < 16:
+            f, g = (b & c) | (~b & d), i
+        elif i < 32:
+            f, g = (d & b) | (~d & c), (5 * i + 1) % 16
+        elif i < 48:
+            f, g = b ^ c ^ d, (3 * i + 5) % 16
+        else:
+            f, g = c ^ (b | (~d & 0xFFFFFFFF)), (7 * i) % 16
+        s = (a + f + k[i] + w[g]) & 0xFFFFFFFF
+        a, d, c = d, c, b
+        b = (b + (((s << r[i]) | (s >> (32 - r[i]))) & 0xFFFFFFFF)) & 0xFFFFFFFF
+    return [(x + y) & 0xFFFFFFFF for x, y in zip(state, (a, b, c, d))]
+
+
+def dxbc_digest(container):
+    """DXBC's MD5 variant over everything after the 20-byte header (same algorithm as patch 0007)."""
+    data = container[20:]
+    state = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476]
+    bits = (len(data) * 8) & 0xFFFFFFFF
+    tail = (bits >> 2) | 1
+    i = 0
+    while i + 64 <= len(data):
+        state = _md5_block(state, data[i:i + 64])
+        i += 64
+    rem = data[i:]
+    if len(rem) < 56:
+        last = bytearray(64)
+        last[4:4 + len(rem)] = rem
+        last[4 + len(rem)] = 0x80
+        last[0:4] = struct.pack("<I", bits)
+        last[60:64] = struct.pack("<I", tail)
+        state = _md5_block(state, bytes(last))
+    else:
+        last = bytearray(64)
+        last[0:len(rem)] = rem
+        last[len(rem)] = 0x80
+        state = _md5_block(state, bytes(last))
+        last = bytearray(64)
+        last[0:4] = struct.pack("<I", bits)
+        last[60:64] = struct.pack("<I", tail)
+        state = _md5_block(state, bytes(last))
+    return struct.pack("<4I", *state)
+
+
+def parse(container):
+    """Return {fourcc: (offset, size)} and assert the container header is self-consistent."""
+    assert container[:4] == b"DXBC", "magic"
+    major, minor, total, count = struct.unpack_from("<HHII", container, 20)
+    assert (major, minor) == (1, 0), "container version"
+    assert total == len(container), "total size %d != %d" % (total, len(container))
+    parts = {}
+    for n in range(count):
+        offset = struct.unpack_from("<I", container, 32 + 4 * n)[0]
+        size = struct.unpack_from("<I", container, offset + 4)[0]
+        assert 32 + 4 * count <= offset and offset + 8 + size <= total, "part bounds"
+        parts[container[offset:offset + 4].decode()] = (offset + 8, size)
+    return parts
+
+
+def fill(container):
+    return container[:4] + dxbc_digest(container) + container[20:]
+
+
+def read_header(path):
+    text = open(path).read()
+    blobs = {}
+    for name, body in re.findall(r"static const unsigned char (dxil_\w+)\[\]=\{([^}]*)\};", text):
+        blobs[name] = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})", body))
+    return blobs
+
+
+def check_blob(name, blob):
+    stage, vset = name.split("_")[1:]
+    parts = parse(blob)
+    assert list(parts) == ["SFI0", "ISG1", "OSG1", "PSV0"] + (["HASH"] if vset == "v18" else []) + ["DXIL"], \
+        "%s parts %s" % (name, list(parts))
+    assert blob[4:20] == dxbc_digest(blob), "%s digest is not the DXBC MD5 of the container" % name
+    assert blob[4:20] != bytes(16), "%s digest is zero" % name
+    assert parts["SFI0"][1] == 8, "SFI0 size"
+    off, size = parts["DXIL"]
+    kind_version, words, magic, _dxil_version, bitcode_offset, bitcode_size = struct.unpack_from("<6I", blob, off)
+    assert (kind_version >> 16, kind_version & 0xFFFF) == (SHADER_KIND[stage], 0x64), "%s program version" % name
+    assert magic == 0x4C495844 and words * 4 == size, "%s DXIL program header" % name
+    assert blob[off + 8 + bitcode_offset:off + 12 + bitcode_offset] == b"BC\xc0\xde", "%s bitcode magic" % name
+    assert bitcode_offset + bitcode_size == size - 8, "%s bitcode bounds" % name
+    psv = parts["PSV0"][0]
+    assert struct.unpack_from("<I", blob, psv)[0] == PSV_SIZE[vset], "%s PSV runtime info size" % name
+
+
+def main(argv):
+    if argv[1] == "emit":
+        out = ["// SPDX-License-Identifier: GPL-3.0-or-later",
+               "// Generated by dxil_fixture.py emit from dxc output; see tests/d3d12-dxil-contract.sh.",
+               "// Minimal DXIL SM 6.4 graphics fixture for the D3D12 DXIL PSO probe (issue #175).",
+               "// HLSL (the triangle fixture's shaders, POSITION float2 + COLOR float4):",
+               "//   VSOut vs_main(VSIn i){ VSOut o; o.pos=float4(i.pos,0,1); o.color=i.color; return o; }",
+               "//   float4 ps_main(VSOut i) : SV_Target { return i.color; }",
+               "// dxc -T {vs,ps}_6_4 -E {vs,ps}_main -Vd -validator-version {1.4,1.8} -Qstrip_debug -Qstrip_reflect",
+               "// -Vd leaves the container unsigned (zero digest); the digest is then filled with DXBC's MD5 variant, the",
+               "// same one patch 0007 gives Mesa's unsigned DXIL, so these are the shape Mesa hands the console.",
+               "// v14: validator 1.4 (PSV runtime info 36 bytes); v18: validator 1.8 (52 bytes, the console trace's psv52)."]
+        for vset in SETS:
+            for stage in STAGES:
+                blob = fill(open("%s/%s_%s.dxil" % (argv[2], stage, vset), "rb").read())
+                check_blob("dxil_%s_%s" % (stage, vset), blob)
+                out.append("static const unsigned char dxil_%s_%s[]={" % (stage, vset))
+                for i in range(0, len(blob), 16):
+                    out.append(" " + ",".join("0x%02x" % b for b in blob[i:i + 16]) + ",")
+                out.append("};")
+        open(argv[3], "w").write("\n".join(out) + "\n")
+    elif argv[1] == "check":
+        blobs = read_header(argv[2])
+        assert sorted(blobs) == sorted("dxil_%s_%s" % (s, v) for s in STAGES for v in SETS), sorted(blobs)
+        for name, blob in blobs.items():
+            check_blob(name, blob)
+        print("PASS %d DXIL blobs: DXBC container, SFI0/ISG1/OSG1/PSV0/DXIL parts, SM 6.4 program header, MD5 digest" % len(blobs))
+    elif argv[1] == "digest":
+        print(dxbc_digest(open(argv[2], "rb").read()).hex())
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == "__main__":
+    main(sys.argv)
