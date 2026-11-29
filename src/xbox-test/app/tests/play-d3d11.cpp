@@ -79,8 +79,8 @@ __attribute__((noinline)) static DWORD compute_stage(ID3D11Device* device,ID3D11
     // Two groups of 32 threads each store f(SV_DispatchThreadID) into a UAV
     // that starts as a sentinel, so a dispatch that never ran, or ran one
     // group, leaves 0xDEADBEEF behind. The buffer is copied to a staging
-    // buffer and every one of the 64 words is compared. 96 = a create call
-    // failed, 97 = the staging Map failed (both FAIL); 98 = everything ran
+    // buffer and every one of the 64 words is compared. 102 = a create call
+    // failed, 103 = the staging Map failed (both FAIL); 104 = everything ran
     // but a word differs (BLOCKED compute-readback, never a pass).
     OutputDebugStringA("PLAY-D3D11 COMPUTE begin\n");
     constexpr UINT csWords=64;
@@ -104,7 +104,7 @@ __attribute__((noinline)) static DWORD compute_stage(ID3D11Device* device,ID3D11
     csCreated=csCreated&&SUCCEEDED(device->CreateComputeShader(cs_pattern,sizeof cs_pattern,nullptr,&cs))&&cs;
     if(!csCreated){
         OutputDebugStringA("PLAY-D3D11 COMPUTE FAIL create\n");
-        return 96;
+        return 102;
     }
     ID3D11UnorderedAccessView* csUavs[]={csUav};
     context->CSSetShader(cs,nullptr,0);
@@ -118,7 +118,7 @@ __attribute__((noinline)) static DWORD compute_stage(ID3D11Device* device,ID3D11
     D3D11_MAPPED_SUBRESOURCE csMapped{};
     if(FAILED(context->Map(csStaging,0,D3D11_MAP_READ,0,&csMapped))||!csMapped.pData){
         OutputDebugStringA("PLAY-D3D11 COMPUTE FAIL readback-map\n");
-        return 97;
+        return 103;
     }
     const UINT* csOut=static_cast<const UINT*>(csMapped.pData);
     bool csMatch=true;
@@ -128,14 +128,14 @@ __attribute__((noinline)) static DWORD compute_stage(ID3D11Device* device,ID3D11
     csUav->Release();csBuffer->Release();csStaging->Release();cs->Release();
     if(!csMatch){
         OutputDebugStringA("PLAY-D3D11 COMPUTE FAIL pattern-mismatch\n");
-        return 98;   // BLOCKED: the dispatch ran but the UAV words are not the pattern
+        return 104;   // BLOCKED: the dispatch ran but the UAV words are not the pattern
     }
     OutputDebugStringA("PLAY-D3D11 COMPUTE PASS\n");
     return 0;
 }
 
 // Tessellation pass (see the comment inside): 0 = verified, otherwise the exit code.
-// The caller restores the pipeline state afterwards.
+// Leaves HS/DS bound on purpose; the caller restores the pipeline state on success.
 __attribute__((noinline)) static DWORD tess_stage(ID3D11Device* device,ID3D11DeviceContext* context,ID3D11RenderTargetView* rtv,ID3D11Texture2D* target,ID3D11Texture2D* staging) {
     const FLOAT clear[4]={0,0,0,1};
     // ---- tessellation pass: vs_5_0 + hs_5_0 + ds_5_0 + ps_5_0, one quad patch ----
@@ -669,6 +669,7 @@ DWORD d3d_entry() {
         soQuery->Release();soStaging->Release();soBuffer->Release();soGs->Release();
         return soCaptured?0:captureExit;
     };
+    // vs-route owns exit codes 96/97/98 (create/map/capture); gs-route owns 64/66/67.
     DWORD soResult=runSoRoute("vs-route",d3d10_vs,sizeof d3d10_vs,false,0.75f,96,97,98);
     if(soResult)return soResult;
     soResult=runSoRoute("gs-route",d3d10_gs,sizeof d3d10_gs,true,1.15f,64,66,67);

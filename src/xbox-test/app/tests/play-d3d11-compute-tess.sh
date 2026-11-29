@@ -90,11 +90,24 @@ for body in "$comp" "$tess"; do
     dup=$(grep -o 'return [0-9]*;' <<<"$body" | grep -v 'return 0;' | sort | uniq -c | awk '$1>1{print $3}')
     [[ -z $dup ]] || fail "a stage reuses an exit code: $dup"
 done
-for code in 96 97 98 99 100 101; do
+# Check every whole-word numeric use outside comments so lambda arguments like
+# runSoRoute(..., 96, 97, 98) cannot collide silently with new stage codes.
+code_only=$(python3 - "$f" <<'PYEOF'
+import re, sys
+src = open(sys.argv[1]).read()
+src = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+src = re.sub(r"//.*", "", src)
+src = re.sub(r'"(?:\\.|[^"\\])*"', '""', src)
+print(src)
+PYEOF
+)
+for code in 99 100 101 102 103 104; do
     [[ $(grep -c "return $code;" "$f") == 1 ]] || fail "exit code $code is not returned exactly once in the fixture"
+    uses=$(grep -oE "\b$code\b" <<<"$code_only" | wc -l)
+    [[ $uses == 1 ]] || fail "exit code $code collides with another numeric use in play-d3d11.cpp (count=$uses)"
 done
 
 plan="$here/../selftest_plan.h"
-grep -q 'code == 98) return "BLOCKED compute-readback"' "$plan" || fail "selftest_plan.h does not map 98"
+grep -q 'code == 104) return "BLOCKED compute-readback"' "$plan" || fail "selftest_plan.h does not map 104"
 grep -q 'code == 101) return "BLOCKED tessellation"' "$plan" || fail "selftest_plan.h does not map 101"
 echo "PASS stage embeds match embed.py with the right DXBC program types, HLSL keeps its shape, fixture runs compute (Dispatch(2,1,1), every word) then tessellation (patch list, Draw(4,0), pixels) after GS-HALO and before the Wine verdict, codes are unique and mapped"
