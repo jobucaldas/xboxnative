@@ -6,6 +6,7 @@
 // Phase 3 adds 1D/3D textures, UAVs, geometry/compute shaders, the GS/CS stage binds, compute and
 // indirect dispatch, CheckFeatureSupport, the common Get* state readers and GetDevice/GetResource/GetDesc.
 // Phase 4 adds deferred contexts and command lists, UAV clears and the remaining GS/CS Get* readers.
+// Phase 5 adds PrivateData/ExceptionMode, remaining stage/IA/OM getters, stream-out, MinLOD and tessellation (HS/DS).
 // Every other vtable slot is a named gap: it logs "x86 D3D11 gap: Interface::Method"
 // and returns E_NOTIMPL, the same rule the D3D9 bridge applies.
 //
@@ -411,6 +412,35 @@ inline uint32_t d3d11_get_device(ComSpace& s, Proxy& p, Cpu& c) {
     d3d11_as<ID3D11DeviceChild>(p.host)->GetDevice(&device);
     return d3d11_out(s, c, c.arg(1), "ID3D11Device", S_OK, device);
 }
+// GetPrivateData / SetPrivateData: handles null pData size queries, DXGI_ERROR_MORE_DATA, clearing
+// with DataSize == 0 / pData == nullptr, and caps guest-sized transfers at D3D9_GUEST_SIZE.
+template<class T> inline uint32_t d3d11_get_private_data(Proxy& p, Cpu& c) {
+    const uint32_t guid_ptr = c.arg(1), size_ptr = c.arg(2), data_ptr = c.arg(3);
+    if (!guid_ptr || !size_ptr) return uint32_t(E_POINTER);
+    const GUID guid = d3d9_read_struct<GUID>(c, guid_ptr);
+    UINT requested = c.mem.r32(size_ptr);
+    c.mem.w32(size_ptr, requested);
+    if (data_ptr && requested > D3D9_GUEST_SIZE) return uint32_t(E_INVALIDARG);
+    UINT size = requested;
+    std::vector<uint8_t> bytes(data_ptr && requested ? requested : 0);
+    uint8_t empty = 0;
+    void* dst = data_ptr ? (requested ? bytes.data() : &empty) : nullptr;
+    const HRESULT hr = d3d11_as<T>(p.host)->GetPrivateData(guid, &size, dst);
+    if (SUCCEEDED(hr) && data_ptr && size) c.mem.write_bytes(data_ptr, bytes.data(), std::min<UINT>(size, requested));
+    c.mem.w32(size_ptr, size);
+    return uint32_t(hr);
+}
+template<class T> inline uint32_t d3d11_set_private_data(Proxy& p, Cpu& c) {
+    const uint32_t guid_ptr = c.arg(1), size = c.arg(2), data_ptr = c.arg(3);
+    if (!guid_ptr) return uint32_t(E_POINTER);
+    if (size > D3D9_GUEST_SIZE) return uint32_t(E_INVALIDARG);
+    if (size && !data_ptr) return uint32_t(E_INVALIDARG);
+    const GUID guid = d3d9_read_struct<GUID>(c, guid_ptr);
+    std::vector<uint8_t> bytes = size ? c.mem.read_bytes(data_ptr, size) : std::vector<uint8_t>{};
+    uint8_t empty = 0;
+    const void* src = size ? bytes.data() : (data_ptr ? &empty : nullptr);
+    return uint32_t(d3d11_as<T>(p.host)->SetPrivateData(guid, size, src));
+}
 // A Get* reader of a bound array (constant buffers, shader resources, samplers, UAVs): `count` slots from `start`.
 // The range is checked against the API's slot `limit` before anything is sized, so a guest count cannot size a host
 // allocation. The guest array is zeroed first: a bad pointer faults before the host hands out a reference, and an
@@ -517,6 +547,8 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     d3d11_iface(s, h, "ID3D11PixelShader", kD3D11ChildNames, kD3D11ChildArgc);
     d3d11_iface(s, h, "ID3D11GeometryShader", kD3D11ChildNames, kD3D11ChildArgc);
     d3d11_iface(s, h, "ID3D11ComputeShader", kD3D11ChildNames, kD3D11ChildArgc);
+    d3d11_iface(s, h, "ID3D11HullShader", kD3D11ChildNames, kD3D11ChildArgc);
+    d3d11_iface(s, h, "ID3D11DomainShader", kD3D11ChildNames, kD3D11ChildArgc);
     d3d11_iface(s, h, "ID3D11InputLayout", kD3D11ChildNames, kD3D11ChildArgc);
     d3d11_iface(s, h, "ID3D11BlendState", kD3D11StateNames, kD3D11StateArgc);
     d3d11_iface(s, h, "ID3D11RasterizerState", kD3D11StateNames, kD3D11StateArgc);
@@ -526,6 +558,8 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     const auto maps = std::make_shared<D3d11MapState>();
 
     // ---- IDXGISwapChain
+    s.method("IDXGISwapChain", 3, 4, [](Proxy& p, Cpu& c) -> uint32_t { return d3d11_set_private_data<IDXGISwapChain>(p, c); });
+    s.method("IDXGISwapChain", 5, 4, [](Proxy& p, Cpu& c) -> uint32_t { return d3d11_get_private_data<IDXGISwapChain>(p, c); });
     s.method("IDXGISwapChain", 8, 3, [&h](Proxy& p, Cpu& c) -> uint32_t {
         if (h.route_trace) h.route_trace("D3D11 SwapChain Present");
         return uint32_t(d3d11_as<IDXGISwapChain>(p.host)->Present(c.arg(1), c.arg(2)));
@@ -699,6 +733,53 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         HRESULT hr = d3d11_device(p)->CreateGeometryShader(code.data(), c.arg(2), nullptr, c.arg(4) ? &x : nullptr);
         return d3d11_out(s, c, c.arg(4), "ID3D11GeometryShader", hr, x);
     });
+    s.method("ID3D11Device", 14, 10, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        if (c.arg(2) > D3D9_GUEST_SIZE || c.arg(4) > 128 || (c.arg(4) && !c.arg(3)) || c.arg(6) > 4 || (c.arg(6) && !c.arg(5)))
+            return uint32_t(E_INVALIDARG);
+        if (c.arg(8)) return d3d11_unbridged(h, p, "CreateGeometryShaderWithStreamOutput class linkage");
+        const uint32_t n = c.arg(4), ns = c.arg(6);
+        std::vector<std::string> names(n);
+        std::vector<D3D11_SO_DECLARATION_ENTRY> entries(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t a = c.arg(3) + 16 * i;
+            D3D11_SO_DECLARATION_ENTRY& e = entries[i];
+            e.Stream = c.mem.r32(a);
+            const uint32_t name_ptr = c.mem.r32(a + 4);
+            if (name_ptr) { names[i] = d3d11_cstring(c, name_ptr); e.SemanticName = names[i].c_str(); }
+            else e.SemanticName = nullptr;
+            e.SemanticIndex = c.mem.r32(a + 8);
+            e.StartComponent = c.mem.r8(a + 12);
+            e.ComponentCount = c.mem.r8(a + 13);
+            e.OutputSlot = c.mem.r8(a + 14);
+        }
+        std::vector<UINT> strides(ns);
+        for (uint32_t i = 0; i < ns; ++i) strides[i] = c.mem.r32(c.arg(5) + 4 * i);
+        std::vector<uint8_t> code = c.mem.read_bytes(c.arg(1), c.arg(2));
+        ID3D11GeometryShader* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateGeometryShaderWithStreamOutput(
+            code.data(), c.arg(2), entries.empty() ? nullptr : entries.data(), n,
+            strides.empty() ? nullptr : strides.data(), ns, c.arg(7), nullptr, c.arg(9) ? &x : nullptr);
+        return d3d11_out(s, c, c.arg(9), "ID3D11GeometryShader", hr, x);
+    });
+    s.method("ID3D11Device", 16, 5, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        if (c.arg(2) > D3D9_GUEST_SIZE) return uint32_t(E_INVALIDARG);
+        if (c.arg(3)) return d3d11_unbridged(h, p, "CreateHullShader class linkage");
+        std::vector<uint8_t> code = c.mem.read_bytes(c.arg(1), c.arg(2));
+        ID3D11HullShader* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateHullShader(code.data(), c.arg(2), nullptr, c.arg(4) ? &x : nullptr);
+        return d3d11_out(s, c, c.arg(4), "ID3D11HullShader", hr, x);
+    });
+    s.method("ID3D11Device", 17, 5, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
+        if (c.arg(2) > D3D9_GUEST_SIZE) return uint32_t(E_INVALIDARG);
+        if (c.arg(3)) return d3d11_unbridged(h, p, "CreateDomainShader class linkage");
+        std::vector<uint8_t> code = c.mem.read_bytes(c.arg(1), c.arg(2));
+        ID3D11DomainShader* x = nullptr;
+        HRESULT hr = d3d11_device(p)->CreateDomainShader(code.data(), c.arg(2), nullptr, c.arg(4) ? &x : nullptr);
+        return d3d11_out(s, c, c.arg(4), "ID3D11DomainShader", hr, x);
+    });
     s.method("ID3D11Device", 18, 5, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1) || !c.arg(2)) return uint32_t(E_POINTER);
         if (c.arg(3)) return d3d11_unbridged(h, p, "CreateComputeShader class linkage");
@@ -772,6 +853,8 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         if (SUCCEEDED(hr)) c.mem.write_bytes(c.arg(2), data.data(), known->size);
         return uint32_t(hr);
     });
+    s.method("ID3D11Device", 34, 4, [](Proxy& p, Cpu& c) -> uint32_t { return d3d11_get_private_data<ID3D11Device>(p, c); });
+    s.method("ID3D11Device", 35, 4, [](Proxy& p, Cpu& c) -> uint32_t { return d3d11_set_private_data<ID3D11Device>(p, c); });
     s.method("ID3D11Device", 37, 1, [](Proxy& p, Cpu&) -> uint32_t { return uint32_t(d3d11_device(p)->GetFeatureLevel()); });
     s.method("ID3D11Device", 38, 1, [](Proxy& p, Cpu&) -> uint32_t { return d3d11_device(p)->GetCreationFlags(); });
     s.method("ID3D11Device", 39, 1, [](Proxy& p, Cpu&) -> uint32_t { return uint32_t(d3d11_device(p)->GetDeviceRemovedReason()); });
@@ -780,6 +863,8 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         ID3D11DeviceContext* x = nullptr; d3d11_device(p)->GetImmediateContext(&x);
         return d3d11_out(s, c, c.arg(1), "ID3D11DeviceContext", S_OK, x);
     });
+    s.method("ID3D11Device", 41, 2, [](Proxy& p, Cpu& c) -> uint32_t { return uint32_t(d3d11_device(p)->SetExceptionMode(c.arg(1))); });
+    s.method("ID3D11Device", 42, 1, [](Proxy& p, Cpu&) -> uint32_t { return d3d11_device(p)->GetExceptionMode(); });
 
     // ---- ID3D11Buffer / ID3D11Texture2D: both descriptors are pointer-free DWORDs (24 and 44 bytes)
     for (const char* iface : {"ID3D11Buffer", "ID3D11Texture1D", "ID3D11Texture2D", "ID3D11Texture3D"})
@@ -801,13 +886,17 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     s.method("ID3D11Texture1D", 10, 2, d3d11_get_desc<ID3D11Texture1D, D3D11_TEXTURE1D_DESC>);
     s.method("ID3D11Texture3D", 10, 2, d3d11_get_desc<ID3D11Texture3D, D3D11_TEXTURE3D_DESC>);
 
-    // ---- GetDevice (slot 3 of every device child), view GetResource (7) and GetDesc (8), state GetDesc (7)
+    // ---- GetDevice (3), GetPrivateData (4), SetPrivateData (5) on every device child, view GetResource (7)/GetDesc (8), state GetDesc (7)
     for (const char* iface : {"ID3D11Buffer", "ID3D11Texture1D", "ID3D11Texture2D", "ID3D11Texture3D", "ID3D11RenderTargetView",
                               "ID3D11ShaderResourceView", "ID3D11DepthStencilView", "ID3D11UnorderedAccessView", "ID3D11Query",
                               "ID3D11VertexShader", "ID3D11PixelShader", "ID3D11GeometryShader", "ID3D11ComputeShader",
-                              "ID3D11InputLayout", "ID3D11BlendState", "ID3D11RasterizerState", "ID3D11DepthStencilState",
-                              "ID3D11SamplerState", "ID3D11DeviceContext", "ID3D11CommandList"})
+                              "ID3D11HullShader", "ID3D11DomainShader", "ID3D11InputLayout", "ID3D11BlendState",
+                              "ID3D11RasterizerState", "ID3D11DepthStencilState", "ID3D11SamplerState", "ID3D11DeviceContext",
+                              "ID3D11CommandList"}) {
         s.method(iface, 3, 2, [&s](Proxy& p, Cpu& c) -> uint32_t { return d3d11_get_device(s, p, c); });
+        s.method(iface, 4, 4, [](Proxy& p, Cpu& c) -> uint32_t { return d3d11_get_private_data<ID3D11DeviceChild>(p, c); });
+        s.method(iface, 5, 4, [](Proxy& p, Cpu& c) -> uint32_t { return d3d11_set_private_data<ID3D11DeviceChild>(p, c); });
+    }
     // The resource comes back with a reference and is wrapped as the interface its dimension names. A resource
     // the guest has released is wrapped again, so its map state is hooked like any created resource.
     for (const char* iface : {"ID3D11RenderTargetView", "ID3D11ShaderResourceView", "ID3D11DepthStencilView", "ID3D11UnorderedAccessView"})
@@ -1326,6 +1415,184 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         ++p.guest_refs; c.mem.w32(c.arg(2), p.guest); return 0;
     });
     s.method("ID3D11CommandList", 7, 1, [](Proxy& p, Cpu&) -> uint32_t { return d3d11_as<ID3D11CommandList>(p.host)->GetContextFlags(); });
+
+    // ---- Phase 5: remaining VS/PS/IA/OM getters, stream-out, MinLOD, CopyStructureCount, tessellation (HS/DS)
+    s.method("ID3D11DeviceContext", 72, 4, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11Buffer>(maps, s, c, c.arg(1), c.arg(2), c.arg(3), 14, "ID3D11Buffer",
+            [&](UINT start, UINT n, ID3D11Buffer** out) { d3d11_context(p)->VSGetConstantBuffers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 73, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11ShaderResourceView>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 128, "ID3D11ShaderResourceView",
+            [&](UINT start, UINT n, ID3D11ShaderResourceView** out) { d3d11_context(p)->PSGetShaderResources(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 74, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_shader<ID3D11PixelShader>(s, h, p, c, "ID3D11PixelShader", "PSGetShader class instances",
+            [&](ID3D11PixelShader** shader, UINT* n) { d3d11_context(p)->PSGetShader(shader, nullptr, n); });
+    });
+    s.method("ID3D11DeviceContext", 75, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11SamplerState>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 16, "ID3D11SamplerState",
+            [&](UINT start, UINT n, ID3D11SamplerState** out) { d3d11_context(p)->PSGetSamplers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 76, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_shader<ID3D11VertexShader>(s, h, p, c, "ID3D11VertexShader", "VSGetShader class instances",
+            [&](ID3D11VertexShader** shader, UINT* n) { d3d11_context(p)->VSGetShader(shader, nullptr, n); });
+    });
+    s.method("ID3D11DeviceContext", 77, 4, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11Buffer>(maps, s, c, c.arg(1), c.arg(2), c.arg(3), 14, "ID3D11Buffer",
+            [&](UINT start, UINT n, ID3D11Buffer** out) { d3d11_context(p)->PSGetConstantBuffers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 84, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11ShaderResourceView>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 128, "ID3D11ShaderResourceView",
+            [&](UINT start, UINT n, ID3D11ShaderResourceView** out) { d3d11_context(p)->VSGetShaderResources(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 85, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11SamplerState>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 16, "ID3D11SamplerState",
+            [&](UINT start, UINT n, ID3D11SamplerState** out) { d3d11_context(p)->VSGetSamplers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 79, 6, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t start = c.arg(1), count = c.arg(2), buffers_out = c.arg(3), strides_out = c.arg(4), offsets_out = c.arg(5);
+        if (start > 32 || count > 32 - start) return uint32_t(E_INVALIDARG);
+        if (!count) return 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            if (buffers_out) c.mem.w32(buffers_out + 4 * i, 0);
+            if (strides_out) c.mem.w32(strides_out + 4 * i, 0);
+            if (offsets_out) c.mem.w32(offsets_out + 4 * i, 0);
+        }
+        std::vector<ID3D11Buffer*> buffers(buffers_out ? count : 0, nullptr);
+        std::vector<UINT> strides(strides_out ? count : 0, 0), offsets(offsets_out ? count : 0, 0);
+        d3d11_context(p)->IAGetVertexBuffers(start, count, buffers.empty() ? nullptr : buffers.data(),
+            strides.empty() ? nullptr : strides.data(), offsets.empty() ? nullptr : offsets.data());
+        for (uint32_t i = 0; i < count; ++i) {
+            if (strides_out) c.mem.w32(strides_out + 4 * i, strides[i]);
+            if (offsets_out) c.mem.w32(offsets_out + 4 * i, offsets[i]);
+            if (buffers_out) d3d11_out_resource(maps, s, c, buffers_out + 4 * i, "ID3D11Buffer", S_OK, buffers[i]);
+        }
+        return 0;
+    });
+    s.method("ID3D11DeviceContext", 90, 7, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t num_rtvs = c.arg(1), rtvs_out = c.arg(2), dsv_out = c.arg(3);
+        const uint32_t uav_start = c.arg(4), num_uavs = c.arg(5), uavs_out = c.arg(6);
+        if (num_rtvs > 8 || uav_start > 64 || num_uavs > 64 - uav_start) return uint32_t(E_INVALIDARG);
+        if (rtvs_out) for (uint32_t i = 0; i < num_rtvs; ++i) c.mem.w32(rtvs_out + 4 * i, 0);
+        if (dsv_out) c.mem.w32(dsv_out, 0);
+        if (uavs_out) for (uint32_t i = 0; i < num_uavs; ++i) c.mem.w32(uavs_out + 4 * i, 0);
+        std::vector<ID3D11RenderTargetView*> rtvs(rtvs_out ? num_rtvs : 0, nullptr);
+        ID3D11DepthStencilView* dsv = nullptr;
+        std::vector<ID3D11UnorderedAccessView*> uavs(uavs_out ? num_uavs : 0, nullptr);
+        d3d11_context(p)->OMGetRenderTargetsAndUnorderedAccessViews(
+            UINT(rtvs.size()), rtvs.empty() ? nullptr : rtvs.data(), dsv_out ? &dsv : nullptr,
+            uav_start, UINT(uavs.size()), uavs.empty() ? nullptr : uavs.data());
+        for (uint32_t i = 0; i < rtvs.size(); ++i) d3d11_out(s, c, rtvs_out + 4 * i, "ID3D11RenderTargetView", S_OK, rtvs[i]);
+        d3d11_out(s, c, dsv_out, "ID3D11DepthStencilView", S_OK, dsv);
+        for (uint32_t i = 0; i < uavs.size(); ++i) d3d11_out(s, c, uavs_out + 4 * i, "ID3D11UnorderedAccessView", S_OK, uavs[i]);
+        return 0;
+    });
+    s.method("ID3D11DeviceContext", 37, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11Buffer*> buffers;
+        if (!d3d11_objects(s, c, c.arg(2), c.arg(1), buffers, 4)) return uint32_t(E_INVALIDARG);
+        std::vector<UINT> offsets;
+        if (c.arg(3)) for (uint32_t i = 0; i < c.arg(1); ++i) offsets.push_back(c.mem.r32(c.arg(3) + 4 * i));
+        d3d11_context(p)->SOSetTargets(c.arg(1), buffers.empty() ? nullptr : buffers.data(), offsets.empty() ? nullptr : offsets.data());
+        return 0;
+    });
+    s.method("ID3D11DeviceContext", 38, 1, [](Proxy& p, Cpu&) -> uint32_t { d3d11_context(p)->DrawAuto(); return 0; });
+    s.method("ID3D11DeviceContext", 93, 3, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11Buffer>(maps, s, c, 0, c.arg(1), c.arg(2), 4, "ID3D11Buffer",
+            [&](UINT, UINT n, ID3D11Buffer** out) { d3d11_context(p)->SOGetTargets(n, out); });
+    });
+    s.method("ID3D11DeviceContext", 49, 4, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(3)) return uint32_t(E_POINTER);
+        Proxy& dst = s.by_guest(c.arg(1));
+        Proxy& src = s.by_guest(c.arg(3));
+        if (std::strcmp(dst.iface, "ID3D11Buffer") != 0 || std::strcmp(src.iface, "ID3D11UnorderedAccessView") != 0)
+            return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->CopyStructureCount(d3d11_as<ID3D11Buffer>(dst.host), c.arg(2), d3d11_as<ID3D11UnorderedAccessView>(src.host));
+        maps->invalidate(dst.host);
+        return 0;
+    });
+    s.method("ID3D11DeviceContext", 55, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        ID3D11Resource* res = d3d11_obj<ID3D11Resource>(s, c.arg(1));
+        if (!res) return uint32_t(E_POINTER);
+        float lod = 0.0f; uint32_t bits = c.arg(2); memcpy(&lod, &bits, sizeof lod);
+        d3d11_context(p)->SetResourceMinLOD(res, lod);
+        return 0;
+    });
+    s.method("ID3D11DeviceContext", 56, 2, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        ID3D11Resource* res = d3d11_obj<ID3D11Resource>(s, c.arg(1));
+        float lod = res ? d3d11_context(p)->GetResourceMinLOD(res) : 0.0f;
+        c.fpu.push(Wide(lod));
+        return 0;
+    });
+    s.method("ID3D11DeviceContext", 59, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11ShaderResourceView*> views;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), views, 128)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->HSSetShaderResources(c.arg(1), c.arg(2), views.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 60, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (c.arg(2) || c.arg(3)) return d3d11_unbridged(h, p, "HSSetShader class instances");
+        d3d11_context(p)->HSSetShader(d3d11_obj<ID3D11HullShader>(s, c.arg(1)), nullptr, 0); return 0;
+    });
+    s.method("ID3D11DeviceContext", 61, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11SamplerState*> samplers;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), samplers, 16)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->HSSetSamplers(c.arg(1), c.arg(2), samplers.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 62, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11Buffer*> buffers;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), buffers, 14)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->HSSetConstantBuffers(c.arg(1), c.arg(2), buffers.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 63, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11ShaderResourceView*> views;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), views, 128)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->DSSetShaderResources(c.arg(1), c.arg(2), views.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 64, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        if (c.arg(2) || c.arg(3)) return d3d11_unbridged(h, p, "DSSetShader class instances");
+        d3d11_context(p)->DSSetShader(d3d11_obj<ID3D11DomainShader>(s, c.arg(1)), nullptr, 0); return 0;
+    });
+    s.method("ID3D11DeviceContext", 65, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11SamplerState*> samplers;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), samplers, 16)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->DSSetSamplers(c.arg(1), c.arg(2), samplers.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 66, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        std::vector<ID3D11Buffer*> buffers;
+        if (!d3d11_objects(s, c, c.arg(3), c.arg(2), buffers, 14)) return uint32_t(E_INVALIDARG);
+        d3d11_context(p)->DSSetConstantBuffers(c.arg(1), c.arg(2), buffers.data()); return 0;
+    });
+    s.method("ID3D11DeviceContext", 97, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11ShaderResourceView>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 128, "ID3D11ShaderResourceView",
+            [&](UINT start, UINT n, ID3D11ShaderResourceView** out) { d3d11_context(p)->HSGetShaderResources(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 98, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_shader<ID3D11HullShader>(s, h, p, c, "ID3D11HullShader", "HSGetShader class instances",
+            [&](ID3D11HullShader** shader, UINT* n) { d3d11_context(p)->HSGetShader(shader, nullptr, n); });
+    });
+    s.method("ID3D11DeviceContext", 99, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11SamplerState>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 16, "ID3D11SamplerState",
+            [&](UINT start, UINT n, ID3D11SamplerState** out) { d3d11_context(p)->HSGetSamplers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 100, 4, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11Buffer>(maps, s, c, c.arg(1), c.arg(2), c.arg(3), 14, "ID3D11Buffer",
+            [&](UINT start, UINT n, ID3D11Buffer** out) { d3d11_context(p)->HSGetConstantBuffers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 101, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11ShaderResourceView>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 128, "ID3D11ShaderResourceView",
+            [&](UINT start, UINT n, ID3D11ShaderResourceView** out) { d3d11_context(p)->DSGetShaderResources(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 102, 4, [&s, &h](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_shader<ID3D11DomainShader>(s, h, p, c, "ID3D11DomainShader", "DSGetShader class instances",
+            [&](ID3D11DomainShader** shader, UINT* n) { d3d11_context(p)->DSGetShader(shader, nullptr, n); });
+    });
+    s.method("ID3D11DeviceContext", 103, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11SamplerState>(nullptr, s, c, c.arg(1), c.arg(2), c.arg(3), 16, "ID3D11SamplerState",
+            [&](UINT start, UINT n, ID3D11SamplerState** out) { d3d11_context(p)->DSGetSamplers(start, n, out); });
+    });
+    s.method("ID3D11DeviceContext", 104, 4, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
+        return d3d11_get_bound<ID3D11Buffer>(maps, s, c, c.arg(1), c.arg(2), c.arg(3), 14, "ID3D11Buffer",
+            [&](UINT start, UINT n, ID3D11Buffer** out) { d3d11_context(p)->DSGetConstantBuffers(start, n, out); });
+    });
 }
 inline void register_d3d11(Registry& r, Host& h) {
     register_d3d11_com(h.com, h);
