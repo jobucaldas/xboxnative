@@ -8,6 +8,8 @@ for token in \
   'static void logPixel(' 'OutputDebugStringA(line)' \
   'readPixel("draw-center"' 'readPixel("indexed-center"' \
   'readPixel("geometry-center"' 'readStaged("mip-generated"' \
+  'readPixel("instanced-center"' 'readPixel("indexed-instanced-center"' \
+  'device->DrawInstanced(3,2,0,0)' 'device->DrawIndexedInstanced(3,2,0,0,0)' \
   'readStaged("msaa-resolve"' 'readPixel("compiled-center"' \
   'logSoStage("create",true)' 'logSoStage("stats",true)' \
   'logSoStage("capture",true)' 'logSoStage("create",false)' \

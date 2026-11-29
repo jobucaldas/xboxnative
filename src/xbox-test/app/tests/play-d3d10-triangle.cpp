@@ -13,6 +13,7 @@
 //   6. ResolveSubresource from a 4x MSAA target, readback
 //   7. D3D10CompileShader (the shim's by-name d3dcompiler_47 donor load)
 //      compiles a vs_4_0, which the device then draws with
+//   8. DrawInstanced and DrawIndexedInstanced, redrawing the pass 1 and 2 shapes
 // Exit code 42 = every readback matched; 43 = the pipeline ran but the pixels
 // did not read back as drawn (BLOCKED, never a pass); anything else names the
 // step that failed. No console is contacted and nothing here is a game.
@@ -545,6 +546,22 @@ DWORD d3d10tri_entry() {
     if(!(pixel[0]>0x80&&pixel[1]<0x40&&pixel[2]<0x40))return blocked("compiled-center");   // BLOCKED
     if(!readPixel("compiled-outside",device,target,staging,4,4,pixel))return 47;
     if(!(pixel[0]<0x20&&pixel[1]<0x20&&pixel[2]<0x20))return blocked("compiled-outside");   // BLOCKED
+
+    // ---- pass 8: DrawInstanced and DrawIndexedInstanced ----
+    // Two instances of the same triangle land on the same pixels as the single
+    // draws of passes 1 and 2; exits 56 and 57 name a readback that failed to run.
+    device->ClearRenderTargetView(view,clear);
+    device->DrawInstanced(3,2,0,0);
+    if(!readPixel("instanced-center",device,target,staging,32,32,pixel))return 56;
+    if(!(pixel[0]>0x80&&pixel[1]<0x40&&pixel[2]<0x40))return blocked("instanced-center");   // BLOCKED
+    device->ClearRenderTargetView(view,clear);
+    device->IASetIndexBuffer(indexBuffer,DXGI_FORMAT_R32_UINT,0);
+    device->IASetVertexBuffers(0,1,&greenBuffer,&stride,&offset);
+    device->DrawIndexedInstanced(3,2,0,0,0);
+    device->IASetIndexBuffer(nullptr,DXGI_FORMAT_UNKNOWN,0);
+    device->IASetVertexBuffers(0,1,&vertexBuffer,&stride,&offset);
+    if(!readPixel("indexed-instanced-center",device,target,staging,32,32,pixel))return 57;
+    if(!(pixel[1]>0x80&&pixel[0]<0x40&&pixel[2]<0x40))return blocked("indexed-instanced-center");   // BLOCKED
 
     // The present path still works after the draw passes, as a game's frame does.
     device->ClearRenderTargetView(view,clear);

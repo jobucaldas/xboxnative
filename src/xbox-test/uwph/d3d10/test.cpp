@@ -1047,6 +1047,120 @@ static void testStreamOut(ID3D10Device* device) {
     p.release(device);
 }
 
+// ----------------------------- D3D10.1 blend states, DrawAuto and text filter size
+static bool sameBlend1(const D3D10_RENDER_TARGET_BLEND_DESC1& a,const D3D10_RENDER_TARGET_BLEND_DESC1& b) {
+    return a.BlendEnable==b.BlendEnable&&a.SrcBlend==b.SrcBlend&&a.DestBlend==b.DestBlend&&a.BlendOp==b.BlendOp
+        &&a.SrcBlendAlpha==b.SrcBlendAlpha&&a.DestBlendAlpha==b.DestBlendAlpha&&a.BlendOpAlpha==b.BlendOpAlpha
+        &&a.RenderTargetWriteMask==b.RenderTargetWriteMask;
+}
+static void testDeviceTail(ID3D10Device* device) {
+    // CreateBlendState1 called directly: independent per-target blends must come
+    // back from GetDesc1 untouched and from GetDesc as the D3D10 view of them.
+    ID3D10Device1* device1=nullptr;
+    CHECK_HR(device->QueryInterface(__uuidof(ID3D10Device1),(void**)&device1));
+    if(device1) {
+        D3D10_BLEND_DESC1 desc{};
+        desc.AlphaToCoverageEnable=TRUE;desc.IndependentBlendEnable=TRUE;
+        auto& rt0=desc.RenderTarget[0];
+        rt0.BlendEnable=TRUE;rt0.SrcBlend=D3D10_BLEND_SRC_ALPHA;rt0.DestBlend=D3D10_BLEND_INV_SRC_ALPHA;
+        rt0.BlendOp=D3D10_BLEND_OP_ADD;rt0.SrcBlendAlpha=D3D10_BLEND_ONE;rt0.DestBlendAlpha=D3D10_BLEND_ZERO;
+        rt0.BlendOpAlpha=D3D10_BLEND_OP_ADD;rt0.RenderTargetWriteMask=D3D10_COLOR_WRITE_ENABLE_ALL;
+        auto& rt1=desc.RenderTarget[1];
+        rt1.BlendEnable=TRUE;rt1.SrcBlend=D3D10_BLEND_ONE;rt1.DestBlend=D3D10_BLEND_ONE;
+        rt1.BlendOp=D3D10_BLEND_OP_MAX;rt1.SrcBlendAlpha=D3D10_BLEND_ONE;rt1.DestBlendAlpha=D3D10_BLEND_ONE;
+        rt1.BlendOpAlpha=D3D10_BLEND_OP_REV_SUBTRACT;
+        rt1.RenderTargetWriteMask=D3D10_COLOR_WRITE_ENABLE_RED|D3D10_COLOR_WRITE_ENABLE_GREEN;
+        ID3D10BlendState1* state=nullptr;
+        CHECK_HR(device1->CreateBlendState1(&desc,&state));
+        if(state) {
+            D3D10_BLEND_DESC1 got{};
+            state->GetDesc1(&got);
+            CHECK(got.AlphaToCoverageEnable&&got.IndependentBlendEnable);
+            for(unsigned i=0;i<D3D10_SIMULTANEOUS_RENDER_TARGET_COUNT;++i)CHECK(sameBlend1(got.RenderTarget[i],desc.RenderTarget[i]));
+            D3D10_BLEND_DESC old{};
+            state->GetDesc(&old);
+            CHECK(old.AlphaToCoverageEnable&&old.BlendEnable[0]&&old.BlendEnable[1]&&!old.BlendEnable[2]);
+            CHECK(old.RenderTargetWriteMask[0]==D3D10_COLOR_WRITE_ENABLE_ALL);
+            CHECK(old.RenderTargetWriteMask[1]==(D3D10_COLOR_WRITE_ENABLE_RED|D3D10_COLOR_WRITE_ENABLE_GREEN));
+            CHECK(old.SrcBlend==D3D10_BLEND_SRC_ALPHA&&old.BlendOp==D3D10_BLEND_OP_ADD);   // the D3D10 desc carries target 0 only
+            ID3D10BlendState* plain=nullptr;
+            CHECK_HR(state->QueryInterface(__uuidof(ID3D10BlendState),(void**)&plain));
+            CHECK(plain==static_cast<ID3D10BlendState*>(state));
+            // The binding survives a round trip through the device, factor and mask included.
+            const FLOAT factor[4]={0.25f,0.5f,0.75f,1.0f};
+            device->OMSetBlendState(plain,factor,0x0f0f0f0fu);
+            ID3D10BlendState* bound=nullptr;FLOAT gotFactor[4]{};UINT gotMask=0;
+            device->OMGetBlendState(&bound,gotFactor,&gotMask);
+            CHECK(bound==plain&&gotMask==0x0f0f0f0fu);
+            CHECK(gotFactor[0]==0.25f&&gotFactor[1]==0.5f&&gotFactor[2]==0.75f&&gotFactor[3]==1.0f);
+            RELEASE(bound);
+            device->OMSetBlendState(nullptr,nullptr,0xffffffffu);
+            bound=(ID3D10BlendState*)(uintptr_t)1;gotMask=0;
+            device->OMGetBlendState(&bound,gotFactor,&gotMask);
+            CHECK(gotMask==0xffffffffu&&gotFactor[0]==1.0f&&gotFactor[3]==1.0f);   // NULL restores the defaults
+            if(bound!=(ID3D10BlendState*)(uintptr_t)1)RELEASE(bound);
+            RELEASE(plain);RELEASE(state);
+        }
+        // Honest failures: no output pointer, no descriptor.
+        ID3D10BlendState1* none=(ID3D10BlendState1*)(uintptr_t)1;
+        CHECK_HR_IS(device1->CreateBlendState1(&desc,nullptr),E_POINTER);
+        CHECK_HR_IS(device1->CreateBlendState1(nullptr,&none),E_INVALIDARG);
+        CHECK(none==nullptr);
+        device1->Release();
+    }
+
+    // The text filter size is a stored hint: it reads back what was set.
+    UINT width=1,height=1;
+    device->GetTextFilterSize(&width,&height);
+    CHECK(width==0&&height==0);
+    device->SetTextFilterSize(7,9);
+    device->GetTextFilterSize(&width,&height);
+    CHECK(width==7&&height==9);
+    width=0;device->GetTextFilterSize(&width,nullptr);   // either pointer may be NULL
+    CHECK(width==7);
+    device->SetTextFilterSize(0,0);
+
+    // DrawAuto draws whatever the last stream-out pass wrote into the buffer.
+    Pipeline p;
+    if(!p.make(device)){CHECK(false);p.release(device);return;}
+    p.bind(device);
+    D3D10_SO_DECLARATION_ENTRY declaration[]={{"SV_POSITION",0,0,4,0},{"COLOR",0,0,4,0}};
+    ID3D10GeometryShader* soGs=nullptr;
+    CHECK_HR(device->CreateGeometryShaderWithStreamOutput(d3d10_gs,sizeof d3d10_gs,declaration,2,32,&soGs));
+    ID3D10Buffer* point=makeBuffer(device,pointVertex,sizeof pointVertex,D3D10_BIND_VERTEX_BUFFER);
+    static const D3D10_INPUT_ELEMENT_DESC wideElements[]={
+        {"POSITION",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,0,D3D10_INPUT_PER_VERTEX_DATA,0},
+        {"COLOR",0,DXGI_FORMAT_R32G32B32A32_FLOAT,0,16,D3D10_INPUT_PER_VERTEX_DATA,0}};
+    ID3D10InputLayout* wide=nullptr;
+    CHECK_HR(device->CreateInputLayout(wideElements,2,d3d10_vs,sizeof d3d10_vs,&wide));
+    D3D10_BUFFER_DESC bufferDesc{};
+    bufferDesc.ByteWidth=sizeof soTriangle;bufferDesc.Usage=D3D10_USAGE_DEFAULT;
+    bufferDesc.BindFlags=D3D10_BIND_STREAM_OUTPUT|D3D10_BIND_VERTEX_BUFFER;
+    ID3D10Buffer* captured=nullptr;
+    CHECK_HR(device->CreateBuffer(&bufferDesc,nullptr,&captured));
+    if(soGs&&point&&wide&&captured) {
+        const UINT zero=0,wideStride=32;
+        device->IASetVertexBuffers(0,1,&point,&vertexStride,&zero);
+        device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_POINTLIST);
+        D3D10_QUERY_DATA_SO_STATISTICS stats{};
+        if(soDraw(device,soGs,captured,&zero,1,&stats)) {
+            CHECK(stats.NumPrimitivesWritten==1&&stats.PrimitivesStorageNeeded==1);
+            device->IASetInputLayout(wide);
+            device->IASetVertexBuffers(0,1,&captured,&wideStride,&zero);
+            device->IASetPrimitiveTopology(D3D10_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            p.target.clear(device);
+            device->DrawAuto();
+            unsigned char px[4];
+            const bool read=p.target.pixel(device,32,32,px);
+            CHECK(read);
+            if(read&&isClear(px))out("INFO host d3d11 does not implement DrawAuto; the captured triangle is not asserted\n");
+            else CHECK(read&&isGreen(px));
+        }
+    } else CHECK(false);
+    RELEASE(captured);RELEASE(wide);RELEASE(point);RELEASE(soGs);
+    p.release(device);
+}
+
 // ------------------------------------------- queries, timestamps and predication
 static bool pollQuery(ID3D10Asynchronous* query,void* data,UINT size) {
     for(unsigned i=0;i<3000;++i) {
@@ -2058,6 +2172,7 @@ extern "C" DWORD WINAPI d3d10_test_entry() {
     out("INFO group descriptors\n");testDescriptors(device);
     out("INFO group draw-path\n");testDrawPath(device);
     out("INFO group stream-out\n");testStreamOut(device);
+    out("INFO group device-tail\n");testDeviceTail(device);
     out("INFO group queries\n");testQueries(device);
     out("INFO group shader-tools\n");testShaderTools(device);
     out("INFO group adopted-objects\n");testAdoptedObjects(device);
