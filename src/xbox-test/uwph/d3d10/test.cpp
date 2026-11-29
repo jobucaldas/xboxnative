@@ -1097,11 +1097,13 @@ static void testDeviceTail(ID3D10Device* device) {
             device->OMSetBlendState(nullptr,nullptr,0xffffffffu);
             bound=(ID3D10BlendState*)(uintptr_t)1;gotMask=0;
             device->OMGetBlendState(&bound,gotFactor,&gotMask);
-            CHECK(gotMask==0xffffffffu&&gotFactor[0]==1.0f&&gotFactor[3]==1.0f);   // NULL restores the defaults
+            CHECK(bound==nullptr&&gotMask==0xffffffffu&&gotFactor[0]==1.0f&&gotFactor[3]==1.0f);   // NULL restores the defaults
             if(bound!=(ID3D10BlendState*)(uintptr_t)1)RELEASE(bound);
             RELEASE(plain);RELEASE(state);
         }
-        // Honest failures: no output pointer, no descriptor.
+        // Honest failures: NULL output pointer asserts the shim's uniform creator
+        // policy (E_POINTER, matching other shim creators, not D3D11 validate-only
+        // S_FALSE); NULL descriptor returns E_INVALIDARG and clears the out pointer.
         ID3D10BlendState1* none=(ID3D10BlendState1*)(uintptr_t)1;
         CHECK_HR_IS(device1->CreateBlendState1(&desc,nullptr),E_POINTER);
         CHECK_HR_IS(device1->CreateBlendState1(nullptr,&none),E_INVALIDARG);
@@ -1153,7 +1155,21 @@ static void testDeviceTail(ID3D10Device* device) {
             unsigned char px[4];
             const bool read=p.target.pixel(device,32,32,px);
             CHECK(read);
-            if(read&&isClear(px))out("INFO host d3d11 does not implement DrawAuto; the captured triangle is not asserted\n");
+            // Probe the host D3D11 context directly so a broken shim DrawAuto
+            // forwarder still fails on hosts whose D3D11 implements DrawAuto.
+            ID3D11Device* native=nullptr;ID3D11DeviceContext* nativeContext=nullptr;
+            CHECK_HR(device->QueryInterface(__uuidof(ID3D11Device),(void**)&native));
+            if(native)native->GetImmediateContext(&nativeContext);
+            bool nativeDrew=false;
+            if(nativeContext) {
+                p.target.clear(device);
+                nativeContext->DrawAuto();
+                unsigned char nativePx[4];
+                nativeDrew=p.target.pixel(device,32,32,nativePx)&&isGreen(nativePx);
+            }
+            RELEASE(nativeContext);RELEASE(native);
+            if(read&&isClear(px)&&!nativeDrew)
+                out("INFO host d3d11 does not implement DrawAuto; the captured triangle is not asserted\n");
             else CHECK(read&&isGreen(px));
         }
     } else CHECK(false);

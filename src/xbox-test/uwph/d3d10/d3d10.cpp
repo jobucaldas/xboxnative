@@ -1311,7 +1311,7 @@ struct Device : d3dshim::Base, ID3D10Device1 {
         d3dshim::noteOnce("D3D10 shim: shared resources are not supported on this platform");
         return E_NOTIMPL;
     }
-    // D3D11 has no text filter; the size is a hint a guest reads back, so keep it.
+    // D3D11 has no text filter and D3D10 does not clamp it; keep the guest hint.
     void STDMETHODCALLTYPE SetTextFilterSize(UINT width,UINT height) override { textFilter[0]=width;textFilter[1]=height; }
     void STDMETHODCALLTYPE GetTextFilterSize(UINT* width,UINT* height) override {
         if(width)*width=textFilter[0];
