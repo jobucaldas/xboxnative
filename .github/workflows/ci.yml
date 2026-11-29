@@ -110,6 +110,8 @@ jobs:
           /tmp/steam-matchmaking-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_host_test.cpp -o /tmp/steam-host-test
           /tmp/steam-host-test
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_ownership_gate_test.cpp -o /tmp/steam-ownership-gate-test
+          /tmp/steam-ownership-gate-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_persona_test.cpp -o /tmp/steam-persona-test
           /tmp/steam-persona-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/game_library_test.cpp -o /tmp/game-library-test
@@ -417,6 +419,10 @@ jobs:
       # d3d11 default mode takes an unhandled page fault inside the test exe.
       - name: multimedia timer regression
         run: bash src/xbox-test/audio/timer-test.sh
+      # Guest IPC gate (#178), Wine only: pipe, mapping and events across real
+      # processes. It does not close the console gate.
+      - name: guest IPC gate (named pipe, shared memory, events)
+        run: bash src/xbox-test/uwph/kernel32/test.sh ipc_gate
   diag-fixtures:
     runs-on: ubuntu-latest
     steps:
