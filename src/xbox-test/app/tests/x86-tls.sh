@@ -126,3 +126,26 @@ if "$tmp/x86-guest" "$tmp/fixture-tls.exe" >/dev/null 2>&1; then
   echo "X86-TLS FAIL: unpatched binary passed; fixture does not exercise the TLS path"; exit 1
 fi
 echo "X86-TLS PASS: negative control faults without the TLS directory (fixture exercises the path)"
+
+# A DLL loaded by LoadLibrary after start gets its own TLS slot (SteamStub loads
+# the staged steamclient.dll this way). The exe has no TLS of its own.
+flags=(-O1 -Wall -Wextra -Werror -Wno-attributes -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables -mno-sse -mno-mmx -mno-80387 -nostdlib)
+"$cc32" "${flags[@]}" -shared -Wl,--entry,_DllMain@12 -Wl,--kill-at -Wl,--image-base,0x20000000 \
+  -o "$tmp/tls-dll.dll" "$here/x86-tls/fixture-thread-tls-dll.c"
+"$cc32" "${flags[@]}" -Wl,--entry,_fixture_runtime_tls_start@0 -Wl,--subsystem,console -Wl,--image-base,0x400000 \
+  -o "$tmp/fixture-runtime-tls.exe" "$here/x86-tls/fixture-runtime-tls.c" -lkernel32 -lmsvcrt
+python3 -I - "$tmp/tls-dll.dll" "$("$nm32" "$tmp/tls-dll.dll" | awk '$3=="_tls_dir"{print "0x"$1}')" <<'PY'
+import struct, sys
+path, sym = sys.argv[1], int(sys.argv[2], 0)
+b = bytearray(open(path, 'rb').read())
+pe = struct.unpack_from('<I', b, 0x3c)[0]
+base = struct.unpack_from('<I', b, pe + 24 + 28)[0]
+off = pe + 24 + 96 + 9 * 8
+assert struct.unpack_from('<II', b, off) == (0, 0)
+struct.pack_into('<II', b, off, sym - base, 24)
+open(path, 'wb').write(b)
+PY
+"${CXX:-c++}" -std=c++17 -O2 -mno-red-zone -Wall -Wextra -Werror "$here/x86-thread-tls.cpp" -o "$tmp/x86-runtime-tls"
+set +e; raw=$("$tmp/x86-runtime-tls" "$tmp/fixture-runtime-tls.exe" "$tmp" 2>&1); rc=$?; set -e
+[[ $rc -eq 0 ]] && grep -q '^x86-tls: runtime DLL TLS ok$' <<<"$raw" || { echo "X86-TLS FAIL: runtime-loaded DLL TLS (driver exit $rc)"; echo "$raw"; exit 1; }
+echo "X86-TLS PASS: a DLL loaded by LoadLibrary after start gets its TLS slot on the loading thread and on a new thread"
