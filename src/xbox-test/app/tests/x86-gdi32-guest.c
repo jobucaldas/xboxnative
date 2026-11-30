@@ -4,7 +4,7 @@
 
 static void fail(unsigned code) { ExitProcess(code); }
 static unsigned custom_messages;
-static LRESULT CALLBACK gdi_window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) { (void)window; (void)wp; (void)lp; if(message==WM_APP+7){++custom_messages;PostQuitMessage(0);}return 0; }
+static LRESULT CALLBACK gdi_window_proc(HWND window, UINT message, WPARAM wp, LPARAM lp) { (void)window; (void)wp; (void)lp; if(message==WM_NCCREATE)return TRUE; if(message==WM_APP+7){++custom_messages;PostQuitMessage(0);}return 0; }
 void WINAPI entry(void) {
     WNDCLASSEXA wc = {0}; wc.cbSize=sizeof(wc); wc.lpfnWndProc=gdi_window_proc; wc.lpszClassName="X86GDIWindow";
     if (!RegisterClassExA(&wc)) fail(1);

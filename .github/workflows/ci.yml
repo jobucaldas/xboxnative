@@ -86,6 +86,7 @@ jobs:
           python3 -m unittest discover -s src/xbox-test/kit -p 'test_*.py'
           python3 -m unittest src/tools/tests/test_pe_drop_empty_pdata.py
           python3 -I src/tools/tests/test_steam_provider_exports.py
+          python3 -I src/tools/tests/test_gen_x86_spec_thunks.py
           python3 -m unittest discover -s src/xbox-test/uwph/display -p 'test_*.py'
           python3 -I -m unittest discover -s src/tools/xbox/tests -p 'test_load_config.py'
           python3 -m unittest src/xbox-test/audio/tests/test_audit_imports.py
@@ -533,4 +534,10 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-cxxrt.sh
       - name: "x86 C++ runtime fixture, wine cross-check (skips when wine cannot run PE32)"
         run: bash src/xbox-test/app/tests/x86-cxxrt.sh --wine
+      - name: "x86 PEB.Ldr module lists and per-thread TEB32"
+        run: bash src/xbox-test/app/tests/x86-ldr.sh
+      - name: "x86 guest WndProc callbacks, CREATESTRUCT, subclassing and vetoes"
+        run: bash src/xbox-test/app/tests/x86-wndproc.sh
+      - name: "x86 Wine .spec thunk signatures, typed binders and mismatch rejection"
+        run: bash src/xbox-test/app/tests/x86-spec-thunks.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

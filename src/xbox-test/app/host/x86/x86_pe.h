@@ -5,11 +5,13 @@
 // minimal TEB32/PEB32 + stack a CRT-free entry point needs. Imports outside the
 // allowlist are bound to stubs that Fault when *called* (never silently stubbed).
 #pragma once
+#include <atomic>
 #include <map>
 #include <tuple>
 #include "../../gap_summary.h"
 #include "../wxl_pe32.h"
 #include "x86_cpu.h"
+#include "x86_ldr.h"
 #include "apiset.h"
 namespace x86 {
 // Guest layout (all fixed, outside every ImageBase a normal exe uses).
@@ -311,9 +313,13 @@ inline DllSource make_d3dx9_source(const DllReader& game, const DllReader& runti
 }
 // One loaded DLL: the mapped image plus the LoadLibrary refcount. Guest
 // FreeLibrary unmaps the image when this count reaches zero.
+// Order in which load_dll reserved modules: an importer is reserved before the
+// DLLs it imports, which is the order PEB.Ldr's InLoadOrderModuleList reports.
+inline uint64_t next_map_index() { static std::atomic<uint64_t> serial{0}; return ++serial; }
 struct Dll {
     Image image;
     unsigned refs = 1;
+    uint64_t map_index = 0;
     bool disable_thread_library_calls = false;
     std::string host_name;  // as the guest asked for it, for GetProcAddress diagnostics
 };
@@ -405,6 +411,7 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
         if (self->image.base) return *self;  // already mapped: reuse, as the loader does
         self->image.base = load_base;
         self->refs = 1;
+        self->map_index = next_map_index();
     }
     try {
     Image img = load_pe32(mem, table, reg, file, load_base);
@@ -562,6 +569,7 @@ inline void init_process(Memory& mem, Cpu& cpu, const Image& img, uint32_t pid =
     mem.w32(TEB_ADDR + 0x20, pid); mem.w32(TEB_ADDR + 0x24, tid);
     mem.w32(TEB_ADDR + 0x30, PEB_ADDR);           // ProcessEnvironmentBlock
     mem.w32(PEB_ADDR + 0x08, img.base);           // ImageBaseAddress
+    mem.w32(PEB_ADDR + 0x0C, Ldr::map(mem));      // Ldr: empty lists until Guest::sync_ldr lists the modules
     mem.w32(PEB_ADDR + 0x18, 0x50000000u);        // ProcessHeap (GetProcessHeap pseudo-handle)
     mem.w32(PEB_ADDR + 0xA4, 10); mem.w32(PEB_ADDR + 0xA8, 0);  // OSMajorVersion/OSMinorVersion
     cpu.fs_base = TEB_ADDR; cpu.reg[ESP] = STACK_TOP - 16; cpu.eip = img.entry;

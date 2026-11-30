@@ -311,6 +311,10 @@ static void test_u32c_routes() {
 
     // GetWindowThreadProcessId: guest ids only. The creating guest thread owns the window, the process id is the guest's.
     const uint32_t wc = 0x5000, class_name = 0x12000;  // above 0xffff, or the class name reads as an atom
+    // CreateWindowExW sends WM_NCCREATE and WM_CREATE to the class's guest WndProc: this one is `mov eax, 1; ret 16`.
+    mem.map(0x401000, 4096, PROT_R | PROT_W);
+    const uint8_t window_proc[] = {0xB8, 1, 0, 0, 0, 0xC2, 0x10, 0};
+    mem.write_bytes(0x401000, window_proc, sizeof window_proc); mem.protect(0x401000, 4096, PROT_R | PROT_X);
     put_wide(mem, class_name, u"U32cWindow"); mem.w32(wc, 48); mem.w32(wc + 8, 0x401000); mem.w32(wc + 40, class_name);
     CHECK(u32("RegisterClassExW", {wc}) != 0);
     mem.w32(guest.cur_teb + 0x24, 0x3333);
