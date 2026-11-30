@@ -462,6 +462,49 @@ int main(){
   host.native_events = {};
  }
 
+ // kernel32 file mappings (pagefile-backed): the SteamStub wrapper probes OpenFileMappingA for a running client.
+ {
+  const struct { const char* name; unsigned argc; } mapping_routes[]={{"createfilemappinga",6},{"createfilemappingw",6},{"openfilemappinga",3},{"openfilemappingw",3},{"mapviewoffile",5},{"mapviewoffileex",6}};
+  for(const auto& r:mapping_routes){auto it=reg.map.find({"kernel32.dll",r.name});CHECK(it!=reg.map.end());if(it!=reg.map.end())CHECK(it->second.argc==r.argc&&it->second.conv==Conv::Stdcall);}
+  const uint32_t kInvalid=0xffffffffu,kRead=2,kReadWrite=4,kWrite=2,kCopy=1,kMapRead=4;
+  auto faults=[&](const char* n,std::initializer_list<uint32_t> a){try{call(n,a);}catch(const Fault&){return true;}return false;};
+  const uint32_t nameA=g.put_str("map-a"),nameW=g.put_wstr(u"map-a");
+  CHECK(call("openfilemappinga",{kMapRead,0,nameA})==0);CHECK(call("getlasterror",{})==2);
+  CHECK(call("openfilemappinga",{kMapRead,0,0})==0);CHECK(call("getlasterror",{})==87);
+  uint32_t ev=call("createeventa",{0,1,0,g.put_str("map-event")});CHECK(ev!=0);
+  CHECK(call("openfilemappinga",{kMapRead,0,g.put_str("map-event")})==0);CHECK(call("getlasterror",{})==6);
+  CHECK(call("createfilemappinga",{kInvalid,0,kReadWrite,0,0x20000,g.put_str("map-event")})==0);CHECK(call("getlasterror",{})==6);
+  CHECK(call("createfilemappinga",{kInvalid,0,kReadWrite,0,0,nameA})==0);CHECK(call("getlasterror",{})==87);
+  CHECK(call("createfilemappinga",{0x1234,0,kReadWrite,0,0x1000,0})==0);CHECK(call("getlasterror",{})==6);
+  CHECK(call("setlasterror",{55})==0);uint32_t m1=call("createfilemappinga",{kInvalid,0,kReadWrite,0,0x20000,nameA});CHECK(m1!=0);CHECK(call("getlasterror",{})==0);
+  uint32_t m2=call("createfilemappingw",{kInvalid,0,kReadWrite,0,0x20000,nameW});CHECK(m2!=0&&m2!=m1);CHECK(call("getlasterror",{})==183);
+  uint32_t m3=call("openfilemappingw",{kMapRead,0,nameW});CHECK(m3!=0&&m3!=m1&&m3!=m2);
+  uint32_t v=call("mapviewoffile",{m1,kWrite,0,0,0});CHECK(v!=0&&(v&0xffff)==0);CHECK(mem.r32(v)==0&&mem.r32(v+0x1fffc)==0);
+  mem.w32(v,0xdeadbeefu);mem.w32(v+0x1fffc,0xcafef00du);
+  CHECK(faults("mapviewoffile",{m3,kMapRead,0,0,0}));
+  CHECK(call("unmapviewoffile",{v})==1);CHECK(!mem.mapped(v));
+  uint32_t r=call("mapviewoffile",{m3,kMapRead,0,0,0});CHECK(r!=0&&mem.r32(r)==0xdeadbeefu&&mem.r32(r+0x1fffc)==0xcafef00du);
+  bool read_only=false;try{mem.w32(r,1);}catch(const Fault&){read_only=true;}CHECK(read_only);
+  CHECK(call("unmapviewoffile",{r})==1);
+  uint32_t cv=call("mapviewoffile",{m1,kCopy,0,0,0});CHECK(cv!=0&&mem.r32(cv)==0xdeadbeefu);mem.w32(cv,7);CHECK(call("unmapviewoffile",{cv})==1);
+  r=call("mapviewoffile",{m1,kMapRead,0,0,0});CHECK(r!=0&&mem.r32(r)==0xdeadbeefu);CHECK(call("unmapviewoffile",{r})==1);
+  uint32_t part=call("mapviewoffile",{m1,kWrite,0,0x10000,0x10000});CHECK(part!=0&&mem.r32(part+0xfffc)==0xcafef00du);CHECK(call("unmapviewoffile",{part})==1);
+  CHECK(call("mapviewoffile",{m1,kWrite,0,0x8000,0})==0);CHECK(call("getlasterror",{})==87);
+  CHECK(call("mapviewoffile",{m1,kWrite,0,0x10000,0x10001})==0);CHECK(call("getlasterror",{})==87);
+  CHECK(call("mapviewoffile",{0x4321,kWrite,0,0,0})==0);CHECK(call("getlasterror",{})==6);
+  CHECK(call("unmapviewoffile",{0x12340000u})==0);CHECK(call("getlasterror",{})==487);
+  uint32_t ro=call("createfilemappinga",{kInvalid,0,kRead,0,0x1000,0});CHECK(ro!=0);
+  CHECK(call("mapviewoffile",{ro,kWrite,0,0,0})==0);CHECK(call("getlasterror",{})==5);
+  CHECK(call("mapviewoffile",{ro,kCopy,0,0,0})==0);CHECK(call("getlasterror",{})==5);
+  uint32_t at=call("mapviewoffileex",{m1,kMapRead,0,0,0x1000,0x50000000u});CHECK(at==0x50000000u);
+  CHECK(faults("mapviewoffileex",{m2,kMapRead,0,0,0x1000,0x50010000u}));  // a second live view of one mapping
+  CHECK(call("unmapviewoffile",{at})==1);
+  CHECK(call("mapviewoffileex",{m1,kMapRead,0,0,0x1000,0x50000800u})==0);CHECK(call("getlasterror",{})==487);
+  CHECK(call("closehandle",{m1})==1);CHECK(call("closehandle",{m2})==1);
+  CHECK(call("openfilemappinga",{kMapRead,0,nameA})!=0);CHECK(call("closehandle",{m3})==1);
+  CHECK(call("closehandle",{ro})==1);CHECK(call("closehandle",{ev})==1);
+ }
+
  std::printf("x86-sync: %d checks, %d failures\n",checks,failures);return failures?1:0;
 }
 #endif

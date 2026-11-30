@@ -247,6 +247,15 @@ struct Guest {
     std::map<uint32_t, SrwObject> srw_locks;  // guest lock address -> current owner(s)
     std::map<uint32_t, uint32_t> sections;  // handle -> size in bytes
     uint32_t section_serial = 0, section_top = 0x64000000u;
+    // kernel32 file mappings: pagefile-backed only. The contents live here between views; a mapping holds
+    // one view at a time because guest pages are not aliased.
+    struct FileMapping { uint32_t size = 0, refs = 0, protect = 0, view = 0; std::u16string name; std::vector<uint8_t> data; };
+    struct FileView { uint32_t id = 0, size = 0, offset = 0; bool copy = false; };
+    std::map<uint32_t, uint32_t> mapping_handles;     // guest handle -> mapping id
+    std::map<uint32_t, FileMapping> mappings;
+    std::map<std::u16string, uint32_t> mapping_names;
+    std::map<uint32_t, FileView> file_views;          // view base -> view
+    uint32_t mapping_serial = 0;
     // Thread bodies CreateThread recorded (handle, start, param); each body
     // runs at the guest's first blocking wait (see the CreateThread comment).
     // The handle rides along so the body's exit code can be recorded under the
@@ -463,6 +472,68 @@ struct Guest {
     bool close_sync(uint32_t h) { auto it=sync_handles.find(h); if(it==sync_handles.end())return false; uint32_t id=it->second; sync_handles.erase(it); auto& o=sync_objects[id]; if(!--o.refs){if(!o.name.empty())sync_names.erase(o.name);
         if(o.native_event)native_event_close(o.native_event);
         sync_objects.erase(id);} return true; }
+    uint32_t add_mapping_handle(uint32_t id) { uint32_t h=0x62000000u+(++mapping_serial);mapping_handles[h]=id;++mappings[id].refs;return h; }
+    // A mapping, and its name, go away once no handle and no view refers to it.
+    void drop_mapping(uint32_t id) { auto& m=mappings[id]; if(m.refs||m.view)return; mapping_names.erase(m.name); mappings.erase(id); }
+    bool close_mapping(uint32_t h) { auto it=mapping_handles.find(h); if(it==mapping_handles.end())return false; uint32_t id=it->second; mapping_handles.erase(it); --mappings[id].refs; drop_mapping(id); return true; }
+    // CreateFileMapping(file, attrs, protect, sizeHigh, sizeLow, name). A name that is already a mapping returns a second handle
+    // to it with ERROR_ALREADY_EXISTS; a name held by another kind of object is ERROR_INVALID_HANDLE.
+    uint32_t create_mapping(Cpu& c, bool wide) {
+        const uint32_t protect=c.arg(2)&0xffu; const uint64_t size=(uint64_t(c.arg(3))<<32)|c.arg(4);
+        if(c.arg(0)!=0xffffffffu) {
+            if(file_handles.count(c.arg(0))) throw Fault(FaultKind::Unsupported,c.eip,c.eip,"CreateFileMapping: file-backed mappings are not supported");
+            set_last_error(6); return 0;
+        }
+        if(protect!=0x02&&protect!=0x04&&protect!=0x08){set_last_error(87);return 0;}
+        if(!size){set_last_error(87);return 0;}
+        if(size>0x10000000ull){set_last_error(8);return 0;}
+        const std::u16string name=c.arg(5)?sync_name(c.arg(5),wide):std::u16string();
+        if(!name.empty()) {
+            auto it=mapping_names.find(name);
+            if(it!=mapping_names.end()){set_last_error(183);return add_mapping_handle(it->second);}
+            if(sync_names.count(name)){set_last_error(6);return 0;}
+        }
+        const uint32_t id=++mapping_serial; FileMapping m; m.size=uint32_t(size); m.protect=protect; m.name=name; mappings[id]=m;
+        if(!name.empty()) mapping_names[name]=id;
+        set_last_error(0); return add_mapping_handle(id);
+    }
+    // OpenFileMapping(access, inherit, name): an absent name is ERROR_FILE_NOT_FOUND, as on a machine where nothing created it.
+    uint32_t open_mapping(Cpu& c, bool wide) {
+        if(!c.arg(2)){set_last_error(87);return 0;}
+        const std::u16string name=sync_name(c.arg(2),wide);
+        auto it=mapping_names.find(name);
+        if(it==mapping_names.end()){set_last_error(sync_names.count(name)?6u:2u);return 0;}
+        if((c.arg(0)&2u)&&mappings[it->second].protect!=0x04){set_last_error(5);return 0;}
+        return add_mapping_handle(it->second);
+    }
+    // MapViewOfFile[Ex](handle, access, offsetHigh, offsetLow, bytes[, base]). access: FILE_MAP_COPY 1, WRITE 2, READ 4.
+    uint32_t map_view(Cpu& c, uint32_t base) {
+        auto h=mapping_handles.find(c.arg(0)); if(h==mapping_handles.end()){set_last_error(6);return 0;}
+        const uint32_t id=h->second, access=c.arg(1), offset=c.arg(3); FileMapping& m=mappings[id];
+        const bool write=(access&2u)!=0, copy=(access&1u)&&!write;
+        if((write&&m.protect!=0x04)||(copy&&m.protect==0x02)){set_last_error(5);return 0;}
+        if(c.arg(2)||(offset&0xffffu)||offset>=m.size){set_last_error(87);return 0;}
+        const uint32_t size=c.arg(4)?c.arg(4):m.size-offset;
+        if(uint64_t(offset)+size>m.size){set_last_error(87);return 0;}
+        if(m.view) throw Fault(FaultKind::Unsupported,c.eip,c.eip,"MapViewOfFile: a second view of one mapping would need shared pages");
+        const uint64_t span=(uint64_t(size)+0xfffu)&~uint64_t(0xfff);
+        uint32_t at=base;
+        if(base){ if((base&0xffffu)||!mem.free_range(base,size)){set_last_error(487);return 0;} }
+        else { at=(section_top+0xffffu)&~0xffffu; if(uint64_t(at)+span>0xfffff000ull){set_last_error(8);return 0;} section_top=uint32_t(at+span); }
+        mem.map(at,size,PROT_R|PROT_W);
+        if(!m.data.empty()) mem.write_bytes(at,m.data.data()+offset,size);
+        if(!write&&!copy) mem.protect(at,size,PROT_R);
+        m.view=at; file_views[at]=FileView{id,size,offset,copy}; set_last_error(0); return at;
+    }
+    // A shared view writes its pages back to the mapping; a copy-on-write view does not.
+    void unmap_view(uint32_t at) {
+        const FileView v=file_views[at]; FileMapping& m=mappings[v.id];
+        if(!v.copy&&(mem.protect_of(at)&PROT_W)) {
+            if(m.data.empty()) m.data.assign(m.size,0);
+            const auto bytes=mem.read_bytes(at,v.size); std::copy(bytes.begin(),bytes.end(),m.data.begin()+v.offset);
+        }
+        mem.unmap(at,v.size); m.view=0; file_views.erase(at); drop_mapping(v.id);
+    }
     uint32_t add_file_handle(uint64_t native) { uint32_t h=0x50000000u+(++file_serial); file_handles[h]=native; return h; }
     bool call_file(Host::FileCall& call) { if(!host.file_call){call.error=120;return false;} host.file_call(call); return call.succeeded; }
     static std::string trim_profile(std::string s) {
@@ -3365,6 +3436,12 @@ inline void Guest::register_all() {
     // OpenEventA opens a same-process named event; process/session namespaces and ACLs are outside this guest.
     reg.add("kernel32.dll", "OpenEventA", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return open_sync(SyncKind::Event,c.arg(2),false); });
     reg.add("kernel32.dll", "OpenEventW", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return open_sync(SyncKind::Event,c.arg(2),true); });
+    reg.add("kernel32.dll", "CreateFileMappingA", Conv::Stdcall, 6, [this](Cpu& c) -> uint32_t { return create_mapping(c,false); });
+    reg.add("kernel32.dll", "CreateFileMappingW", Conv::Stdcall, 6, [this](Cpu& c) -> uint32_t { return create_mapping(c,true); });
+    reg.add("kernel32.dll", "OpenFileMappingA", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return open_mapping(c,false); });
+    reg.add("kernel32.dll", "OpenFileMappingW", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return open_mapping(c,true); });
+    reg.add("kernel32.dll", "MapViewOfFile", Conv::Stdcall, 5, [this](Cpu& c) -> uint32_t { return map_view(c,0); });
+    reg.add("kernel32.dll", "MapViewOfFileEx", Conv::Stdcall, 6, [this](Cpu& c) -> uint32_t { return map_view(c,c.arg(5)); });
     // TLS
     // Windows semantics: TlsAlloc hands out the lowest free slot and zeroes it,
     // TlsFree releases it, TlsGetValue clears LastError on success (callers tell
@@ -3729,6 +3806,7 @@ inline void Guest::register_all() {
     // no-op unmap semantics as NtUnmapViewOfSection and fails with ERROR_INVALID_ADDRESS for any other address.
     reg.add("kernel32.dll", "UnmapViewOfFile", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         const uint32_t addr = c.arg(0);
+        if (file_views.count(addr)) { unmap_view(addr); set_last_error(0); return 1; }
         if (addr >= 0x64000000u && addr < section_top) { set_last_error(0); return 1; }
         set_last_error(487); return 0; });
     // OVERLAPPED is {Internal(NTSTATUS), InternalHigh(bytes), Offset.., hEvent}. A pending status is completed only by the
@@ -4359,6 +4437,7 @@ inline void Guest::register_all() {
         auto it=file_handles.find(c.arg(0));if(it!=file_handles.end()){Host::FileCall q{Host::FileCall::Kind::Close};q.handle=it->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}file_handles.erase(it);return 1;}
         auto find=find_handles.find(c.arg(0));if(find!=find_handles.end()){Host::FileCall q{Host::FileCall::Kind::FindClose};q.handle=find->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}find_handles.erase(find);return 1;}
         if(process_handles.erase(c.arg(0)))return 1;
+        if(close_mapping(c.arg(0)))return 1;
         close_sync(c.arg(0));return 1; });
     // Legacy OpenFile/LZOpenFileA resolve relative paths against cwd for OFSTRUCT/OF_REOPEN and decode once via CP_ACP so guard and host see the exact same wide path.
     auto open_legacy=[this,guard_file,decode_ansi](const char* op,uint32_t namep,uint32_t ofp,uint32_t style)->uint32_t{
