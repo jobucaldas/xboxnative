@@ -1390,6 +1390,32 @@ struct Guest {
     // dependency does not re-attach it (a module attaches exactly once per
     // process, as the Windows loader guarantees).
     std::map<std::string, bool> attached;
+    // A DLL mapped after process start has no slot in the TLS array the loader
+    // built. It takes the next index, its AddressOfIndex word gets that index,
+    // and the running thread (and the main thread) get a fresh array holding the
+    // old blocks plus this DLL's template copy. Threads made later pick it up in
+    // map_thread_teb.
+    void attach_dll_tls(Image& image) {
+        if (std::find(tls_images.begin(), tls_images.end(), &image) != tls_images.end()) return;
+        const uint32_t index = uint32_t(tls_images.size());
+        const uint32_t raw = image.tls.end - image.tls.start;
+        const uint64_t total = uint64_t(raw) + image.tls.zero_fill;
+        if (total > 16u * 1024u * 1024u) throw std::runtime_error("PE32 TLS template exceeds 16 MiB");
+        tls_images.push_back(&image);
+        mem.w32(image.tls.index_ptr, index);
+        const uint32_t tebs[2] = {uint32_t(TEB_ADDR), cur_teb};
+        for (size_t t = 0; t < (cur_teb == TEB_ADDR ? 1u : 2u); ++t) {
+            const uint32_t teb = tebs[t];
+            const uint32_t old_slots = mem.r32(teb + 0x2C);
+            const uint32_t slots = heap.alloc((index + 1) * sizeof(uint32_t));
+            for (uint32_t i = 0; i < index; ++i) mem.w32(slots + i * 4, old_slots ? mem.r32(old_slots + i * 4) : 0);
+            const uint32_t block = heap.alloc(uint32_t(total ? total : 1));
+            for (uint32_t n = 0; n < raw; ++n) mem.w8(block + n, mem.r8(image.tls.start + n));
+            for (uint32_t n = raw; n < total; ++n) mem.w8(block + n, 0);
+            mem.w32(slots + index * 4, block);
+            mem.w32(teb + 0x2C, slots);
+        }
+    }
     void run_new_dll_mains(Cpu& c) {
         for (const auto& name : dll_order) {
             if (attached[name]) continue;
@@ -1397,8 +1423,10 @@ struct Guest {
             // A runtime LoadLibrary gets the same TLS-callback-then-DllMain
             // order as the loader path (run_dll_mains).
             auto dll = dlls.find(name);
-            if (dll != dlls.end() && dll->second.image.tls.present)
+            if (dll != dlls.end() && dll->second.image.tls.present) {
+                attach_dll_tls(dll->second.image);
                 tls_callbacks_call_image(c, dll->second.image, 1 /*DLL_PROCESS_ATTACH*/);
+            }
             auto e = dll_entries.find(name);
             if (e == dll_entries.end()) continue;
             uint32_t base = dlls[name].image.base;
