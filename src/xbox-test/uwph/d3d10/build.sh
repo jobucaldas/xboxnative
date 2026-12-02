@@ -8,7 +8,15 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:?output directory required}"
-mkdir -p "$out"
+stamp_dir="${STAMP_DIR:-$out}"
+mkdir -p "$out" "$stamp_dir"
+stamp_file="$stamp_dir/.d3d10.stamp"
+stamp="$({ sha256sum "$here/d3d10.cpp" "$here/d3d10.def" "$here/../d3dshim/base.h" "${BASH_SOURCE[0]}"; x86_64-w64-mingw32-g++ --version | head -1; } | sha256sum | cut -d' ' -f1)"
+if [ "${FORCE_REBUILD:-0}" != 1 ] && [ -s "$out/d3d10.dll" ] && [ -s "$out/d3d10_1.dll" ] && [ -s "$out/d3d10core.dll" ] && \
+   [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$stamp" ]; then
+  exit 0
+fi
+rm -f "$stamp_file"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 # The mingw import libraries live beside the compiler's own libkernel32.a; ask
@@ -27,7 +35,7 @@ x86_64-w64-mingw32-g++ -c -O2 -std=c++17 -fno-builtin -fno-tree-loop-distribute-
     -Wall -Wextra -Wno-unused-parameter -Wno-cast-function-type \
     "$here/d3d10.cpp" -o "$work/d3d10.obj"
 # CI installs plain lld; development hosts here carry the versioned name.
-link() { lld-link-19 "$@" 2>/dev/null || lld-link "$@"; }
+if command -v lld-link-19 >/dev/null 2>&1; then link() { lld-link-19 "$@"; }; else link() { lld-link "$@"; }; fi
 link /dll /noentry /nodefaultlib /subsystem:windows,6.02 /appcontainer /dynamicbase /nxcompat \
     /def:"$here/d3d10.def" /implib:"$work/d3d10.lib" /out:"$out/d3d10.dll" \
     "$work/d3d10.obj" /libpath:"$mingw_lib" libkernel32.a libuuid.a libd3d11.a libdxgi.a
@@ -57,3 +65,4 @@ cp "$out/d3d10.dll" "$out/d3d10core.dll"
 for name in d3d10.dll d3d10_1.dll d3d10core.dll; do
   python3 -I "$here/../d3d9/check-unwind-data.py" "$out/$name"
 done
+printf '%s\n' "$stamp" > "$stamp_file"

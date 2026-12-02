@@ -2,58 +2,11 @@
 //  Login screen: Steam IAuthenticationService QR login over HTTPS (Windows.Web.Http, normal TLS validation).
 //  Library screen: IPlayerService/GetOwnedGames + Steam CDN covers (WIC decode), D-pad grid, A = real download (steamdl.h).
 // Tokens are stored in LocalState only and are NEVER logged or drawn. Activation args are ignored.
-#define _CRT_SECURE_NO_WARNINGS
-#include <cmath>
-// Multi-store sign-in (Epic / GOG / Amazon). store_qr_pair.h pulls in winsock2.h,
-// which must come before <windows.h> (winsock.h would collide), so it leads.
+#include "pch.h"
+// Multi-store sign-in (Epic / GOG / Amazon). pch.h already pulls in winsock2.h
+// before <windows.h> so store_qr_pair.h does not collide with winsock.h.
 // The store headers are global-scope only: never include them inside play_runtime.
 #include "store_qr_pair.h"
-#include <windows.h>
-#include <d3d11_1.h>
-#include <dxgi1_2.h>
-#include <wincodec.h>
-#include <stdio.h>
-#include <stdarg.h>
-#include <string>
-#include <vector>
-#include <map>
-#include <mutex>
-#include <atomic>
-#include <thread>
-#include <algorithm>
-#include <deque>
-#include <set>
-#include <memory>
-#include <condition_variable>
-#include <functional>
-#include <ctime>
-#include <winrt/base.h>
-#include <winrt/Windows.Foundation.h>
-#include <winrt/Windows.Foundation.Collections.h>
-#include <winrt/Windows.ApplicationModel.Core.h>
-#include <winrt/Windows.ApplicationModel.Activation.h>
-#include <winrt/Windows.UI.Core.h>
-#include <winrt/Windows.UI.Popups.h>
-#include <winrt/Windows.Storage.h>
-#include <winrt/Windows.Storage.Streams.h>
-#include <winrt/Windows.Gaming.Input.h>
-#include <winrt/Windows.UI.Input.h>
-#include <winrt/Windows.Devices.Input.h>
-#include <winrt/Windows.Web.Http.h>
-#include <winrt/Windows.Web.Http.Headers.h>
-#include <winrt/Windows.Data.Json.h>
-#include <winrt/Windows.Networking.h>
-#include <winrt/Windows.Networking.Sockets.h>
-#include <winrt/Windows.System.h>
-// The account picture fallback (UserInformation::GetAccountPicture). The
-// projection ships this header under either casing depending on the SDK, so
-// take whichever one this build has.
-#if __has_include(<winrt/Windows.System.UserProfile.h>)
-#include <winrt/Windows.System.UserProfile.h>
-#else
-#include <winrt/windows.system.userprofile.h>
-#endif
-#include <chrono>
 #include "qrcodegen.hpp"
 #include "store_http.h"
 #include "store_epic.h"
@@ -71,7 +24,6 @@ extern "C" unsigned ZSTD_isError(size_t code);
 #include "playtime.h"
 #include "host/d3d12_diag.h"   // set_trace_requested: the LocalState\d3d12trace.txt probe
 #include "host/d3d12_sm_cap.h"
-#include <xinput.h>
 #include "../uwph/display/gamepad.h"
 #include "../uwph/xinput/gpad.h"
 

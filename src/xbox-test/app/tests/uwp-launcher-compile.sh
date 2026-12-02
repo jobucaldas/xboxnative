@@ -34,7 +34,7 @@ while IFS= read -r line; do
       fi
       ;;
   esac
-done < <(cat "$here/main.cpp" "$here/tests/play-runner.cpp" "$here/tests/play-runner-launch.cpp")
+done < <(cat "$here/pch.h" "$here/main.cpp" "$here/tests/play-runner.cpp" "$here/tests/play-runner-launch.cpp")
 # probe.h includes a build-generated table. One inert row keeps this compile-only
 # check independent of the separately built Wine donor DLLs.
 printf '{"compile-only", "", "", 0},\n' > "$out/obj/donor_imports.generated.h"

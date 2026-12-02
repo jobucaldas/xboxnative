@@ -48,6 +48,16 @@ base=$root/third_party/vulkan-loader-build
 # Source pins, the ICD sources and the toolchain invalidate the tree; packaging edits to this script do not.
 recipe=$(printf '%s\n' "$sha" "$hsha" "$(sha256sum "$icd" "$icddef" | sha256sum)" "${DEFS[*]}" "${SOURCES[*]}" \
   "$(clang-cl --version | head -1)" "$(lld-link --version | head -1)" | sha256sum | cut -c1-16)
+out_stamp="$recipe:$(sha256sum "${BASH_SOURCE[0]}" | awk '{print $1}')"
+if (( build )) && [[ "${FORCE_REBUILD:-0}" != 1 && -f "$out/.vulkan-loader.stamp" \
+   && -s "$out/vulkan-1.dll" && -s "$out/vulkan-null-icd.dll" && -s "$out/vulkan-null-icd.json" \
+   && -s "$out/LICENSE-Vulkan-Loader.txt" && -s "$out/LICENSE-Vulkan-Headers.md" \
+   && -s "$out/SHA256SUMS" && -s "$out/SOURCE.txt" ]] \
+   && [[ "$(cat "$out/.vulkan-loader.stamp")" == "$out_stamp" ]] \
+   && ( cd "$out" && sha256sum -c --quiet SHA256SUMS >/dev/null 2>&1 ); then
+  echo "ok (cached): $out"
+  exit 0
+fi
 work=$base/${sha:0:16}-$recipe
 mkdir -p "$base" "$work" "$out"
 # Both tarballs are named after the same release tag, so each is stored under its pin name.
@@ -72,14 +82,41 @@ fi
 inc=(/I"$xwin/crt/include" /I"$xwin/sdk/include/ucrt" /I"$xwin/sdk/include/um" /I"$xwin/sdk/include/shared")
 libs=(/libpath:"$xwin/crt/lib/x86_64" /libpath:"$xwin/sdk/lib/um/x86_64" /libpath:"$xwin/sdk/lib/ucrt/x86_64")
 mkdir -p "$work/obj"
-for f in "${SOURCES[@]}"; do
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+pids=()
+wait_all() {
+  local rc=0 p
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  pids=()
+  return "$rc"
+}
+compile_loader_obj() {
+  local f=$1
   clang-cl --target=x86_64-pc-windows-msvc /c /MT /O2 /w "${DEFS[@]}" "${inc[@]}" \
     -I"$lsrc/loader" -I"$lsrc/loader/generated" -I"$hsrc/include" \
-    "$lsrc/loader/$f.c" /Fo"$work/obj/$f.obj" || { echo "compile failed: $f" >&2; exit 1; }
+    "$lsrc/loader/$f.c" /Fo"$work/obj/$f.obj.tmp" || { echo "compile failed: $f" >&2; return 1; }
+  mv -f "$work/obj/$f.obj.tmp" "$work/obj/$f.obj"
+}
+for f in "${SOURCES[@]}"; do
+  if [[ "${FORCE_REBUILD:-0}" != 1 && -s "$work/obj/$f.obj" ]]; then
+    continue
+  fi
+  compile_loader_obj "$f" &
+  pids+=($!)
+  if (( ${#pids[@]} >= JOBS )); then
+    head="${pids[0]}"
+    pids=("${pids[@]:1}")
+    if ! wait "$head"; then
+      wait_all || true
+      exit 1
+    fi
+  fi
 done
+wait_all
 echo "ok: compiled ${#SOURCES[@]} loader objects in $work/obj"
 (( build )) || exit 0
-link() { lld-link-19 "$@" 2>/dev/null || lld-link "$@"; }
+lld_bin=$(command -v lld-link-19 || command -v lld-link)
+link() { "$lld_bin" "$@"; }
 rm -rf "$work/bin"; mkdir -p "$work/bin"
 link /dll /nodefaultlib /out:"$work/bin/vulkan-1.dll" /def:"$lsrc/loader/vulkan-1.def" "${libs[@]}" \
   "$work"/obj/*.obj libcmt.lib libvcruntime.lib libucrt.lib onecoreuap.lib \
@@ -102,7 +139,7 @@ for n in vk_icdNegotiateLoaderICDInterfaceVersion vk_icdGetInstanceProcAddr vk_i
   llvm-readobj --coff-exports "$work/bin/vulkan-null-icd.dll" | grep -q "Name: $n\$" \
     || { echo "vulkan-null-icd.dll does not export $n" >&2; exit 1; }
 done
-rm -f "$out"/*.dll "$out"/*.json "$out"/SHA256SUMS "$out"/SOURCE.txt "$out"/LICENSE-*
+rm -f "$out"/.vulkan-loader.stamp "$out"/*.dll "$out"/*.json "$out"/SHA256SUMS "$out"/SOURCE.txt "$out"/LICENSE-*
 cp "$work/bin/vulkan-1.dll" "$work/bin/vulkan-null-icd.dll" "$out/"
 # The loader picks a driver from a JSON manifest; library_path without a directory symbol is used verbatim, so the
 # loader's own LoadLibraryW("vulkan-null-icd.dll") goes through Play's guest search (the runtime directory).
@@ -129,4 +166,5 @@ Modified: no (upstream sources unpatched; the ICD is our own driver)
 Recipe sha256 $recipe
 These DLLs are not part of the xboxnative repository; rebuild them with src/tools/build-vulkan-loader.sh.
 S
+printf '%s\n' "$out_stamp" > "$out/.vulkan-loader.stamp"
 echo "ok: $out"; cat "$out/SHA256SUMS"
