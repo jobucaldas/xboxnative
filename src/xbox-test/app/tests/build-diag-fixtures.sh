@@ -18,98 +18,22 @@
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 out="${1:?output directory required}"
-mkdir -p "$out"
+stamp_dir="${STAMP_DIR:-$out}"
+mkdir -p "$out" "$stamp_dir"
 work=$(mktemp -d "${TMPDIR:-/tmp}/diag-fixtures.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 cc64="${MINGW64_CC:-$(command -v x86_64-w64-mingw32-g++ || true)}"
 [[ -n $cc64 ]] || { echo "build-diag-fixtures: no x86_64-w64-mingw32-g++" >&2; exit 1; }
 mingw_lib=$(dirname "$("$cc64" -print-file-name=libkernel32.a)")
-lld() { lld-link-19 "$@" 2>/dev/null || lld-link "$@"; }
-clangxx() { clang++-19 "$@" 2>/dev/null || clang++ "$@"; }
+lld_bin=$(command -v lld-link-19 || command -v lld-link || true)
+[[ -n $lld_bin ]] || { echo "build-diag-fixtures: no lld-link" >&2; exit 1; }
+clangxx_bin=$(command -v clang++-19 || command -v clang++ || true)
+[[ -n $clangxx_bin ]] || { echo "build-diag-fixtures: no clang++" >&2; exit 1; }
+lld() { "$lld_bin" "$@"; }
+clangxx() { "$clangxx_bin" "$@"; }
 
-# The 64-bit fixtures: no CRT, no exceptions, but WITH unwind tables. Play maps
-# these into the launcher and runs them on the guest thread, so a fault inside
-# one has to be unwindable to that thread's __try/__except or the launcher dies
-# with no crash record (see src/xbox-test/uwph/d3d9/build.sh). A fixture that
-# dies silently would hide the very thing the self-test is there to show.
-fixture_flags=(-O1 -fno-stack-protector -fno-exceptions -fno-rtti)
-common=(/nodefaultlib /subsystem:windows,6.02 /appcontainer /dynamicbase /nxcompat)
-libs=("$mingw_lib/libkernel32.a" "$mingw_lib/libuser32.a")
-
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -fno-builtin -c "$here/play-vulkan-dzn.cpp" -o "$work/vulkan-dzn.obj"
-lld "${common[@]}" /entry:vk_dzn_entry /include:vk_relocation /out:"$out/play-vulkan-dzn.exe" \
-  "$work/vulkan-dzn.obj" "${libs[@]}"
-
-# The draw fixture (research/VULKAN-COVERAGE.md): pipeline + draw + compute +
-# push constants + timeline semaphore + synchronization2 + dynamic rendering,
-# with pixel and buffer readbacks. The SPIR-V is checked in beside the sources
-# (tests/spirv, regenerated with embed-spirv.py) and embedded through
-# tests/vulkan_spirv.h.
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -fno-builtin -c "$here/play-vulkan-draw.cpp" -o "$work/vulkan-draw.obj"
-lld "${common[@]}" /entry:vk_draw_entry /include:vk_draw_relocation /out:"$out/play-vulkan-draw.exe" \
-  "$work/vulkan-draw.obj" "${libs[@]}"
-
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -c "$here/play-d3d9.cpp" -o "$work/d3d9.obj"
-lld "${common[@]}" /entry:d3d9_entry /include:d3d9_relocation /out:"$out/play-d3d9.exe" \
-  "$work/d3d9.obj" "$mingw_lib/libd3d9.a" "${libs[@]}"
-
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -c "$here/play-d3d9-triangle.cpp" -o "$work/d3d9-triangle.obj"
-lld "${common[@]}" /entry:d3d9_triangle_entry /include:d3d9_triangle_relocation /out:"$out/play-d3d9-triangle.exe" \
-  "$work/d3d9-triangle.obj" "$mingw_lib/libd3d9.a" "${libs[@]}"
-
-# The triangle drawn several ways (the dxilconv sampler-fault variants): one
-# guest, the variants ordered so the crash-shaped one runs first and every
-# later one's SELFTEST RESULT line is already out if it still faults.
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -c "$here/play-d3d9-triangle-variants.cpp" -o "$work/d3d9-triangle-variants.obj"
-lld "${common[@]}" /entry:d3d9_triangle_variants_entry /include:d3d9_triangle_variants_relocation /out:"$out/play-d3d9-triangle-variants.exe" \
-  "$work/d3d9-triangle-variants.obj" "$mingw_lib/libd3d9.a" "${libs[@]}"
-
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -c "$here/play-d3d9-textured.cpp" -o "$work/d3d9-textured.obj"
-lld "${common[@]}" /entry:d3d9_textured_entry /include:d3d9_textured_relocation /out:"$out/play-d3d9-textured.exe" \
-  "$work/d3d9-textured.obj" "$mingw_lib/libd3d9.a" "${libs[@]}"
-
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -c "$here/play-d3d10.cpp" -o "$work/d3d10.obj"
-lld "${common[@]}" /entry:d3d10_entry /include:d3d10_relocation /out:"$out/play-d3d10.exe" \
-  "$work/d3d10.obj" "$mingw_lib/libd3d10.a" "$mingw_lib/libdxgi.a" "$mingw_lib/libuuid.a" "${libs[@]}"
-
-# The D3D10 drawing fixture draws with the committed SM4 bytecode (the D3D11
-# fixture's SM5 would be refused by a D3D10 device) and reads every pass back.
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -c "$here/play-d3d10-triangle.cpp" -o "$work/d3d10-triangle.obj"
-lld "${common[@]}" /entry:d3d10tri_entry /include:d3d10tri_relocation /out:"$out/play-d3d10-triangle.exe" \
-  "$work/d3d10-triangle.obj" "$mingw_lib/libd3d10.a" "$mingw_lib/libdxgi.a" "$mingw_lib/libuuid.a" "${libs[@]}"
-
-# The compile fixture proves the donor bridge: D3D10CompileShader through the
-# shim's by-name d3dcompiler_47 load (Play serves the probed Wine donor), the
-# compiled vs_4_0 drawn and read back. Exit 42 only when the compile produced a
-# real DXBC and the draw landed.
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -c "$here/play-d3d10-compile.cpp" -o "$work/d3d10-compile.obj"
-lld "${common[@]}" /entry:d3d10compile_entry /include:d3d10compile_relocation /out:"$out/play-d3d10-compile.exe" \
-  "$work/d3d10-compile.obj" "$mingw_lib/libd3d10.a" "$mingw_lib/libdxgi.a" "$mingw_lib/libuuid.a" "${libs[@]}"
-
-# The OpenGL fixture runs the startup path an SDL3 GL game takes (issue #176): opengl32.dll from the runtime directory (Mesa's d3d12 WGL
-# driver), a pixel format through gdi32's forwarded wgl*, a context, a cleared
-# frame presented with SwapBuffers and a glReadPixels readback. Exit 42 only
-# when the rendered pixel came back; 43 is BLOCKED (never a pass).
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -c "$here/play-opengl.cpp" -o "$work/opengl.obj"
-lld "${common[@]}" /entry:opengl_entry /include:opengl_relocation /out:"$out/play-opengl.exe" \
-  "$work/opengl.obj" "${libs[@]}"
-
-# The D3D11 fixture draws with the committed DXBC and reads the pixels back; it
-# statically imports d3d11.dll, which the console has natively and Play routes.
-# The include path carries the shaders beside the fixture's sources.
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -I"$here" -c "$here/play-d3d11.cpp" -o "$work/d3d11.obj"
-lld "${common[@]}" /entry:d3d_entry /include:d3d_relocation /out:"$out/play-d3d11.exe" \
-  "$work/d3d11.obj" "$mingw_lib/libd3d11.a" "$mingw_lib/libdxgi.a" "$mingw_lib/libdxguid.a" "${libs[@]}"
-
-# The D3D12 fixture draws the same triangle through a minimal PSO and reads it
-# back; it statically imports d3d12.dll, which the console has natively.
-clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" -I"$here" -c "$here/play-d3d12.cpp" -o "$work/d3d12.obj"
-lld "${common[@]}" /entry:d3d12_entry /include:d3d12_relocation /out:"$out/play-d3d12.exe" \
-  "$work/d3d12.obj" "$mingw_lib/libd3d12.a" "$mingw_lib/libdxgi.a" "$mingw_lib/libdxguid.a" "${libs[@]}"
-
-# The 32-bit fixture: a mingw-CRT PE32 program the interpreter runs to exit 42
-# (x86-guest.sh asserts the same binary's stdout and exit code under Wine).
 cc32="${I686_CC:-$(command -v i686-w64-mingw32-gcc || true)}"
 if [[ -z $cc32 ]]; then
   # NixOS: the i686 mingw gcc wrapper lives in the store but is not on PATH.
@@ -120,9 +44,129 @@ extra=()
 for d in /nix/store/*-mcfgthread-i686-w64-mingw32-*/lib; do [[ -d $d ]] && extra+=("-L$d"); done
 rc32="$(dirname "$cc32")/i686-w64-mingw32-windres"
 [[ -x $rc32 ]] || { echo "build-diag-fixtures: no i686-w64-mingw32-windres" >&2; exit 1; }
-# The .rc is preprocessed, and the wrapper's preprocessor is the cross gcc.
-PATH="$(dirname "$cc32"):$PATH" "$rc32" -O coff -I "$here/x86-guest" -i "$here/x86-guest/fixture-crt.rc" -o "$work/fixture-crt.res"
-"$cc32" -O1 -Wall -Wextra -Werror "${extra[@]}" -o "$out/fixture-crt.exe" "$here/x86-guest/fixture-crt.c" "$work/fixture-crt.res" -luser32 -lwinmm -lshlwapi
+
+ver64=$("$clangxx_bin" --version | head -n1)
+ver_lld=$("$lld_bin" --version 2>/dev/null | head -n1 || true)
+ver32=$("$cc32" --version | head -n1)
+
+# The 64-bit fixtures: no CRT, no exceptions, but WITH unwind tables. Play maps
+# these into the launcher and runs them on the guest thread, so a fault inside
+# one has to be unwindable to that thread's __try/__except or the launcher dies
+# with no crash record (see src/xbox-test/uwph/d3d9/build.sh). A fixture that
+# dies silently would hide the very thing the self-test is there to show.
+fixture_flags=(-O1 -fno-stack-protector -fno-exceptions -fno-rtti)
+common=(/nodefaultlib /subsystem:windows,6.02 /appcontainer /dynamicbase /nxcompat)
+libs=("$mingw_lib/libkernel32.a" "$mingw_lib/libuser32.a")
+
+fixture_hash() {
+  local meta=$1; shift
+  {
+    printf '%s\n' "$meta"
+    sha256sum "${BASH_SOURCE[0]}" "$@"
+  } | sha256sum | awk '{print $1}'
+}
+
+build_x64_fixture() {
+  local name=$1 src=$2 entry=$3 reloc=$4 cflags_str=$5 xlibs_csv=$6
+  shift 6
+  local exe="$out/$name.exe" stamp="$stamp_dir/.$name.stamp"
+  local hash
+  hash=$(fixture_hash "$ver64|$ver_lld|$mingw_lib|$entry|$reloc|$cflags_str|$xlibs_csv" "$here/$src" "$@")
+  if [[ "${FORCE_REBUILD:-0}" != 1 && -s "$exe" && -f "$stamp" ]] && [[ "$(cat "$stamp")" == "$hash" ]]; then
+    return 0
+  fi
+  rm -f "$stamp"
+  local cflags=() xlink=() lib
+  if [[ -n $cflags_str ]]; then read -r -a cflags <<< "$cflags_str"; fi
+  if [[ -n $xlibs_csv ]]; then
+    IFS=',' read -r -a _xlibs <<< "$xlibs_csv"
+    for lib in "${_xlibs[@]}"; do xlink+=("$mingw_lib/$lib"); done
+  fi
+  clangxx --target=x86_64-w64-windows-gnu "${fixture_flags[@]}" "${cflags[@]}" -c "$here/$src" -o "$work/$name.obj"
+  lld "${common[@]}" "/entry:$entry" "/include:$reloc" "/out:$work/$name.exe" \
+    "$work/$name.obj" "${xlink[@]}" "${libs[@]}"
+  mv -f "$work/$name.exe" "$exe"
+  printf '%s\n' "$hash" > "$work/$name.hash"
+}
+
+build_crt_fixture() {
+  local name="fixture-crt"
+  local exe="$out/$name.exe" stamp="$stamp_dir/.$name.stamp"
+  local hash
+  hash=$(fixture_hash "$ver32|${extra[*]}" \
+    "$here/x86-guest/fixture-crt.c" "$here/x86-guest/fixture-crt.rc" "$here/x86-guest/fixture-crt.manifest")
+  if [[ "${FORCE_REBUILD:-0}" != 1 && -s "$exe" && -f "$stamp" ]] && [[ "$(cat "$stamp")" == "$hash" ]]; then
+    return 0
+  fi
+  rm -f "$stamp"
+  # The .rc is preprocessed, and the wrapper's preprocessor is the cross gcc.
+  PATH="$(dirname "$cc32"):$PATH" "$rc32" -O coff -I "$here/x86-guest" -i "$here/x86-guest/fixture-crt.rc" -o "$work/$name.res"
+  "$cc32" -O1 -Wall -Wextra -Werror "${extra[@]}" -o "$work/$name.exe" "$here/x86-guest/fixture-crt.c" "$work/$name.res" -luser32 -lwinmm -lshlwapi
+  mv -f "$work/$name.exe" "$exe"
+  printf '%s\n' "$hash" > "$work/$name.hash"
+}
+
+pids=()
+wait_all() {
+  local rc=0 p
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  pids=()
+  return "$rc"
+}
+launch() {
+  "$@" &
+  pids+=($!)
+  if (( ${#pids[@]} >= JOBS )); then
+    local head="${pids[0]}"
+    pids=("${pids[@]:1}")
+    if ! wait "$head"; then
+      wait_all || true
+      exit 1
+    fi
+  fi
+}
+
+launch build_x64_fixture play-vulkan-dzn play-vulkan-dzn.cpp vk_dzn_entry vk_relocation "-fno-builtin" ""
+# The draw fixture (research/VULKAN-COVERAGE.md): pipeline + draw + compute +
+# push constants + timeline semaphore + synchronization2 + dynamic rendering,
+# with pixel and buffer readbacks. The SPIR-V is checked in beside the sources
+# (tests/spirv, regenerated with embed-spirv.py) and embedded through
+# tests/vulkan_spirv.h.
+launch build_x64_fixture play-vulkan-draw play-vulkan-draw.cpp vk_draw_entry vk_draw_relocation "-fno-builtin" "" "$here/vulkan_spirv.h"
+launch build_x64_fixture play-d3d9 play-d3d9.cpp d3d9_entry d3d9_relocation "" "libd3d9.a"
+launch build_x64_fixture play-d3d9-triangle play-d3d9-triangle.cpp d3d9_triangle_entry d3d9_triangle_relocation "" "libd3d9.a"
+# The triangle drawn several ways (the dxilconv sampler-fault variants): one
+# guest, the variants ordered so the crash-shaped one runs first and every
+# later one's SELFTEST RESULT line is already out if it still faults.
+launch build_x64_fixture play-d3d9-triangle-variants play-d3d9-triangle-variants.cpp d3d9_triangle_variants_entry d3d9_triangle_variants_relocation "" "libd3d9.a"
+launch build_x64_fixture play-d3d9-textured play-d3d9-textured.cpp d3d9_textured_entry d3d9_textured_relocation "" "libd3d9.a"
+launch build_x64_fixture play-d3d10 play-d3d10.cpp d3d10_entry d3d10_relocation "" "libd3d10.a,libdxgi.a,libuuid.a"
+# The D3D10 drawing fixture draws with the committed SM4 bytecode (the D3D11
+# fixture's SM5 would be refused by a D3D10 device) and reads every pass back.
+launch build_x64_fixture play-d3d10-triangle play-d3d10-triangle.cpp d3d10tri_entry d3d10tri_relocation "" "libd3d10.a,libdxgi.a,libuuid.a" "$here/d3d10_bytecode.h"
+# The compile fixture proves the donor bridge: D3D10CompileShader through the
+# shim's by-name d3dcompiler_47 load (Play serves the probed Wine donor), the
+# compiled vs_4_0 drawn and read back. Exit 42 only when the compile produced a
+# real DXBC and the draw landed.
+launch build_x64_fixture play-d3d10-compile play-d3d10-compile.cpp d3d10compile_entry d3d10compile_relocation "" "libd3d10.a,libdxgi.a,libuuid.a"
+# The OpenGL fixture runs the startup path an SDL3 GL game takes (issue #176): opengl32.dll from the runtime directory (Mesa's d3d12 WGL
+# driver), a pixel format through gdi32's forwarded wgl*, a context, a cleared
+# frame presented with SwapBuffers and a glReadPixels readback. Exit 42 only
+# when the rendered pixel came back; 43 is BLOCKED (never a pass).
+launch build_x64_fixture play-opengl play-opengl.cpp opengl_entry opengl_relocation "" ""
+# The D3D11 fixture draws with the committed DXBC and reads the pixels back; it
+# statically imports d3d11.dll, which the console has natively and Play routes.
+# The include path carries the shaders beside the fixture's sources.
+launch build_x64_fixture play-d3d11 play-d3d11.cpp d3d_entry d3d_relocation "-I$here" "libd3d11.a,libdxgi.a,libdxguid.a" \
+  "$here/wine_probe.h" "$here/../../uwph/host/shaders/triangle_bytecode.h" "$here/../../uwph/host/shaders/stage_bytecode.h" "$here/../../uwph/host/shaders/depth_bytecode.h" "$here/d3d10_bytecode.h"
+# The D3D12 fixture draws the same triangle through a minimal PSO and reads it
+# back; it statically imports d3d12.dll, which the console has natively.
+launch build_x64_fixture play-d3d12 play-d3d12.cpp d3d12_entry d3d12_relocation "-I$here" "libd3d12.a,libdxgi.a,libdxguid.a" \
+  "$here/../../uwph/host/shaders/triangle_bytecode.h" "$here/compute_bytecode.h" "$here/dxil_bytecode.h"
+# The 32-bit fixture: a mingw-CRT PE32 program the interpreter runs to exit 42
+# (x86-guest.sh asserts the same binary's stdout and exit code under Wine).
+launch build_crt_fixture
+wait_all
 
 # A fixture that does not fit the package's budget is a build failure, not a
 # surprise on the console.
@@ -135,5 +179,12 @@ done
 # report nothing at all. Gate the images the guest thread runs.
 for f in "$out"/play-*.exe; do
   python3 -I "$here/../../uwph/d3d9/check-unwind-data.py" "$f"
+done
+
+# Commit stamps only after all builds and gates pass.
+for h in "$work"/*.hash; do
+  [[ -f $h ]] || continue
+  base=$(basename "$h" .hash)
+  mv -f "$h" "$stamp_dir/.$base.stamp"
 done
 ls -l "$out"

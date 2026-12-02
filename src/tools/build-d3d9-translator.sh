@@ -38,10 +38,19 @@ for t in x86_64-w64-mingw32-g++ curl tar sha256sum patch; do
   command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }
 done
 # CI installs plain lld; development hosts here carry the versioned name.
-link() { lld-link-19 "$@" 2>/dev/null || lld-link "$@"; }
-command -v lld-link-19 >/dev/null || command -v lld-link >/dev/null || { echo "missing tool: lld-link" >&2; exit 2; }
+lld_bin=$(command -v lld-link-19 || command -v lld-link || true)
+[[ -n $lld_bin ]] || { echo "missing tool: lld-link" >&2; exit 2; }
+link() { "$lld_bin" "$@"; }
+stamp_key="$sha $recipe $(x86_64-w64-mingw32-g++ --version | head -1) $("$lld_bin" --version 2>/dev/null | head -1 || true)"
+if [[ "${FORCE_REBUILD:-0}" != 1 && -f "$out/.d3d9translator.stamp" && -s "$out/d3d9translator.dll" \
+   && -s "$out/SHA256SUMS" && -s "$out/SOURCE.txt" ]] \
+   && [[ "$(cat "$out/.d3d9translator.stamp")" == "$stamp_key" ]] \
+   && ( cd "$out" && sha256sum -c --quiet SHA256SUMS >/dev/null 2>&1 ); then
+  echo "ok (cached): $out"
+  exit 0
+fi
 mkdir -p "$work" "$out"
-rm -f "$out"/d3d9translator.dll "$out"/SHA256SUMS "$out"/SOURCE.txt   # never leave a DLL from an older pin next to new labels
+rm -f "$out"/.d3d9translator.stamp "$out"/d3d9translator.dll "$out"/SHA256SUMS "$out"/SOURCE.txt   # never leave a DLL from an older pin next to new labels
 if [[ ! -f $tar ]]; then curl -fsSL -o "$tar.part" "$url"; mv "$tar.part" "$tar"; fi
 echo "$sha  $tar" | sha256sum -c - >/dev/null || { echo "SHA-256 mismatch for $tar; deleting" >&2; rm -f "$tar"; exit 1; }
 src=$work/dxup-7cce9ee7ddecadbf58f12f74547dc1bf1e09c5f7   # the tarball's own top directory
@@ -83,14 +92,35 @@ if ! echo '#include <memory>' | x86_64-w64-mingw32-g++ -x c++ -fsyntax-only - >/
   [[ -n $mcfg_inc ]] || { echo "mcfgthread headers not found (needed by <memory> in the donor's headers)" >&2; exit 2; }
   mcfg_flags=(-I"$mcfg_inc")
 fi
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
+pids=()
+wait_all() {
+  local rc=0 p
+  for p in "${pids[@]}"; do wait "$p" || rc=1; done
+  pids=()
+  return "$rc"
+}
+launch_cc() {
+  "$@" &
+  pids+=($!)
+  if (( ${#pids[@]} >= JOBS )); then
+    local head="${pids[0]}"
+    pids=("${pids[@]:1}")
+    if ! wait "$head"; then
+      wait_all || true
+      exit 1
+    fi
+  fi
+}
 for f in "$src"/src/dx9asm/dx9asm_*.cpp "$src"/src/dx9asm/dxbc_*.cpp \
          "$src"/src/util/shared_conversions.cpp "$src"/src/extern/gpuopen/DXBCChecksum.cpp; do
-  x86_64-w64-mingw32-g++ "${flags[@]}" -I"$src/src" "${mcfg_flags[@]}" -o "$obj/$(basename "${f%.cpp}").o" "$f"
+  launch_cc x86_64-w64-mingw32-g++ "${flags[@]}" -I"$src/src" "${mcfg_flags[@]}" -o "$obj/$(basename "${f%.cpp}").o" "$f"
 done
 for f in entry support libc; do
-  x86_64-w64-mingw32-g++ "${flags[@]}" -I"$src/src" "${mcfg_flags[@]}" \
+  launch_cc x86_64-w64-mingw32-g++ "${flags[@]}" -I"$src/src" "${mcfg_flags[@]}" \
       -o "$obj/$f.o" "$root/src/tools/d3d9-translator/$f.cpp"
 done
+wait_all
 mingw_lib=$(dirname "$(x86_64-w64-mingw32-g++ -print-file-name=libkernel32.a)")
 link /dll /noentry /nodefaultlib /subsystem:windows,6.02 /appcontainer /dynamicbase /nxcompat \
     /def:"$root/src/tools/d3d9-translator/d3d9translator.def" /implib:"$obj/d3d9translator.lib" \
@@ -127,4 +157,5 @@ cp "$patchfile" "$out/0001-play-crt-free.patch"
 cp "$patchfile2" "$out/0002-play-positiont-siv.patch"
 cp "$patchfile3" "$out/0003-play-only-used-transient-signatures.patch"
 cp "$patchfile4" "$out/0004-play-cube-texcoord.patch"
+printf '%s\n' "$stamp_key" > "$out/.d3d9translator.stamp"
 echo "ok: $out"; cat "$out/SHA256SUMS"

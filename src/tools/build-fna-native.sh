@@ -33,12 +33,44 @@ cmake_flags=("-DCMAKE_C_FLAGS=-static-libgcc" "-DCMAKE_CXX_FLAGS=${cxx_flags[*]}
   "-DCMAKE_EXE_LINKER_FLAGS=${link_flags[*]}" "-DCMAKE_SHARED_LINKER_FLAGS=${link_flags[*]}")
 repo_line() { grep -E "^$1[[:space:]]" "$root/deps.pin"; }
 cache="$root/third_party/fna-native"
-mkdir -p "$cache" "$out"
+stamp_dir="${STAMP_DIR:-$out}"
+mkdir -p "$cache" "$out" "$stamp_dir"
+stamp="$stamp_dir/.fna-native.stamp"
+stamp_key=$(
+  {
+    grep -E '^(fna-sdl3-native|fna-faudio|fna-fna3d|fna-mojoshader|fna-theorafile)[[:space:]]' "$root/deps.pin"
+    sha256sum "${BASH_SOURCE[0]}"
+    x86_64-w64-mingw32-gcc --version | head -n1
+    printf '%s|%s\n' "${MCFGTHREAD_LIBDIR:-}" "${MCFGTHREAD_INCDIR:-}"
+  } | sha256sum | awk '{print $1}'
+)
+fna_native_cached() {
+  [[ "${FORCE_REBUILD:-0}" != 1 && -f "$stamp" ]] || return 1
+  [[ "$(cat "$stamp")" == "$stamp_key" ]] || return 1
+  local f
+  for f in SDL3.dll FAudio.dll FNA3D.dll libtheorafile.dll \
+           LICENSE-SDL3.txt LICENSE-FAudio.txt LICENSE-FNA3D.txt LICENSE-MojoShader.txt \
+           LICENSE-Theorafile.txt LICENSE-libogg.txt LICENSE-libtheora.txt LICENSE-libvorbis.txt \
+           SOURCE-fna-native.txt; do
+    [[ -s "$out/$f" ]] || return 1
+  done
+}
+if fna_native_cached; then
+  printf 'FNA native x64 DLLs (cached) -> %s\n' "$out"
+  exit 0
+fi
+rm -f "$stamp"
 checkout_pin() {
   local key=$1 dest=$2 line url rev tag
   line=$(repo_line "$key") || { echo "$key missing from deps.pin" >&2; exit 2; }
   read -r _ url rev tag <<<"$line"
+  if [[ -d $dest/.git && "$(git -C "$dest" rev-parse HEAD 2>/dev/null || true)" == "$rev" ]]; then
+    if [[ -z ${tag:-} ]] || git -C "$dest" describe --tags --exact-match HEAD 2>/dev/null | grep -Fxq "$tag"; then
+      return 0
+    fi
+  fi
   if [[ ! -d $dest/.git ]]; then
+    rm -rf "$dest"
     mkdir -p "$(dirname "$dest")"
     git clone -q --no-checkout "$url" "$dest"
   fi
@@ -57,9 +89,12 @@ checkout_pin fna-fna3d "$fna3d"
 checkout_pin fna-mojoshader "$mojo"
 checkout_pin fna-theorafile "$theorafile"
 # FNA3D's git tree pins MojoShader as a submodule; materialize that exact source.
-rm -rf "$fna3d/MojoShader"
-git clone -q --no-checkout "$mojo" "$fna3d/MojoShader"
-git -C "$fna3d/MojoShader" checkout -q --detach "$(git -C "$mojo" rev-parse HEAD)"
+mojo_rev=$(git -C "$mojo" rev-parse HEAD)
+if [[ ! -d "$fna3d/MojoShader/.git" || "$(git -C "$fna3d/MojoShader" rev-parse HEAD 2>/dev/null || true)" != "$mojo_rev" ]]; then
+  rm -rf "$fna3d/MojoShader"
+  git clone -q --no-checkout "$mojo" "$fna3d/MojoShader"
+  git -C "$fna3d/MojoShader" checkout -q --detach "$mojo_rev"
+fi
 toolchain="$sdl/build-scripts/cmake-toolchain-mingw64-x86_64.cmake"
 install="$cache/install"
 cmake -S "$sdl" -B "$cache/build/SDL3" -G Ninja \
@@ -86,7 +121,7 @@ cmake -S "$fna3d" -B "$cache/build/FNA3D" -G Ninja \
 cmake --build "$cache/build/FNA3D" --parallel
 cmake --install "$cache/build/FNA3D"
 # Theorafile's Makefile builds only the DLL with `lib`; no test executable is staged.
-make -C "$theorafile" lib CC=x86_64-w64-mingw32-gcc LDFLAGS="${link_flags[*]}"
+make -j"${JOBS:-$(nproc 2>/dev/null || echo 4)}" -C "$theorafile" lib CC=x86_64-w64-mingw32-gcc LDFLAGS="${link_flags[*]}"
 for dll in SDL3.dll FAudio.dll FNA3D.dll; do
   [[ -f "$install/bin/$dll" ]] || { echo "missing native FNA output: $install/bin/$dll" >&2; exit 1; }
   cp "$install/bin/$dll" "$out/"
@@ -105,4 +140,5 @@ printf 'SDL3 %s\nFAudio %s\nFNA3D %s (tag 26.11)\nMojoShader %s\nTheorafile %s\n
   "$(git -C "$sdl" rev-parse HEAD)" "$(git -C "$faudio" rev-parse HEAD)" \
   "$(git -C "$fna3d" rev-parse HEAD)" "$(git -C "$mojo" rev-parse HEAD)" \
   "$(git -C "$theorafile" rev-parse HEAD)" > "$out/SOURCE-fna-native.txt"
+printf '%s\n' "$stamp_key" > "$stamp"
 printf 'FNA native x64 DLLs -> %s\n' "$out"

@@ -38,8 +38,29 @@ echo "wine-src url=$url sha256=$sha out=$out dlls=${DLLS[*]} runtime=${RUNTIME[*
 for t in x86_64-w64-mingw32-gcc i686-w64-mingw32-gcc make flex bison curl xz sha256sum patch; do
   command -v "$t" >/dev/null || { echo "missing tool: $t" >&2; exit 2; }
 done
+stamp_key="$sha $recipe $(x86_64-w64-mingw32-gcc --version | head -1) $(i686-w64-mingw32-gcc --version | head -1)"
+donors_cached() {
+  [[ "${FORCE_REBUILD:-0}" != 1 && -f "$out/.stamp" ]] || return 1
+  [[ "$(cat "$out/.stamp")" == "$stamp_key" ]] || return 1
+  local d f
+  for f in "$out/SOURCE.txt" "$out/0001-pe-rodata.patch" "$out/0002-d3dcompiler-static-vkd3d.patch" "$out/0003-donor-critical-section-flags.patch"; do
+    [[ -s "$f" ]] || return 1
+  done
+  for d in "${DLLS[@]}"; do [[ -s "$out/$d.dll" ]] || return 1; done
+  for d in "${GRAPHICS[@]}"; do [[ -s "$out/graphics/$d.dll" ]] || return 1; done
+  for d in "${RUNTIME[@]}"; do [[ -s "$out/runtime/$d.dll" ]] || return 1; done
+  for d in "${RUNTIME_X86[@]}" "${D3DX9_X86[@]}" "${D3DX9_DEPS_X86[@]}"; do [[ -s "$out/runtime/x86/$d.dll" ]] || return 1; done
+  for d in "$out" "$out/graphics" "$out/runtime" "$out/runtime/x86"; do
+    [[ -s "$d/SHA256SUMS" ]] || return 1
+    ( cd "$d" && sha256sum -c --quiet SHA256SUMS >/dev/null 2>&1 ) || return 1
+  done
+}
+if donors_cached; then
+  echo "ok (cached): $out"
+  exit 0
+fi
 mkdir -p "$work" "$out" "$out/runtime" "$out/runtime/x86" "$out/graphics"
-rm -f "$out"/*.dll "$out"/SHA256SUMS "$out"/SOURCE.txt "$out"/runtime/*.dll "$out"/runtime/SHA256SUMS "$out"/runtime/x86/*.dll "$out"/runtime/x86/SHA256SUMS "$out"/graphics/*.dll "$out"/graphics/SHA256SUMS   # never leave DLLs from an older pin next to new labels
+rm -f "$out"/.stamp "$out"/*.dll "$out"/SHA256SUMS "$out"/SOURCE.txt "$out"/runtime/*.dll "$out"/runtime/SHA256SUMS "$out"/runtime/x86/*.dll "$out"/runtime/x86/SHA256SUMS "$out"/graphics/*.dll "$out"/graphics/SHA256SUMS   # never leave DLLs from an older pin next to new labels
 if [[ ! -f $tar ]]; then curl -fsSL -o "$tar.part" "$url"; mv "$tar.part" "$tar"; fi
 echo "$sha  $tar" | sha256sum -c - >/dev/null || { echo "SHA-256 mismatch for $tar; deleting" >&2; rm -f "$tar"; exit 1; }
 src=$work/$(basename "$tar" .tar.xz)
@@ -88,4 +109,5 @@ S
 cp "$patchfile" "$out/0001-pe-rodata.patch"
 cp "$root/patches/wine-src/0002-d3dcompiler-static-vkd3d.patch" "$out/0002-d3dcompiler-static-vkd3d.patch"
 cp "$patch3file" "$out/0003-donor-critical-section-flags.patch"
+printf '%s\n' "$stamp_key" > "$out/.stamp"
 echo "ok: $out"; cat "$out/SHA256SUMS" "$out/graphics/SHA256SUMS" "$out/runtime/SHA256SUMS" "$out/runtime/x86/SHA256SUMS"
