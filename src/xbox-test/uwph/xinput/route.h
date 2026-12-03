@@ -22,12 +22,14 @@ inline DWORD error_to_win32(HRESULT error) {
 struct Slot {
     bool connected=false;
     bool synthetic=false;
+    uint64_t connection_id=0;
     XINPUT_STATE state{};
     XINPUT_GAMEPAD hardware{};
     XINPUT_VIBRATION vibration{};
     Rumble rumble;
 };
 inline std::array<Slot,4> slots;
+inline std::array<uint64_t,4> connection_generations{};
 // Optional diagnostics sink (the launcher's guest log). Each distinct (call,
 // slot, result) is reported once, so a console log shows whether the guest ever
 // polls the emulated XInput and what it was told, without a line per frame.
@@ -53,7 +55,11 @@ inline void publish(unsigned index,const XINPUT_GAMEPAD* pad,Rumble rumble={}) {
     if(index>=slots.size())return;
     std::lock_guard<std::mutex> lock(mutex);
     auto& slot=slots[index];
-    if(!pad){slot=Slot{};return;}
+    if(!pad){
+        if(slot.connected){const uint64_t id=++connection_generations[index];slot=Slot{};slot.connection_id=id;}
+        return;
+    }
+    if(!slot.connected||slot.synthetic){const uint64_t id=++connection_generations[index];slot=Slot{};slot.connection_id=id;}
     slot.synthetic=false;
     slot.hardware=*pad;
     XINPUT_GAMEPAD visible=enabled && active?*pad:XINPUT_GAMEPAD{};
@@ -65,6 +71,7 @@ inline void publish_synthetic(unsigned index,const XINPUT_GAMEPAD* pad) {
     if(index>=slots.size() || !pad)return;
     std::lock_guard<std::mutex> lock(mutex);
     auto& slot=slots[index];
+    if(!slot.connected||!slot.synthetic){const uint64_t id=++connection_generations[index];slot=Slot{};slot.connection_id=id;}
     slot.synthetic=true;slot.hardware=*pad;slot.rumble={};
     XINPUT_GAMEPAD visible=enabled && active?*pad:XINPUT_GAMEPAD{};
     if(!slot.connected){slot.connected=true;slot.state.dwPacketNumber=1;}
@@ -84,11 +91,11 @@ inline DWORD WINAPI get_state(DWORD index,XINPUT_STATE* state) {
     trace(false,index,result); // after the slot lock: note() may log
     return result;
 }
-inline DWORD set_state_locked(DWORD index,XINPUT_VIBRATION* vibration) {
+inline DWORD set_state_locked(DWORD index,XINPUT_VIBRATION* vibration,uint64_t connection_id=0,bool check_connection=false) {
     if(index>=slots.size() || !vibration)return ERROR_BAD_ARGUMENTS;
     std::lock_guard<std::mutex> lock(mutex);
     auto& slot=slots[index];
-    if(!slot.connected)return ERROR_DEVICE_NOT_CONNECTED;
+    if(!slot.connected || (check_connection&&slot.connection_id!=connection_id))return ERROR_DEVICE_NOT_CONNECTED;
     if(slot.synthetic)return ERROR_SUCCESS;
     if(!slot.rumble)return ERROR_NOT_SUPPORTED;
     if(!enabled || !active){slot.vibration=*vibration;return ERROR_SUCCESS;}
@@ -98,6 +105,11 @@ inline DWORD set_state_locked(DWORD index,XINPUT_VIBRATION* vibration) {
 }
 inline DWORD WINAPI set_state(DWORD index,XINPUT_VIBRATION* vibration) {
     DWORD result=set_state_locked(index,vibration);
+    trace(true,index,result);
+    return result;
+}
+inline DWORD set_state_for_connection(DWORD index,uint64_t connection_id,XINPUT_VIBRATION* vibration) {
+    DWORD result=set_state_locked(index,vibration,connection_id,true);
     trace(true,index,result);
     return result;
 }

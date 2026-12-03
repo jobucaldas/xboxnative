@@ -108,13 +108,13 @@ int main() {
     r.clear(); r.arm(prog, 4000);
     r.tick(4000); r.held(&buttons, &lt, &rt);
     CHECK(buttons == BTN_DPAD_DOWN);
-    CHECK(gpad::publish_mask(0, buttons != 0) == 1u);      // enumeration: slot 0 present
+    CHECK(gpad::publish_mask(0, buttons != 0, false) == 1u);      // enumeration: slot 0 present
     XINPUT_GAMEPAD dpad{}; dpad.wButtons = buttons;
     xinput_core::publish(0, &dpad);
     CHECK(xinput_core::get_state(0, &st) == 0 && st.Gamepad.wButtons == XINPUT_GAMEPAD_DPAD_DOWN);
     r.tick(4100); r.held(&buttons, &lt, &rt);
     CHECK(buttons == 0);                                   // release delivered
-    CHECK(gpad::publish_mask(0, buttons != 0) == 0u);      // enumeration: back to physical only
+    CHECK(gpad::publish_mask(0, buttons != 0, false) == 0u);      // enumeration: back to physical only
     XINPUT_GAMEPAD empty{};
     xinput_core::publish(0, &empty);
     CHECK(xinput_core::get_state(0, &st) == 0 && st.Gamepad.wButtons == 0);

@@ -3168,7 +3168,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         UINT mapped=map?map(vk,MAPVK_VK_TO_VSC_EX):fallback_scan(vk);
         UINT scan=mapped&0xff;
         bool extended=(mapped&0xff00)==0xe000||(mapped&0xff00)==0xe100;
-        return scan&&m_input.key(vk,scan,extended,pressed);
+        return scan&&m_input.synthetic_key(vk,scan,extended,pressed);
     }
     void scripted_key_tick() {
         if(!m_keyScript.armed)return;

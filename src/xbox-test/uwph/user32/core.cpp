@@ -15,6 +15,7 @@
 #include "corewindow_feed.h"
 #include "../hid/pad_device.h"
 #include "raw_input.h"
+#include "../gameinput/totals.h"
 // The APP family this DLL compiles under (build.sh --uwp) hides several
 // desktop-only SDK declarations this record module still needs to export
 // (they are plain data layouts/constants, not calls to restricted entry
@@ -820,8 +821,24 @@ extern "C" INT WINAPI c_GetRawInputBuffer(LPVOID pData,PUINT pcbSize,UINT cbSize
  }
  return INT(r);
 }
+// GameInput's keyboard/mouse source (gameinput/totals.h): buffer only packets
+// from a CoreWindow input export, then flush them after releasing user32::mutex.
+// Synthetic SendInput never enters this hardware-only queue.
+static bool hardwareFeed=false;static uwph_input::Totals hardwareTotals;static std::mutex hardwareTotalsMutex;
+struct PendingHardwareEvent {uint8_t type;UINT vk,scan;BOOL extended,pressed;LONG dx,dy;USHORT flags,data;};
+static thread_local PendingHardwareEvent pendingHardware[512];static thread_local size_t pendingHardwareCount=0;
+static void flush_hardware_totals(){
+ if(!pendingHardwareCount)return;
+ std::lock_guard<std::mutex> input(hardwareTotalsMutex);
+ for(size_t i=0;i<pendingHardwareCount;++i){const auto& e=pendingHardware[i];
+  if(e.type==1)uwph_input::note_key(hardwareTotals,e.vk,e.scan,e.extended!=FALSE,e.pressed!=FALSE);
+  else uwph_input::note_mouse(hardwareTotals,e.dx,e.dy,e.flags,e.data);
+ }
+ pendingHardwareCount=0;
+}
 extern "C" BOOL WINAPI uwph_u32c_raw_key(HWND target,UINT vk,UINT scan,BOOL extended,BOOL pressed){
  std::lock_guard<std::recursive_mutex> l(mutex);
+ if(hardwareFeed&&pendingHardwareCount<512)pendingHardware[pendingHardwareCount++]={1,vk,scan,extended,pressed,0,0,0,0};
  auto isWin=[](std::uintptr_t h){return window(reinterpret_cast<HWND>(h))!=nullptr;};
  auto getRoot=[](std::uintptr_t h){return reinterpret_cast<std::uintptr_t>(c_GetAncestor(reinterpret_cast<HWND>(h),GA_ROOT));};
  const auto res=rawInput.resolve_target(u32c_raw_input::usage_keyboard,
@@ -852,6 +869,7 @@ extern "C" BOOL WINAPI uwph_u32c_raw_key(HWND target,UINT vk,UINT scan,BOOL exte
 }
 extern "C" BOOL WINAPI uwph_u32c_raw_mouse(HWND target,LONG dx,LONG dy,USHORT buttonFlags,USHORT buttonData){
  std::lock_guard<std::recursive_mutex> l(mutex);
+ if(hardwareFeed&&pendingHardwareCount<512)pendingHardware[pendingHardwareCount++]={2,0,0,FALSE,FALSE,dx,dy,buttonFlags,buttonData};
  auto isWin=[](std::uintptr_t h){return window(reinterpret_cast<HWND>(h))!=nullptr;};
  auto getRoot=[](std::uintptr_t h){return reinterpret_cast<std::uintptr_t>(c_GetAncestor(reinterpret_cast<HWND>(h),GA_ROOT));};
  const auto res=rawInput.resolve_target(u32c_raw_input::usage_mouse,

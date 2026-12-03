@@ -4,6 +4,7 @@
 #include "../../uwph/host/reg_builtin.h"
 #pragma once
 #include "../../uwph/xinput/route.h"
+#include "../../uwph/gameinput/route.h"
 #include "../../uwph/user32/route.h"
 #include "../../uwph/imm32/route.h"
 #include "../../uwph/kernel32/route.h"
@@ -115,6 +116,9 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     // would otherwise load the console's own xinput1_4 (blind to pads on UWP) as a
     // side effect of any static import, e.g. the Steam API provider's.
     if(!address) address=xinput_core::resolve(dll,name,ordinal);
+    // GameInput is Play's bridge over the same pads plus the hardware keyboard
+    // and mouse; the console runs no GameInput service for a system DLL to reach.
+    if(!address) address=gameinput_core::route(dll,name);
     if(address) outcome=gap_summary::Outcome::routed;
     // The console refuses HKCU writes (ERROR_ACCESS_DENIED): Unity PlayerPrefs and
     // other guests use the uwph registry (LocalState\registry.sqlite) instead.

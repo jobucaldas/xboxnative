@@ -1,5 +1,6 @@
 // Own trusted regression PE. Game images remain non-executing.
 #include <windows.h>
+#include "../gameinput/totals.h"
 static const char* volatile anchor="U32C mapped regression PE";
 extern "C" __declspec(dllimport) ATOM WINAPI uwph_atom_add(LPCWSTR);
 extern "C" __declspec(dllimport) ATOM WINAPI uwph_atom_find(LPCWSTR);
@@ -8,6 +9,10 @@ extern "C" __declspec(dllimport) void WINAPI uwph_u32c_key_event(int,BOOL);
 extern "C" __declspec(dllimport) void WINAPI uwph_u32c_input_set_fallback(HWND);
 extern "C" __declspec(dllimport) void WINAPI uwph_u32c_input_release_all();
 extern "C" __declspec(dllimport) BOOL WINAPI uwph_u32c_input_key(UINT,UINT,BOOL,BOOL,UINT);
+extern "C" __declspec(dllimport) BOOL WINAPI uwph_u32c_input_pointer(double,double,double,double,UINT);
+extern "C" __declspec(dllimport) BOOL WINAPI uwph_u32c_synthetic_key(UINT,UINT,BOOL,BOOL,UINT);
+extern "C" __declspec(dllimport) void WINAPI uwph_u32c_synthetic_release_all();
+extern "C" __declspec(dllimport) BOOL WINAPI uwph_u32c_input_totals(uwph_input::Totals*);
 extern "C" __declspec(dllimport) void WINAPI uwph_u32c_pads(unsigned);
 extern "C" __declspec(dllimport) void WINAPI uwph_u32c_pads_test(unsigned);
 extern "C" __declspec(dllimport) void WINAPI uwph_u32c_pads_test_end(void);
@@ -23,8 +28,17 @@ static bool wscontains(const wchar_t* haystack,const wchar_t* needle){
  return !*needle;
 }
 static int checks,failures,created,destroyed,sizeMessages,moveMessages;static LPARAM sizedParam;
+static uwph_input::Totals beforeInput,afterInput;
 static void check_result(bool ok,const char* expression){++checks;if(!ok){++failures;OutputDebugStringA(expression);}}
 #define check(...) check_result((__VA_ARGS__),"U32C CHECK FAIL " #__VA_ARGS__)
+static HANDLE enableDone,enableThread;static bool enableProbed=false,enableInCreate=false;
+static DWORD WINAPI enableQueryThread(void*){GetAsyncKeyState('Q');SetEvent(enableDone);return 0;}
+static LRESULT CALLBACK enableProbeProc(HWND h,UINT m,WPARAM w,LPARAM p){
+ if(m==WM_CREATE){enableInCreate=true;EnableWindow(h,FALSE);EnableWindow(h,TRUE);enableInCreate=false;}
+ if(m==WM_ENABLE&&enableInCreate&&!w){uwph_input::Totals inner={};check(uwph_u32c_input_totals(&inner));}
+ if(m==WM_ENABLE&&!enableInCreate&&!enableProbed){enableProbed=true;enableDone=CreateEventW(nullptr,TRUE,FALSE,nullptr);enableThread=CreateThread(nullptr,0,enableQueryThread,nullptr,0,nullptr);check(enableDone&&enableThread);if(enableDone)check(WaitForSingleObject(enableDone,2000)==WAIT_OBJECT_0);}
+ return DefWindowProcW(h,m,w,p);
+}
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM p){
  if(m==WM_NCCREATE){auto c=(CREATESTRUCTW*)p;check(c->lpCreateParams==(void*)0x12345678);SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)0x1234567887654321ULL);++created;}
  if(m==WM_NCDESTROY)++destroyed;
@@ -163,9 +177,25 @@ extern "C" DWORD WINAPI u32c_entry(){
  {char layout[KL_NAMELENGTH]={};check(GetKeyboardLayoutNameA(layout)&&!lstrcmpA(layout,"00000409"));}
  // SendInput and the launcher feed are one path: same target (focus, then
  // foreground, then the presenting window), lParams, system keys, sides, mirror.
- {WNDCLASSW fc={};fc.lpfnWndProc=DefWindowProcW;fc.lpszClassName=L"u32cfeed";check(RegisterClassW(&fc));
+ {WNDCLASSW fc={};fc.lpfnWndProc=enableProbeProc;fc.lpszClassName=L"u32cfeed";check(RegisterClassW(&fc));
   HWND fw=CreateWindowExW(0,L"u32cfeed",L"",0,0,0,640,360,0,0,0,0);check(fw);SetFocus(0);check(SetForegroundWindow(fw));
+  enableProbed=false;enableDone=nullptr;enableThread=nullptr;
+  check(!EnableWindow(fw,FALSE)&&EnableWindow(fw,TRUE));
+  check(enableThread&&WaitForSingleObject(enableThread,2000)==WAIT_OBJECT_0);
+  if(enableThread)CloseHandle(enableThread);if(enableDone)CloseHandle(enableDone);
   uwph_u32c_input_set_fallback(fw);MSG fm;while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
+  check(uwph_u32c_input_totals(&beforeInput));
+  check(uwph_u32c_synthetic_key('S',0x1F,FALSE,TRUE,1));check(uwph_u32c_synthetic_key('S',0x1F,FALSE,FALSE,1));
+  check(uwph_u32c_input_totals(&afterInput)&&afterInput.keyboard_events==beforeInput.keyboard_events&&afterInput.input_sequence==beforeInput.input_sequence);
+  uwph_u32c_synthetic_release_all();
+  check(uwph_u32c_input_key('Q',0x10,FALSE,TRUE,1));check(uwph_u32c_input_totals(&afterInput)&&afterInput.keyboard_events==beforeInput.keyboard_events+1);
+  check(uwph_u32c_input_key('Q',0x10,FALSE,FALSE,1));check(uwph_u32c_input_totals(&afterInput)&&afterInput.keyboard_events==beforeInput.keyboard_events+2);
+  while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
+  check(uwph_u32c_input_key(VK_SHIFT,0x2A,FALSE,TRUE,1));check(uwph_u32c_input_key(VK_SHIFT,0x36,FALSE,TRUE,1));
+  check(uwph_u32c_input_totals(&beforeInput)&&beforeInput.keys[0x2A]&&beforeInput.keys[0x36]);
+  uwph_u32c_input_release_all();
+  check(uwph_u32c_input_totals(&afterInput)&&!afterInput.keys[0x2A]&&!afterInput.keys[0x36]);
+  while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
   INPUT k={};k.type=INPUT_KEYBOARD;k.ki.wVk='B';check(SendInput(1,&k,sizeof k)==1);
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_KEYDOWN&&fm.wParam=='B'&&fm.lParam==LPARAM(1|(0x30<<16)));
   k.ki.dwFlags=KEYEVENTF_KEYUP;check(SendInput(1,&k,sizeof k)==1&&PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_KEYUP&&(fm.lParam&0xC0000000)==0xC0000000);
@@ -173,13 +203,27 @@ extern "C" DWORD WINAPI u32c_entry(){
   check((GetKeyState(VK_LMENU)&0x8000)&&(GetKeyState(VK_MENU)&0x8000));
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_SYSKEYDOWN&&fm.wParam==VK_MENU);
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_SYSKEYDOWN&&fm.wParam=='F'&&(fm.lParam&(1<<29)));
+  check(uwph_u32c_input_totals(&beforeInput));
   uwph_u32c_input_release_all();check(!(GetAsyncKeyState('F')&0x8000)&&!(GetKeyState(VK_LMENU)&0x8000)); // one mirror
+  check(uwph_u32c_input_totals(&afterInput)&&afterInput.keyboard_events==beforeInput.keyboard_events);
   while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
   INPUT m={};m.type=INPUT_MOUSE;m.mi.dx=m.mi.dy=32768;m.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_LEFTDOWN;check(SendInput(1,&m,sizeof m)==1);
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_LBUTTONDOWN&&(fm.wParam&MK_LBUTTON));
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_MOUSEMOVE&&(fm.wParam&MK_LBUTTON));
   m.mi.dwFlags=MOUSEEVENTF_LEFTUP;check(SendInput(1,&m,sizeof m)==1&&PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_LBUTTONUP);
-   check(uwph_u32c_input_key('Q',0x10,FALSE,TRUE,1)&&(GetAsyncKeyState('Q')&0x8000));uwph_u32c_input_release_all();check(!(GetAsyncKeyState('Q')&0x8000));
+  check(uwph_u32c_input_totals(&beforeInput));m.mi.dwFlags=MOUSEEVENTF_LEFTDOWN;check(SendInput(1,&m,sizeof m)==1);
+  check(uwph_u32c_input_totals(&afterInput)&&afterInput.mouse_events==beforeInput.mouse_events);
+  while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
+  check(uwph_u32c_input_pointer(10,10,640,360,MK_LBUTTON));
+  check(uwph_u32c_input_totals(&afterInput)&&afterInput.mouse_events==beforeInput.mouse_events+1);
+  check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_LBUTTONDOWN);
+  while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
+  check(uwph_u32c_input_pointer(10,10,640,360,0));
+  check(uwph_u32c_input_totals(&afterInput)&&afterInput.mouse_events==beforeInput.mouse_events+2);
+  m.mi.dwFlags=MOUSEEVENTF_LEFTUP;check(SendInput(1,&m,sizeof m)==1);
+  check(uwph_u32c_input_totals(&afterInput)&&afterInput.mouse_events==beforeInput.mouse_events+2);
+  while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
+  check(uwph_u32c_input_key('Q',0x10,FALSE,TRUE,1)&&(GetAsyncKeyState('Q')&0x8000));uwph_u32c_input_release_all();check(!(GetAsyncKeyState('Q')&0x8000));
    while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
    // RawInput: keyboard and mouse WM_INPUT, GetRawInputData, GetRawInputBuffer, RIDEV_NOLEGACY, GetQueueStatus.
    {RAWINPUTDEVICE rids[2]={{1,6,RIDEV_NOLEGACY,fw},{1,2,RIDEV_NOLEGACY,fw}};

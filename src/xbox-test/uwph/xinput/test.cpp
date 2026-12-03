@@ -49,13 +49,23 @@ int main() {
     CHECK(get_state(0,&state)==0 && !state.Gamepad.wButtons && !left && !right);
     enable(TRUE);CHECK(left==444 && right==555);
     CHECK(get_state(0,&state)==0 && equal(state.Gamepad,pad));
-        failure=ERROR_DEVICE_NOT_CONNECTED;
+    failure=ERROR_DEVICE_NOT_CONNECTED;
     CHECK(set_state(0,&motors)==ERROR_DEVICE_NOT_CONNECTED);
     CHECK(battery(0,0,nullptr)==ERROR_NOT_SUPPORTED);
+    const uint64_t oldConnection=slots[0].connection_id;
     publish(0,nullptr);
-    CHECK(get_state(0,&state)==ERROR_DEVICE_NOT_CONNECTED);
+    CHECK(get_state(0,&state)==ERROR_DEVICE_NOT_CONNECTED && slots[0].connection_id!=oldConnection);
     CHECK(set_state(0,&motors)==ERROR_DEVICE_NOT_CONNECTED);
     CHECK(battery(0,0,nullptr)==ERROR_DEVICE_NOT_CONNECTED);
+    const uint64_t detachedConnection=slots[0].connection_id;
+    failure=ERROR_SUCCESS;
+    publish(0,&pad,rumble);   // same slot and capabilities, new physical attachment
+    const uint64_t replacementConnection=slots[0].connection_id;
+    CHECK(replacementConnection!=oldConnection && replacementConnection!=detachedConnection);
+    const unsigned beforeConnectionRumble=writes;
+    CHECK(set_state_for_connection(0,oldConnection,&motors)==ERROR_DEVICE_NOT_CONNECTED && writes==beforeConnectionRumble);
+    CHECK(set_state_for_connection(0,replacementConnection,&motors)==ERROR_SUCCESS && writes==beforeConnectionRumble+1);
+    publish(0,nullptr);
     publish(1,&pad);
     CHECK(capabilities(1,0,&caps)==0 && !caps.Flags && !caps.Vibration.wLeftMotorSpeed);
     CHECK(set_state(1,&motors)==ERROR_NOT_SUPPORTED);

@@ -222,12 +222,16 @@ struct Feed {
         for(unsigned vk=0;vk<down.size();++vk)set(vk,false);
         for(unsigned vk=0;vk<held.size();++vk)if(held[vk]) {
             if(vk==VK_LSHIFT||vk==VK_RSHIFT||vk==VK_LCONTROL||vk==VK_RCONTROL||vk==VK_LMENU||vk==VK_RMENU)continue;
-            unsigned scan=heldScans[vk];
-            bool isExt=heldExt[vk];
-            if(vk==VK_SHIFT){if(held[VK_RSHIFT]){scan=heldScans[VK_RSHIFT];isExt=heldExt[VK_RSHIFT];}else if(held[VK_LSHIFT]){scan=heldScans[VK_LSHIFT];isExt=heldExt[VK_LSHIFT];}}
-            else if(vk==VK_CONTROL){if(held[VK_RCONTROL]){scan=heldScans[VK_RCONTROL];isExt=heldExt[VK_RCONTROL];}else if(held[VK_LCONTROL]){scan=heldScans[VK_LCONTROL];isExt=heldExt[VK_LCONTROL];}}
-            else if(vk==VK_MENU){if(held[VK_RMENU]){scan=heldScans[VK_RMENU];isExt=heldExt[VK_RMENU];}else if(held[VK_LMENU]){scan=heldScans[VK_LMENU];isExt=heldExt[VK_LMENU];}}
-            const bool noLegacy=api.raw_key&&api.raw_key(window?window:fallback,vk,scan,isExt,FALSE)!=FALSE;
+            bool noLegacy=true;
+            auto rawUp=[&](unsigned code,unsigned scan,bool isExt){
+                if(!api.raw_key||!api.raw_key(window?window:fallback,code,scan,isExt,FALSE))noLegacy=false;
+            };
+            if(vk==VK_SHIFT||vk==VK_CONTROL||vk==VK_MENU) {
+                const unsigned left=vk==VK_SHIFT?VK_LSHIFT:vk==VK_CONTROL?VK_LCONTROL:VK_LMENU;
+                const unsigned right=vk==VK_SHIFT?VK_RSHIFT:vk==VK_CONTROL?VK_RCONTROL:VK_RMENU;
+                if(held[left])rawUp(vk,heldScans[left],heldExt[left]);
+                if(held[right])rawUp(vk,heldScans[right],heldExt[right]);
+            } else rawUp(vk,heldScans[vk],heldExt[vk]);
             if(window&&!noLegacy) {
                 const bool alt=held[VK_MENU],ctrl=held[VK_CONTROL];
                 const bool system=(alt&&!ctrl)||vk==VK_F10||(vk==VK_MENU&&!ctrl);
@@ -278,29 +282,33 @@ private:
     }
 };
 
-// One feed per process: the record DLL owns it (uwph_u32c_input_* exports), so
-// the launcher's CoreWindow input and the guest's own SendInput share key
-// state, targeting, lParams and release_all. The launcher binds these.
+// The launcher binds the hardware feed and separate scripted-key path. SendInput
+// owns its own synthetic state in the record DLL; release_all clears both paths.
 struct Shared {
     BOOL (WINAPI* key_)(UINT,UINT,BOOL,BOOL,UINT)=nullptr;
+    BOOL (WINAPI* syntheticKey_)(UINT,UINT,BOOL,BOOL,UINT)=nullptr;
     BOOL (WINAPI* pointer_)(double,double,double,double,UINT)=nullptr;
     BOOL (WINAPI* wheel_)(double,double,double,double,int,BOOL)=nullptr;
     void (WINAPI* release_)()=nullptr;
+    void (WINAPI* releaseSynthetic_)()=nullptr;
     void (WINAPI* fallback_)(HWND)=nullptr;
-    bool complete() const {return key_&&pointer_&&wheel_&&release_&&fallback_;}
+    bool complete() const {return key_&&syntheticKey_&&pointer_&&wheel_&&release_&&releaseSynthetic_&&fallback_;}
     template<class Resolve> bool bind(Resolve resolve) {
         key_=reinterpret_cast<decltype(key_)>(resolve("uwph_u32c_input_key"));
+        syntheticKey_=reinterpret_cast<decltype(syntheticKey_)>(resolve("uwph_u32c_synthetic_key"));
         pointer_=reinterpret_cast<decltype(pointer_)>(resolve("uwph_u32c_input_pointer"));
         wheel_=reinterpret_cast<decltype(wheel_)>(resolve("uwph_u32c_input_wheel"));
         release_=reinterpret_cast<decltype(release_)>(resolve("uwph_u32c_input_release_all"));
+        releaseSynthetic_=reinterpret_cast<decltype(releaseSynthetic_)>(resolve("uwph_u32c_synthetic_release_all"));
         fallback_=reinterpret_cast<decltype(fallback_)>(resolve("uwph_u32c_input_set_fallback"));
         return complete();
     }
     void set_fallback(HWND h) {if(fallback_)fallback_(h);}
     bool key(unsigned vk,unsigned scan,bool extended,bool pressed,unsigned repeats=1) {return key_&&key_(vk,scan,extended,pressed,repeats);}
+    bool synthetic_key(unsigned vk,unsigned scan,bool extended,bool pressed,unsigned repeats=1) {return syntheticKey_&&syntheticKey_(vk,scan,extended,pressed,repeats);}
     bool pointer(double x,double y,double w,double h,unsigned pressed) {return pointer_&&pointer_(x,y,w,h,pressed);}
     bool wheel(double x,double y,double w,double h,int delta,bool horizontal) {return wheel_&&wheel_(x,y,w,h,delta,horizontal);}
-    void release_all() {if(release_)release_();}
+    void release_all() {if(release_)release_();if(releaseSynthetic_)releaseSynthetic_();}
 };
 
 }

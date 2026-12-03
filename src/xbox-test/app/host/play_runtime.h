@@ -1,5 +1,6 @@
 #pragma once
 #include "../../uwph/xinput/modules.h"
+#include "../../uwph/gameinput/route.h"
 #include "../../uwph/opengl32/modules.h"
 // Play tracks mapped image ownership and dependencies. Windows owns the
 // actual AppContainer PEB/TEB, native threads and static TLS carrier slots.
@@ -113,6 +114,8 @@ struct State {
 static State* state=nullptr; // One guest process per launcher lifetime.
 static std::atomic<State*> observed{nullptr};
 static thread_local bool guestThread=false;
+static thread_local bool gameInputPollerThread=false;
+static void shutdownGameInputPoller();
 static thread_local unsigned mappingImports=0;
 static thread_local unsigned forwardedLookups=0;
 // Only the current dynamic lookup's export chain contributes pending work.
@@ -249,13 +252,14 @@ static bool processModule(HMODULE h) {
 // thread exits; game code has run, so the launcher reports the end and
 // restarts to unload the rest of the guest.
 static void WINAPI exitProcess(UINT code) {
+    state->loaderMutex.abandon();
+    shutdownGameInputPoller();
     state->code=code;
     auto failure=state->failure();
     state->event("ExitProcess code="+std::to_string(code));
     state->success=failure.empty(); state->result=state->snapshot();
     if(GetCurrentThreadId()==state->thread) guestThread=false;
     state->finished.store(true,std::memory_order_release);
-    state->loaderMutex.abandon();
     ExitThread(code);
 }
 static BOOL WINAPI terminateProcess(HANDLE process,UINT code) {
@@ -269,6 +273,7 @@ static HMODULE WINAPI moduleW(LPCWSTR name) {
     if(name) {
         const std::string key=basename(name);
         if(auto input=xinput_core::find_module(key.c_str(),false))return input;
+        if(auto input=gameinput_core::find_module(key.c_str(),false))return input;
         if(auto gl=opengl32_core::find_module(key.c_str(),false))return gl;
         // Never fall through to Wine's host OpenGL module. Play owns this
         // name, but GetModuleHandle must remain NULL until the guest loads it.
@@ -363,6 +368,12 @@ static HMODULE WINAPI loadExW(LPCWSTR name,HANDLE file,DWORD flags) {
     // game's original steam_api64.dll maps unmodified like any other game DLL
     // and its SteamAPI_Init fails naturally without a client.
     auto key=basename(requested);
+    // GameInput needs the Windows GameInput service; Play's bridge answers every
+    // copy, including a GameInputRedist.dll shipped next to the game.
+    if(auto input=gameinput_core::find_module(key.c_str(),true)) {
+        state->event("GameInput LoadLibrary "+narrow(requested)+" -> Play's GameInput v0 bridge");
+        return input;
+    }
     if(key=="steamclient64.dll") {
         if(steamClient.empty()) {
             state->event("LoadLibrary refused name="+narrow(requested)+": no genuine Steam client (item 36)");
@@ -1303,6 +1314,7 @@ struct ExportLookup {
 };
 static FARPROC WINAPI proc(HMODULE h,LPCSTR name) {
     if(auto input=xinput_core::module(h))return xinput_core::module_proc(input,name);
+    if(auto input=gameinput_core::module(h))return gameinput_core::module_proc(input,name);
     if(auto gl=opengl32_core::module(h))return opengl32_core::module_proc(gl,name);
     // A probed Wine donor's handle (the D3D10 shim's compiler): exports come
     // from the gate-published image, not the native loader.
@@ -1955,6 +1967,42 @@ static bool initializeReentrant(Module& module) {
     return preparePending() && initialize(module);
 }
 #include "../../uwph/kernel32/guest_thread_exit.h"
+static void runGameInputPoller(gameinput_core::PollerLoop run,void* context) {
+    State* threadState=state;
+    if(!threadState)return;
+    guestThread=true;gameInputPollerThread=true;
+    threadState->guestThreads.fetch_add(1,std::memory_order_acq_rel);
+    bool attached=false;
+    __try {
+        if(!attachGuestThread()) RaiseException(missingException,EXCEPTION_NONCONTINUABLE,0,nullptr);
+        attached=true;
+        run(context);
+        detachGuestThread();
+        attached=false;
+    } __except(filter(GetExceptionInformation())) {
+        if(attached) {
+            __try {detachGuestThread();} __except(filter(GetExceptionInformation())) {}
+        }
+    }
+    threadState->guestThreads.fetch_sub(1,std::memory_order_acq_rel);
+    guestThread=false;gameInputPollerThread=false;
+}
+static void invokeGameInputCallback(gameinput_core::GuestCall call,void* context) {
+    __try {call(context);} __except(filter(GetExceptionInformation())) {}
+}
+static void configureGameInputPoller() {
+    gameinput_core::hub().set_thread_hooks({&runGameInputPoller,&invokeGameInputCallback});
+}
+static void shutdownGameInputPoller() {
+    gameinput_core::drain_exit_cleanups();
+    gameinput_core::hub().shutdown_poller();
+    if(!gameInputPollerThread)return;
+    if(guestThread) {
+        __try {detachGuestThread();} __except(filter(GetExceptionInformation())) {}
+    }
+    if(state)state->guestThreads.fetch_sub(1,std::memory_order_acq_rel);
+    guestThread=false;gameInputPollerThread=false;
+}
 struct ThreadStart { LPTHREAD_START_ROUTINE function;void* arg; };
 static DWORD WINAPI child(void* data) {
     auto p=(ThreadStart*)data;auto function=p->function;auto arg=p->arg;delete p;guestThread=true;
@@ -2205,11 +2253,14 @@ template<bool Msvcrt> static void __cdecl crtExit(int code) {
     HMODULE crt=crtModule(Msvcrt);
     auto cleanup=crt?(Cleanup)GetProcAddress(crt,"_cexit"):nullptr;
     if(state) state->event("guest CRT exit("+std::to_string(code)+")");
+    if(state)state->loaderMutex.abandon();
+    const bool fromPoller=gameInputPollerThread;
+    shutdownGameInputPoller();
     // _cexit is process-wide in the host UCRT. Do not run it while another
     // guest thread is alive: its atexit list and stdio state are shared with
     // the launcher and with that thread. The last guest thread may perform
     // the normal exit-time cleanup before Play contains the process exit.
-    if(cleanup && (!state || state->guestThreads.load(std::memory_order_acquire) <= 1)) cleanup();
+    if(cleanup && !fromPoller && (!state || state->guestThreads.load(std::memory_order_acquire) <= 1)) cleanup();
     exitProcess(UINT(code));
 }
 static void __cdecl crtQuickExit(int code) {
@@ -2669,6 +2720,8 @@ static DWORD WINAPI worker(void*) {
     guestThread=true;state->thread=GetCurrentThreadId();
     state->guestThreads.fetch_add(1,std::memory_order_acq_rel);
     __try {runImpl();} __except(filter(GetExceptionInformation())) {}
+    state->loaderMutex.abandon();
+    shutdownGameInputPoller();
     state->result=state->snapshot();state->finished=true;
     state->guestThreads.fetch_sub(1,std::memory_order_acq_rel);
     guestThread=false;return state->code;
@@ -2735,7 +2788,7 @@ static HMODULE map_managed_runtime(const std::wstring& packageRoot,const std::ws
     auto exeDir=exeSlash==std::wstring::npos?packageRoot:exePath.substr(0,exeSlash);
     state=new State();state->root=packageRoot;state->cwd=cwd.empty()?exeDir:cwd;state->log=log;
     state->command=L"\""+exePath+L"\" "+args;state->commandA=narrow(state->command);
-    observed.store(state,std::memory_order_release);mlp::log=log;wxl::logger=log;
+    observed.store(state,std::memory_order_release);configureGameInputPoller();mlp::log=log;wxl::logger=log;
     xinput_core::note=[](const char* text){if(mlp::log)mlp::log(text);};
     mlp::missingResolver=missing;mlp::assets.clear();mlp::summaries.clear();mlp::launch_gap=gap_summary::Binder{};
     find_ntdll();
@@ -2801,7 +2854,7 @@ static bool start(const std::wstring& root,const std::wstring& exe,const std::ws
     // game code keeps its process state); this launch publishes its own only if
     // it maps the runtime loader, so start from a clean registry.
     clearVulkanDriverFiles();
-    state=new State();state->root=root;state->cwd=cwd.empty()?root:cwd;state->log=log;state->crashContextOptIn=crashContextOptIn;observed.store(state,std::memory_order_release);state->command=L"\""+root+L"\\"+exe+L"\" "+args;state->commandA=narrow(state->command);
+    state=new State();state->root=root;state->cwd=cwd.empty()?root:cwd;state->log=log;state->crashContextOptIn=crashContextOptIn;observed.store(state,std::memory_order_release);configureGameInputPoller();state->command=L"\""+root+L"\\"+exe+L"\" "+args;state->commandA=narrow(state->command);
     mlp::log=log;wxl::logger=log;
     xinput_core::note=[](const char* text){if(mlp::log)mlp::log(text);};mlp::missingResolver=missing;mlp::assets.clear();mlp::summaries.clear();mlp::launch_gap=gap_summary::Binder{};
     gdi32_core::gl_lookup.store(&openglExport);
