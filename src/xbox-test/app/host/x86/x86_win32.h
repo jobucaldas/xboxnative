@@ -339,6 +339,8 @@ struct Host {
     std::function<bool(uintptr_t, WindowRect&)> get_client_rect;
     std::function<bool(uintptr_t, int32_t&, int32_t&, bool)> map_window_point;
     std::function<bool(uintptr_t)> destroy_window;
+    std::function<bool(uint32_t)> menu_exists;
+    std::function<void(uint32_t)> menu_destroy;
     std::function<intptr_t(uintptr_t, int, bool)> get_window_long;
     std::function<intptr_t(uintptr_t, int, intptr_t, bool)> set_window_long;
     std::function<uintptr_t(uintptr_t)> get_dc;
@@ -348,7 +350,7 @@ struct Host {
     std::function<void(const std::string&)> route_trace;
     std::map<uint32_t, uintptr_t> window_handles, dc_handles, gl_contexts, user_handles;
     std::map<uint32_t, uint32_t> window_threads;  // guest window token -> guest thread id that created it
-    struct WindowMeta { std::u16string class_name, title; bool child = false; uint32_t owner = 0; };
+    struct WindowMeta { std::u16string class_name, title; bool child = false; uint32_t owner = 0, menu = 0; };
     std::map<uint32_t, WindowMeta> window_meta;
     struct ThreadMessage { uint32_t thread = 0, message = 0, wp = 0, lp = 0, time = 0; bool seen = false; };  // seen: reported by PeekMessage(PM_NOREMOVE)
     std::map<uint32_t, std::deque<ThreadMessage>> thread_messages;
@@ -1053,16 +1055,6 @@ inline void register_win32(Registry& r, Host& h) {
             count(name);
             c.mem.w32(c.fs_base + 0x34, 120);  // ERROR_CALL_NOT_IMPLEMENTED: no host record operation
             auto& logged=h.calls[std::string("unsupported:")+name];if(!logged++){const std::string line=std::string("x86 user32 unsupported: ")+name+"\n";h.err+=line;if(h.tee)h.tee(line);}
-            return result;
-        });
-    };
-    auto unavailable_stdcall = [&r, &h, count](const char* dll, const char* name, unsigned argc, uint32_t result = 0) {
-        if (r.map.count({dll, Registry::key_sym(name)})) return;
-        r.add(dll, name, Conv::Stdcall, argc, [&h, count, name, result](Cpu& c) -> uint32_t {
-            count(name);
-            c.mem.w32(c.fs_base + 0x34, 120);  // ERROR_CALL_NOT_IMPLEMENTED: no host record operation
-            auto& logged = h.calls[std::string("unsupported:") + name];
-            if (!logged++) { const std::string line = std::string("x86 unsupported: ") + name + "\n"; h.err += line; if (h.tee) h.tee(line); }
             return result;
         });
     };
@@ -1974,10 +1966,8 @@ inline void register_win32(Registry& r, Host& h) {
         return dc;
     });
     unavailable("CheckDlgButton", 3);
-    unavailable("CheckMenuItem", 3);
     unavailable("CheckRadioButton", 4);
     unavailable("CreateDialogParamA", 5);
-    unavailable("DestroyMenu", 1);
     unavailable("DialogBoxParamA", 5, uint32_t(-1));
     r.add("user32.dll", "EndPaint", Conv::Stdcall, 2, [&h, count, native_window](Cpu& c) -> uint32_t {
         count("EndPaint");
@@ -2061,10 +2051,7 @@ inline void register_win32(Registry& r, Host& h) {
             if (kv.second.owner == token && !kv.second.child && h.window_handles.count(kv.first) && kv.first > last) last = kv.first;
         return last ? last : token;
     });
-    unavailable("GetMenuState", 3);
-    unavailable("GetSubMenu", 2);
     unavailable("IsDlgButtonChecked", 2);
-    unavailable("LoadMenuA", 2);
     r.add("user32.dll", "PostThreadMessageA", Conv::Stdcall, 4, [&h, count, timer_now](Cpu& c) -> uint32_t {
         count("PostThreadMessageA");
         const uint32_t target_tid = c.arg(0);
@@ -2319,9 +2306,23 @@ inline void register_win32(Registry& r, Host& h) {
                 swap(root, child); root = child; } };
         if (n > 1) { for (uint32_t i = n / 2; i-- > 0;) sift(i, n); for (uint32_t e = n - 1; e > 0; --e) { swap(0, e); sift(0, e); } }
         return 0; });
-    unavailable_stdcall("gdi32.dll", "GetGlyphOutlineA", 7, uint32_t(-1));
-    unavailable_stdcall("imm32.dll", "ImmAssociateContext", 2);
-    unavailable_stdcall("sensapi.dll", "IsNetworkAlive", 1);
+    // ImmAssociateContext follows uwph/imm32: this backend creates no input contexts, so every valid guest window has none.
+    // Detaching (NULL) succeeds with the previous (absent) context; a non-NULL HIMC can only be foreign.
+    r.add("imm32.dll", "ImmAssociateContext", Conv::Stdcall, 2, [&h, count, native_window](Cpu& c) -> uint32_t {
+        count("ImmAssociateContext");
+        if (!native_window(c.arg(0))) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }  // ERROR_INVALID_WINDOW_HANDLE
+        if (c.arg(1)) c.mem.w32(c.fs_base + 0x34, 6);                                   // ERROR_INVALID_HANDLE
+        return 0;
+    });
+    // shortcut: no host connectivity status is available; report unsupported until a truthful backend is provided.
+    r.add("sensapi.dll", "IsNetworkAlive", Conv::Stdcall, 1, [count](Cpu& c) -> uint32_t {
+        count("IsNetworkAlive");
+        const uint32_t flags = c.arg(0);
+        if (!flags || uint64_t(flags) + 4 > 0x100000000ull || !c.mem.range_accessible(flags, 4, PROT_W)) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }
+        c.mem.w32(flags, 0);
+        c.mem.w32(c.fs_base + 0x34, 120);  // ERROR_CALL_NOT_IMPLEMENTED
+        return 0;
+    });
 }
 inline void register_xinput(Registry& r, Host& h) {
     constexpr uint32_t error_bad_arguments = 160;
@@ -2515,12 +2516,13 @@ inline void register_gl(Registry& r, Host& h) {
         q.style = c.arg(3); q.x = c.arg(4); q.y = c.arg(5); q.width = c.arg(6); q.height = c.arg(7);
         q.parent = c.arg(8) == 0xfffffffdu ? uintptr_t(int32_t(c.arg(8))) : c.arg(8) ? window(c.arg(8)) : 0; q.menu = c.arg(9); q.instance = c.arg(10);
         if ((c.arg(8) && c.arg(8) != 0xfffffffdu && !q.parent) || !q.class_name.size()) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
+        if (!(q.style & 0x40000000u) && q.menu && (!h.menu_exists || !h.menu_exists(uint32_t(q.menu)))) { c.mem.w32(c.fs_base + 0x34, 1401); return 0; }
         uint32_t token = map_window(h.create_window(q), c.mem.r32(c.fs_base + 0x24));
         if (token) {
             h.window_procs[token] = h.window_class_procs[q.class_name];
             h.window_longs[token][-4] = h.window_procs[token];
             // WS_CHILD windows are not top-level; a WS_POPUP window's parent argument is its owner.
-            h.window_meta[token] = {q.class_name, q.title, (q.style & 0x40000000u) != 0, (q.style & 0x80000000u) && c.arg(8) != 0xfffffffdu ? c.arg(8) : 0u};
+            h.window_meta[token] = {q.class_name, q.title, (q.style & 0x40000000u) != 0, (q.style & 0x80000000u) && c.arg(8) != 0xfffffffdu ? c.arg(8) : 0u, (q.style & 0x40000000u) ? 0u : uint32_t(q.menu)};
             uint32_t args[12]; for (unsigned i = 0; i < 12; ++i) args[i] = c.arg(i);
             if (!create_notify(c, token, args)) {
                 auto nh = h.window_handles.find(token);
@@ -2574,12 +2576,13 @@ inline void register_gl(Registry& r, Host& h) {
         q.style = c.arg(3); q.x = c.arg(4); q.y = c.arg(5); q.width = c.arg(6); q.height = c.arg(7);
         q.parent = c.arg(8) == 0xfffffffdu ? uintptr_t(int32_t(c.arg(8))) : c.arg(8) ? window(c.arg(8)) : 0; q.menu = c.arg(9); q.instance = c.arg(10);
         if ((c.arg(8) && c.arg(8) != 0xfffffffdu && !q.parent) || !q.class_name.size()) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
+        if (!(q.style & 0x40000000u) && q.menu && (!h.menu_exists || !h.menu_exists(uint32_t(q.menu)))) { c.mem.w32(c.fs_base + 0x34, 1401); return 0; }
         uint32_t token = map_window(h.create_window(q), c.mem.r32(c.fs_base + 0x24));
         if (token) {
             h.window_procs[token] = h.window_class_procs[q.class_name];
             h.window_longs[token][-4] = h.window_procs[token];
             // WS_CHILD windows are not top-level; a WS_POPUP window's parent argument is its owner.
-            h.window_meta[token] = {q.class_name, q.title, (q.style & 0x40000000u) != 0, (q.style & 0x80000000u) && c.arg(8) != 0xfffffffdu ? c.arg(8) : 0u};
+            h.window_meta[token] = {q.class_name, q.title, (q.style & 0x40000000u) != 0, (q.style & 0x80000000u) && c.arg(8) != 0xfffffffdu ? c.arg(8) : 0u, (q.style & 0x40000000u) ? 0u : uint32_t(q.menu)};
             uint32_t args[12]; for (unsigned i = 0; i < 12; ++i) args[i] = c.arg(i);
             if (!create_notify(c, token, args)) {
                 auto nh = h.window_handles.find(token);
@@ -2612,6 +2615,18 @@ inline void register_gl(Registry& r, Host& h) {
         count("UnregisterDeviceNotification");
         return c.arg(0) == 0xD1000001u;
     });
+    r.add("user32.dll", "GetMenu", Conv::Stdcall, 1, [&h, count](Cpu& c) -> uint32_t {
+        count("GetMenu"); auto it = h.window_meta.find(c.arg(0));
+        if (!h.window_handles.count(c.arg(0))) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }
+        return it == h.window_meta.end() ? 0u : it->second.menu;
+    });
+    r.add("user32.dll", "SetMenu", Conv::Stdcall, 2, [&h, count](Cpu& c) -> uint32_t {
+        count("SetMenu"); auto it = h.window_meta.find(c.arg(0));
+        if (!h.window_handles.count(c.arg(0))) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }
+        if (it != h.window_meta.end() && it->second.child) { c.mem.w32(c.fs_base + 0x34, 1436); return 0; }
+        if (c.arg(1) && (!h.menu_exists || !h.menu_exists(c.arg(1)))) { c.mem.w32(c.fs_base + 0x34, 1401); return 0; }
+        h.window_meta[c.arg(0)].menu = c.arg(1); return 1;
+    });
     r.add("user32.dll", "DestroyWindow", Conv::Stdcall, 1, [&h, count, send_to_wndproc, release_window](Cpu& c) -> uint32_t {
         count("DestroyWindow"); uint32_t token = c.arg(0); auto it = h.window_handles.find(token);
         if (it == h.window_handles.end() || !h.destroy_window) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
@@ -2619,6 +2634,8 @@ inline void register_gl(Registry& r, Host& h) {
         send_to_wndproc(c, token, 0x0002u, 0, 0); send_to_wndproc(c, token, 0x0082u, 0, 0);
         it = h.window_handles.find(token);  // a handler may already have destroyed it
         if (it == h.window_handles.end() || !h.destroy_window(it->second)) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
+        auto meta = h.window_meta.find(token);
+        if (meta != h.window_meta.end() && meta->second.menu && h.menu_destroy) h.menu_destroy(meta->second.menu);
         release_window(token);
         return 1;
     });

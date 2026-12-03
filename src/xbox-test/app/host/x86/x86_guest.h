@@ -201,6 +201,11 @@ struct Guest {
     struct ResourceRef { uint32_t module=0, data=0, size=0; };
     std::map<uint32_t,ResourceRef> resource_handles;
     uint32_t resource_serial=0;
+    // HMENU table behind LoadMenuA and the menu routes: a menu owns its items; a popup item owns its submenu's handle.
+    struct MenuItem { uint32_t state=0, type=0, id=0, submenu=0; std::string text; };
+    struct Menu { std::vector<MenuItem> items; uint32_t parent=0; };
+    std::map<uint32_t,Menu> menus;
+    uint32_t menu_serial=0;
     // The exe's implicit TLS directory (the runner copies it from its Image, so
     // each new thread gets its own block) and the TEB of the running thread,
     // mirroring Cpu.fs_base for host helpers that have no Cpu.
@@ -2083,6 +2088,40 @@ inline void Guest::register_all() {
     };
     reg.add("gdi32.dll", "GetTextExtentPoint32A", Conv::Stdcall, 4, [text_extent](Cpu& c){return text_extent(c,false);});
     reg.add("gdi32.dll", "GetTextExtentPoint32W", Conv::Stdcall, 4, [text_extent](Cpu& c){return text_extent(c,true);});
+    // The fixed-cell rasterizer serves metrics and monochrome bitmaps with an identity transform.
+    auto glyph_outline=[this,dc_font](Cpu& c,bool wide)->uint32_t {
+        constexpr uint32_t gdi_error=0xffffffffu;
+        const uint32_t ch=c.arg(1),format=c.arg(2),gm=c.arg(3),cb=c.arg(4),buffer=c.arg(5),mat=c.arg(6);
+        if(!mat)return gdi_error;
+        GdiObject f; if(!dc_font(c.arg(0),f))return gdi_error;
+        if((gm&&!c.mem.range_accessible(gm,20,PROT_W))||!c.mem.range_accessible(mat,16,PROT_R)){set_last_error(87);return gdi_error;}
+        if((format&~0x187u)||(format&7u)==7u){set_last_error(87);return gdi_error;}
+        const uint32_t kind=format&7u;
+        if((format&0x180u)||(kind!=0&&kind!=1)){set_last_error(50);return gdi_error;}
+        const bool identity=c.mem.r32(mat)==0x10000u&&c.mem.r32(mat+4)==0&&c.mem.r32(mat+8)==0&&c.mem.r32(mat+12)==0x10000u;
+        if(ch>(wide?0xffffu:0xffu)||!identity||!f.width||!f.height){set_last_error(120);return gdi_error;}
+        if(f.width>32767u){set_last_error(87);return gdi_error;}
+        const uint32_t W=f.width,H=f.height,pitch=(W+31)/32*4;const bool empty=ch<=0x20u;
+        const uint64_t size=empty?0:uint64_t(pitch)*H;
+        if(kind==1){
+            if(size>(1u<<24)){set_last_error(87);return gdi_error;}
+            if(cb&&buffer){
+                if(!size){set_last_error(87);return gdi_error;}
+                if(cb<size){set_last_error(122);return gdi_error;}
+                if(!c.mem.range_accessible(buffer,uint32_t(size),PROT_W)){set_last_error(87);return gdi_error;}
+            }
+        }
+        if(gm){c.mem.w32(gm,W);c.mem.w32(gm+4,H);c.mem.w32(gm+8,0);c.mem.w32(gm+12,H-H/4);c.mem.w(gm+16,W,2);c.mem.w(gm+18,0,2);}
+        if(kind==0)return 1;
+        if(!cb||!buffer)return uint32_t(size);
+        std::vector<uint8_t> bits(size_t(size),0);
+        const int glyph=ch<=0x7e?int(ch-0x20):int('?'-0x20);
+        for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x)if((gdi_glyphs[glyph][uint64_t(y)*8/H]>>(uint64_t(x)*8/W))&1u)bits[size_t(y)*pitch+x/8]|=uint8_t(0x80u>>(x%8));
+        c.mem.write_bytes(buffer,bits.data(),uint32_t(size));
+        return uint32_t(size);
+    };
+    reg.add("gdi32.dll", "GetGlyphOutlineA", Conv::Stdcall, 7, [glyph_outline](Cpu& c){return glyph_outline(c,false);});
+    reg.add("gdi32.dll", "GetGlyphOutlineW", Conv::Stdcall, 7, [glyph_outline](Cpu& c){return glyph_outline(c,true);});
     // Each character fills one width x height cell: glyph pixels in the text color, the rest in the
     // background color when the DC is OPAQUE. Only a 32bpp DIB selected into the DC can be drawn on.
     auto text_out=[this,dc_font,put_pixel](Cpu& c,bool wide)->uint32_t {
@@ -3760,6 +3799,96 @@ inline void Guest::register_all() {
             uint32_t copied=std::min<uint32_t>(length,capacity-1);for(uint32_t j=0;j<copied;++j){uint16_t ch=uint16_t(mem.r(data+offset+j*2,2));if(wide)mem.w(buffer+j*2,ch,2);else mem.w8(buffer+j,uint8_t(ch<=0xff?ch:'?'));}if(wide)mem.w(buffer+copied*2,0,2);else mem.w8(buffer+copied,0);set_last_error(0);return copied;}offset+=length*2;}
         return fail(1814);
     });}
+    // Menus: LoadMenuA parses a real RT_MENU template (MENUITEMTEMPLATEHEADER, version 0) from the module's PE resources into
+    // the HMENU table above. A missing module/resource or a malformed template fails with its Win32 error and no handle.
+    // Handles the guest never received, or already destroyed, fail with ERROR_INVALID_MENU_HANDLE (1401).
+    {
+        constexpr uint32_t kMfGrayed=0x1,kMfDisabled=0x2,kMfChecked=0x8,kMfPopup=0x10,kMfBarBreak=0x20,kMfBreak=0x40,kMfEnd=0x80,
+            kMfOwnerDraw=0x100,kMfByPosition=0x400,kMfSeparator=0x800,kMenuBase=0x75000000u,kMenuMax=0x00ffffffu,kMaxDepth=32;
+        auto drop_menu=[this](uint32_t handle,auto& self)->void{
+            auto it=menus.find(handle);if(it==menus.end())return;
+            std::vector<uint32_t> children;for(const auto& item:it->second.items)if(item.submenu)children.push_back(item.submenu);
+            menus.erase(it);for(uint32_t child:children)self(child,self);
+        };
+        host.menu_exists=[this](uint32_t handle){return menus.count(handle)!=0;};
+        host.menu_destroy=[drop_menu](uint32_t handle){drop_menu(handle,drop_menu);};
+        // Parses one popup/menu level starting at `offset`; returns its handle, or 0 with `error` set. Every created handle is
+        // appended to `created` so a failed parse rolls the whole tree back.
+        auto parse_menu=[this](const std::vector<uint8_t>& b,size_t& offset,uint32_t parent,uint32_t depth,std::vector<uint32_t>& created,uint32_t& error,auto& self)->uint32_t{
+            if(depth>kMaxDepth||menu_serial>=kMenuMax){error=depth>kMaxDepth?13u:8u;return 0;}
+            const uint32_t handle=kMenuBase+(++menu_serial);menus[handle].parent=parent;created.push_back(handle);
+            for(;;){
+                if(offset+2>b.size()){error=13;return 0;}
+                const uint32_t flags=uint32_t(b[offset])|uint32_t(b[offset+1])<<8;offset+=2;
+                MenuItem item;uint32_t id=0;
+                if(!(flags&kMfPopup)){if(offset+2>b.size()){error=13;return 0;}id=uint32_t(b[offset])|uint32_t(b[offset+1])<<8;offset+=2;}
+                for(;;){
+                    if(offset+2>b.size()){error=13;return 0;}
+                    const uint32_t ch=uint32_t(b[offset])|uint32_t(b[offset+1])<<8;offset+=2;
+                    if(!ch)break;
+                    item.text.push_back(ch<=0xff?char(ch):'?');
+                }
+                item.state=flags&(kMfGrayed|kMfDisabled|kMfChecked);item.type=flags&(kMfBarBreak|kMfBreak|kMfOwnerDraw|kMfSeparator);
+                if(flags&kMfPopup){
+                    item.type|=kMfPopup;item.submenu=self(b,offset,handle,depth+1,created,error,self);if(!item.submenu)return 0;
+                }else{
+                    item.id=id;if(item.text.empty()&&!(item.type&kMfOwnerDraw))item.type|=kMfSeparator;
+                    if(item.type&kMfSeparator)item.state|=kMfGrayed|kMfDisabled;
+                }
+                menus[handle].items.push_back(std::move(item));
+                if(flags&kMfEnd)return handle;
+            }
+        };
+        reg.add("user32.dll","LoadMenuA",Conv::Stdcall,2,[this,resource_data,parse_menu](Cpu& c)->uint32_t{
+            const uint32_t module=c.arg(0)?c.arg(0):image_base;bool known=module&&module==image_base;
+            for(const auto& dll:dlls)if(module&&dll.second.image.base==module)known=true;
+            if(!known){set_last_error(1813);return 0;}
+            uint32_t data=0,size=0,error=0;
+            if(!resource_data(module,4,c.arg(1),false,0,false,data,size,error)){set_last_error(error);return 0;}
+            std::vector<uint8_t> bytes=mem.read_bytes(data,size);
+            uint32_t version=0,header=0;
+            if(bytes.size()<4){set_last_error(13);return 0;}
+            version=uint32_t(bytes[0])|uint32_t(bytes[1])<<8;header=uint32_t(bytes[2])|uint32_t(bytes[3])<<8;
+            if(version!=0){set_last_error(120);return 0;}  // MENUEX templates are not parsed
+            size_t offset=4+size_t(header);std::vector<uint32_t> created;
+            const uint32_t handle=parse_menu(bytes,offset,0,0,created,error,parse_menu);
+            if(!handle){for(uint32_t made:created)menus.erase(made);set_last_error(error);return 0;}
+            set_last_error(0);return handle;
+        });
+        reg.add("user32.dll","DestroyMenu",Conv::Stdcall,1,[this,drop_menu](Cpu& c)->uint32_t{
+            auto it=menus.find(c.arg(0));if(it==menus.end()){set_last_error(1401);return 0;}
+            drop_menu(it->first,drop_menu);return 1;
+        });
+        // Locates an item by position (this menu only) or by command id (this menu and its submenus, depth first).
+        auto find_item=[this](uint32_t handle,uint32_t id,uint32_t flags,uint32_t& owner,size_t& index,auto& self)->bool{
+            auto it=menus.find(handle);if(it==menus.end())return false;
+            if(flags&kMfByPosition){if(id>=it->second.items.size())return false;owner=handle;index=id;return true;}
+            for(size_t i=0;i<it->second.items.size();++i){
+                const MenuItem& item=it->second.items[i];
+                if(item.type&kMfPopup){if(item.submenu==id){owner=handle;index=i;return true;}if(item.submenu&&self(item.submenu,id,flags,owner,index,self))return true;}
+                else if(item.id==id&&(!(item.type&kMfSeparator)||id)){owner=handle;index=i;return true;}
+            }
+            return false;
+        };
+        reg.add("user32.dll","GetSubMenu",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{
+            auto it=menus.find(c.arg(0));if(it==menus.end()){set_last_error(1401);return 0;}
+            const uint32_t pos=c.arg(1);return pos<it->second.items.size()?it->second.items[pos].submenu:0u;
+        });
+        reg.add("user32.dll","GetMenuState",Conv::Stdcall,3,[this,find_item](Cpu& c)->uint32_t{
+            if(!menus.count(c.arg(0))){set_last_error(1401);return 0xffffffffu;}
+            uint32_t owner=0;size_t index=0;if(!find_item(c.arg(0),c.arg(1),c.arg(2),owner,index,find_item))return 0xffffffffu;
+            const MenuItem& item=menus.at(owner).items[index];
+            if(item.type&kMfPopup){const auto sub=menus.find(item.submenu);if(sub==menus.end())return 0xffffffffu;return (uint32_t(sub->second.items.size())<<8)|((item.state|item.type)&0xffu);}
+            return item.state|item.type;
+        });
+        reg.add("user32.dll","CheckMenuItem",Conv::Stdcall,3,[this,find_item](Cpu& c)->uint32_t{
+            if(!menus.count(c.arg(0))){set_last_error(1401);return 0xffffffffu;}
+            uint32_t owner=0;size_t index=0;if(!find_item(c.arg(0),c.arg(1),c.arg(2),owner,index,find_item))return 0xffffffffu;
+            MenuItem& item=menus.at(owner).items[index];const uint32_t previous=item.state&kMfChecked;
+            if(c.arg(2)&kMfChecked)item.state|=kMfChecked;else item.state&=~kMfChecked;
+            return previous;
+        });
+    }
     // GUI launcher guests have no attached console. Console-title APIs therefore
     // fail with ERROR_INVALID_HANDLE, as they do for a Windows process without one.
     auto no_console = [this](Cpu&) -> uint32_t { set_last_error(6); return 0; };
