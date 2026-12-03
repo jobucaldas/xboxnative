@@ -35,9 +35,20 @@ enum : uint32_t {
     button_4 = 0x8, button_5 = 0x10,
 };
 
+constexpr unsigned transition_capacity = 64;
+enum : uint8_t { transition_key = 1, transition_mouse = 2 };
+struct Transition {
+    uint64_t sequence = 0;
+    uint8_t kind = 0, virtualKey = 0;
+    uint16_t scanCode = 0, buttonFlags = 0, buttonData = 0;
+    bool pressed = false, extended = false;
+    int32_t dx = 0, dy = 0;
+};
 struct Totals {
     uint32_t keyboard_events = 0;   // raw key packets from the hardware feed
     uint32_t mouse_events = 0;      // raw mouse packets from the hardware feed
+    uint64_t input_sequence = 0;
+    Transition transitions[transition_capacity]{};
     uint32_t buttons = 0;           // GameInputMouseButtons held
     int64_t x = 0, y = 0;           // accumulated relative motion
     int64_t wheel_x = 0, wheel_y = 0; // accumulated wheel deltas (WHEEL_DELTA units)
@@ -54,11 +65,18 @@ inline uint8_t side_key(unsigned vk, unsigned scan, bool extended) {
     return uint8_t(vk);
 }
 
+inline void record(Totals& t, Transition event) {
+    event.sequence = ++t.input_sequence;
+    t.transitions[(event.sequence - 1) % transition_capacity] = event;
+}
+
 inline void note_key(Totals& t, unsigned vk, unsigned scan, bool extended, bool pressed) {
     ++t.keyboard_events;
     const unsigned index = (scan & 0xff) | (extended ? 0x100u : 0u);
     if (!(scan & 0xff) || vk == 0 || vk > 0xff) return; // no scan code: nothing to report
-    t.keys[index] = pressed ? side_key(vk, scan, extended) : 0;
+    const uint8_t key = pressed ? side_key(vk, scan, extended) : 0;
+    t.keys[index] = key;
+    record(t, {0, transition_key, key, uint16_t(scan & 0xff), 0, 0, pressed, extended, 0, 0});
 }
 
 inline void note_mouse(Totals& t, long dx, long dy, uint16_t flags, uint16_t data) {
@@ -72,6 +90,7 @@ inline void note_mouse(Totals& t, long dx, long dy, uint16_t flags, uint16_t dat
     }
     if (flags & mouse_wheel) t.wheel_y += int16_t(data);
     if (flags & mouse_hwheel) t.wheel_x += int16_t(data);
+    record(t, {0, transition_mouse, 0, 0, flags, data, false, false, int32_t(dx), int32_t(dy)});
 }
 
 } // namespace uwph_input
