@@ -1056,16 +1056,6 @@ inline void register_win32(Registry& r, Host& h) {
             return result;
         });
     };
-    auto unavailable_stdcall = [&r, &h, count](const char* dll, const char* name, unsigned argc, uint32_t result = 0) {
-        if (r.map.count({dll, Registry::key_sym(name)})) return;
-        r.add(dll, name, Conv::Stdcall, argc, [&h, count, name, result](Cpu& c) -> uint32_t {
-            count(name);
-            c.mem.w32(c.fs_base + 0x34, 120);  // ERROR_CALL_NOT_IMPLEMENTED: no host record operation
-            auto& logged = h.calls[std::string("unsupported:") + name];
-            if (!logged++) { const std::string line = std::string("x86 unsupported: ") + name + "\n"; h.err += line; if (h.tee) h.tee(line); }
-            return result;
-        });
-    };
     auto native_window = [&h](uint32_t token) -> uintptr_t {
         if (!token) return 0;
         auto it = h.window_handles.find(token); return it == h.window_handles.end() ? 0 : it->second;
@@ -1974,10 +1964,8 @@ inline void register_win32(Registry& r, Host& h) {
         return dc;
     });
     unavailable("CheckDlgButton", 3);
-    unavailable("CheckMenuItem", 3);
     unavailable("CheckRadioButton", 4);
     unavailable("CreateDialogParamA", 5);
-    unavailable("DestroyMenu", 1);
     unavailable("DialogBoxParamA", 5, uint32_t(-1));
     r.add("user32.dll", "EndPaint", Conv::Stdcall, 2, [&h, count, native_window](Cpu& c) -> uint32_t {
         count("EndPaint");
@@ -2061,10 +2049,7 @@ inline void register_win32(Registry& r, Host& h) {
             if (kv.second.owner == token && !kv.second.child && h.window_handles.count(kv.first) && kv.first > last) last = kv.first;
         return last ? last : token;
     });
-    unavailable("GetMenuState", 3);
-    unavailable("GetSubMenu", 2);
     unavailable("IsDlgButtonChecked", 2);
-    unavailable("LoadMenuA", 2);
     r.add("user32.dll", "PostThreadMessageA", Conv::Stdcall, 4, [&h, count, timer_now](Cpu& c) -> uint32_t {
         count("PostThreadMessageA");
         const uint32_t target_tid = c.arg(0);
@@ -2319,9 +2304,23 @@ inline void register_win32(Registry& r, Host& h) {
                 swap(root, child); root = child; } };
         if (n > 1) { for (uint32_t i = n / 2; i-- > 0;) sift(i, n); for (uint32_t e = n - 1; e > 0; --e) { swap(0, e); sift(0, e); } }
         return 0; });
-    unavailable_stdcall("gdi32.dll", "GetGlyphOutlineA", 7, uint32_t(-1));
-    unavailable_stdcall("imm32.dll", "ImmAssociateContext", 2);
-    unavailable_stdcall("sensapi.dll", "IsNetworkAlive", 1);
+    // ImmAssociateContext follows uwph/imm32: this backend creates no input contexts, so every valid guest window has none.
+    // Detaching (NULL) succeeds with the previous (absent) context; a non-NULL HIMC can only be foreign.
+    r.add("imm32.dll", "ImmAssociateContext", Conv::Stdcall, 2, [&h, count, native_window](Cpu& c) -> uint32_t {
+        count("ImmAssociateContext");
+        if (!native_window(c.arg(0))) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }  // ERROR_INVALID_WINDOW_HANDLE
+        if (c.arg(1)) c.mem.w32(c.fs_base + 0x34, 6);                                   // ERROR_INVALID_HANDLE
+        return 0;
+    });
+    // shortcut: no host connectivity status is available; report unsupported until a truthful backend is provided.
+    r.add("sensapi.dll", "IsNetworkAlive", Conv::Stdcall, 1, [count](Cpu& c) -> uint32_t {
+        count("IsNetworkAlive");
+        const uint32_t flags = c.arg(0);
+        if (!flags || uint64_t(flags) + 4 > 0x100000000ull || !c.mem.range_accessible(flags, 4, PROT_W)) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }
+        c.mem.w32(flags, 0);
+        c.mem.w32(c.fs_base + 0x34, 120);  // ERROR_CALL_NOT_IMPLEMENTED
+        return 0;
+    });
 }
 inline void register_xinput(Registry& r, Host& h) {
     constexpr uint32_t error_bad_arguments = 160;
