@@ -17,9 +17,9 @@ static PadSample pads[4];
 static uwph_input::Totals totals;
 static bool have_totals = false;
 static std::recursive_mutex user32_input_mutex;
+static std::mutex hardware_snapshot_mutex;
 static std::mutex totals_signal_mutex;
 static std::condition_variable totals_signal_cv;
-static bool signal_next_totals = false, totals_waiting_for_user32 = false;
 static bool pause_totals_after_copy = false, totals_copy_paused = false, release_totals_copy = false;
 static uint64_t clock_us = 1000;
 static unsigned rumbled_slot = 99, rumble_calls; static uint64_t rumbled_connection_id; static uint16_t rumbled_low, rumbled_high;
@@ -28,16 +28,11 @@ static std::mutex rumble_mutex;
 static std::condition_variable rumble_cv;
 static bool fake_pad(unsigned slot, PadSample* out) { if (slot >= 4 || !pads[slot].connected) return false; *out = pads[slot]; return true; }
 static bool fake_totals(uwph_input::Totals* out) {
+    bool available;
     {
-        std::lock_guard<std::mutex> lock(totals_signal_mutex);
-        if (signal_next_totals) {
-            signal_next_totals = false; totals_waiting_for_user32 = true; totals_signal_cv.notify_all();
-        }
-    }
-    {
-        std::lock_guard<std::recursive_mutex> lock(user32_input_mutex);
-        if (!have_totals) return false;
-        *out = totals;
+        std::lock_guard<std::mutex> lock(hardware_snapshot_mutex);
+        available = have_totals;
+        if (available) *out = totals;
     }
     {
         std::unique_lock<std::mutex> lock(totals_signal_mutex);
@@ -46,7 +41,7 @@ static bool fake_totals(uwph_input::Totals* out) {
             totals_signal_cv.wait(lock, [] { return release_totals_copy; });
         }
     }
-    return true;
+    return available;
 }
 static uint64_t fake_now() { return clock_us; }
 static uint32_t fake_rumble(unsigned slot, uint64_t connection_id, uint16_t low, uint16_t high) {
@@ -92,6 +87,31 @@ static void fake_poller_runner(PollerLoop loop, void* context) {
 static void GI_CALL on_poller_device(uint64_t, void*, void*, uint64_t, uint32_t, uint32_t) {
     poller_callback_saw_attach.store(poller_attached.load());
     poller_cv.notify_all();
+}
+static Factory* reentrant_factory = nullptr;
+static std::mutex reentrant_mutex;
+static std::condition_variable reentrant_cv;
+static uint64_t reentrant_nested_token = 0;
+static bool reentrant_entered = false, external_registration_done = false;
+static std::atomic<HR> external_registration_result{e_notimpl}, nested_registration_result{e_notimpl};
+static void GI_CALL reentrant_poller_callback(uint64_t token, void*, void*, uint64_t, uint32_t, uint32_t) {
+    reentrant_factory->vtbl->StopCallback(reentrant_factory, token);
+    { std::unique_lock<std::mutex> lock(reentrant_mutex); reentrant_entered = true; reentrant_cv.notify_all(); reentrant_cv.wait(lock, [] { return external_registration_done; }); }
+    nested_registration_result.store(reentrant_factory->vtbl->RegisterDeviceCallback(reentrant_factory, nullptr, kind_keyboard,
+        status_connected, enumerate_async, nullptr, on_device, &reentrant_nested_token));
+}
+static std::atomic<bool> exit_cleanup_unregistered{false}, exit_cleanup_unlocked{false};
+static Factory* exit_cleanup_factory = nullptr;
+static Hub* exit_cleanup_hub = nullptr;
+static void GI_CALL exit_cleanup_reading(uint64_t token, void*, void*, bool) {
+    gameinput_core::drain_exit_cleanups();
+    std::thread probe([token] {
+        const bool unlocked = exit_cleanup_hub->dispatching.try_lock();
+        if (unlocked) exit_cleanup_hub->dispatching.unlock();
+        exit_cleanup_unlocked.store(unlocked);
+        exit_cleanup_unregistered.store(exit_cleanup_factory->vtbl->UnregisterCallback(exit_cleanup_factory, token, 0));
+    });
+    probe.join();
 }
 static Factory* callback_factory = nullptr;
 static std::mutex overlap_mutex;
@@ -278,29 +298,34 @@ int main() {
     prev->vtbl->Release(prev); next->vtbl->Release(next); first->vtbl->Release(first);
     CHECK(h.current_devices[1]->refs.load() == pad_refs_before_reading);
 
-    // Simulate WM_ENABLE contention: the record lock is released before its guest callback calls GameInput.
+    // WM_ENABLE holds user32::mutex while its guest callback reads GameInput; sampling uses only hw_mutex.
     std::atomic<HR> waiting_sample_result{e_notimpl};
+    { std::lock_guard<std::mutex> lock(totals_signal_mutex); pause_totals_after_copy = true; totals_copy_paused = false; release_totals_copy = false; }
+    std::thread sampling([&] {
+        Reading* sample = nullptr;
+        waiting_sample_result.store(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &sample));
+        if (sample) sample->vtbl->Release(sample);
+    });
     {
-        std::unique_lock<std::recursive_mutex> ui_lock(user32_input_mutex);
-        { std::lock_guard<std::mutex> lock(totals_signal_mutex); signal_next_totals = true; totals_waiting_for_user32 = false; }
-        std::thread sampling([&] {
-            Reading* sample = nullptr;
-            waiting_sample_result.store(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &sample));
-            if (sample) sample->vtbl->Release(sample);
-        });
-        {
-            std::unique_lock<std::mutex> lock(totals_signal_mutex);
-            totals_signal_cv.wait(lock, [] { return totals_waiting_for_user32; });
-        }
-        CHECK(h.mutex.try_lock());
-        h.mutex.unlock();
-        ui_lock.unlock();   // c_EnableWindow drops user32::mutex before calling the WndProc
-        Reading* from_enable = nullptr;
-        CHECK(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &from_enable) == s_ok);
-        from_enable->vtbl->Release(from_enable);
-        sampling.join();
+        std::unique_lock<std::mutex> lock(totals_signal_mutex);
+        totals_signal_cv.wait(lock, [] { return totals_copy_paused; });
     }
-    CHECK(waiting_sample_result.load() == s_ok);
+    CHECK(h.mutex.try_lock());
+    h.mutex.unlock();
+    std::thread release_sample([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        { std::lock_guard<std::mutex> lock(totals_signal_mutex); release_totals_copy = true; }
+        totals_signal_cv.notify_all();
+    });
+    std::atomic<HR> enable_reading_result{e_notimpl};
+    {
+        std::lock_guard<std::recursive_mutex> ui_lock(user32_input_mutex);
+        Reading* from_enable = nullptr;
+        enable_reading_result.store(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &from_enable));
+        if (from_enable) from_enable->vtbl->Release(from_enable);
+    }
+    release_sample.join(); sampling.join();
+    CHECK(waiting_sample_result.load() == s_ok && enable_reading_result.load() == s_ok);
 
     // Concurrent polling cannot mutate the device-info snapshot returned to callers.
     std::atomic<uint32_t> info_reads{0};
@@ -609,7 +634,7 @@ int main() {
         std::unique_lock<std::mutex> lock(totals_signal_mutex);
         totals_signal_cv.wait(lock, [] { return totals_copy_paused; });
     }
-    { std::lock_guard<std::recursive_mutex> lock(user32_input_mutex); uwph_input::note_mouse(totals, 7, 0, 0, 0); }
+    { std::lock_guard<std::mutex> lock(hardware_snapshot_mutex); uwph_input::note_mouse(totals, 7, 0, 0, 0); }
     std::atomic<bool> newer_started{false};
     std::thread newer_sample([&] { newer_started.store(true); h.sample(); });
     while (!newer_started.load()) std::this_thread::yield();
@@ -668,6 +693,47 @@ int main() {
     CHECK(gi->vtbl->CreateAggregateDevice(gi, kind_gamepad, &d) == e_notimpl && !d);
     CHECK(gi->vtbl->EnableOemDeviceSupport(gi, 1, 2, 0, 0) == e_notimpl);
 
+    // Async enumeration snapshots attachments once when a pad connects before first dispatch.
+    pads[3].connected = false; h.pump();
+    device_events.clear();
+    uint64_t async_no_dup_token = 0;
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_gamepad, status_connected, enumerate_async,
+                                           nullptr, on_device, &async_no_dup_token) == s_ok);
+    pads[3].connected = true; pads[3].connection_id = 900;
+    h.pump();
+    unsigned slot3_connects = 0;
+    for (unsigned event : device_events) if ((event >> 8) == 3 && (event & status_connected)) ++slot3_connects;
+    CHECK(slot3_connects == 1);
+    CHECK(gi->vtbl->UnregisterCallback(gi, async_no_dup_token, 0));
+    pads[3].connected = false; h.pump();
+
+    // Cycling a physical slot does not accumulate retired Device objects once ring entries roll over.
+    for (unsigned cycle = 0; cycle < 80; ++cycle) {
+        pads[0].connected = true; pads[0].connection_id = 1000 + cycle; pads[0].buttons = uint16_t(cycle);
+        h.pump();
+        if (cycle == 0 || cycle == 79) {
+            Reading* tmp = nullptr; Device* tmp_dev = nullptr;
+            if (gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &tmp) == s_ok) {
+                tmp->vtbl->GetDevice(tmp, &tmp_dev);
+                if (tmp_dev) tmp_dev->vtbl->Release(tmp_dev);
+                tmp->vtbl->Release(tmp);
+            }
+        }
+    }
+    for (unsigned i = 0; i < uwph_input::transition_capacity + 8; ++i) {
+        uwph_input::note_mouse(totals, 1, 0, 0, 0);
+        h.sample();
+    }
+    CHECK(h.generations.size() <= pad_slots);
+
+    // ExitThread cleanup drains both CallbackGuard (active) and DispatchGuard (dispatching mutex).
+    exit_cleanup_factory = gi; exit_cleanup_hub = &h;
+    exit_cleanup_unregistered.store(false); exit_cleanup_unlocked.store(false);
+    uint64_t exit_cleanup_token = 0;
+    CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, exit_cleanup_reading, &exit_cleanup_token) == s_ok);
+    pads[2].buttons ^= 0x2000; h.pump();
+    CHECK(exit_cleanup_unregistered.load() && exit_cleanup_unlocked.load());
+
     // A callback exception still runs active-count cleanup and wakes unregister.
     h.set_thread_hooks({nullptr, fake_callback_invoke});
     uint64_t throwing_token = 0;
@@ -695,10 +761,46 @@ int main() {
         std::unique_lock<std::mutex> lock(poller_mutex);
         CHECK(poller_cv.wait_for(lock, std::chrono::seconds(2), [] { return poller_callback_saw_attach.load(); }));
     }
-    gi->vtbl->StopCallback(gi, restarted_token);
     CHECK(gi->vtbl->UnregisterCallback(gi, restarted_token, 1000000));
     CHECK(poller_attach_count == 2 && poller_detach_count == 2 && !poller_attached);
+
+    // An in-flight callback and external registration reuse the existing poller without joining it.
+    reentrant_factory = gi; reentrant_entered = false; external_registration_done = false;
+    nested_registration_result.store(e_notimpl); external_registration_result.store(e_notimpl);
+    uint64_t reentrant_token = 0;
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_async,
+                                           nullptr, reentrant_poller_callback, &reentrant_token) == s_ok);
+    {
+        std::unique_lock<std::mutex> lock(reentrant_mutex);
+        CHECK(reentrant_cv.wait_for(lock, std::chrono::seconds(2), [] { return reentrant_entered; }));
+    }
+    uint64_t external_token = 0;
+    std::thread external_register([&] {
+        external_registration_result.store(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected,
+            enumerate_async, nullptr, on_device, &external_token));
+        { std::lock_guard<std::mutex> lock(reentrant_mutex); external_registration_done = true; }
+        reentrant_cv.notify_all();
+    });
+    external_register.join();
+    CHECK(external_registration_result.load() == s_ok);
+    CHECK(gi->vtbl->UnregisterCallback(gi, reentrant_token, 1000000));
+    CHECK(nested_registration_result.load() == s_ok);
+    CHECK(gi->vtbl->UnregisterCallback(gi, external_token, 1000000));
+    CHECK(gi->vtbl->UnregisterCallback(gi, reentrant_nested_token, 1000000));
+    CHECK(poller_attach_count == 3 && poller_detach_count == 3 && !poller_attached);
+
+    // Live-poller teardown detaches cleanly even while a callback remains registered.
+    poller_callback_saw_attach.store(false);
+    uint64_t live_shutdown_token = 0;
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_async,
+                                           nullptr, on_poller_device, &live_shutdown_token) == s_ok);
+    {
+        std::unique_lock<std::mutex> lock(poller_mutex);
+        CHECK(poller_cv.wait_for(lock, std::chrono::seconds(2), [] { return poller_callback_saw_attach.load(); }));
+    }
     h.shutdown_poller();
+    CHECK(poller_attach_count == 4 && poller_detach_count == 4 && !poller_attached);
+    CHECK(gi->vtbl->UnregisterCallback(gi, live_shutdown_token, 1000000));
 
     std::printf("gameinput core: %u checks passed\n", checks);
     return 0;

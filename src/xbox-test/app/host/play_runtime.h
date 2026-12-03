@@ -252,6 +252,7 @@ static bool processModule(HMODULE h) {
 // thread exits; game code has run, so the launcher reports the end and
 // restarts to unload the rest of the guest.
 static void WINAPI exitProcess(UINT code) {
+    state->loaderMutex.abandon();
     shutdownGameInputPoller();
     state->code=code;
     auto failure=state->failure();
@@ -259,7 +260,6 @@ static void WINAPI exitProcess(UINT code) {
     state->success=failure.empty(); state->result=state->snapshot();
     if(GetCurrentThreadId()==state->thread) guestThread=false;
     state->finished.store(true,std::memory_order_release);
-    state->loaderMutex.abandon();
     ExitThread(code);
 }
 static BOOL WINAPI terminateProcess(HANDLE process,UINT code) {
@@ -1994,6 +1994,7 @@ static void configureGameInputPoller() {
     gameinput_core::hub().set_thread_hooks({&runGameInputPoller,&invokeGameInputCallback});
 }
 static void shutdownGameInputPoller() {
+    if(gameInputPollerThread)gameinput_core::drain_exit_cleanups();
     gameinput_core::hub().shutdown_poller();
     if(!gameInputPollerThread)return;
     if(guestThread) {
@@ -2252,6 +2253,7 @@ template<bool Msvcrt> static void __cdecl crtExit(int code) {
     HMODULE crt=crtModule(Msvcrt);
     auto cleanup=crt?(Cleanup)GetProcAddress(crt,"_cexit"):nullptr;
     if(state) state->event("guest CRT exit("+std::to_string(code)+")");
+    if(state)state->loaderMutex.abandon();
     const bool fromPoller=gameInputPollerThread;
     shutdownGameInputPoller();
     // _cexit is process-wide in the host UCRT. Do not run it while another
@@ -2718,6 +2720,7 @@ static DWORD WINAPI worker(void*) {
     guestThread=true;state->thread=GetCurrentThreadId();
     state->guestThreads.fetch_add(1,std::memory_order_acq_rel);
     __try {runImpl();} __except(filter(GetExceptionInformation())) {}
+    state->loaderMutex.abandon();
     shutdownGameInputPoller();
     state->result=state->snapshot();state->finished=true;
     state->guestThreads.fetch_sub(1,std::memory_order_acq_rel);

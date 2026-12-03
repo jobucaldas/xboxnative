@@ -31,10 +31,12 @@ static int checks,failures,created,destroyed,sizeMessages,moveMessages;static LP
 static uwph_input::Totals beforeInput,afterInput;
 static void check_result(bool ok,const char* expression){++checks;if(!ok){++failures;OutputDebugStringA(expression);}}
 #define check(...) check_result((__VA_ARGS__),"U32C CHECK FAIL " #__VA_ARGS__)
-static HANDLE enableDone,enableThread;static bool enableProbed=false;
+static HANDLE enableDone,enableThread;static bool enableProbed=false,enableInCreate=false;
 static DWORD WINAPI enableQueryThread(void*){GetAsyncKeyState('Q');SetEvent(enableDone);return 0;}
 static LRESULT CALLBACK enableProbeProc(HWND h,UINT m,WPARAM w,LPARAM p){
- if(m==WM_ENABLE&&!enableProbed){enableProbed=true;enableDone=CreateEventW(nullptr,TRUE,FALSE,nullptr);enableThread=CreateThread(nullptr,0,enableQueryThread,nullptr,0,nullptr);check(enableDone&&enableThread);if(enableDone)check(WaitForSingleObject(enableDone,2000)==WAIT_OBJECT_0);}
+ if(m==WM_CREATE){enableInCreate=true;EnableWindow(h,FALSE);EnableWindow(h,TRUE);enableInCreate=false;}
+ if(m==WM_ENABLE&&enableInCreate&&!w){uwph_input::Totals inner={};check(uwph_u32c_input_totals(&inner));}
+ if(m==WM_ENABLE&&!enableInCreate&&!enableProbed){enableProbed=true;enableDone=CreateEventW(nullptr,TRUE,FALSE,nullptr);enableThread=CreateThread(nullptr,0,enableQueryThread,nullptr,0,nullptr);check(enableDone&&enableThread);if(enableDone)check(WaitForSingleObject(enableDone,2000)==WAIT_OBJECT_0);}
  return DefWindowProcW(h,m,w,p);
 }
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM p){
@@ -201,7 +203,9 @@ extern "C" DWORD WINAPI u32c_entry(){
   check((GetKeyState(VK_LMENU)&0x8000)&&(GetKeyState(VK_MENU)&0x8000));
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_SYSKEYDOWN&&fm.wParam==VK_MENU);
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_SYSKEYDOWN&&fm.wParam=='F'&&(fm.lParam&(1<<29)));
-  uwph_u32c_input_release_all();uwph_u32c_synthetic_release_all();check(!(GetAsyncKeyState('F')&0x8000)&&!(GetKeyState(VK_LMENU)&0x8000)); // clear both independent feeds
+  check(uwph_u32c_input_totals(&beforeInput));
+  uwph_u32c_input_release_all();check(!(GetAsyncKeyState('F')&0x8000)&&!(GetKeyState(VK_LMENU)&0x8000)); // one mirror
+  check(uwph_u32c_input_totals(&afterInput)&&afterInput.keyboard_events==beforeInput.keyboard_events);
   while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
   INPUT m={};m.type=INPUT_MOUSE;m.mi.dx=m.mi.dy=32768;m.mi.dwFlags=MOUSEEVENTF_MOVE|MOUSEEVENTF_ABSOLUTE|MOUSEEVENTF_LEFTDOWN;check(SendInput(1,&m,sizeof m)==1);
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_LBUTTONDOWN&&(fm.wParam&MK_LBUTTON));
