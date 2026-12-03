@@ -2088,33 +2088,40 @@ inline void Guest::register_all() {
     };
     reg.add("gdi32.dll", "GetTextExtentPoint32A", Conv::Stdcall, 4, [text_extent](Cpu& c){return text_extent(c,false);});
     reg.add("gdi32.dll", "GetTextExtentPoint32W", Conv::Stdcall, 4, [text_extent](Cpu& c){return text_extent(c,true);});
-    // GetGlyphOutlineA(dc, char, format, GLYPHMETRICS*, cbBuffer, buffer, MAT2*). The rasterizer has one fixed cell per font and
-    // no outlines, so only GGO_METRICS and GGO_BITMAP (1 bpp, DWORD-aligned rows, the same 8x8 glyphs TextOutA draws) with an
-    // identity MAT2 are served. Unsupported formats and transforms fail; modifier bits are invalid. No guest buffer is written on failure.
-    reg.add("gdi32.dll", "GetGlyphOutlineA", Conv::Stdcall, 7, [this,dc_font](Cpu& c)->uint32_t {
+    // The fixed-cell rasterizer serves metrics and monochrome bitmaps with an identity transform.
+    auto glyph_outline=[this,dc_font](Cpu& c,bool wide)->uint32_t {
         constexpr uint32_t gdi_error=0xffffffffu;
         GdiObject f; if(!dc_font(c.arg(0),f))return gdi_error;
         const uint32_t ch=c.arg(1),format=c.arg(2),gm=c.arg(3),cb=c.arg(4),buffer=c.arg(5),mat=c.arg(6);
-        if(!gm||!c.mem.range_accessible(gm,20,PROT_W)||!mat||!c.mem.range_accessible(mat,16,PROT_R)){set_last_error(87);return gdi_error;}
+        if(!mat)return gdi_error;
+        if((gm&&!c.mem.range_accessible(gm,20,PROT_W))||!c.mem.range_accessible(mat,16,PROT_R)){set_last_error(87);return gdi_error;}
+        if((format&~0x187u)||(format&7u)==7u){set_last_error(87);return gdi_error;}
+        const uint32_t kind=format&7u;
+        if((format&0x180u)||(kind!=0&&kind!=1)){set_last_error(50);return gdi_error;}
         const bool identity=c.mem.r32(mat)==0x10000u&&c.mem.r32(mat+4)==0&&c.mem.r32(mat+8)==0&&c.mem.r32(mat+12)==0x10000u;
-        if(format&~7u){set_last_error(87);return gdi_error;}
-        const uint32_t kind=format;
-        if(ch>0xffu||(kind!=0&&kind!=1)||!identity||!f.width||!f.height){set_last_error(120);return gdi_error;}
-        const uint32_t W=f.width,H=f.height,pitch=(W+31)/32*4;const uint64_t size=uint64_t(pitch)*H;
+        if(ch>(wide?0xffffu:0xffu)||!identity||!f.width||!f.height){set_last_error(120);return gdi_error;}
+        if(f.width>32767u){set_last_error(87);return gdi_error;}
+        const uint32_t W=f.width,H=f.height,pitch=(W+31)/32*4;const bool empty=ch<=0x20u;
+        const uint64_t size=empty?0:uint64_t(pitch)*H;
         if(kind==1){
             if(size>(1u<<24)){set_last_error(87);return gdi_error;}
-            if(cb&&(!buffer||!c.mem.range_accessible(buffer,cb,PROT_W))){set_last_error(87);return gdi_error;}
-            if(cb&&cb<size){set_last_error(122);return gdi_error;}
+            if(cb&&buffer){
+                if(!size){set_last_error(87);return gdi_error;}
+                if(cb<size){set_last_error(122);return gdi_error;}
+                if(!c.mem.range_accessible(buffer,uint32_t(size),PROT_W)){set_last_error(87);return gdi_error;}
+            }
         }
-        c.mem.w32(gm,W);c.mem.w32(gm+4,H);c.mem.w32(gm+8,0);c.mem.w32(gm+12,H-H/4);c.mem.w(gm+16,W&0xffffu,2);c.mem.w(gm+18,0,2);
-        if(kind==0)return 1;  // GGO_METRICS: metrics only, nonzero success (Wine)
-        if(!cb)return uint32_t(size);
+        if(gm){c.mem.w32(gm,W);c.mem.w32(gm+4,H);c.mem.w32(gm+8,0);c.mem.w32(gm+12,H-H/4);c.mem.w(gm+16,W,2);c.mem.w(gm+18,0,2);}
+        if(kind==0)return 1;
+        if(!cb||!buffer)return uint32_t(size);
         std::vector<uint8_t> bits(size_t(size),0);
-        const int glyph=ch<0x20?-1:(ch<=0x7e?int(ch-0x20):int('?'-0x20));
-        if(glyph>=0)for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x)if((gdi_glyphs[glyph][uint64_t(y)*8/H]>>(uint64_t(x)*8/W))&1u)bits[size_t(y)*pitch+x/8]|=uint8_t(0x80u>>(x%8));
+        const int glyph=ch<=0x7e?int(ch-0x20):int('?'-0x20);
+        for(uint32_t y=0;y<H;++y)for(uint32_t x=0;x<W;++x)if((gdi_glyphs[glyph][uint64_t(y)*8/H]>>(uint64_t(x)*8/W))&1u)bits[size_t(y)*pitch+x/8]|=uint8_t(0x80u>>(x%8));
         c.mem.write_bytes(buffer,bits.data(),uint32_t(size));
         return uint32_t(size);
-    });
+    };
+    reg.add("gdi32.dll", "GetGlyphOutlineA", Conv::Stdcall, 7, [glyph_outline](Cpu& c){return glyph_outline(c,false);});
+    reg.add("gdi32.dll", "GetGlyphOutlineW", Conv::Stdcall, 7, [glyph_outline](Cpu& c){return glyph_outline(c,true);});
     // Each character fills one width x height cell: glyph pixels in the text color, the rest in the
     // background color when the DC is OPAQUE. Only a 32bpp DIB selected into the DC can be drawn on.
     auto text_out=[this,dc_font,put_pixel](Cpu& c,bool wide)->uint32_t {
@@ -3797,12 +3804,14 @@ inline void Guest::register_all() {
     // Handles the guest never received, or already destroyed, fail with ERROR_INVALID_MENU_HANDLE (1401).
     {
         constexpr uint32_t kMfGrayed=0x1,kMfDisabled=0x2,kMfChecked=0x8,kMfPopup=0x10,kMfBarBreak=0x20,kMfBreak=0x40,kMfEnd=0x80,
-            kMfByPosition=0x400,kMfSeparator=0x800,kMenuBase=0x75000000u,kMenuMax=0x00ffffffu,kMaxDepth=32;
+            kMfOwnerDraw=0x100,kMfByPosition=0x400,kMfSeparator=0x800,kMenuBase=0x75000000u,kMenuMax=0x00ffffffu,kMaxDepth=32;
         auto drop_menu=[this](uint32_t handle,auto& self)->void{
             auto it=menus.find(handle);if(it==menus.end())return;
             std::vector<uint32_t> children;for(const auto& item:it->second.items)if(item.submenu)children.push_back(item.submenu);
             menus.erase(it);for(uint32_t child:children)self(child,self);
         };
+        host.menu_exists=[this](uint32_t handle){return menus.count(handle)!=0;};
+        host.menu_destroy=[drop_menu](uint32_t handle){drop_menu(handle,drop_menu);};
         // Parses one popup/menu level starting at `offset`; returns its handle, or 0 with `error` set. Every created handle is
         // appended to `created` so a failed parse rolls the whole tree back.
         auto parse_menu=[this](const std::vector<uint8_t>& b,size_t& offset,uint32_t parent,uint32_t depth,std::vector<uint32_t>& created,uint32_t& error,auto& self)->uint32_t{
@@ -3819,11 +3828,12 @@ inline void Guest::register_all() {
                     if(!ch)break;
                     item.text.push_back(ch<=0xff?char(ch):'?');
                 }
-                item.state=flags&(kMfGrayed|kMfDisabled|kMfChecked);item.type=flags&(kMfBarBreak|kMfBreak);
+                item.state=flags&(kMfGrayed|kMfDisabled|kMfChecked);item.type=flags&(kMfBarBreak|kMfBreak|kMfOwnerDraw|kMfSeparator);
                 if(flags&kMfPopup){
                     item.type|=kMfPopup;item.submenu=self(b,offset,handle,depth+1,created,error,self);if(!item.submenu)return 0;
                 }else{
-                    item.id=id;if(!id&&item.text.empty()&&!item.state)item.type|=kMfSeparator;
+                    item.id=id;if(!id&&item.text.empty()&&!item.state&&!(item.type&kMfOwnerDraw))item.type|=kMfSeparator;
+                    if(item.type&kMfSeparator)item.state|=kMfGrayed|kMfDisabled;
                 }
                 menus[handle].items.push_back(std::move(item));
                 if(flags&kMfEnd)return handle;
@@ -3847,9 +3857,7 @@ inline void Guest::register_all() {
         });
         reg.add("user32.dll","DestroyMenu",Conv::Stdcall,1,[this,drop_menu](Cpu& c)->uint32_t{
             auto it=menus.find(c.arg(0));if(it==menus.end()){set_last_error(1401);return 0;}
-            const uint32_t handle=it->first,parent=it->second.parent;
-            auto owner=menus.find(parent);if(owner!=menus.end())for(auto& item:owner->second.items)if(item.submenu==handle)item.submenu=0;
-            drop_menu(handle,drop_menu);return 1;
+            drop_menu(it->first,drop_menu);return 1;
         });
         // Locates an item by position (this menu only) or by command id (this menu and its submenus, depth first).
         auto find_item=[this](uint32_t handle,uint32_t id,uint32_t flags,uint32_t& owner,size_t& index,auto& self)->bool{
@@ -3857,7 +3865,7 @@ inline void Guest::register_all() {
             if(flags&kMfByPosition){if(id>=it->second.items.size())return false;owner=handle;index=id;return true;}
             for(size_t i=0;i<it->second.items.size();++i){
                 const MenuItem& item=it->second.items[i];
-                if(item.type&kMfPopup){if(item.submenu&&self(item.submenu,id,flags,owner,index,self))return true;}
+                if(item.type&kMfPopup){if(item.submenu==id){owner=handle;index=i;return true;}if(item.submenu&&self(item.submenu,id,flags,owner,index,self))return true;}
                 else if(!(item.type&kMfSeparator)&&item.id==id){owner=handle;index=i;return true;}
             }
             return false;
@@ -3870,7 +3878,7 @@ inline void Guest::register_all() {
             if(!menus.count(c.arg(0))){set_last_error(1401);return 0xffffffffu;}
             uint32_t owner=0;size_t index=0;if(!find_item(c.arg(0),c.arg(1),c.arg(2),owner,index,find_item))return 0xffffffffu;
             const MenuItem& item=menus.at(owner).items[index];
-            if(item.type&kMfPopup){const auto sub=menus.find(item.submenu);const uint32_t n=sub==menus.end()?0u:uint32_t(sub->second.items.size());return (n<<8)|((item.state|item.type)&0xffu);}
+            if(item.type&kMfPopup){const auto sub=menus.find(item.submenu);if(sub==menus.end())return 0xffffffffu;return (uint32_t(sub->second.items.size())<<8)|((item.state|item.type)&0xffu);}
             return item.state|item.type;
         });
         reg.add("user32.dll","CheckMenuItem",Conv::Stdcall,3,[this,find_item](Cpu& c)->uint32_t{

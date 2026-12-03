@@ -185,7 +185,7 @@ int main() {
             void item(uint32_t flags,bool popup,uint32_t id,const char* text){w16(flags);if(!popup)w16(id);for(;*text;++text)w16(uint8_t(*text));w16(0);}
         };
         std::vector<uint8_t> tpl[4];
-        {Tpl t;t.w16(0);t.w16(0);t.item(0x10,true,0,"File");t.item(0,false,100,"New");t.item(1,false,101,"Open");t.item(0,false,0,"");t.item(0x80,false,102,"Exit");
+        {Tpl t;t.w16(0);t.w16(0);t.item(0x10,true,0,"File");t.item(0x100,false,100,"New");t.item(1,false,101,"Open");t.item(0x800,false,0,"");t.item(0x80,false,102,"Exit");
          t.item(0x90,true,0,"Edit");t.item(8,false,200,"Undo");t.item(0x82,false,201,"Redo");tpl[0]=t.b;}
         {Tpl t;t.w16(0);t.w16(0);t.w16(0);t.w16(5);t.w16('A');tpl[1]=t.b;}                 // item text never terminated
         {Tpl t;t.w16(1);t.w16(4);t.w16(0);t.w16(0);tpl[2]=t.b;}                             // MENUEX header
@@ -214,23 +214,43 @@ int main() {
         g.set_last_error(0);CHECK(u("getsubmenu",{0,0})==0&&g.last_error()==1401);
         // States: popups report their item count in the high byte; separators MF_SEPARATOR; commands are found through submenus.
         CHECK(u("getmenustate",{top,0,bypos})==((4u<<8)|0x10)&&u("getmenustate",{top,1,bypos})==((2u<<8)|0x10));
-        CHECK(u("getmenustate",{file,1,bypos})==1&&u("getmenustate",{file,2,bypos})==0x800);
-        CHECK(u("getmenustate",{top,100,0})==0&&u("getmenustate",{top,101,0})==1&&u("getmenustate",{top,200,0})==8&&u("getmenustate",{top,201,0})==2);
+        CHECK(u("getmenustate",{file,1,bypos})==1&&u("getmenustate",{file,2,bypos})==0x803);
+        CHECK(u("getmenustate",{top,100,0})==0x100&&u("getmenustate",{top,101,0})==1&&u("getmenustate",{top,200,0})==8&&u("getmenustate",{top,201,0})==2);
+        CHECK(u("getmenustate",{top,file,0})==((4u<<8)|0x10));
         g.set_last_error(0);CHECK(u("getmenustate",{top,9999,0})==none&&u("getmenustate",{top,7,bypos})==none&&g.last_error()==0);
         g.set_last_error(0);CHECK(u("getmenustate",{0xdead,0,bypos})==none&&g.last_error()==1401);
         // CheckMenuItem returns the previous check state and mutates it, by command and by position.
-        CHECK(u("checkmenuitem",{top,100,8})==0&&u("getmenustate",{top,100,0})==8);
-        CHECK(u("checkmenuitem",{top,100,0})==8&&u("getmenustate",{top,100,0})==0);
+        CHECK(u("checkmenuitem",{top,100,8})==0&&u("getmenustate",{top,100,0})==0x108);
+        CHECK(u("checkmenuitem",{top,100,0})==8&&u("getmenustate",{top,100,0})==0x100);
         CHECK(u("checkmenuitem",{edit,0,bypos|0})==8&&u("getmenustate",{edit,0,bypos})==0&&u("checkmenuitem",{edit,0,bypos|8})==0&&u("getmenustate",{edit,0,bypos})==8);
         g.set_last_error(0);CHECK(u("checkmenuitem",{top,9999,8})==none&&u("checkmenuitem",{file,9,bypos})==none&&g.last_error()==0);
         g.set_last_error(0);CHECK(u("checkmenuitem",{0xdead,100,8})==none&&g.last_error()==1401);
-        // Destroying a submenu detaches it; destroying the parent frees the rest. Handles are never reused or accepted again.
-        CHECK(u("destroymenu",{file})==1&&g.menus.size()==2&&u("getsubmenu",{top,0})==0&&u("getmenustate",{top,0,bypos})==0x10);
+        // A destroyed submenu leaves a stale popup reference; querying its state fails.
+        CHECK(u("destroymenu",{file})==1&&g.menus.size()==2&&u("getsubmenu",{top,0})==file&&u("getmenustate",{top,0,bypos})==none);
         g.set_last_error(0);CHECK(u("getmenustate",{file,0,bypos})==none&&g.last_error()==1401);
         g.set_last_error(0);CHECK(u("destroymenu",{file})==0&&g.last_error()==1401);
         CHECK(u("destroymenu",{top})==1&&g.menus.empty());
         g.set_last_error(0);CHECK(u("destroymenu",{top})==0&&g.last_error()==1401&&u("destroymenu",{edit})==0);
         const uint32_t again=u("loadmenua",{0,100});CHECK(again&&again!=top&&u("destroymenu",{again})==1&&g.menus.empty());
+        // Window menus are guest-owned and destroyed only with the attached window.
+        uintptr_t native=0x9000;host.create_window=[&](const Host::WindowCreate&){return ++native;};host.destroy_window=[](uintptr_t){return true;};
+        const uint32_t cls=g.put_str("MenuClass"),wcls=g.put_wstr(u"MenuClass");
+        auto create=[&](const char* name,uint32_t klass,uint32_t style,uint32_t menu){return u(name,{0,klass,0,style,0,0,100,100,0,menu,0,0});};
+        const uint32_t menu1=u("loadmenua",{0,100}),menu2=u("loadmenua",{0,100});
+        g.set_last_error(0);CHECK(!create("createwindowexa",cls,0,0xdead)&&g.last_error()==1401);
+        g.set_last_error(0);CHECK(!create("createwindowexw",wcls,0,0xdead)&&g.last_error()==1401);
+        const uint32_t hwnd=create("createwindowexa",cls,0,menu1);CHECK(hwnd&&u("getmenu",{hwnd})==menu1);
+        const uint32_t sub=u("getsubmenu",{u("getmenu",{hwnd}),0});CHECK(sub&&u("getmenustate",{menu1,sub,0})==((4u<<8)|0x10));
+        g.set_last_error(0);CHECK(!u("setmenu",{hwnd,0xdead})&&g.last_error()==1401&&u("getmenu",{hwnd})==menu1);
+        CHECK(u("setmenu",{hwnd,menu2})&&u("getmenu",{hwnd})==menu2&&g.menus.count(menu1));
+        const uint32_t child=create("createwindowexw",wcls,0x40000000u,123);CHECK(child&&u("getmenu",{child})==0);
+        g.set_last_error(0);CHECK(!u("setmenu",{child,menu1})&&g.last_error()==1436);
+        CHECK(u("destroywindow",{child})&&u("destroywindow",{hwnd})&&!g.menus.count(menu2)&&g.menus.count(menu1));
+        const uint32_t wide=create("createwindowexw",wcls,0,menu1);CHECK(wide&&u("getmenu",{wide})==menu1&&u("destroywindow",{wide})&&!g.menus.count(menu1));
+        mem.map(0x500000,4096,PROT_R|PROT_W);const uint8_t veto[]={0x31,0xc0,0xc2,0x10,0};mem.write_bytes(0x500000,veto,sizeof veto);mem.protect(0x500000,4096,PROT_R|PROT_X);
+        host.window_class_procs[u"MenuClass"]=0x500000;const uint32_t veto_menu=u("loadmenua",{0,100});
+        CHECK(!create("createwindowexa",cls,0,veto_menu)&&g.menus.count(veto_menu));
+        CHECK(u("destroymenu",{veto_menu})&&g.menus.empty());
     }
 
     // ImmAssociateContext: no input contexts exist, so a valid window detaches nothing and a non-NULL HIMC is foreign (uwph/imm32).
@@ -265,8 +285,8 @@ int main() {
         auto fill=[&](uint32_t at,uint32_t n){for(uint32_t i=0;i<n;++i)mem.w8(at+i,0xaa);};
         auto untouched=[&](uint32_t at,uint32_t n){for(uint32_t i=0;i<n;++i)if(mem.r8(at+i)!=0xaa)return false;return true;};
         g.set_last_error(0);fill(gm,20);CHECK(glyph(0x9999,'A',0,0,0,gm,mat)==gdi_error&&g.last_error()==6&&untouched(gm,20));
-        g.set_last_error(0);CHECK(glyph(dc,'A',0,0,0,0,mat)==gdi_error&&g.last_error()==87);
-        g.set_last_error(0);CHECK(glyph(dc,'A',0,0,0,gm,0)==gdi_error&&g.last_error()==87&&untouched(gm,20));
+        g.set_last_error(0);CHECK(glyph(dc,'A',0,0,0,0,mat)==1);
+        g.set_last_error(55);CHECK(glyph(dc,'A',0,0,0,gm,0)==gdi_error&&g.last_error()==55&&untouched(gm,20));
         g.set_last_error(0);CHECK(glyph(dc,'A',0,0,0,0x10,mat)==gdi_error&&g.last_error()==87);
         // Metrics only: nonzero success, cell-sized black box, origin at the ascent.
         g.set_last_error(0);CHECK(glyph(dc,'A',0,0,0,gm,mat)==1&&mem.r32(gm)==8&&mem.r32(gm+4)==16&&mem.r32(gm+8)==0&&mem.r32(gm+12)==12&&mem.r(gm+16,2)==8&&mem.r(gm+18,2)==0&&g.last_error()==0);
@@ -276,13 +296,18 @@ int main() {
         bool rows_ok=true;for(uint32_t y=0;y<16;++y){uint8_t row=gdi_glyphs['A'-0x20][y/2],want=0;for(uint32_t x=0;x<8;++x)if(row>>x&1)want|=uint8_t(0x80>>x);
             rows_ok&=mem.r8(out+y*4)==want&&mem.r8(out+y*4+1)==0&&mem.r8(out+y*4+2)==0&&mem.r8(out+y*4+3)==0;}
         CHECK(rows_ok&&mem.r8(out+64)==0xaa);
-        fill(out,80);CHECK(glyph(dc,' ',1,64,out,gm,mat)==64);{bool blank=true;for(uint32_t i=0;i<64;++i)blank&=mem.r8(out+i)==0;CHECK(blank);}
+        fill(out,80);CHECK(glyph(dc,' ',1,0,0,gm,mat)==0&&glyph(dc,' ',1,64,0,gm,mat)==0);
+        CHECK(glyph(dc,' ',0,0,0,gm,mat)==1&&glyph(dc,' ',1,64,out,gm,mat)==gdi_error&&untouched(out,80));
         g.set_last_error(0);fill(out,80);CHECK(glyph(dc,'A',1,32,out,gm,mat)==gdi_error&&g.last_error()==122&&untouched(out,80));
-        g.set_last_error(0);CHECK(glyph(dc,'A',1,64,0,gm,mat)==gdi_error&&g.last_error()==87);
-        // Outlines, gray ramps, glyph indices, DBCS characters and transforms are not served.
-        for(uint32_t format:{2u,4u,5u,6u,3u}){g.set_last_error(0);fill(gm,20);CHECK(glyph(dc,'A',format,0,0,gm,mat)==gdi_error&&g.last_error()==120&&untouched(gm,20));}
-        for(uint32_t format:{0x80u,0x81u,0x100u,0x101u,0x10000u,0x80000000u}){g.set_last_error(0);fill(gm,20);CHECK(glyph(dc,'A',format,0,0,gm,mat)==gdi_error&&g.last_error()==87&&untouched(gm,20));}
+        g.set_last_error(0);CHECK(glyph(dc,'A',1,64,0,gm,mat)==64&&mem.r32(gm)==8);
+        // Defined formats and modifiers are unsupported; unknown bits are invalid.
+        for(uint32_t format:{2u,3u,4u,5u,6u,0x80u,0x81u,0x100u,0x101u}){g.set_last_error(0);fill(gm,20);CHECK(glyph(dc,'A',format,0,0,gm,mat)==gdi_error&&g.last_error()==50&&untouched(gm,20));}
+        for(uint32_t format:{7u,0x10000u,0x80000000u}){g.set_last_error(0);fill(gm,20);CHECK(glyph(dc,'A',format,0,0,gm,mat)==gdi_error&&g.last_error()==87&&untouched(gm,20));}
         g.set_last_error(0);CHECK(glyph(dc,0x8140,1,0,0,gm,mat)==gdi_error&&g.last_error()==120);
+        auto wit=reg.map.find({"gdi32.dll","getglyphoutlinew"});CHECK(wit!=reg.map.end()&&wit->second.argc==7&&wit->second.conv==Conv::Stdcall);
+        CHECK(call("gdi32.dll","getglyphoutlinew",{dc,'A',1,gm,0,0,mat})==64);
+        CHECK(call("gdi32.dll","getglyphoutlinew",{dc,0x4e00,1,gm,64,0,mat})==64);
+        g.gdi_objects[font].width=32768;g.set_last_error(0);fill(gm,20);CHECK(glyph(dc,'A',0,0,0,gm,mat)==gdi_error&&g.last_error()==87&&untouched(gm,20));g.gdi_objects[font].width=8;
         mem.w32(mat+12,0x20000);g.set_last_error(0);CHECK(glyph(dc,'A',1,0,0,gm,mat)==gdi_error&&g.last_error()==120);
     }
     std::printf("x86-console-ini-res-ws2: %d checks, %d failures\n",checks,failures);return failures?1:0;
