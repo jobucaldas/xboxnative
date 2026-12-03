@@ -42,7 +42,7 @@ fi
 
 # The DLL exports the record API and the pad entry points the launcher and the
 # PE call; the PE links against this import library.
-printf 'LIBRARY uwph-u32c.dll\nEXPORTS\n uwph_atom_add\n uwph_atom_find\n uwph_atom_delete\n uwph_u32c_key_event\n uwph_u32c_input_set_fallback\n uwph_u32c_input_release_all\n uwph_u32c_input_key\n uwph_u32c_input_pointer\n uwph_u32c_input_wheel\n uwph_u32c_raw_key\n uwph_u32c_raw_mouse\n uwph_u32c_pads\n uwph_u32c_pads_test\n uwph_u32c_pads_test_end\n uwph_u32c_pads_current\n' > "$work/atoms.def"
+printf 'LIBRARY uwph-u32c.dll\nEXPORTS\n uwph_atom_add\n uwph_atom_find\n uwph_atom_delete\n uwph_u32c_key_event\n uwph_u32c_input_set_fallback\n uwph_u32c_input_release_all\n uwph_u32c_synthetic_key\n uwph_u32c_synthetic_release_all\n uwph_u32c_input_totals\n uwph_u32c_input_key\n uwph_u32c_input_pointer\n uwph_u32c_input_wheel\n uwph_u32c_raw_key\n uwph_u32c_raw_mouse\n uwph_u32c_pads\n uwph_u32c_pads_test\n uwph_u32c_pads_test_end\n uwph_u32c_pads_current\n' > "$work/atoms.def"
 x86_64-w64-mingw32-dlltool -d "$work/atoms.def" -l "$work/atoms.a"
 
 # Static CRT: the runner has no Windows runtime beside these images.

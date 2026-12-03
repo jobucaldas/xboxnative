@@ -53,12 +53,11 @@ extern "C" LRESULT WINAPI c_SendMessageA(HWND h,UINT m,WPARAM w,LPARAM p){
 extern "C" BOOL WINAPI c_PostMessageA(HWND h,UINT m,WPARAM w,LPARAM p){return c_PostMessageW(h,m,w,p);} // posted payloads are scalar; WM_CHAR > 127 is refused by the W path
 extern "C" BOOL WINAPI c_GetKeyboardLayoutNameA(LPSTR name){if(!name)return FALSE;strcpy(name,"00000409");return TRUE;} // fixed en-US layout, as the W form
 extern "C" HANDLE WINAPI c_RegisterDeviceNotificationA(HANDLE recipient,void* filter,DWORD flags){return c_RegisterDeviceNotificationW(recipient,filter,flags);} // same validation; the A filter types differ only in name fields
-// SendInput through the shared feed (input_feed.h): exactly the messages,
-// lParams, side/system-key handling and target the physical keyboard and
-// mouse produce. A missing scan code is derived from the virtual key (and the
-// virtual key from KEYEVENTF_SCANCODE). Unicode keystrokes and hardware input
-// are refused (ERROR_NOT_SUPPORTED); the call stops at the first entry it
-// cannot insert and returns how many were inserted.
+// SendInput through its independent synthetic feed (input_feed.h), preserving
+// its own key/button edges without changing physical-feed state or GameInput.
+// A missing scan code is derived from the virtual key (and the virtual key from
+// KEYEVENTF_SCANCODE). Unicode keystrokes and hardware input are refused
+// (ERROR_NOT_SUPPORTED); the call stops at the first unsupported entry.
 struct KeyInput {WORD vk,scan;DWORD flags,time;ULONG_PTR extra;};
 struct MouseInput {LONG dx,dy;DWORD data,flags,time;ULONG_PTR extra;};
 struct Input {DWORD type;union {MouseInput mouse;KeyInput key;BYTE raw[32];};};
@@ -66,7 +65,8 @@ static_assert(sizeof(Input)==40,"INPUT layout");
 extern "C" UINT WINAPI c_SendInput(UINT count,Input* inputs,int size){
  if(size!=int(sizeof(Input))||(count&&!inputs)){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
  std::lock_guard<std::recursive_mutex> l(mutex);
- auto& feed=sharedFeed();
+ SyntheticInputScope synthetic;
+ auto& feed=syntheticFeed();
  UINT done=0;
  for(;done<count;++done){
   auto& in=inputs[done];

@@ -16,12 +16,34 @@ static unsigned checks;
 static PadSample pads[4];
 static uwph_input::Totals totals;
 static bool have_totals = false;
+static std::recursive_mutex user32_input_mutex;
+static std::mutex totals_signal_mutex;
+static std::condition_variable totals_signal_cv;
+static bool signal_next_totals = false, totals_waiting_for_user32 = false;
 static uint64_t clock_us = 1000;
-static unsigned rumbled_slot = 99; static uint16_t rumbled_low, rumbled_high;
+static unsigned rumbled_slot = 99, rumble_calls; static uint32_t rumbled_generation; static uint16_t rumbled_low, rumbled_high;
+static bool block_rumble, rumble_entered, rumble_release;
+static std::mutex rumble_mutex;
+static std::condition_variable rumble_cv;
 static bool fake_pad(unsigned slot, PadSample* out) { if (slot >= 4 || !pads[slot].connected) return false; *out = pads[slot]; return true; }
-static bool fake_totals(uwph_input::Totals* out) { if (!have_totals) return false; *out = totals; return true; }
+static bool fake_totals(uwph_input::Totals* out) {
+    {
+        std::lock_guard<std::mutex> lock(totals_signal_mutex);
+        if (signal_next_totals) {
+            signal_next_totals = false; totals_waiting_for_user32 = true; totals_signal_cv.notify_all();
+        }
+    }
+    std::lock_guard<std::recursive_mutex> lock(user32_input_mutex);
+    if (!have_totals) return false;
+    *out = totals; return true;
+}
 static uint64_t fake_now() { return clock_us; }
-static uint32_t fake_rumble(unsigned slot, uint16_t low, uint16_t high) { rumbled_slot = slot; rumbled_low = low; rumbled_high = high; return 0; }
+static uint32_t fake_rumble(unsigned slot, uint32_t generation, uint16_t low, uint16_t high) {
+    std::unique_lock<std::mutex> lock(rumble_mutex);
+    if (block_rumble) { rumble_entered = true; rumble_cv.notify_all(); rumble_cv.wait(lock, [] { return rumble_release; }); }
+    ++rumble_calls; rumbled_slot = slot; rumbled_generation = generation; rumbled_low = low; rumbled_high = high;
+    return 0;
+}
 
 static std::vector<uint32_t> device_events;   // device index << 8 | current status
 static void GI_CALL on_device(uint64_t, void*, void* device, uint64_t, uint32_t current, uint32_t) {
@@ -34,15 +56,54 @@ static void GI_CALL on_reading(uint64_t, void*, void* reading, bool) {
     if (r->vtbl->GetGamepadState(r, &g)) reading_events.push_back(g);
 }
 static unsigned reading_a, reading_b;
+static std::vector<uint32_t> keyboard_reading_counts, mouse_reading_buttons;
+static void GI_CALL on_input_reading(uint64_t, void*, void* reading, bool) {
+    auto r = static_cast<Reading*>(reading);
+    if (r->vtbl->GetInputKind(r) == kind_keyboard) keyboard_reading_counts.push_back(r->vtbl->GetKeyCount(r));
+    else if (r->vtbl->GetInputKind(r) == kind_mouse) {
+        MouseState state{};
+        if (r->vtbl->GetMouseState(r, &state)) mouse_reading_buttons.push_back(state.buttons);
+    }
+}
 static void GI_CALL on_reading_a(uint64_t, void*, void*, bool) { ++reading_a; }
 static void GI_CALL on_reading_b(uint64_t, void*, void*, bool) { ++reading_b; }
+static std::atomic<bool> poller_attached{false}, poller_callback_saw_attach{false};
+static std::atomic<unsigned> poller_attach_count{0}, poller_detach_count{0};
+static std::mutex poller_mutex;
+static std::condition_variable poller_cv;
+static void fake_poller_runner(PollerLoop loop, void* context) {
+    poller_attached.store(true); ++poller_attach_count;
+    loop(context);
+    poller_attached.store(false); ++poller_detach_count; poller_cv.notify_all();
+}
+static void GI_CALL on_poller_device(uint64_t, void*, void*, uint64_t, uint32_t, uint32_t) {
+    poller_callback_saw_attach.store(poller_attached.load());
+    poller_cv.notify_all();
+}
+static Factory* callback_factory = nullptr;
+static std::mutex overlap_mutex;
+static std::condition_variable overlap_cv;
+static bool overlap_entered, overlap_release;
+static std::atomic<unsigned> overlap_calls{0};
+static std::atomic<bool> overlap_unregistered{false};
+static std::atomic<long long> overlap_wait_ms{0};
+static void GI_CALL overlap_device(uint64_t token, void*, void*, uint64_t, uint32_t, uint32_t) {
+    if (overlap_calls.fetch_add(1) == 0) {
+        std::unique_lock<std::mutex> lock(overlap_mutex);
+        overlap_entered = true; overlap_cv.notify_all();
+        overlap_cv.wait(lock, [] { return overlap_release; });
+    } else {
+        const auto start = std::chrono::steady_clock::now();
+        overlap_unregistered.store(callback_factory->vtbl->UnregisterCallback(callback_factory, token, 1000000));
+        overlap_wait_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
+    }
+}
 static std::mutex blocking_mutex;
 static std::condition_variable blocking_cv;
 static bool blocking_entered, blocking_release;
 static std::atomic<uint64_t> blocking_token{0};
 static std::atomic<uint64_t> cross_thread_token{0}, cross_thread_timeout{0};
 static std::atomic<bool> cross_thread_result{true};
-static Factory* callback_factory = nullptr;
 static void GI_CALL unregister_other(uint64_t, void*, void*, bool) {
     cross_thread_result.store(callback_factory->vtbl->UnregisterCallback(callback_factory, cross_thread_token.load(), cross_thread_timeout.load()));
 }
@@ -207,6 +268,30 @@ int main() {
     prev->vtbl->Release(prev); next->vtbl->Release(next); first->vtbl->Release(first);
     CHECK(h.current_devices[1]->refs.load() == pad_refs_before_reading);
 
+    // Simulate WM_ENABLE holding user32's lock while the GameInput source sampler contends for it.
+    std::atomic<HR> waiting_sample_result{e_notimpl};
+    {
+        std::unique_lock<std::recursive_mutex> ui_lock(user32_input_mutex);
+        { std::lock_guard<std::mutex> lock(totals_signal_mutex); signal_next_totals = true; totals_waiting_for_user32 = false; }
+        std::thread sampling([&] {
+            Reading* sample = nullptr;
+            waiting_sample_result.store(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &sample));
+            if (sample) sample->vtbl->Release(sample);
+        });
+        {
+            std::unique_lock<std::mutex> lock(totals_signal_mutex);
+            totals_signal_cv.wait(lock, [] { return totals_waiting_for_user32; });
+        }
+        CHECK(h.mutex.try_lock());
+        h.mutex.unlock();
+        Reading* from_enable = nullptr;
+        CHECK(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &from_enable) == s_ok);
+        from_enable->vtbl->Release(from_enable);
+        ui_lock.unlock();
+        sampling.join();
+    }
+    CHECK(waiting_sample_result.load() == s_ok);
+
     // Concurrent polling cannot mutate the device-info snapshot returned to callers.
     std::atomic<uint32_t> info_reads{0};
     std::thread poller([&] {
@@ -226,7 +311,7 @@ int main() {
     uint64_t reading_a_token = 0, reading_b_token = 0;
     CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, on_reading_a, &reading_a_token) == s_ok);
     clock_us = 2500; pads[1].buttons = 0x8000;
-    { std::lock_guard<std::mutex> lock(h.mutex); h.sample_locked(); }
+    h.sample();
     CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, on_reading_b, &reading_b_token) == s_ok);
     h.pump();
     CHECK(reading_a == 1 && reading_b == 0);
@@ -293,6 +378,30 @@ int main() {
     releasing.join(); waiting_registering.join();
     CHECK(blocking_result.load() == s_ok);
 
+    // Same-token self-unregister wakes when a concurrent invocation drops active 2 -> 1.
+    overlap_entered = false; overlap_release = false; overlap_calls.store(0);
+    overlap_unregistered.store(false); overlap_wait_ms.store(0);
+    std::atomic<HR> overlap_registration{e_notimpl};
+    std::thread overlapping_registering([&] {
+        uint64_t ignored = 0;
+        overlap_registration.store(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_gamepad, status_connected, enumerate_blocking,
+                                                                     nullptr, overlap_device, &ignored));
+    });
+    {
+        std::unique_lock<std::mutex> lock(overlap_mutex);
+        overlap_cv.wait(lock, [] { return overlap_entered; });
+    }
+    std::thread release_overlap([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        { std::lock_guard<std::mutex> lock(overlap_mutex); overlap_release = true; }
+        overlap_cv.notify_all();
+    });
+    pads[1].connected = false;
+    h.pump();
+    release_overlap.join(); overlapping_registering.join();
+    CHECK(overlap_registration.load() == s_ok && overlap_unregistered.load() && overlap_wait_ms.load() < 500);
+    pads[1].connected = true; h.pump();
+
     // Reading callbacks see changes after registration.
     uint64_t reading_token = 0;
     CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, on_reading, &reading_token) == s_ok);
@@ -317,8 +426,37 @@ int main() {
     CHECK(without_rumble->vtbl->GetDeviceStatus(without_rumble) == status_none);
     CHECK(with_rumble->vtbl->GetDeviceStatus(with_rumble) == (status_connected | status_input | status_output));
     CHECK(device_events.size() == 3);
+    {
+        std::lock_guard<std::mutex> lock(rumble_mutex);
+        block_rumble = true; rumble_entered = false; rumble_release = false;
+    }
+    std::thread rumbling([&] { with_rumble->vtbl->SetRumbleState(with_rumble, &rumble); });
+    {
+        std::unique_lock<std::mutex> lock(rumble_mutex);
+        rumble_cv.wait(lock, [] { return rumble_entered; });
+    }
+    std::atomic<bool> capability_cycle_started{false}, capability_cycle_done{false};
+    pads[2].rumble = false;
+    std::thread cycling([&] { capability_cycle_started.store(true); h.sample(); capability_cycle_done.store(true); });
+    while (!capability_cycle_started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(!capability_cycle_done.load());
+    {
+        std::lock_guard<std::mutex> lock(rumble_mutex);
+        rumble_release = true; block_rumble = false;
+    }
+    rumble_cv.notify_all();
+    rumbling.join(); cycling.join();
+    Device* no_rumble_replacement = h.current_devices[2];
+    CHECK(no_rumble_replacement != with_rumble && no_rumble_replacement->info.supportedRumbleMotors == 0);
+    h.dispatch();
+    CHECK(device_events.size() == 5);
+    const unsigned rumble_calls_before_stale = rumble_calls;
+    with_rumble->vtbl->SetRumbleState(with_rumble, &rumble);
+    CHECK(rumble_calls == rumble_calls_before_stale);
     pads[2].connected = false;
     h.pump();
+    device_events.clear();
 
     // Hotplug: a disconnect and a connect reach the device callback; the gone pad has no reading.
     device_events.clear();
@@ -332,6 +470,23 @@ int main() {
     CHECK(d == h.current_devices[2] && d->info.supportedRumbleMotors == 0);   // no rumble capability
     d->vtbl->Release(d); r->vtbl->Release(r);
     CHECK(gi->vtbl->UnregisterCallback(gi, device_token, 0));
+
+    // Stopped registrations remain waitable but do not accumulate 1,000 polls of deliveries.
+    uint64_t stopped_reading_token = 0, stopped_device_token = 0;
+    CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, on_reading_a, &stopped_reading_token) == s_ok);
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_gamepad, status_connected, enumerate_none,
+                                           nullptr, on_device, &stopped_device_token) == s_ok);
+    gi->vtbl->StopCallback(gi, stopped_reading_token);
+    gi->vtbl->StopCallback(gi, stopped_device_token);
+    for (unsigned i = 0; i < 1000; ++i) {
+        pads[1].buttons ^= 0x1000;
+        pads[1].connected = (i & 1) == 0;
+        h.sample();
+    }
+    { std::lock_guard<std::mutex> lock(h.mutex); CHECK(h.new_entries.empty() && h.new_status.empty()); }
+    CHECK(gi->vtbl->UnregisterCallback(gi, stopped_reading_token, 0));
+    CHECK(gi->vtbl->UnregisterCallback(gi, stopped_device_token, 0));
+    pads[1].connected = true; h.sample();
 
     // Keyboard and mouse: absent until the hardware feed delivered input.
     have_totals = true;
@@ -389,6 +544,45 @@ int main() {
     mouse_tap->vtbl->Release(mouse_tap);
     r->vtbl->Release(r);
 
+    // Overflow the 64-event hardware ring, retaining both keyboard and mouse tap edges.
+    keyboard_reading_counts.clear(); mouse_reading_buttons.clear();
+    uint64_t overflow_token = 0;
+    CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_keyboard | kind_mouse, 0, nullptr, on_input_reading, &overflow_token) == s_ok);
+    for (unsigned i = 0; i < 63; ++i) uwph_input::note_mouse(totals, 0, 0, 0, 0);
+    uwph_input::note_mouse(totals, 0, 0, uwph_input::mouse_left_down, 0);
+    uwph_input::note_mouse(totals, 0, 0, uwph_input::mouse_left_up, 0);
+    uwph_input::note_key(totals, 0x42, 0x30, false, true);
+    uwph_input::note_key(totals, 0x42, 0x30, false, false);
+    h.pump();
+    CHECK(keyboard_reading_counts.size() == 2 && keyboard_reading_counts[0] == 4 && keyboard_reading_counts[1] == 3);
+    CHECK(mouse_reading_buttons.size() == uwph_input::transition_capacity - 2);
+    CHECK(mouse_reading_buttons[mouse_reading_buttons.size() - 2] == (uwph_input::button_4 | uwph_input::button_left));
+    CHECK(mouse_reading_buttons.back() == uwph_input::button_4);
+    Reading* mouse_after_tap = nullptr;
+    CHECK(gi->vtbl->GetCurrentReading(gi, kind_mouse, nullptr, &mouse_after_tap) == s_ok);
+    Reading* mouse_down = nullptr;
+    CHECK(gi->vtbl->GetPreviousReading(gi, mouse_after_tap, kind_mouse, nullptr, &mouse_down) == s_ok);
+    CHECK(mouse_down->vtbl->GetMouseState(mouse_down, &m) && m.buttons == (uwph_input::button_4 | uwph_input::button_left));
+    Reading* mouse_before_tap = nullptr;
+    CHECK(gi->vtbl->GetPreviousReading(gi, mouse_down, kind_mouse, nullptr, &mouse_before_tap) == s_ok);
+    Reading* mouse_forward_down = nullptr;
+    CHECK(gi->vtbl->GetNextReading(gi, mouse_before_tap, kind_mouse, nullptr, &mouse_forward_down) == s_ok);
+    CHECK(mouse_forward_down->vtbl->GetMouseState(mouse_forward_down, &m) && m.buttons == (uwph_input::button_4 | uwph_input::button_left));
+    Reading* mouse_forward_up = nullptr;
+    CHECK(gi->vtbl->GetNextReading(gi, mouse_forward_down, kind_mouse, nullptr, &mouse_forward_up) == s_ok);
+    CHECK(mouse_forward_up->vtbl->GetMouseState(mouse_forward_up, &m) && m.buttons == uwph_input::button_4);
+    Reading* overflow_down = nullptr;
+    CHECK(gi->vtbl->GetNextReading(gi, mouse_after_tap, kind_keyboard, nullptr, &overflow_down) == s_ok);
+    CHECK(overflow_down->vtbl->GetKeyCount(overflow_down) == 4);
+    Reading* overflow_up = nullptr;
+    CHECK(gi->vtbl->GetNextReading(gi, overflow_down, kind_keyboard, nullptr, &overflow_up) == s_ok);
+    CHECK(overflow_up->vtbl->GetKeyCount(overflow_up) == 3);
+    overflow_up->vtbl->Release(overflow_up); overflow_down->vtbl->Release(overflow_down);
+    mouse_forward_up->vtbl->Release(mouse_forward_up); mouse_forward_down->vtbl->Release(mouse_forward_down);
+    mouse_before_tap->vtbl->Release(mouse_before_tap); mouse_down->vtbl->Release(mouse_down);
+    mouse_after_tap->vtbl->Release(mouse_after_tap);
+    CHECK(gi->vtbl->UnregisterCallback(gi, overflow_token, 0));
+
     // Unimplemented parts fail honestly.
     uint64_t token = 1;
     CHECK(gi->vtbl->GetTemporalReading(gi, 0, nullptr, &r) == e_notimpl && !r);
@@ -396,6 +590,20 @@ int main() {
     CHECK(gi->vtbl->CreateDispatcher(gi, &out) == e_notimpl && !out);
     CHECK(gi->vtbl->CreateAggregateDevice(gi, kind_gamepad, &d) == e_notimpl && !d);
     CHECK(gi->vtbl->EnableOemDeviceSupport(gi, 1, 2, 0, 0) == e_notimpl);
+
+    // The poller attaches before its first guest callback and detaches on shutdown.
+    h.set_thread_hooks({fake_poller_runner}); h.threaded = true;
+    uint64_t poller_token = 0;
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_async,
+                                           nullptr, on_poller_device, &poller_token) == s_ok);
+    {
+        std::unique_lock<std::mutex> lock(poller_mutex);
+        CHECK(poller_cv.wait_for(lock, std::chrono::seconds(2), [] { return poller_callback_saw_attach.load(); }));
+    }
+    gi->vtbl->StopCallback(gi, poller_token);
+    CHECK(gi->vtbl->UnregisterCallback(gi, poller_token, 1000000));
+    h.shutdown_poller();
+    CHECK(poller_attach_count == 1 && poller_detach_count == 1 && !poller_attached);
 
     std::printf("gameinput core: %u checks passed\n", checks);
     return 0;

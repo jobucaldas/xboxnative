@@ -57,7 +57,13 @@ inline uint64_t now_us() {
     return uint64_t(count.QuadPart / frequency.QuadPart) * 1000000u +
         uint64_t(count.QuadPart % frequency.QuadPart) * 1000000u / uint64_t(frequency.QuadPart);
 }
-inline uint32_t pad_rumble(unsigned slot, uint16_t low, uint16_t high) {
+// Called while Hub::mutex protects the identity check through XInput dispatch.
+inline uint32_t pad_rumble(unsigned slot, uint32_t generation, uint16_t low, uint16_t high) {
+    Hub& h = hub();
+    if (slot >= pad_slots) return e_device_not_found;
+    Device* current = h.current_devices[slot];
+    if (!current || current->generation != generation || !current->connected || !current->rumble_available)
+        return e_device_not_found;
     XINPUT_VIBRATION vibration{low, high};
     return xinput_core::set_state(slot, &vibration);
 }

@@ -1964,6 +1964,29 @@ static bool initializeReentrant(Module& module) {
     return preparePending() && initialize(module);
 }
 #include "../../uwph/kernel32/guest_thread_exit.h"
+static void runGameInputPoller(gameinput_core::PollerLoop run,void* context) {
+    State* threadState=state;
+    if(!threadState)return;
+    guestThread=true;
+    threadState->guestThreads.fetch_add(1,std::memory_order_acq_rel);
+    bool attached=false;
+    __try {
+        if(!attachGuestThread()) RaiseException(missingException,EXCEPTION_NONCONTINUABLE,0,nullptr);
+        attached=true;
+        run(context);
+        detachGuestThread();
+        attached=false;
+    } __except(filter(GetExceptionInformation())) {
+        if(attached) {
+            __try {detachGuestThread();} __except(filter(GetExceptionInformation())) {}
+        }
+    }
+    threadState->guestThreads.fetch_sub(1,std::memory_order_acq_rel);
+    guestThread=false;
+}
+static void configureGameInputPoller() {
+    gameinput_core::hub().set_thread_hooks({&runGameInputPoller});
+}
 struct ThreadStart { LPTHREAD_START_ROUTINE function;void* arg; };
 static DWORD WINAPI child(void* data) {
     auto p=(ThreadStart*)data;auto function=p->function;auto arg=p->arg;delete p;guestThread=true;
@@ -2744,7 +2767,7 @@ static HMODULE map_managed_runtime(const std::wstring& packageRoot,const std::ws
     auto exeDir=exeSlash==std::wstring::npos?packageRoot:exePath.substr(0,exeSlash);
     state=new State();state->root=packageRoot;state->cwd=cwd.empty()?exeDir:cwd;state->log=log;
     state->command=L"\""+exePath+L"\" "+args;state->commandA=narrow(state->command);
-    observed.store(state,std::memory_order_release);mlp::log=log;wxl::logger=log;
+    observed.store(state,std::memory_order_release);configureGameInputPoller();mlp::log=log;wxl::logger=log;
     xinput_core::note=[](const char* text){if(mlp::log)mlp::log(text);};
     mlp::missingResolver=missing;mlp::assets.clear();mlp::summaries.clear();mlp::launch_gap=gap_summary::Binder{};
     find_ntdll();
@@ -2810,7 +2833,7 @@ static bool start(const std::wstring& root,const std::wstring& exe,const std::ws
     // game code keeps its process state); this launch publishes its own only if
     // it maps the runtime loader, so start from a clean registry.
     clearVulkanDriverFiles();
-    state=new State();state->root=root;state->cwd=cwd.empty()?root:cwd;state->log=log;state->crashContextOptIn=crashContextOptIn;observed.store(state,std::memory_order_release);state->command=L"\""+root+L"\\"+exe+L"\" "+args;state->commandA=narrow(state->command);
+    state=new State();state->root=root;state->cwd=cwd.empty()?root:cwd;state->log=log;state->crashContextOptIn=crashContextOptIn;observed.store(state,std::memory_order_release);configureGameInputPoller();state->command=L"\""+root+L"\\"+exe+L"\" "+args;state->commandA=narrow(state->command);
     mlp::log=log;wxl::logger=log;
     xinput_core::note=[](const char* text){if(mlp::log)mlp::log(text);};mlp::missingResolver=missing;mlp::assets.clear();mlp::summaries.clear();mlp::launch_gap=gap_summary::Binder{};
     gdi32_core::gl_lookup.store(&openglExport);
