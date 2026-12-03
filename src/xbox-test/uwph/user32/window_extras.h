@@ -135,11 +135,16 @@ extern "C" int WINAPI c_GetClipboardFormatNameA(UINT format,LPSTR out,int size){
 extern "C" BOOL WINAPI c_IsZoomed(HWND h){return (c_GetWindowLongW(h,GWL_STYLE)&WS_MAXIMIZE)!=0;}
 // Returns whether the window was previously disabled.
 extern "C" BOOL WINAPI c_EnableWindow(HWND h,BOOL enable){
- std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return FALSE;
- BOOL was=(w->style&WS_DISABLED)!=0;
- if(enable)w->style&=~WS_DISABLED;else w->style|=WS_DISABLED;
- if(was==!enable)return was;
- w->proc(h,WM_ENABLE,enable,0);return was;
+ Proc proc=nullptr;BOOL was=FALSE;
+ {
+  std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return FALSE;
+  was=(w->style&WS_DISABLED)!=0;
+  if(enable)w->style&=~WS_DISABLED;else w->style|=WS_DISABLED;
+  if(was==!enable)return was;
+  proc=w->proc;
+ }
+ if(proc)proc(h,WM_ENABLE,enable,0);
+ return was;
 }
 // The window's own WS_DISABLED state (not its parent's); an invalid handle is FALSE.
 extern "C" BOOL WINAPI c_IsWindowEnabled(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return w&&!(w->style&WS_DISABLED);}

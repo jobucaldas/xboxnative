@@ -222,12 +222,16 @@ struct Feed {
         for(unsigned vk=0;vk<down.size();++vk)set(vk,false);
         for(unsigned vk=0;vk<held.size();++vk)if(held[vk]) {
             if(vk==VK_LSHIFT||vk==VK_RSHIFT||vk==VK_LCONTROL||vk==VK_RCONTROL||vk==VK_LMENU||vk==VK_RMENU)continue;
-            unsigned scan=heldScans[vk];
-            bool isExt=heldExt[vk];
-            if(vk==VK_SHIFT){if(held[VK_RSHIFT]){scan=heldScans[VK_RSHIFT];isExt=heldExt[VK_RSHIFT];}else if(held[VK_LSHIFT]){scan=heldScans[VK_LSHIFT];isExt=heldExt[VK_LSHIFT];}}
-            else if(vk==VK_CONTROL){if(held[VK_RCONTROL]){scan=heldScans[VK_RCONTROL];isExt=heldExt[VK_RCONTROL];}else if(held[VK_LCONTROL]){scan=heldScans[VK_LCONTROL];isExt=heldExt[VK_LCONTROL];}}
-            else if(vk==VK_MENU){if(held[VK_RMENU]){scan=heldScans[VK_RMENU];isExt=heldExt[VK_RMENU];}else if(held[VK_LMENU]){scan=heldScans[VK_LMENU];isExt=heldExt[VK_LMENU];}}
-            const bool noLegacy=api.raw_key&&api.raw_key(window?window:fallback,vk,scan,isExt,FALSE)!=FALSE;
+            bool noLegacy=true;
+            auto rawUp=[&](unsigned code,unsigned scan,bool isExt){
+                if(!api.raw_key||!api.raw_key(window?window:fallback,code,scan,isExt,FALSE))noLegacy=false;
+            };
+            if(vk==VK_SHIFT||vk==VK_CONTROL||vk==VK_MENU) {
+                const unsigned left=vk==VK_SHIFT?VK_LSHIFT:vk==VK_CONTROL?VK_LCONTROL:VK_LMENU;
+                const unsigned right=vk==VK_SHIFT?VK_RSHIFT:vk==VK_CONTROL?VK_RCONTROL:VK_RMENU;
+                if(held[left])rawUp(vk,heldScans[left],heldExt[left]);
+                if(held[right])rawUp(vk,heldScans[right],heldExt[right]);
+            } else rawUp(vk,heldScans[vk],heldExt[vk]);
             if(window&&!noLegacy) {
                 const bool alt=held[VK_MENU],ctrl=held[VK_CONTROL];
                 const bool system=(alt&&!ctrl)||vk==VK_F10||(vk==VK_MENU&&!ctrl);

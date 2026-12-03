@@ -114,6 +114,8 @@ struct State {
 static State* state=nullptr; // One guest process per launcher lifetime.
 static std::atomic<State*> observed{nullptr};
 static thread_local bool guestThread=false;
+static thread_local bool gameInputPollerThread=false;
+static void shutdownGameInputPoller();
 static thread_local unsigned mappingImports=0;
 static thread_local unsigned forwardedLookups=0;
 // Only the current dynamic lookup's export chain contributes pending work.
@@ -250,6 +252,7 @@ static bool processModule(HMODULE h) {
 // thread exits; game code has run, so the launcher reports the end and
 // restarts to unload the rest of the guest.
 static void WINAPI exitProcess(UINT code) {
+    shutdownGameInputPoller();
     state->code=code;
     auto failure=state->failure();
     state->event("ExitProcess code="+std::to_string(code));
@@ -1967,7 +1970,7 @@ static bool initializeReentrant(Module& module) {
 static void runGameInputPoller(gameinput_core::PollerLoop run,void* context) {
     State* threadState=state;
     if(!threadState)return;
-    guestThread=true;
+    guestThread=true;gameInputPollerThread=true;
     threadState->guestThreads.fetch_add(1,std::memory_order_acq_rel);
     bool attached=false;
     __try {
@@ -1982,10 +1985,22 @@ static void runGameInputPoller(gameinput_core::PollerLoop run,void* context) {
         }
     }
     threadState->guestThreads.fetch_sub(1,std::memory_order_acq_rel);
-    guestThread=false;
+    guestThread=false;gameInputPollerThread=false;
+}
+static void invokeGameInputCallback(gameinput_core::GuestCall call,void* context) {
+    __try {call(context);} __except(filter(GetExceptionInformation())) {}
 }
 static void configureGameInputPoller() {
-    gameinput_core::hub().set_thread_hooks({&runGameInputPoller});
+    gameinput_core::hub().set_thread_hooks({&runGameInputPoller,&invokeGameInputCallback});
+}
+static void shutdownGameInputPoller() {
+    gameinput_core::hub().shutdown_poller();
+    if(!gameInputPollerThread)return;
+    if(guestThread) {
+        __try {detachGuestThread();} __except(filter(GetExceptionInformation())) {}
+    }
+    if(state)state->guestThreads.fetch_sub(1,std::memory_order_acq_rel);
+    guestThread=false;gameInputPollerThread=false;
 }
 struct ThreadStart { LPTHREAD_START_ROUTINE function;void* arg; };
 static DWORD WINAPI child(void* data) {
@@ -2237,11 +2252,13 @@ template<bool Msvcrt> static void __cdecl crtExit(int code) {
     HMODULE crt=crtModule(Msvcrt);
     auto cleanup=crt?(Cleanup)GetProcAddress(crt,"_cexit"):nullptr;
     if(state) state->event("guest CRT exit("+std::to_string(code)+")");
+    const bool fromPoller=gameInputPollerThread;
+    shutdownGameInputPoller();
     // _cexit is process-wide in the host UCRT. Do not run it while another
     // guest thread is alive: its atexit list and stdio state are shared with
     // the launcher and with that thread. The last guest thread may perform
     // the normal exit-time cleanup before Play contains the process exit.
-    if(cleanup && (!state || state->guestThreads.load(std::memory_order_acquire) <= 1)) cleanup();
+    if(cleanup && !fromPoller && (!state || state->guestThreads.load(std::memory_order_acquire) <= 1)) cleanup();
     exitProcess(UINT(code));
 }
 static void __cdecl crtQuickExit(int code) {
@@ -2701,6 +2718,7 @@ static DWORD WINAPI worker(void*) {
     guestThread=true;state->thread=GetCurrentThreadId();
     state->guestThreads.fetch_add(1,std::memory_order_acq_rel);
     __try {runImpl();} __except(filter(GetExceptionInformation())) {}
+    shutdownGameInputPoller();
     state->result=state->snapshot();state->finished=true;
     state->guestThreads.fetch_sub(1,std::memory_order_acq_rel);
     guestThread=false;return state->code;

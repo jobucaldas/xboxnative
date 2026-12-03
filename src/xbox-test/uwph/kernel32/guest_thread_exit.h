@@ -14,7 +14,8 @@ static void WINAPI kernelExitThread(DWORD code) {
     using Exit=void (WINAPI*)(DWORD);
     auto nativeExit=(Exit)kernel_tail::native("ExitThread");
     if(!nativeExit) {stopMissing("kernel32.dll!ExitThread");return;}
-    if(guestThread)detachGuestThread();
+    if(gameInputPollerThread)shutdownGameInputPoller();
+    else if(guestThread)detachGuestThread();
     if(GetCurrentThreadId()==state->thread.load()) {
         // The runtime monitor waits for this worker, even when its guest EXE
         // explicitly exits the initial thread rather than returning its entry.

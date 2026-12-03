@@ -31,6 +31,12 @@ static int checks,failures,created,destroyed,sizeMessages,moveMessages;static LP
 static uwph_input::Totals beforeInput,afterInput;
 static void check_result(bool ok,const char* expression){++checks;if(!ok){++failures;OutputDebugStringA(expression);}}
 #define check(...) check_result((__VA_ARGS__),"U32C CHECK FAIL " #__VA_ARGS__)
+static HANDLE enableDone,enableThread;static bool enableProbed=false;
+static DWORD WINAPI enableQueryThread(void*){GetAsyncKeyState('Q');SetEvent(enableDone);return 0;}
+static LRESULT CALLBACK enableProbeProc(HWND h,UINT m,WPARAM w,LPARAM p){
+ if(m==WM_ENABLE&&!enableProbed){enableProbed=true;enableDone=CreateEventW(nullptr,TRUE,FALSE,nullptr);enableThread=CreateThread(nullptr,0,enableQueryThread,nullptr,0,nullptr);check(enableDone&&enableThread);if(enableDone)check(WaitForSingleObject(enableDone,2000)==WAIT_OBJECT_0);}
+ return DefWindowProcW(h,m,w,p);
+}
 static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM p){
  if(m==WM_NCCREATE){auto c=(CREATESTRUCTW*)p;check(c->lpCreateParams==(void*)0x12345678);SetWindowLongPtrW(h,GWLP_USERDATA,(LONG_PTR)0x1234567887654321ULL);++created;}
  if(m==WM_NCDESTROY)++destroyed;
@@ -169,8 +175,12 @@ extern "C" DWORD WINAPI u32c_entry(){
  {char layout[KL_NAMELENGTH]={};check(GetKeyboardLayoutNameA(layout)&&!lstrcmpA(layout,"00000409"));}
  // SendInput and the launcher feed are one path: same target (focus, then
  // foreground, then the presenting window), lParams, system keys, sides, mirror.
- {WNDCLASSW fc={};fc.lpfnWndProc=DefWindowProcW;fc.lpszClassName=L"u32cfeed";check(RegisterClassW(&fc));
+ {WNDCLASSW fc={};fc.lpfnWndProc=enableProbeProc;fc.lpszClassName=L"u32cfeed";check(RegisterClassW(&fc));
   HWND fw=CreateWindowExW(0,L"u32cfeed",L"",0,0,0,640,360,0,0,0,0);check(fw);SetFocus(0);check(SetForegroundWindow(fw));
+  enableProbed=false;enableDone=nullptr;enableThread=nullptr;
+  check(!EnableWindow(fw,FALSE)&&EnableWindow(fw,TRUE));
+  check(enableThread&&WaitForSingleObject(enableThread,2000)==WAIT_OBJECT_0);
+  if(enableThread)CloseHandle(enableThread);if(enableDone)CloseHandle(enableDone);
   uwph_u32c_input_set_fallback(fw);MSG fm;while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
   check(uwph_u32c_input_totals(&beforeInput));
   check(uwph_u32c_synthetic_key('S',0x1F,FALSE,TRUE,1));check(uwph_u32c_synthetic_key('S',0x1F,FALSE,FALSE,1));
@@ -178,6 +188,11 @@ extern "C" DWORD WINAPI u32c_entry(){
   uwph_u32c_synthetic_release_all();
   check(uwph_u32c_input_key('Q',0x10,FALSE,TRUE,1));check(uwph_u32c_input_totals(&afterInput)&&afterInput.keyboard_events==beforeInput.keyboard_events+1);
   check(uwph_u32c_input_key('Q',0x10,FALSE,FALSE,1));check(uwph_u32c_input_totals(&afterInput)&&afterInput.keyboard_events==beforeInput.keyboard_events+2);
+  while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
+  check(uwph_u32c_input_key(VK_SHIFT,0x2A,FALSE,TRUE,1));check(uwph_u32c_input_key(VK_SHIFT,0x36,FALSE,TRUE,1));
+  check(uwph_u32c_input_totals(&beforeInput)&&beforeInput.keys[0x2A]&&beforeInput.keys[0x36]);
+  uwph_u32c_input_release_all();
+  check(uwph_u32c_input_totals(&afterInput)&&!afterInput.keys[0x2A]&&!afterInput.keys[0x36]);
   while(PeekMessageW(&fm,fw,0,0,PM_REMOVE)){}
   INPUT k={};k.type=INPUT_KEYBOARD;k.ki.wVk='B';check(SendInput(1,&k,sizeof k)==1);
   check(PeekMessageW(&fm,fw,0,0,PM_REMOVE)&&fm.message==WM_KEYDOWN&&fm.wParam=='B'&&fm.lParam==LPARAM(1|(0x30<<16)));

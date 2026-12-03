@@ -124,6 +124,7 @@ struct DeviceInfo {
 // What the launcher hands this layer. Each hook may be null (no source).
 struct PadSample {
     bool connected = false, rumble = false;
+    uint64_t connection_id = 0;
     uint16_t buttons = 0;           // XINPUT_GAMEPAD wButtons
     uint8_t leftTrigger = 0, rightTrigger = 0;
     int16_t thumbLX = 0, thumbLY = 0, thumbRX = 0, thumbRY = 0;
@@ -132,7 +133,7 @@ struct Source {
     bool (*pad)(unsigned slot, PadSample* out) = nullptr;
     bool (*totals)(uwph_input::Totals* out) = nullptr;
     uint64_t (*now_us)() = nullptr;
-    uint32_t (*rumble)(unsigned slot, uint32_t generation, uint16_t low, uint16_t high) = nullptr;
+    uint32_t (*rumble)(unsigned slot, uint64_t connection_id, uint16_t low, uint16_t high) = nullptr;
 };
 
 inline GamepadState gamepad_state(const PadSample& s) {
@@ -330,6 +331,7 @@ struct Device {
     bool connected = false;
     bool rumble_available = false;
     uint32_t generation = 0;
+    uint64_t connection_id = 0;
     DeviceInfo info{};
     KeyboardInfo keyboard{};
     MouseInfo mouse{};
@@ -362,6 +364,21 @@ struct Callback {
     bool enumerate = false;   // async enumeration still owed
     std::shared_ptr<CallbackState> state = std::make_shared<CallbackState>();
 };
+struct ReadingInvocation {
+    const Callback* callback; void* reading;
+    static void call(void* context) {
+        auto& invocation = *static_cast<ReadingInvocation*>(context);
+        invocation.callback->onReading(invocation.callback->token, invocation.callback->context, invocation.reading, false);
+    }
+};
+struct DeviceInvocation {
+    const Callback* callback; Device* device; uint64_t timestamp; uint32_t current, previous;
+    static void call(void* context) {
+        auto& invocation = *static_cast<DeviceInvocation*>(context);
+        invocation.callback->onDevice(invocation.callback->token, invocation.callback->context, invocation.device,
+                                      invocation.timestamp, invocation.current, invocation.previous);
+    }
+};
 struct StatusEvent { uint64_t id; Device* instance; uint64_t timestamp; uint32_t current, previous; };
 struct SourceSnapshot {
     PadSample pads[pad_slots]{};
@@ -371,13 +388,20 @@ struct SourceSnapshot {
     uint64_t timestamp = 0;
 };
 using PollerLoop = void (*)(void*);
-struct ThreadHooks { void (*run)(PollerLoop, void*) = nullptr; };
+using GuestCall = void (*)(void*);
+struct ThreadHooks {
+    void (*run)(PollerLoop, void*) = nullptr;
+    void (*invoke)(GuestCall, void*) = nullptr;
+};
+inline thread_local bool in_gameinput_poller = false;
 
 Reading* make_reading(const Entry& e);
 
 struct Hub {
+    std::mutex sample_mutex;
     std::mutex mutex;
     Source source;
+    std::atomic<bool> source_ready{false};
     Factory object;
     Device devices[device_count];
     Device* current_devices[device_count] = {};
@@ -395,13 +419,23 @@ struct Hub {
     uint32_t focus_policy = 0;
     // Callbacks run on the poller thread (or pump() in tests), never under mutex.
     std::recursive_timed_mutex dispatching;
-    bool threaded = true, poller_started = false, poller_shutdown = false;
+    std::mutex poller_control;
+    bool threaded = true, poller_started = false, poller_shutdown = false, poller_permanent_shutdown = false;
     ThreadHooks thread_hooks{};
     std::thread poller;
     std::condition_variable_any wake;
 
     Hub();
-    uint64_t now() const { return source.now_us ? source.now_us() : 0; }
+    void set_source(const Source& value) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (source_ready.load(std::memory_order_relaxed)) return;
+        source = value;
+        source_ready.store(true, std::memory_order_release);
+    }
+    uint64_t now() const {
+        if (!source_ready.load(std::memory_order_acquire)) return 0;
+        return source.now_us ? source.now_us() : 0;
+    }
     uint32_t status(const Device* device) const {
         if (!device || !device->connected) return status_none;
         return status_connected | status_input | (device->rumble_available ? uint32_t(status_output) : 0u);
@@ -412,14 +446,15 @@ struct Hub {
     }
     bool listens(const Callback& c) const { return !c.state->stopped && !c.state->removing; }
     bool matches(const StatusEvent& e, const Callback& c) const {
-        return !c.reading && listens(c) && (!c.device || c.device == e.instance) &&
+        return !c.reading && listens(c) && e.id > c.after_event && (!c.device || c.device == e.instance) &&
             (!c.kind || (e.instance->info.supportedInput & c.kind)) && ((e.current ^ e.previous) & c.statusFilter);
     }
     void prune_queues_locked() {
         for (size_t i = 0; i < new_entries.size();) {
             bool wanted = false;
             for (const Callback& c : callbacks)
-                if (c.reading && listens(c) && matches(new_entries[i], c.kind, c.device)) { wanted = true; break; }
+                if (c.reading && listens(c) && new_entries[i].event_id > c.after_event &&
+                    matches(new_entries[i], c.kind, c.device)) { wanted = true; break; }
             if (wanted) ++i; else new_entries.erase(new_entries.begin() + i);
         }
         for (size_t i = 0; i < new_status.size();) {
@@ -441,6 +476,14 @@ struct Hub {
         std::lock_guard<std::mutex> lock(mutex);
         if (--c.state->active == 0 || c.state->removing) c.state->idle.notify_all();
     }
+    void invoke_guest_call(GuestCall call, void* context) {
+        if (thread_hooks.invoke) thread_hooks.invoke(call, context); else call(context);
+    }
+    struct CallbackGuard {
+        Hub& hub; const Callback& callback; CallbackFrame frame;
+        CallbackGuard(Hub& h, const Callback& c) : hub(h), callback(c), frame{c.token, running_callback} { running_callback = &frame; }
+        ~CallbackGuard() { running_callback = frame.previous; hub.end_callback(callback); }
+    };
     void append_locked(Entry e, uint64_t now) {
         if (!e.instance) e.instance = current_devices[e.device];
         e.id = next_id++; e.seq = ++seq[e.device]; e.timestamp = now; e.event_id = next_event++;
@@ -454,18 +497,17 @@ struct Hub {
         if (device->connected == connected) return;
         const uint32_t before = status(device);
         device->connected = connected;
-        const StatusEvent event{0, device, now, status(device), before};
+        const StatusEvent event{next_event, device, now, status(device), before};
         for (const Callback& c : callbacks) if (matches(event, c)) {
-            StatusEvent queued = event;
-            queued.id = next_event++;
-            new_status.push_back(queued);
+            new_status.push_back(event);
+            ++next_event;
             break;
         }
     }
-    void initialize_device(Device& x, unsigned d, uint32_t motors, uint32_t generation, bool rumble_source) {
+    void initialize_device(Device& x, unsigned d, uint32_t motors, uint32_t generation, uint64_t connection_id, bool rumble_source) {
         static const char* const names[device_count] = {"pad0", "pad1", "pad2", "pad3", "keyboard", "mouse"};
         x.index = d; x.connected = false;
-        x.generation = generation;
+        x.generation = generation; x.connection_id = connection_id;
         x.rumble_available = motors != 0 && rumble_source;
         DeviceInfo& i = x.info;
         i = {};
@@ -494,12 +536,12 @@ struct Hub {
             i.mouseInfo = &x.mouse;
         }
     }
-    void cycle_pad_locked(unsigned slot, uint32_t motors, uint64_t now, bool rumble_source) {
+    void cycle_pad_locked(unsigned slot, uint32_t motors, uint64_t connection_id, uint64_t now, bool rumble_source) {
         Device* old = current_devices[slot];
         connect_locked(old, false, now);
         auto replacement = std::make_unique<Device>();
         replacement->vtbl = devices[slot].vtbl;
-        initialize_device(*replacement, slot, motors, old->generation + 1, rumble_source);
+        initialize_device(*replacement, slot, motors, old->generation + 1, connection_id, rumble_source);
         Device* fresh = replacement.get();
         generations.push_back(std::move(replacement));
         current_devices[slot] = fresh;
@@ -518,12 +560,12 @@ struct Hub {
             if (!instance) {
                 auto initial = std::make_unique<Device>();
                 initial->vtbl = devices[slot].vtbl;
-                initialize_device(*initial, slot, motors, 0, snapshot.rumble_source);
+                initialize_device(*initial, slot, motors, 0, s.connection_id, snapshot.rumble_source);
                 instance = initial.get();
                 generations.push_back(std::move(initial));
                 current_devices[slot] = instance;
-            } else if (instance->info.supportedRumbleMotors != motors) {
-                cycle_pad_locked(slot, motors, t, snapshot.rumble_source);
+            } else if (instance->info.supportedRumbleMotors != motors || instance->connection_id != s.connection_id) {
+                cycle_pad_locked(slot, motors, s.connection_id, t, snapshot.rumble_source);
                 instance = current_devices[slot];
             }
             connect_locked(instance, true, t);
@@ -540,20 +582,26 @@ struct Hub {
                 Entry e; e.device = keyboard_index; e.instance = current_devices[keyboard_index]; e.kind = kind_keyboard;
                 for (unsigned i = 0; i < 512 && e.keyCount < max_keys; ++i)
                     if (totals.keys[i]) e.keys[e.keyCount++] = {i >= 0x100 ? 0xE000u | (i & 0xff) : i, 0, totals.keys[i], false};
+                bool retained = false;
                 for (uint64_t sequence = totals.input_sequence; sequence >= oldest; --sequence) {
                     const auto& event = totals.transitions[(sequence - 1) % uwph_input::transition_capacity];
-                    if (event.sequence == sequence && event.kind == uwph_input::transition_key) reverse_transition(e, event);
+                    if (event.sequence == sequence && event.kind == uwph_input::transition_key) {
+                        reverse_transition(e, event); retained = true;
+                    }
                 }
-                latest[keyboard_index] = e; have[keyboard_index] = true;
+                if (retained) { latest[keyboard_index] = e; have[keyboard_index] = true; }
             }
             if (totals.mouse_events != mouse_events) {
                 Entry e; e.device = mouse_index; e.instance = current_devices[mouse_index]; e.kind = kind_mouse;
                 e.mouse = {totals.buttons, totals.x, totals.y, totals.wheel_x, totals.wheel_y};
+                bool retained = false;
                 for (uint64_t sequence = totals.input_sequence; sequence >= oldest; --sequence) {
                     const auto& event = totals.transitions[(sequence - 1) % uwph_input::transition_capacity];
-                    if (event.sequence == sequence && event.kind == uwph_input::transition_mouse) reverse_transition(e, event);
+                    if (event.sequence == sequence && event.kind == uwph_input::transition_mouse) {
+                        reverse_transition(e, event); retained = true;
+                    }
                 }
-                latest[mouse_index] = e; have[mouse_index] = true;
+                if (retained) { latest[mouse_index] = e; have[mouse_index] = true; }
             }
             transition_sequence = oldest - 1;
         }
@@ -568,26 +616,27 @@ struct Hub {
             append_locked(e, t);
         }
         transition_sequence = totals.input_sequence;
-        if (overrun && totals.keyboard_events && have[keyboard_index]) {
+        if (overrun && totals.keyboard_events) {
+            connect_locked(current_devices[keyboard_index], true, t);
             Entry e; e.device = keyboard_index; e.instance = current_devices[keyboard_index]; e.kind = kind_keyboard;
             for (unsigned i = 0; i < 512 && e.keyCount < max_keys; ++i)
                 if (totals.keys[i]) e.keys[e.keyCount++] = {i >= 0x100 ? 0xE000u | (i & 0xff) : i, 0, totals.keys[i], false};
-            if (!same_state(latest[keyboard_index], e)) append_locked(e, t);
+            if (!have[keyboard_index] || !same_state(latest[keyboard_index], e)) append_locked(e, t);
         }
-        if (overrun && totals.mouse_events && have[mouse_index]) {
+        if (overrun && totals.mouse_events) {
+            connect_locked(current_devices[mouse_index], true, t);
             Entry e; e.device = mouse_index; e.instance = current_devices[mouse_index]; e.kind = kind_mouse;
             e.mouse = {totals.buttons, totals.x, totals.y, totals.wheel_x, totals.wheel_y};
-            if (!same_state(latest[mouse_index], e)) append_locked(e, t);
+            if (!have[mouse_index] || !same_state(latest[mouse_index], e)) append_locked(e, t);
         }
         keyboard_events = totals.keyboard_events;
         mouse_events = totals.mouse_events;
     }
     void sample() {
-        Source current;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            current = source;
-        }
+        // Serialize capture and commit: a slower old source read must never replay after a newer one.
+        std::lock_guard<std::mutex> serialized(sample_mutex);
+        Source current{};
+        if (source_ready.load(std::memory_order_acquire)) current = source;
         SourceSnapshot snapshot;
         snapshot.timestamp = current.now_us ? current.now_us() : 0;
         snapshot.rumble_source = current.rumble != nullptr;
@@ -595,6 +644,7 @@ struct Hub {
             snapshot.pad_live[slot] = current.pad && current.pad(slot, &snapshot.pads[slot]) && snapshot.pads[slot].connected;
         snapshot.have_totals = current.totals && current.totals(&snapshot.totals);
         std::lock_guard<std::mutex> lock(mutex);
+        if (snapshot.have_totals && snapshot.totals.input_sequence < transition_sequence) snapshot.have_totals = false;
         sample_locked(snapshot);
     }
     // Deliver what sample_locked recorded to the registered callbacks.
@@ -618,11 +668,9 @@ struct Hub {
                     Reading* r = make_reading(e);
                     if (!r) continue;
                     if (begin_callback(c)) {
-                        CallbackFrame frame{c.token, running_callback};
-                        running_callback = &frame;
-                        c.onReading(c.token, c.context, r, false);
-                        running_callback = frame.previous;
-                        end_callback(c);
+                        CallbackGuard guard(*this, c);
+                        ReadingInvocation invocation{&c, r};
+                        invoke_guest_call(&ReadingInvocation::call, &invocation);
                     }
                     r->vtbl->Release(r);
                 }
@@ -635,11 +683,9 @@ struct Hub {
                 if (c.kind && !(d->info.supportedInput & c.kind)) return;
                 if (!((s.current ^ s.previous) & c.statusFilter)) return;   // the statuses the caller asked about
                 if (begin_callback(c)) {
-                    CallbackFrame frame{c.token, running_callback};
-                    running_callback = &frame;
-                    c.onDevice(c.token, c.context, d, s.timestamp, s.current, s.previous);
-                    running_callback = frame.previous;
-                    end_callback(c);
+                    CallbackGuard guard(*this, c);
+                    DeviceInvocation invocation{&c, d, s.timestamp, s.current, s.previous};
+                    invoke_guest_call(&DeviceInvocation::call, &invocation);
                 }
             };
             if (c.enumerate) for (const StatusEvent& s : owed) send(s);
@@ -650,18 +696,23 @@ struct Hub {
         sample();
         dispatch();
     }
+    bool has_dispatchable_locked() const {
+        for (const Callback& c : callbacks) if (listens(c)) return true;
+        return false;
+    }
+    void request_poller_stop_locked() {
+        if (poller_started && !has_dispatchable_locked()) {
+            poller_shutdown = true;
+            wake.notify_all();
+        }
+    }
     static void poller_loop(void* context) {
         Hub& h = *static_cast<Hub*>(context);
         for (;;) {
             {
                 std::unique_lock<std::mutex> lock(h.mutex);
-                h.wake.wait(lock, [&h] {
-                    if (h.poller_shutdown) return true;
-                    for (const Callback& c : h.callbacks)
-                        if (!c.state->stopped && !c.state->removing) return true;
-                    return false;
-                });
-                if (h.poller_shutdown) return;
+                h.wake.wait(lock, [&h] { return h.poller_shutdown || h.has_dispatchable_locked(); });
+                if (h.poller_shutdown) { h.poller_started = false; return; }
             }
             h.pump();
             std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -669,25 +720,82 @@ struct Hub {
     }
     void set_thread_hooks(ThreadHooks hooks) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (!poller_started) thread_hooks = hooks;
+        if (!poller_started) { thread_hooks = hooks; poller_permanent_shutdown = false; }
     }
-    void start_poller_locked() {
-        if (!threaded || poller_started) return;
-        poller_started = true;
-        const ThreadHooks hooks = thread_hooks;
-        poller = std::thread([this, hooks] {
-            { std::lock_guard<std::mutex> lock(mutex); }
-            if (hooks.run) hooks.run(&Hub::poller_loop, this);
-            else Hub::poller_loop(this);
-        });
-    }
-    void shutdown_poller() {
+    void ensure_poller_started() {
+        if (!threaded) return;
+        if (in_gameinput_poller) {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (poller_shutdown && !poller_permanent_shutdown && has_dispatchable_locked()) {
+                poller_shutdown = false; poller_started = true; wake.notify_all();
+            }
+            return;
+        }
+        std::lock_guard<std::mutex> control(poller_control);
+        std::thread old;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            poller_shutdown = true;
-            wake.notify_all();
+            if (poller.joinable()) {
+                if (poller.get_id() == std::this_thread::get_id()) {
+                    if (poller_shutdown) { poller_shutdown = false; poller_started = true; wake.notify_all(); }
+                    return;
+                }
+                if (!poller_shutdown && poller_started) return;
+                old = std::move(poller);
+            }
         }
-        if (poller.joinable() && poller.get_id() != std::this_thread::get_id()) poller.join();
+        if (old.joinable()) old.join();
+        ThreadHooks hooks;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            poller_started = false; poller_shutdown = false;
+            if (!threaded || poller_permanent_shutdown || !has_dispatchable_locked()) return;
+            poller_started = true; hooks = thread_hooks;
+        }
+        poller = std::thread([this, hooks] {
+            { std::lock_guard<std::mutex> lock(mutex); }
+            in_gameinput_poller = true;
+            if (hooks.run) hooks.run(&Hub::poller_loop, this);
+            else Hub::poller_loop(this);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (poller_started) { poller_started = false; poller_shutdown = true; wake.notify_all(); }
+            }
+            in_gameinput_poller = false;
+        });
+    }
+    void join_stopped_poller() {
+        if (in_gameinput_poller) return;
+        std::lock_guard<std::mutex> control(poller_control);
+        if (poller.joinable() && poller.get_id() == std::this_thread::get_id()) return;
+        std::thread old;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (poller_shutdown && poller.joinable()) old = std::move(poller);
+        }
+        if (old.joinable()) old.join();
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!poller.joinable()) poller_started = false;
+        }
+    }
+    void shutdown_poller() {
+        if (in_gameinput_poller) {
+            std::lock_guard<std::mutex> lock(mutex);
+            poller_permanent_shutdown = true; poller_shutdown = true; wake.notify_all();
+            return;
+        }
+        std::lock_guard<std::mutex> control(poller_control);
+        std::thread old;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            poller_permanent_shutdown = true; poller_shutdown = true; wake.notify_all();
+            if (poller.joinable() && poller.get_id() == std::this_thread::get_id()) return;
+            if (poller.joinable()) old = std::move(poller);
+        }
+        if (old.joinable()) old.join();
+        std::lock_guard<std::mutex> lock(mutex);
+        poller_started = false;
     }
 };
 
@@ -785,9 +893,9 @@ inline void GI_CALL rumble(Device* self, const RumbleParams* params) {
     if (self->index >= pad_slots) return;
     auto motor = [](float v) { return uint16_t(v <= 0.f ? 0 : v >= 1.f ? 65535 : uint16_t(v * 65535.f)); };
     std::lock_guard<std::mutex> lock(h.mutex);
-    if (h.current_devices[self->index] != self || self->generation != h.current_devices[self->index]->generation ||
+    if (h.current_devices[self->index] != self || self->connection_id != h.current_devices[self->index]->connection_id ||
         !self->connected || !self->rumble_available || !h.source.rumble) return;
-    h.source.rumble(self->index, self->generation,
+    h.source.rumble(self->index, self->connection_id,
         params ? motor(params->lowFrequency) : 0, params ? motor(params->highFrequency) : 0);
 }
 inline void GI_CALL sync_state(Device*, bool) {}
@@ -878,13 +986,15 @@ inline HR GI_CALL temporal(Factory*, uint64_t, Device*, Reading** out) { if (out
 inline HR add_callback(Callback c, uint64_t* token) {
     Hub& h = hub();
     h.sample();
-    std::lock_guard<std::mutex> lock(h.mutex);
-    c.after_event = h.next_event - 1;
-    c.token = h.next_token++;
-    *token = c.token;
-    h.callbacks.push_back(c);
-    h.start_poller_locked();
-    h.wake.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(h.mutex);
+        c.after_event = h.next_event - 1;
+        c.token = h.next_token++;
+        *token = c.token;
+        h.callbacks.push_back(c);
+        h.wake.notify_all();
+    }
+    h.ensure_poller_started();
     return s_ok;
 }
 inline HR GI_CALL on_reading(Factory*, Device* device, uint32_t kind, float, void* context, ReadingCallback fn, uint64_t* token) {
@@ -921,11 +1031,9 @@ inline HR GI_CALL on_device(Factory*, Device* device, uint32_t kind, uint32_t fi
         Device* d = s.instance;
         if ((device && device != d) || (kind && !(d->info.supportedInput & kind)) || !(s.current & filter)) continue;
         if (h.begin_callback(callback)) {
-            CallbackFrame frame{*token, running_callback};
-            running_callback = &frame;
-            fn(*token, context, d, s.timestamp, s.current, s.previous);
-            running_callback = frame.previous;
-            h.end_callback(callback);
+            Hub::CallbackGuard guard(h, callback);
+            DeviceInvocation invocation{&callback, d, s.timestamp, s.current, s.previous};
+            h.invoke_guest_call(&DeviceInvocation::call, &invocation);
         }
     }
     return s_ok;
@@ -938,24 +1046,29 @@ inline void GI_CALL stop(Factory*, uint64_t token) {
     for (Callback& c : h.callbacks) if (c.token == token) {
         c.state->stopped = true;
         h.prune_queues_locked();
+        h.request_poller_stop_locked();
         return;
     }
 }
 inline bool GI_CALL unregister(Factory*, uint64_t token, uint64_t timeout_us) {
     Hub& h = hub();
-    std::unique_lock<std::mutex> lock(h.mutex);
-    auto it = h.callbacks.begin();
-    for (; it != h.callbacks.end() && it->token != token; ++it) {}
-    if (it == h.callbacks.end()) return false;
-    const auto state = it->state;
-    state->removing = true;
-    h.prune_queues_locked();
-    const uint32_t local_active = current_thread_active(token);
-    const bool idle = state->idle.wait_for(lock, std::chrono::microseconds(timeout_us), [&] { return state->active <= local_active; });
-    if (!idle) return false;
-    for (auto current = h.callbacks.begin(); current != h.callbacks.end(); ++current)
-        if (current->token == token) { h.callbacks.erase(current); return true; }
-    return false;
+    {
+        std::unique_lock<std::mutex> lock(h.mutex);
+        auto it = h.callbacks.begin();
+        for (; it != h.callbacks.end() && it->token != token; ++it) {}
+        if (it == h.callbacks.end()) return false;
+        const auto state = it->state;
+        state->removing = true;
+        h.prune_queues_locked();
+        h.request_poller_stop_locked();
+        const uint32_t local_active = current_thread_active(token);
+        const bool idle = state->idle.wait_for(lock, std::chrono::microseconds(timeout_us), [&] { return state->active <= local_active; });
+        if (!idle) return false;
+        for (auto current = h.callbacks.begin(); current != h.callbacks.end(); ++current)
+            if (current->token == token) { h.callbacks.erase(current); h.request_poller_stop_locked(); break; }
+    }
+    h.join_stopped_poller();
+    return true;
 }
 inline HR GI_CALL dispatcher(Factory*, void** out) { if (out) *out = nullptr; return e_notimpl; }
 inline HR GI_CALL aggregate(Factory*, uint32_t, Device** out) { if (out) *out = nullptr; return e_notimpl; }
@@ -992,7 +1105,7 @@ inline Hub::Hub() : object{&factory::table, {1}} {
     for (unsigned d = 0; d < device_count; ++d) {
         devices[d].vtbl = &device::table;
         current_devices[d] = d < pad_slots ? nullptr : &devices[d];
-        initialize_device(devices[d], d, 0, 0, false);
+        initialize_device(devices[d], d, 0, 0, 0, false);
     }
 }
 

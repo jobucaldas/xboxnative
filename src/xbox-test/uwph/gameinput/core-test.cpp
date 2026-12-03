@@ -20,8 +20,9 @@ static std::recursive_mutex user32_input_mutex;
 static std::mutex totals_signal_mutex;
 static std::condition_variable totals_signal_cv;
 static bool signal_next_totals = false, totals_waiting_for_user32 = false;
+static bool pause_totals_after_copy = false, totals_copy_paused = false, release_totals_copy = false;
 static uint64_t clock_us = 1000;
-static unsigned rumbled_slot = 99, rumble_calls; static uint32_t rumbled_generation; static uint16_t rumbled_low, rumbled_high;
+static unsigned rumbled_slot = 99, rumble_calls; static uint64_t rumbled_connection_id; static uint16_t rumbled_low, rumbled_high;
 static bool block_rumble, rumble_entered, rumble_release;
 static std::mutex rumble_mutex;
 static std::condition_variable rumble_cv;
@@ -33,15 +34,25 @@ static bool fake_totals(uwph_input::Totals* out) {
             signal_next_totals = false; totals_waiting_for_user32 = true; totals_signal_cv.notify_all();
         }
     }
-    std::lock_guard<std::recursive_mutex> lock(user32_input_mutex);
-    if (!have_totals) return false;
-    *out = totals; return true;
+    {
+        std::lock_guard<std::recursive_mutex> lock(user32_input_mutex);
+        if (!have_totals) return false;
+        *out = totals;
+    }
+    {
+        std::unique_lock<std::mutex> lock(totals_signal_mutex);
+        if (pause_totals_after_copy) {
+            pause_totals_after_copy = false; totals_copy_paused = true; totals_signal_cv.notify_all();
+            totals_signal_cv.wait(lock, [] { return release_totals_copy; });
+        }
+    }
+    return true;
 }
 static uint64_t fake_now() { return clock_us; }
-static uint32_t fake_rumble(unsigned slot, uint32_t generation, uint16_t low, uint16_t high) {
+static uint32_t fake_rumble(unsigned slot, uint64_t connection_id, uint16_t low, uint16_t high) {
     std::unique_lock<std::mutex> lock(rumble_mutex);
     if (block_rumble) { rumble_entered = true; rumble_cv.notify_all(); rumble_cv.wait(lock, [] { return rumble_release; }); }
-    ++rumble_calls; rumbled_slot = slot; rumbled_generation = generation; rumbled_low = low; rumbled_high = high;
+    ++rumble_calls; rumbled_slot = slot; rumbled_connection_id = connection_id; rumbled_low = low; rumbled_high = high;
     return 0;
 }
 
@@ -67,6 +78,8 @@ static void GI_CALL on_input_reading(uint64_t, void*, void* reading, bool) {
 }
 static void GI_CALL on_reading_a(uint64_t, void*, void*, bool) { ++reading_a; }
 static void GI_CALL on_reading_b(uint64_t, void*, void*, bool) { ++reading_b; }
+static void GI_CALL throwing_reading(uint64_t, void*, void*, bool) { throw 1; }
+static void fake_callback_invoke(GuestCall call, void* context) { try { call(context); } catch (...) {} }
 static std::atomic<bool> poller_attached{false}, poller_callback_saw_attach{false};
 static std::atomic<unsigned> poller_attach_count{0}, poller_detach_count{0};
 static std::mutex poller_mutex;
@@ -157,15 +170,12 @@ int main() {
     Reading* r = nullptr;
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &r) == e_reading_not_found && !r);
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_keyboard | kind_mouse, nullptr, &r) == e_reading_not_found && !r);
-    {
-        std::lock_guard<std::mutex> lock(h.mutex);
-        h.source.pad = fake_pad; h.source.totals = fake_totals; h.source.now_us = fake_now; h.source.rumble = fake_rumble;
-    }
+    h.set_source({fake_pad, fake_totals, fake_now, fake_rumble});
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &r) == e_reading_not_found && !r);
     CHECK(h.devices[0].vtbl->GetDeviceStatus(&h.devices[0]) == status_none);
 
     // Blocking enumeration reports only devices that exist.
-    pads[1] = {}; pads[1].connected = true; pads[1].rumble = true;
+    pads[1] = {}; pads[1].connected = true; pads[1].rumble = true; pads[1].connection_id = 1;
     pads[1].buttons = 0x1000 | 0x0010 | 0x0001;   // A, START, DPAD_UP
     pads[1].leftTrigger = 255; pads[1].thumbLX = 32767; pads[1].thumbLY = -32768;
     uint64_t device_token = 0;
@@ -245,7 +255,7 @@ int main() {
     CHECK(battery.status == -1 && battery.remainingCapacity == 0);
     RumbleParams rumble{0.5f, 1.f, 0, 0};
     d->vtbl->SetRumbleState(d, &rumble);
-    CHECK(rumbled_slot == 1 && rumbled_low == 32767 && rumbled_high == 65535);
+    CHECK(rumbled_slot == 1 && rumbled_connection_id == pads[1].connection_id && rumbled_low == 32767 && rumbled_high == 65535);
     CHECK(d->vtbl->CreateRawDeviceReport(d, 0, 0, &raw) == e_notimpl && !raw);
     Device* found = nullptr;
     CHECK(gi->vtbl->FindDeviceFromId(gi, &info->deviceId, &found) == s_ok && found == d);
@@ -268,7 +278,7 @@ int main() {
     prev->vtbl->Release(prev); next->vtbl->Release(next); first->vtbl->Release(first);
     CHECK(h.current_devices[1]->refs.load() == pad_refs_before_reading);
 
-    // Simulate WM_ENABLE holding user32's lock while the GameInput source sampler contends for it.
+    // Simulate WM_ENABLE contention: the record lock is released before its guest callback calls GameInput.
     std::atomic<HR> waiting_sample_result{e_notimpl};
     {
         std::unique_lock<std::recursive_mutex> ui_lock(user32_input_mutex);
@@ -284,10 +294,10 @@ int main() {
         }
         CHECK(h.mutex.try_lock());
         h.mutex.unlock();
+        ui_lock.unlock();   // c_EnableWindow drops user32::mutex before calling the WndProc
         Reading* from_enable = nullptr;
         CHECK(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &from_enable) == s_ok);
         from_enable->vtbl->Release(from_enable);
-        ui_lock.unlock();
         sampling.join();
     }
     CHECK(waiting_sample_result.load() == s_ok);
@@ -426,6 +436,16 @@ int main() {
     CHECK(without_rumble->vtbl->GetDeviceStatus(without_rumble) == status_none);
     CHECK(with_rumble->vtbl->GetDeviceStatus(with_rumble) == (status_connected | status_input | status_output));
     CHECK(device_events.size() == 3);
+    Device* old_connection = with_rumble;
+    pads[2].connection_id = 77;   // physical replacement, same advertised rumble capability
+    h.pump();
+    with_rumble = h.current_devices[2];
+    CHECK(with_rumble != old_connection && with_rumble->info.supportedRumbleMotors == 0x3 &&
+          with_rumble->connection_id == 77 && old_connection->connection_id != with_rumble->connection_id);
+    const unsigned rumble_before_replaced_handle = rumble_calls;
+    old_connection->vtbl->SetRumbleState(old_connection, &rumble);
+    CHECK(rumble_calls == rumble_before_replaced_handle);
+    CHECK(device_events.size() == 5);
     {
         std::lock_guard<std::mutex> lock(rumble_mutex);
         block_rumble = true; rumble_entered = false; rumble_release = false;
@@ -450,7 +470,7 @@ int main() {
     Device* no_rumble_replacement = h.current_devices[2];
     CHECK(no_rumble_replacement != with_rumble && no_rumble_replacement->info.supportedRumbleMotors == 0);
     h.dispatch();
-    CHECK(device_events.size() == 5);
+    CHECK(device_events.size() == 7);
     const unsigned rumble_calls_before_stale = rumble_calls;
     with_rumble->vtbl->SetRumbleState(with_rumble, &rumble);
     CHECK(rumble_calls == rumble_calls_before_stale);
@@ -488,10 +508,43 @@ int main() {
     CHECK(gi->vtbl->UnregisterCallback(gi, stopped_device_token, 0));
     pads[1].connected = true; h.sample();
 
+    // Pruning uses each subscriber's cursor for both event types.
+    uint64_t early_reading = 0, late_reading = 0;
+    CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, on_reading_a, &early_reading) == s_ok);
+    pads[2].buttons ^= 0x1000; h.sample();
+    CHECK(!h.new_entries.empty());
+    CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, on_reading_b, &late_reading) == s_ok);
+    gi->vtbl->StopCallback(gi, early_reading);
+    CHECK(h.new_entries.empty());
+    h.pump();
+    CHECK(gi->vtbl->UnregisterCallback(gi, early_reading, 0));
+    CHECK(gi->vtbl->UnregisterCallback(gi, late_reading, 0));
+
+    uint64_t early_status = 0, late_status = 0;
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_gamepad, status_connected, enumerate_none,
+                                           nullptr, on_device, &early_status) == s_ok);
+    pads[1].connected = false; h.sample();
+    CHECK(!h.new_status.empty());
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_gamepad, status_connected, enumerate_none,
+                                           nullptr, on_device, &late_status) == s_ok);
+    gi->vtbl->StopCallback(gi, early_status);
+    CHECK(h.new_status.empty());
+    h.pump();
+    CHECK(gi->vtbl->UnregisterCallback(gi, early_status, 0));
+    CHECK(gi->vtbl->UnregisterCallback(gi, late_status, 0));
+    pads[1].connected = true; h.pump();
+
     // Keyboard and mouse: absent until the hardware feed delivered input.
     have_totals = true;
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_keyboard, nullptr, &r) == e_reading_not_found);
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_mouse, nullptr, &r) == e_reading_not_found);
+    uwph_input::note_key(totals, 0x41, 0x1E, false, true);   // A down, then its edge is overwritten
+    for (unsigned i = 0; i < uwph_input::transition_capacity; ++i) uwph_input::note_mouse(totals, 0, 0, 0, 0);
+    h.pump();
+    CHECK(h.latest[keyboard_index].id != 0 && h.devices[keyboard_index].vtbl->GetDeviceStatus(&h.devices[keyboard_index]) == (status_connected | status_input));
+    CHECK(gi->vtbl->GetCurrentReading(gi, kind_keyboard, nullptr, &r) == s_ok);
+    CHECK(r->vtbl->GetKeyCount(r) == 1);
+    r->vtbl->Release(r);
     uwph_input::note_key(totals, 0x41, 0x1E, false, true);   // A down
     uwph_input::note_key(totals, 0x10, 0x36, false, true);   // right Shift down
     uwph_input::note_key(totals, 0x26, 0x48, true, true);    // Up arrow (E0) down
@@ -544,6 +597,30 @@ int main() {
     mouse_tap->vtbl->Release(mouse_tap);
     r->vtbl->Release(r);
 
+    // Concurrent source captures commit monotonically without reapplying mouse deltas.
+    const int64_t sampled_x = totals.x;
+    uwph_input::note_mouse(totals, 10, 0, 0, 0);
+    {
+        std::lock_guard<std::mutex> lock(totals_signal_mutex);
+        pause_totals_after_copy = true; totals_copy_paused = false; release_totals_copy = false;
+    }
+    std::thread older_sample([&] { h.sample(); });
+    {
+        std::unique_lock<std::mutex> lock(totals_signal_mutex);
+        totals_signal_cv.wait(lock, [] { return totals_copy_paused; });
+    }
+    { std::lock_guard<std::recursive_mutex> lock(user32_input_mutex); uwph_input::note_mouse(totals, 7, 0, 0, 0); }
+    std::atomic<bool> newer_started{false};
+    std::thread newer_sample([&] { newer_started.store(true); h.sample(); });
+    while (!newer_started.load()) std::this_thread::yield();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    { std::lock_guard<std::mutex> lock(totals_signal_mutex); release_totals_copy = true; }
+    totals_signal_cv.notify_all();
+    older_sample.join(); newer_sample.join(); h.sample();
+    CHECK(gi->vtbl->GetCurrentReading(gi, kind_mouse, nullptr, &r) == s_ok);
+    CHECK(r->vtbl->GetMouseState(r, &m) && m.positionX == sampled_x + 17);
+    r->vtbl->Release(r);
+
     // Overflow the 64-event hardware ring, retaining both keyboard and mouse tap edges.
     keyboard_reading_counts.clear(); mouse_reading_buttons.clear();
     uint64_t overflow_token = 0;
@@ -591,8 +668,15 @@ int main() {
     CHECK(gi->vtbl->CreateAggregateDevice(gi, kind_gamepad, &d) == e_notimpl && !d);
     CHECK(gi->vtbl->EnableOemDeviceSupport(gi, 1, 2, 0, 0) == e_notimpl);
 
-    // The poller attaches before its first guest callback and detaches on shutdown.
-    h.set_thread_hooks({fake_poller_runner}); h.threaded = true;
+    // A callback exception still runs active-count cleanup and wakes unregister.
+    h.set_thread_hooks({nullptr, fake_callback_invoke});
+    uint64_t throwing_token = 0;
+    CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, throwing_reading, &throwing_token) == s_ok);
+    pads[2].buttons ^= 0x1000; h.pump();
+    CHECK(gi->vtbl->UnregisterCallback(gi, throwing_token, 0));
+
+    // The idle poller attaches before its first guest callback and detaches on last unregister.
+    h.set_thread_hooks({fake_poller_runner, fake_callback_invoke}); h.threaded = true;
     uint64_t poller_token = 0;
     CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_async,
                                            nullptr, on_poller_device, &poller_token) == s_ok);
@@ -602,8 +686,19 @@ int main() {
     }
     gi->vtbl->StopCallback(gi, poller_token);
     CHECK(gi->vtbl->UnregisterCallback(gi, poller_token, 1000000));
-    h.shutdown_poller();
     CHECK(poller_attach_count == 1 && poller_detach_count == 1 && !poller_attached);
+    poller_callback_saw_attach.store(false);
+    uint64_t restarted_token = 0;
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_async,
+                                           nullptr, on_poller_device, &restarted_token) == s_ok);
+    {
+        std::unique_lock<std::mutex> lock(poller_mutex);
+        CHECK(poller_cv.wait_for(lock, std::chrono::seconds(2), [] { return poller_callback_saw_attach.load(); }));
+    }
+    gi->vtbl->StopCallback(gi, restarted_token);
+    CHECK(gi->vtbl->UnregisterCallback(gi, restarted_token, 1000000));
+    CHECK(poller_attach_count == 2 && poller_detach_count == 2 && !poller_attached);
+    h.shutdown_poller();
 
     std::printf("gameinput core: %u checks passed\n", checks);
     return 0;

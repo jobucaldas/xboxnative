@@ -35,6 +35,7 @@ inline bool pad_sample(unsigned slot, PadSample* out) {
     if (!s.connected) return false;
     const XINPUT_GAMEPAD& g = s.state.Gamepad;
     out->connected = true;
+    out->connection_id = s.connection_id;
     out->rumble = !s.synthetic && bool(s.rumble);
     out->buttons = WORD(g.wButtons & ~WORD(0x0400));
     out->leftTrigger = g.bLeftTrigger; out->rightTrigger = g.bRightTrigger;
@@ -58,14 +59,14 @@ inline uint64_t now_us() {
         uint64_t(count.QuadPart % frequency.QuadPart) * 1000000u / uint64_t(frequency.QuadPart);
 }
 // Called while Hub::mutex protects the identity check through XInput dispatch.
-inline uint32_t pad_rumble(unsigned slot, uint32_t generation, uint16_t low, uint16_t high) {
+inline uint32_t pad_rumble(unsigned slot, uint64_t connection_id, uint16_t low, uint16_t high) {
     Hub& h = hub();
     if (slot >= pad_slots) return e_device_not_found;
     Device* current = h.current_devices[slot];
-    if (!current || current->generation != generation || !current->connected || !current->rumble_available)
+    if (!current || current->connection_id != connection_id || !current->connected || !current->rumble_available)
         return e_device_not_found;
     XINPUT_VIBRATION vibration{low, high};
-    return xinput_core::set_state(slot, &vibration);
+    return xinput_core::set_state_for_connection(slot, connection_id, &vibration);
 }
 // Exports, with the launcher's sources bound before a guest can call them.
 inline uintptr_t route(const char* dll, const char* name) {
@@ -74,9 +75,7 @@ inline uintptr_t route(const char* dll, const char* name) {
         static std::once_flag bound;
         std::call_once(bound, [] {
             Hub& h = hub();
-            std::lock_guard<std::mutex> lock(h.mutex);
-            h.source.pad = pad_sample; h.source.totals = hardware_totals;
-            h.source.now_us = now_us; h.source.rumble = pad_rumble;
+            h.set_source({pad_sample, hardware_totals, now_us, pad_rumble});
         });
     }
     return address;
