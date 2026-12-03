@@ -2091,9 +2091,9 @@ inline void Guest::register_all() {
     // The fixed-cell rasterizer serves metrics and monochrome bitmaps with an identity transform.
     auto glyph_outline=[this,dc_font](Cpu& c,bool wide)->uint32_t {
         constexpr uint32_t gdi_error=0xffffffffu;
-        GdiObject f; if(!dc_font(c.arg(0),f))return gdi_error;
         const uint32_t ch=c.arg(1),format=c.arg(2),gm=c.arg(3),cb=c.arg(4),buffer=c.arg(5),mat=c.arg(6);
         if(!mat)return gdi_error;
+        GdiObject f; if(!dc_font(c.arg(0),f))return gdi_error;
         if((gm&&!c.mem.range_accessible(gm,20,PROT_W))||!c.mem.range_accessible(mat,16,PROT_R)){set_last_error(87);return gdi_error;}
         if((format&~0x187u)||(format&7u)==7u){set_last_error(87);return gdi_error;}
         const uint32_t kind=format&7u;
@@ -3832,7 +3832,7 @@ inline void Guest::register_all() {
                 if(flags&kMfPopup){
                     item.type|=kMfPopup;item.submenu=self(b,offset,handle,depth+1,created,error,self);if(!item.submenu)return 0;
                 }else{
-                    item.id=id;if(!id&&item.text.empty()&&!item.state&&!(item.type&kMfOwnerDraw))item.type|=kMfSeparator;
+                    item.id=id;if(item.text.empty()&&!(item.type&kMfOwnerDraw))item.type|=kMfSeparator;
                     if(item.type&kMfSeparator)item.state|=kMfGrayed|kMfDisabled;
                 }
                 menus[handle].items.push_back(std::move(item));
@@ -3866,7 +3866,7 @@ inline void Guest::register_all() {
             for(size_t i=0;i<it->second.items.size();++i){
                 const MenuItem& item=it->second.items[i];
                 if(item.type&kMfPopup){if(item.submenu==id){owner=handle;index=i;return true;}if(item.submenu&&self(item.submenu,id,flags,owner,index,self))return true;}
-                else if(!(item.type&kMfSeparator)&&item.id==id){owner=handle;index=i;return true;}
+                else if(item.id==id&&(!(item.type&kMfSeparator)||id)){owner=handle;index=i;return true;}
             }
             return false;
         };

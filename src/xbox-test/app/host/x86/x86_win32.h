@@ -2617,15 +2617,15 @@ inline void register_gl(Registry& r, Host& h) {
     });
     r.add("user32.dll", "GetMenu", Conv::Stdcall, 1, [&h, count](Cpu& c) -> uint32_t {
         count("GetMenu"); auto it = h.window_meta.find(c.arg(0));
-        if (it == h.window_meta.end() || !h.window_handles.count(c.arg(0))) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }
-        return it->second.menu;
+        if (!h.window_handles.count(c.arg(0))) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }
+        return it == h.window_meta.end() ? 0u : it->second.menu;
     });
     r.add("user32.dll", "SetMenu", Conv::Stdcall, 2, [&h, count](Cpu& c) -> uint32_t {
         count("SetMenu"); auto it = h.window_meta.find(c.arg(0));
-        if (it == h.window_meta.end() || !h.window_handles.count(c.arg(0))) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }
-        if (it->second.child) { c.mem.w32(c.fs_base + 0x34, 1436); return 0; }
+        if (!h.window_handles.count(c.arg(0))) { c.mem.w32(c.fs_base + 0x34, 1400); return 0; }
+        if (it != h.window_meta.end() && it->second.child) { c.mem.w32(c.fs_base + 0x34, 1436); return 0; }
         if (c.arg(1) && (!h.menu_exists || !h.menu_exists(c.arg(1)))) { c.mem.w32(c.fs_base + 0x34, 1401); return 0; }
-        it->second.menu = c.arg(1); return 1;
+        h.window_meta[c.arg(0)].menu = c.arg(1); return 1;
     });
     r.add("user32.dll", "DestroyWindow", Conv::Stdcall, 1, [&h, count, send_to_wndproc, release_window](Cpu& c) -> uint32_t {
         count("DestroyWindow"); uint32_t token = c.arg(0); auto it = h.window_handles.find(token);

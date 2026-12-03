@@ -185,8 +185,8 @@ int main() {
             void item(uint32_t flags,bool popup,uint32_t id,const char* text){w16(flags);if(!popup)w16(id);for(;*text;++text)w16(uint8_t(*text));w16(0);}
         };
         std::vector<uint8_t> tpl[4];
-        {Tpl t;t.w16(0);t.w16(0);t.item(0x10,true,0,"File");t.item(0x100,false,100,"New");t.item(1,false,101,"Open");t.item(0x800,false,0,"");t.item(0x80,false,102,"Exit");
-         t.item(0x90,true,0,"Edit");t.item(8,false,200,"Undo");t.item(0x82,false,201,"Redo");tpl[0]=t.b;}
+        {Tpl t;t.w16(0);t.w16(0);t.item(0x10,true,0,"File");t.item(0x100,false,100,"New");t.item(1,false,101,"Open");t.item(0,false,0,"");t.item(0x80,false,102,"Exit");
+         t.item(0x90,true,0,"Edit");t.item(8,false,200,"Undo");t.item(8,false,202,"");t.item(0x800,false,203,"Separator");t.item(0x82,false,201,"Redo");tpl[0]=t.b;}
         {Tpl t;t.w16(0);t.w16(0);t.w16(0);t.w16(5);t.w16('A');tpl[1]=t.b;}                 // item text never terminated
         {Tpl t;t.w16(1);t.w16(4);t.w16(0);t.w16(0);tpl[2]=t.b;}                             // MENUEX header
         {Tpl t;t.w16(0);t.w16(0);t.item(0x10,true,0,"A");t.w16(0);t.w16(1);t.w16('x');t.w16(0);tpl[3]=t.b;}  // popup whose submenu has no END item
@@ -213,8 +213,9 @@ int main() {
         g.set_last_error(0);CHECK(u("getsubmenu",{0xdead,0})==0&&g.last_error()==1401);
         g.set_last_error(0);CHECK(u("getsubmenu",{0,0})==0&&g.last_error()==1401);
         // States: popups report their item count in the high byte; separators MF_SEPARATOR; commands are found through submenus.
-        CHECK(u("getmenustate",{top,0,bypos})==((4u<<8)|0x10)&&u("getmenustate",{top,1,bypos})==((2u<<8)|0x10));
+        CHECK(u("getmenustate",{top,0,bypos})==((4u<<8)|0x10)&&u("getmenustate",{top,1,bypos})==((4u<<8)|0x10));
         CHECK(u("getmenustate",{file,1,bypos})==1&&u("getmenustate",{file,2,bypos})==0x803);
+        CHECK(u("getmenustate",{top,202,0})==0x80b&&u("getmenustate",{top,203,0})==0x803);
         CHECK(u("getmenustate",{top,100,0})==0x100&&u("getmenustate",{top,101,0})==1&&u("getmenustate",{top,200,0})==8&&u("getmenustate",{top,201,0})==2);
         CHECK(u("getmenustate",{top,file,0})==((4u<<8)|0x10));
         g.set_last_error(0);CHECK(u("getmenustate",{top,9999,0})==none&&u("getmenustate",{top,7,bypos})==none&&g.last_error()==0);
@@ -237,6 +238,10 @@ int main() {
         const uint32_t cls=g.put_str("MenuClass"),wcls=g.put_wstr(u"MenuClass");
         auto create=[&](const char* name,uint32_t klass,uint32_t style,uint32_t menu){return u(name,{0,klass,0,style,0,0,100,100,0,menu,0,0});};
         const uint32_t menu1=u("loadmenua",{0,100}),menu2=u("loadmenua",{0,100});
+        host.window_call=[](Host::WindowCall& q){if(q.name=="GetDesktopWindow"){q.supported=true;q.result=0xa000;}};
+        const uint32_t desktop=u("getdesktopwindow",{});g.set_last_error(55);CHECK(desktop&&u("getmenu",{desktop})==0&&g.last_error()==55);
+        CHECK(u("setmenu",{desktop,menu1})&&u("getmenu",{desktop})==menu1&&u("setmenu",{desktop,0}));
+        g.set_last_error(0);CHECK(!u("setmenu",{desktop,0xdead})&&g.last_error()==1401);
         g.set_last_error(0);CHECK(!create("createwindowexa",cls,0,0xdead)&&g.last_error()==1401);
         g.set_last_error(0);CHECK(!create("createwindowexw",wcls,0,0xdead)&&g.last_error()==1401);
         const uint32_t hwnd=create("createwindowexa",cls,0,menu1);CHECK(hwnd&&u("getmenu",{hwnd})==menu1);
@@ -287,6 +292,8 @@ int main() {
         g.set_last_error(0);fill(gm,20);CHECK(glyph(0x9999,'A',0,0,0,gm,mat)==gdi_error&&g.last_error()==6&&untouched(gm,20));
         g.set_last_error(0);CHECK(glyph(dc,'A',0,0,0,0,mat)==1);
         g.set_last_error(55);CHECK(glyph(dc,'A',0,0,0,gm,0)==gdi_error&&g.last_error()==55&&untouched(gm,20));
+        g.set_last_error(55);CHECK(glyph(0x9999,'A',0,0,0,gm,0)==gdi_error&&g.last_error()==55);
+        g.set_last_error(55);CHECK(call("gdi32.dll","getglyphoutlinew",{0x9999,'A',0,gm,0,0,0})==gdi_error&&g.last_error()==55);
         g.set_last_error(0);CHECK(glyph(dc,'A',0,0,0,0x10,mat)==gdi_error&&g.last_error()==87);
         // Metrics only: nonzero success, cell-sized black box, origin at the ascent.
         g.set_last_error(0);CHECK(glyph(dc,'A',0,0,0,gm,mat)==1&&mem.r32(gm)==8&&mem.r32(gm+4)==16&&mem.r32(gm+8)==0&&mem.r32(gm+12)==12&&mem.r(gm+16,2)==8&&mem.r(gm+18,2)==0&&g.last_error()==0);
