@@ -12,6 +12,7 @@
 #include "../wxl_pe32.h"
 #include "x86_cpu.h"
 #include "x86_ldr.h"
+#include "x86_steam.h"
 #include "apiset.h"
 namespace x86 {
 // Guest layout (all fixed, outside every ImageBase a normal exe uses).
@@ -245,10 +246,6 @@ using DllSource = std::function<std::vector<uint8_t>(const std::string&)>;
 using DllReader = std::function<std::vector<uint8_t>(const std::string&)>;
 using DllOriginLogger = std::function<void(const std::string&, const char*)>;
 using DllLoadObserver = std::function<void(const std::string&, const std::vector<std::string>&)>;
-template<class OwnershipCheck, class Stage>
-inline bool stage_owned(bool signed_in, OwnershipCheck ownership_check, Stage stage) {
-    return signed_in && ownership_check() && stage();
-}
 inline DllSource make_steam_dll_source(const DllReader& game, const DllReader& staged,
                                       const DllSource& fallback, bool owned, bool steamstub) {
     return [game,staged,fallback,owned,steamstub](const std::string& name) {

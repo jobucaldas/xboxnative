@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include "../host/x86/x86_play.h"
 #include "../x86_route.h"
 int main(int argc, char** argv) {
     if (argc < 2) { printf("usage: x86-launch-route <fixture.exe>\n"); return 2; }

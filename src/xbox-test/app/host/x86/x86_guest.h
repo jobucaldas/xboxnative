@@ -27,6 +27,7 @@
 #include <windows.h>
 #endif
 #include "x86_win32.h"
+#include "x86_steam.h"
 #include "x86_version.h"
 #include "x86_dinput8.h"
 #include "x86_d3d9.h"
@@ -37,20 +38,6 @@ namespace x86 {
 // x86_pe.h's Dll form so GetProcAddress reads the same export tables the
 // import binder filled.
 struct Dll;
-struct SteamClientRegistry { uint32_t account=0; std::string client; };
-inline SteamClientRegistry& steam_client_registry_config() { static SteamClientRegistry config; return config; }
-inline void set_steam_client_registry(uint32_t account,const std::string& client) {
-    steam_client_registry_config()={account,client};
-}
-// Full host paths of the Steam DLLs the launcher staged after its ownership
-// check (lowercase module name -> path). GetModuleFileName answers them for
-// that module so the emulator finds steam_settings beside its own file.
-inline std::map<std::string,std::string>& staged_module_paths() { static std::map<std::string,std::string> paths; return paths; }
-inline void set_staged_module_path(std::string module,const std::string& path) {
-    for(char& ch:module)ch=char(std::tolower((unsigned char)ch));
-    if(path.empty())staged_module_paths().erase(module);else staged_module_paths()[module]=path;
-}
-inline void clear_staged_module_paths() { staged_module_paths().clear(); }
 // UTF-8 -> UTF-16 code units (supplementary planes become surrogate pairs).
 // Malformed, overlong, surrogate or out-of-range sequences give U+FFFD per bad lead byte.
 inline std::u16string utf8_to_utf16(const std::string& s) {

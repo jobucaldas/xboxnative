@@ -8,7 +8,7 @@
 #include <string>
 #include <tuple>
 #include <vector>
-#include "host/x86/x86_play.h"
+#include "x86_host.h"
 namespace wine_gap {
 struct Meta { const char* dll; const char* symbol; bool win32u; };
 static const Meta catalog[] = {
@@ -22,32 +22,10 @@ struct RouteOverride { const char* dll; const char* symbol; const char* kind; };
 static const RouteOverride route_overrides[] = {
 #include "wine_gap_overrides.h"
 };
-struct X86Routes {
-    x86::Memory memory;
-    x86::Host host;
-    x86::Registry registry;
-    x86::Guest guest;
-    X86Routes() : guest(memory, host, registry) { guest.register_all(); }
-};
-static bool x86_binds(const x86::Registry& registry, const std::string& dll, const std::string& symbol) {
-    const std::string served = x86::apiset::served_by(dll, symbol);
-    std::string lookup = symbol;
-    if (symbol.size() > 1 && symbol[0] == '#') {
-        unsigned ordinal = unsigned(std::stoul(symbol.substr(1)));
-        auto it = registry.ordinals.find({served, uint16_t(ordinal)});
-        if (it == registry.ordinals.end()) return false;
-        lookup = it->second;
-    }
-    const auto key = std::make_pair(served, x86::Registry::key_sym(lookup));
-    return registry.map.count(key) || registry.data.count(key);
-}
 static std::string route_for_symbol(const std::string& dll, const std::string& symbol, const std::string& fallback) {
     for(const auto& override:route_overrides)
         if(dll==override.dll && symbol==override.symbol) return override.kind;
     return fallback;
-}
-static bool x86_donor(const std::string& dll) {
-    return x86::is_x86_runtime_dll(dll) || x86::is_d3dx9_donor_dll(dll) || x86::apiset::donor_module(dll) != dll;
 }
 struct Pe {
     std::vector<unsigned char> bytes;
@@ -129,8 +107,8 @@ static void report(const std::wstring& root) {
             if(got!=p.bytes.size()) throw std::runtime_error("short PE read"); p.imports(pairs);
         }
         unsigned missing=0, win32u=0, unknown=0;
-        std::unique_ptr<X86Routes> x86_routes;
-        for(const auto& pair:pairs) if(std::get<2>(pair)) { x86_routes.reset(new X86Routes); break; }
+        std::unique_ptr<x86_host::ImportRoutes> x86_routes;
+        for(const auto& pair:pairs) if(std::get<2>(pair)) { x86_routes = std::make_unique<x86_host::ImportRoutes>(); break; }
         using Counts = std::array<size_t, 4>;
         std::map<std::string, Counts> by_dll;
         std::vector<std::string> gaps;
@@ -145,8 +123,8 @@ static void report(const std::wstring& root) {
                 // PE32 runs through x86::Guest::register_all and its API-set
                 // resolver. Only that registry, actual game modules, and the
                 // interpreter's explicit donor allowlist can bind these imports.
-                if((x86_routes && x86_binds(x86_routes->registry,dll,symbol)) || assets.count(dll)) bucket=0;
-                else if(x86_donor(dll)) bucket=1;
+                if((x86_routes && x86_routes->binds(dll,symbol)) || assets.count(dll)) bucket=0;
+                else if(x86_host::ImportRoutes::is_donor(dll)) bucket=1;
                 else bucket=3;
                 if(bucket==3) ++missing;
             } else {

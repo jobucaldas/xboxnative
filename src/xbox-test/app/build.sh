@@ -91,10 +91,54 @@ build_vendor_lib() {
   printf '%s\n' "$stamp" > "$stamp_file"
 }
 
+build_x86_host_lib() {
+  local stamp_file="$out/obj/x86_host.lib.stamp"
+  local stamp
+  # Follow local includes, including inactive branches, without scanning launcher UI headers
+  stamp=$(python3 -I - "$CB" "$clang_ver" <<'PY'
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+cb = Path(sys.argv[1])
+app = Path.cwd()
+includes = re.compile(rb'(?m)^[ \t]*#[ \t]*include[ \t]*["<]([^">]+)[">]')
+inputs = {app / 'x86_host.cpp', app / 'x86_route.h', *app.glob('host/x86/*.h'),
+          cb / 'scripts/build.sh', cb / 'include/msvc-compat.h'}
+files = {}
+while inputs:
+    path = inputs.pop().resolve()
+    if path in files:
+        continue
+    data = path.read_bytes()
+    files[path] = hashlib.sha256(data).digest()
+    for name in includes.findall(data):
+        for directory in (path.parent, app):
+            candidate = directory / name.decode()
+            if candidate.is_file():
+                inputs.add(candidate)
+                break
+stamp = hashlib.sha256(sys.argv[2].encode() + b'\0')
+for path, digest in sorted(files.items()):
+    stamp.update(str(path).encode() + b'\0' + digest)
+print(stamp.hexdigest())
+PY
+)
+  if [ "$FORCE_REBUILD" != 1 ] && [ -s "$out/obj/x86_host.lib" ] && [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$stamp" ]; then
+    return 0
+  fi
+  rm -f "$stamp_file"
+  UWP_OBJ_DIR="$out/x86-host-obj" "$CB/scripts/build.sh" --uwp --static-lib \
+    --out "$out/obj/x86_host.lib" x86_host.cpp -- /MT /O2 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /I.
+  printf '%s\n' "$stamp" > "$stamp_file"
+}
+
 # Phase A: prerequisites for xbtest.exe and donor/font/vendor staging.
-run_par job_donors
 run_par job_ui_assets
 run_par job_sqlite
+run_par build_x86_host_lib
+run_par job_donors
 run_par build_vendor_lib
 wait_par || exit 1
 
@@ -115,6 +159,7 @@ build_xbtest() {
   # block so guest EXEs that assume TLS slot 0 (MSVC /GA code) get it. See host/tls_slot0.cpp.
   UWP_OBJ_DIR="$out/obj" "$CB/scripts/build.sh" --uwp --pch pch.h \
     --link-arg "$out/obj/sqlite3.lib" --link-arg "$out/obj/vendor.lib" \
+    --link-arg "$out/obj/x86_host.lib" \
     --out "$out/layout/xbtest.exe" --jobs "$JOBS" \
     host/tls_slot0.cpp main.cpp \
     --link-arg bcrypt.lib --link-arg ws2_32.lib \
