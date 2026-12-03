@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// GameInput v0 for Play guests: IGameInput, IGameInputDevice and
+// IGameInputReading over the launcher's real input.
+//
+// The ABI is the Windows SDK's um/GameInput.h (IGameInput
+// 11BE2A7E-4254-445A-9C09-FFC40F006918), which gameinput.dll!GameInputCreate
+// returns and the GameInput redistributable still serves through
+// GameInputInitialize(IID_IGameInput v0). Later contracts (GameInput::v1..v4
+// in the redistributable's headers) have different IIDs, vtables and
+// structures; they are not implemented, so every request for one answers
+// E_NOINTERFACE and the caller's own version fallback decides what happens.
+//
+// Sources, never invented:
+//   - gamepads: the XInput slots the launcher's WGI poller publishes
+//     (xinput/route.h). A slot with no controller is no device.
+//   - keyboard and mouse: the hardware totals the uwph-u32c record keeps for
+//     the launcher's CoreWindow feed (totals.h). Each device appears after its
+//     first event.
+// Anything without a source (raw reports, force-feedback effects, haptics,
+// dispatchers, aggregate devices, system-button and layout callbacks,
+// temporal readings) fails with E_NOTIMPL or reports nothing, as the
+// interface allows.
+//
+// No Windows headers, so the native unit test (core-test.cpp) builds it as-is.
+#pragma once
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <new>
+#include <thread>
+#include <vector>
+#include "totals.h"
+
+#if defined(_WIN32)
+#define GI_CALL __stdcall
+#else
+#define GI_CALL
+#endif
+
+namespace gameinput_core {
+
+using HR = int32_t;
+constexpr HR s_ok = 0;
+constexpr HR e_notimpl = HR(0x80004001u), e_nointerface = HR(0x80004002u), e_pointer = HR(0x80004003u);
+constexpr HR e_invalidarg = HR(0x80070057u), e_outofmemory = HR(0x8007000Eu);
+constexpr HR e_device_not_found = HR(0x838A0002u), e_reading_not_found = HR(0x838A0003u);
+constexpr HR e_reference_reading_too_old = HR(0x838A0004u);
+
+struct Guid { uint32_t data1; uint16_t data2, data3; uint8_t data4[8]; };
+inline bool same(const Guid& a, const Guid& b) { return !memcmp(&a, &b, sizeof a); }
+constexpr Guid iid_unknown{0x00000000, 0x0000, 0x0000, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
+// IGameInput per contract: um/GameInput.h (v0), then the redistributable's
+// include/v1..v4/GameInput.h.
+constexpr Guid iid_game_input[5] = {
+    {0x11BE2A7E, 0x4254, 0x445A, {0x9C, 0x09, 0xFF, 0xC4, 0x0F, 0x00, 0x69, 0x18}},
+    {0x40FFB7E4, 0x6150, 0x407A, {0xB4, 0x39, 0x13, 0x2B, 0xAD, 0xC0, 0x8D, 0x2D}},
+    {0xBBAA66D2, 0x837A, 0x40F7, {0xA3, 0x03, 0x91, 0x7D, 0x50, 0x09, 0x55, 0xF4}},
+    {0x20EFC1C7, 0x5D9A, 0x43BA, {0xB2, 0x6F, 0xB8, 0x07, 0xFA, 0x48, 0x60, 0x9C}},
+    {0xF2DAAE4C, 0x4D21, 0x4250, {0x89, 0x53, 0x4F, 0x79, 0x1E, 0x62, 0x79, 0xAB}},
+};
+constexpr Guid iid_reading_v0{0x2156947A, 0xE1FA, 0x4DE0, {0xA3, 0x0B, 0xD8, 0x12, 0x93, 0x1D, 0xBD, 0x8D}};
+constexpr Guid iid_device_v0{0x31DD86FB, 0x4C1B, 0x408A, {0x86, 0x8F, 0x43, 0x9B, 0x3C, 0xD4, 0x71, 0x25}};
+
+// GameInputKind
+enum : uint32_t { kind_keyboard = 0x10, kind_mouse = 0x20, kind_gamepad = 0x40000 };
+// GameInputDeviceStatus
+enum : uint32_t { status_none = 0, status_connected = 1, status_input = 2, status_output = 4 };
+// GameInputEnumerationKind
+enum : uint32_t { enumerate_none = 0, enumerate_async = 1, enumerate_blocking = 2 };
+// GameInputGamepadButtons
+enum : uint32_t {
+    pad_menu = 0x1, pad_view = 0x2, pad_a = 0x4, pad_b = 0x8, pad_x = 0x10, pad_y = 0x20,
+    pad_up = 0x40, pad_down = 0x80, pad_left = 0x100, pad_right = 0x200,
+    pad_lb = 0x400, pad_rb = 0x800, pad_ls = 0x1000, pad_rs = 0x2000,
+};
+
+struct KeyState { uint32_t scanCode; uint32_t codePoint; uint8_t virtualKey; bool isDeadKey; };
+struct MouseState { uint32_t buttons; int64_t positionX, positionY, wheelX, wheelY; };
+struct GamepadState {
+    uint32_t buttons;
+    float leftTrigger, rightTrigger, leftThumbstickX, leftThumbstickY, rightThumbstickX, rightThumbstickY;
+};
+struct BatteryState { float chargeRate, maxChargeRate, remainingCapacity, fullChargeCapacity; int32_t status; };
+struct RumbleParams { float lowFrequency, highFrequency, leftTrigger, rightTrigger; };
+struct Usage { uint16_t page, id; };
+struct Version { uint16_t major, minor, build, revision; };
+struct DeviceId { uint8_t value[32]; };
+struct KeyboardInfo {
+    int32_t kind; uint32_t layout, keyCount, functionKeyCount, maxSimultaneousKeys, platformType, platformSubtype;
+    const void* nativeLanguage;
+};
+struct MouseInfo { uint32_t supportedButtons, sampleRate, sensorDpi; bool hasWheelX, hasWheelY; };
+struct GamepadInfo { int32_t labels[14]; };
+struct DeviceInfo {
+    uint32_t infoSize;
+    uint16_t vendorId, productId, revisionNumber;
+    uint8_t interfaceNumber, collectionNumber;
+    Usage usage;
+    Version hardwareVersion, firmwareVersion;
+    DeviceId deviceId, deviceRootId;
+    int32_t deviceFamily;
+    uint32_t capabilities, supportedInput, supportedRumbleMotors;
+    uint32_t inputReportCount, outputReportCount, featureReportCount;
+    uint32_t controllerAxisCount, controllerButtonCount, controllerSwitchCount;
+    uint32_t touchPointCount, touchSensorCount, forceFeedbackMotorCount, hapticFeedbackMotorCount;
+    uint32_t deviceStringCount, deviceDescriptorSize;
+    const void *inputReportInfo, *outputReportInfo, *featureReportInfo;
+    const void *controllerAxisInfo, *controllerButtonInfo, *controllerSwitchInfo;
+    const KeyboardInfo* keyboardInfo;
+    const MouseInfo* mouseInfo;
+    const void *touchSensorInfo, *motionInfo, *arcadeStickInfo, *flightStickInfo;
+    const GamepadInfo* gamepadInfo;
+    const void *racingWheelInfo, *uiNavigationInfo, *forceFeedbackMotorInfo, *hapticFeedbackMotorInfo;
+    const void *displayName, *deviceStrings, *deviceDescriptorData;
+    uint32_t supportedSystemButtons;
+};
+
+// What the launcher hands this layer. Each hook may be null (no source).
+struct PadSample {
+    bool connected = false, rumble = false;
+    uint16_t buttons = 0;           // XINPUT_GAMEPAD wButtons
+    uint8_t leftTrigger = 0, rightTrigger = 0;
+    int16_t thumbLX = 0, thumbLY = 0, thumbRX = 0, thumbRY = 0;
+};
+struct Source {
+    bool (*pad)(unsigned slot, PadSample* out) = nullptr;
+    bool (*totals)(uwph_input::Totals* out) = nullptr;
+    uint64_t (*now_us)() = nullptr;
+    uint32_t (*rumble)(unsigned slot, uint16_t low, uint16_t high) = nullptr;
+};
+
+inline GamepadState gamepad_state(const PadSample& s) {
+    struct Map { uint16_t xinput; uint32_t gi; };
+    static const Map map[] = {
+        {0x0010, pad_menu}, {0x0020, pad_view}, {0x1000, pad_a}, {0x2000, pad_b}, {0x4000, pad_x}, {0x8000, pad_y},
+        {0x0001, pad_up}, {0x0002, pad_down}, {0x0004, pad_left}, {0x0008, pad_right},
+        {0x0100, pad_lb}, {0x0200, pad_rb}, {0x0040, pad_ls}, {0x0080, pad_rs},
+    };
+    auto axis = [](int16_t v) { return v < -32767 ? -1.f : float(v) / 32767.f; };
+    GamepadState g{};
+    for (const Map& m : map) if (s.buttons & m.xinput) g.buttons |= m.gi;
+    g.leftTrigger = float(s.leftTrigger) / 255.f; g.rightTrigger = float(s.rightTrigger) / 255.f;
+    g.leftThumbstickX = axis(s.thumbLX); g.leftThumbstickY = axis(s.thumbLY);
+    g.rightThumbstickX = axis(s.thumbRX); g.rightThumbstickY = axis(s.thumbRY);
+    return g;
+}
+
+constexpr unsigned pad_slots = 4, keyboard_index = 4, mouse_index = 5, device_count = 6;
+constexpr unsigned max_keys = 32, history = 64;
+
+struct Entry {
+    uint64_t id = 0, seq = 0, timestamp = 0;
+    unsigned device = 0;
+    uint32_t kind = 0;
+    GamepadState pad{};
+    MouseState mouse{};
+    uint32_t keyCount = 0;
+    KeyState keys[max_keys]{};
+};
+// Field by field: the structures carry padding.
+inline bool same_state(const Entry& a, const Entry& b) {
+    const GamepadState &p = a.pad, &q = b.pad;
+    const MouseState &m = a.mouse, &n = b.mouse;
+    if (a.kind != b.kind || p.buttons != q.buttons || p.leftTrigger != q.leftTrigger || p.rightTrigger != q.rightTrigger ||
+        p.leftThumbstickX != q.leftThumbstickX || p.leftThumbstickY != q.leftThumbstickY ||
+        p.rightThumbstickX != q.rightThumbstickX || p.rightThumbstickY != q.rightThumbstickY ||
+        m.buttons != n.buttons || m.positionX != n.positionX || m.positionY != n.positionY ||
+        m.wheelX != n.wheelX || m.wheelY != n.wheelY || a.keyCount != b.keyCount) return false;
+    for (uint32_t i = 0; i < a.keyCount; ++i)
+        if (a.keys[i].scanCode != b.keys[i].scanCode || a.keys[i].virtualKey != b.keys[i].virtualKey) return false;
+    return true;
+}
+
+using ReadingCallback = void (GI_CALL*)(uint64_t token, void* context, void* reading, bool overrun);
+using DeviceCallback = void (GI_CALL*)(uint64_t token, void* context, void* device, uint64_t timestamp,
+                                        uint32_t current, uint32_t previous);
+
+struct Device;
+struct Reading;
+struct Factory;
+
+struct FactoryVtbl {
+    HR (GI_CALL* QueryInterface)(Factory*, const Guid*, void**);
+    uint32_t (GI_CALL* AddRef)(Factory*);
+    uint32_t (GI_CALL* Release)(Factory*);
+    uint64_t (GI_CALL* GetCurrentTimestamp)(Factory*);
+    HR (GI_CALL* GetCurrentReading)(Factory*, uint32_t, Device*, Reading**);
+    HR (GI_CALL* GetNextReading)(Factory*, Reading*, uint32_t, Device*, Reading**);
+    HR (GI_CALL* GetPreviousReading)(Factory*, Reading*, uint32_t, Device*, Reading**);
+    HR (GI_CALL* GetTemporalReading)(Factory*, uint64_t, Device*, Reading**);
+    HR (GI_CALL* RegisterReadingCallback)(Factory*, Device*, uint32_t, float, void*, ReadingCallback, uint64_t*);
+    HR (GI_CALL* RegisterDeviceCallback)(Factory*, Device*, uint32_t, uint32_t, uint32_t, void*, DeviceCallback, uint64_t*);
+    HR (GI_CALL* RegisterSystemButtonCallback)(Factory*, Device*, uint32_t, void*, void*, uint64_t*);
+    HR (GI_CALL* RegisterKeyboardLayoutCallback)(Factory*, Device*, void*, void*, uint64_t*);
+    void (GI_CALL* StopCallback)(Factory*, uint64_t);
+    bool (GI_CALL* UnregisterCallback)(Factory*, uint64_t, uint64_t);
+    HR (GI_CALL* CreateDispatcher)(Factory*, void**);
+    HR (GI_CALL* CreateAggregateDevice)(Factory*, uint32_t, Device**);
+    HR (GI_CALL* FindDeviceFromId)(Factory*, const DeviceId*, Device**);
+    HR (GI_CALL* FindDeviceFromObject)(Factory*, void*, Device**);
+    HR (GI_CALL* FindDeviceFromPlatformHandle)(Factory*, void*, Device**);
+    HR (GI_CALL* FindDeviceFromPlatformString)(Factory*, const wchar_t*, Device**);
+    HR (GI_CALL* EnableOemDeviceSupport)(Factory*, uint16_t, uint16_t, uint8_t, uint8_t);
+    void (GI_CALL* SetFocusPolicy)(Factory*, uint32_t);
+};
+struct ReadingVtbl {
+    HR (GI_CALL* QueryInterface)(Reading*, const Guid*, void**);
+    uint32_t (GI_CALL* AddRef)(Reading*);
+    uint32_t (GI_CALL* Release)(Reading*);
+    uint32_t (GI_CALL* GetInputKind)(Reading*);
+    uint64_t (GI_CALL* GetSequenceNumber)(Reading*, uint32_t);
+    uint64_t (GI_CALL* GetTimestamp)(Reading*);
+    void (GI_CALL* GetDevice)(Reading*, Device**);
+    bool (GI_CALL* GetRawReport)(Reading*, void**);
+    uint32_t (GI_CALL* GetControllerAxisCount)(Reading*);
+    uint32_t (GI_CALL* GetControllerAxisState)(Reading*, uint32_t, float*);
+    uint32_t (GI_CALL* GetControllerButtonCount)(Reading*);
+    uint32_t (GI_CALL* GetControllerButtonState)(Reading*, uint32_t, bool*);
+    uint32_t (GI_CALL* GetControllerSwitchCount)(Reading*);
+    uint32_t (GI_CALL* GetControllerSwitchState)(Reading*, uint32_t, void*);
+    uint32_t (GI_CALL* GetKeyCount)(Reading*);
+    uint32_t (GI_CALL* GetKeyState)(Reading*, uint32_t, KeyState*);
+    bool (GI_CALL* GetMouseState)(Reading*, MouseState*);
+    uint32_t (GI_CALL* GetTouchCount)(Reading*);
+    uint32_t (GI_CALL* GetTouchState)(Reading*, uint32_t, void*);
+    bool (GI_CALL* GetMotionState)(Reading*, void*);
+    bool (GI_CALL* GetArcadeStickState)(Reading*, void*);
+    bool (GI_CALL* GetFlightStickState)(Reading*, void*);
+    bool (GI_CALL* GetGamepadState)(Reading*, GamepadState*);
+    bool (GI_CALL* GetRacingWheelState)(Reading*, void*);
+    bool (GI_CALL* GetUiNavigationState)(Reading*, void*);
+};
+struct DeviceVtbl {
+    HR (GI_CALL* QueryInterface)(Device*, const Guid*, void**);
+    uint32_t (GI_CALL* AddRef)(Device*);
+    uint32_t (GI_CALL* Release)(Device*);
+    const DeviceInfo* (GI_CALL* GetDeviceInfo)(Device*);
+    uint32_t (GI_CALL* GetDeviceStatus)(Device*);
+    void (GI_CALL* GetBatteryState)(Device*, BatteryState*);
+    HR (GI_CALL* CreateForceFeedbackEffect)(Device*, uint32_t, const void*, void**);
+    bool (GI_CALL* IsForceFeedbackMotorPoweredOn)(Device*, uint32_t);
+    void (GI_CALL* SetForceFeedbackMotorGain)(Device*, uint32_t, float);
+    HR (GI_CALL* SetHapticMotorState)(Device*, uint32_t, const void*);
+    void (GI_CALL* SetRumbleState)(Device*, const RumbleParams*);
+    void (GI_CALL* SetInputSynchronizationState)(Device*, bool);
+    void (GI_CALL* SendInputSynchronizationHint)(Device*);
+    void (GI_CALL* PowerOff)(Device*);
+    HR (GI_CALL* CreateRawDeviceReport)(Device*, uint32_t, uint32_t, void**);
+    HR (GI_CALL* GetRawDeviceFeature)(Device*, uint32_t, void**);
+    HR (GI_CALL* SetRawDeviceFeature)(Device*, void*);
+    HR (GI_CALL* SendRawDeviceOutput)(Device*, void*);
+    HR (GI_CALL* SendRawDeviceOutputWithResponse)(Device*, void*, void**);
+    HR (GI_CALL* ExecuteRawDeviceIoControl)(Device*, uint32_t, size_t, const void*, size_t, void*, size_t*);
+    bool (GI_CALL* AcquireExclusiveRawDeviceAccess)(Device*, uint64_t);
+    void (GI_CALL* ReleaseExclusiveRawDeviceAccess)(Device*);
+};
+
+// Devices live as long as the process (GameInput keeps a device object for a
+// disconnected controller too); the count is reported, never freed.
+struct Device {
+    const DeviceVtbl* vtbl;
+    std::atomic<uint32_t> refs{1};
+    unsigned index = 0;
+    bool connected = false;
+    DeviceInfo info{};
+    KeyboardInfo keyboard{};
+    MouseInfo mouse{};
+    GamepadInfo gamepad{};
+};
+struct Reading {
+    const ReadingVtbl* vtbl;
+    std::atomic<uint32_t> refs{1};
+    Entry entry;
+    Device* device;
+};
+struct Factory {
+    const FactoryVtbl* vtbl;
+    std::atomic<uint32_t> refs{1};
+};
+
+struct Callback {
+    uint64_t token = 0;
+    bool reading = false;
+    Device* device = nullptr;
+    uint32_t kind = 0, statusFilter = 0;
+    void* context = nullptr;
+    ReadingCallback onReading = nullptr;
+    DeviceCallback onDevice = nullptr;
+    bool enumerate = false;   // async enumeration still owed
+};
+struct StatusEvent { unsigned device; uint64_t timestamp; uint32_t current, previous; };
+
+Reading* make_reading(const Entry& e);
+
+struct Hub {
+    std::mutex mutex;
+    Source source;
+    Factory object;
+    Device devices[device_count];
+    Entry latest[device_count];
+    bool have[device_count] = {};
+    uint64_t seq[device_count] = {};
+    std::deque<Entry> ring;
+    uint64_t next_id = 1;
+    std::vector<Callback> callbacks;
+    uint64_t next_token = 1;
+    std::vector<Entry> new_entries;
+    std::vector<StatusEvent> new_status;
+    uint32_t focus_policy = 0;
+    // Callbacks run on the poller thread (or pump() in tests), never under mutex.
+    std::recursive_timed_mutex dispatching;
+    std::atomic<std::thread::id> dispatcher{};
+    bool threaded = true, poller_started = false;
+    std::condition_variable_any wake;
+
+    Hub();
+    uint64_t now() const { return source.now_us ? source.now_us() : 0; }
+    uint32_t status(unsigned d) const {
+        if (!devices[d].connected) return status_none;
+        return status_connected | status_input | (devices[d].info.supportedRumbleMotors ? uint32_t(status_output) : 0u);
+    }
+    bool matches(const Entry& e, uint32_t kind, const Device* device) const {
+        return (!kind || (e.kind & kind)) && (!device || device == &devices[e.device]);
+    }
+    void append_locked(Entry e, uint64_t now) {
+        e.id = next_id++; e.seq = ++seq[e.device]; e.timestamp = now;
+        latest[e.device] = e; have[e.device] = true;
+        ring.push_back(e);
+        if (ring.size() > history) ring.pop_front();
+        for (const Callback& c : callbacks)
+            if (c.reading && matches(e, c.kind, c.device)) { new_entries.push_back(e); break; }
+    }
+    void connect_locked(unsigned d, bool connected, uint64_t now) {
+        if (devices[d].connected == connected) return;
+        const uint32_t before = status(d);
+        devices[d].connected = connected;
+        for (const Callback& c : callbacks)
+            if (!c.reading) { new_status.push_back({d, now, status(d), before}); break; }
+    }
+    // Read every source once and record what changed.
+    void sample_locked() {
+        const uint64_t t = now();
+        for (unsigned slot = 0; slot < pad_slots; ++slot) {
+            PadSample s;
+            const bool live = source.pad && source.pad(slot, &s) && s.connected;
+            devices[slot].info.supportedRumbleMotors = live && s.rumble && source.rumble ? 0x3u : 0u;
+            connect_locked(slot, live, t);
+            if (!live) continue;
+            Entry e; e.device = slot; e.kind = kind_gamepad; e.pad = gamepad_state(s);
+            if (!have[slot] || !same_state(latest[slot], e)) append_locked(e, t);
+        }
+        uwph_input::Totals totals;
+        if (!source.totals || !source.totals(&totals)) return;
+        if (totals.keyboard_events) {
+            connect_locked(keyboard_index, true, t);
+            Entry e; e.device = keyboard_index; e.kind = kind_keyboard;
+            for (unsigned i = 0; i < 512 && e.keyCount < max_keys; ++i)
+                if (totals.keys[i]) e.keys[e.keyCount++] = {i >= 0x100 ? 0xE000u | (i & 0xff) : i, 0, totals.keys[i], false};
+            if (!have[keyboard_index] || !same_state(latest[keyboard_index], e)) append_locked(e, t);
+        }
+        if (totals.mouse_events) {
+            connect_locked(mouse_index, true, t);
+            Entry e; e.device = mouse_index; e.kind = kind_mouse;
+            e.mouse = {totals.buttons, totals.x, totals.y, totals.wheel_x, totals.wheel_y};
+            if (!have[mouse_index] || !same_state(latest[mouse_index], e)) append_locked(e, t);
+        }
+    }
+    // Deliver what sample_locked recorded to the registered callbacks.
+    void dispatch() {
+        std::lock_guard<std::recursive_timed_mutex> busy(dispatching);
+        dispatcher.store(std::this_thread::get_id());
+        std::vector<Entry> entries;
+        std::vector<StatusEvent> status_events;
+        std::vector<Callback> list;
+        std::vector<StatusEvent> owed;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            entries.swap(new_entries); status_events.swap(new_status); list = callbacks;
+            for (Callback& c : callbacks) c.enumerate = false;
+            for (unsigned d = 0; d < device_count; ++d)
+                if (devices[d].connected) owed.push_back({d, now(), status(d), status_none});
+        }
+        for (const Callback& c : list) {
+            auto live = [&] {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (const Callback& x : callbacks) if (x.token == c.token) return true;
+                return false;
+            };
+            if (c.reading) {
+                for (const Entry& e : entries) if (matches(e, c.kind, c.device) && live()) {
+                    Reading* r = make_reading(e);
+                    if (!r) continue;
+                    c.onReading(c.token, c.context, r, false);
+                    r->vtbl->Release(r);
+                }
+                continue;
+            }
+            auto send = [&](const StatusEvent& s) {
+                Device* d = &devices[s.device];
+                if (c.device && c.device != d) return;
+                if (c.kind && !(d->info.supportedInput & c.kind)) return;
+                if (!((s.current ^ s.previous) & c.statusFilter)) return;   // the statuses the caller asked about
+                if (live()) c.onDevice(c.token, c.context, d, s.timestamp, s.current, s.previous);
+            };
+            if (c.enumerate) for (const StatusEvent& s : owed) send(s);
+            for (const StatusEvent& s : status_events) send(s);
+        }
+        dispatcher.store(std::thread::id{});
+    }
+    void pump() {
+        { std::lock_guard<std::mutex> lock(mutex); sample_locked(); }
+        dispatch();
+    }
+    void start_poller_locked() {
+        if (!threaded || poller_started) return;
+        poller_started = true;
+        // Detached: the hub is never destroyed, so the thread can outlive main.
+        std::thread([this] {
+            for (;;) {
+                {
+                    std::unique_lock<std::mutex> lock(mutex);
+                    wake.wait(lock, [this] { return !callbacks.empty(); });
+                }
+                pump();
+                std::this_thread::sleep_for(std::chrono::milliseconds(8));
+            }
+        }).detach();
+    }
+};
+
+inline Hub& hub() { static Hub* h = new Hub; return *h; }   // never destroyed: see start_poller_locked
+
+// ---- IGameInputReading -----------------------------------------------------
+namespace reading {
+inline HR GI_CALL query(Reading* self, const Guid* iid, void** out) {
+    if (!out) return e_pointer;
+    *out = nullptr;
+    if (!iid) return e_invalidarg;
+    if (!same(*iid, iid_unknown) && !same(*iid, iid_reading_v0)) return e_nointerface;
+    self->refs.fetch_add(1); *out = self; return s_ok;
+}
+inline uint32_t GI_CALL add_ref(Reading* self) { return self->refs.fetch_add(1) + 1; }
+inline uint32_t GI_CALL release(Reading* self) {
+    const uint32_t left = self->refs.fetch_sub(1) - 1;
+    if (!left) delete self;
+    return left;
+}
+inline uint32_t GI_CALL input_kind(Reading* self) { return self->entry.kind; }
+inline uint64_t GI_CALL sequence(Reading* self, uint32_t kind) { return (self->entry.kind & kind) ? self->entry.seq : 0; }
+inline uint64_t GI_CALL timestamp(Reading* self) { return self->entry.timestamp; }
+inline void GI_CALL device(Reading* self, Device** out) {
+    if (!out) return;
+    self->device->refs.fetch_add(1); *out = self->device;
+}
+inline bool GI_CALL raw_report(Reading*, void** out) { if (out) *out = nullptr; return false; }
+inline uint32_t GI_CALL zero_count(Reading*) { return 0; }
+inline uint32_t GI_CALL zero_axes(Reading*, uint32_t, float*) { return 0; }
+inline uint32_t GI_CALL zero_buttons(Reading*, uint32_t, bool*) { return 0; }
+inline uint32_t GI_CALL zero_array(Reading*, uint32_t, void*) { return 0; }
+inline bool GI_CALL no_state(Reading*, void*) { return false; }
+inline uint32_t GI_CALL key_count(Reading* self) { return self->entry.kind & kind_keyboard ? self->entry.keyCount : 0; }
+inline uint32_t GI_CALL key_state(Reading* self, uint32_t count, KeyState* out) {
+    const uint32_t n = key_count(self) < count ? key_count(self) : count;
+    if (out && n) memcpy(out, self->entry.keys, sizeof(KeyState) * n);
+    return out ? n : 0;
+}
+inline bool GI_CALL mouse_state(Reading* self, MouseState* out) {
+    if (!out || !(self->entry.kind & kind_mouse)) return false;
+    *out = self->entry.mouse; return true;
+}
+inline bool GI_CALL gamepad_state(Reading* self, GamepadState* out) {
+    if (!out || !(self->entry.kind & kind_gamepad)) return false;
+    *out = self->entry.pad; return true;
+}
+inline const ReadingVtbl table = {
+    query, add_ref, release, input_kind, sequence, timestamp, device, raw_report,
+    zero_count, zero_axes, zero_count, zero_buttons, zero_count, zero_array,
+    key_count, key_state, mouse_state, zero_count, zero_array,
+    no_state, no_state, no_state, gamepad_state, no_state, no_state,
+};
+} // namespace reading
+
+inline Reading* make_reading(const Entry& e) {
+    Reading* r = new (std::nothrow) Reading{&reading::table, {1}, e, &hub().devices[e.device]};
+    if (r) r->device->refs.fetch_add(1);
+    return r;
+}
+
+// ---- IGameInputDevice -------------------------------------------------------
+namespace device {
+inline HR GI_CALL query(Device* self, const Guid* iid, void** out) {
+    if (!out) return e_pointer;
+    *out = nullptr;
+    if (!iid) return e_invalidarg;
+    if (!same(*iid, iid_unknown) && !same(*iid, iid_device_v0)) return e_nointerface;
+    self->refs.fetch_add(1); *out = self; return s_ok;
+}
+inline uint32_t GI_CALL add_ref(Device* self) { return self->refs.fetch_add(1) + 1; }
+inline uint32_t GI_CALL release(Device* self) {
+    uint32_t count = self->refs.load();
+    while (count > 1 && !self->refs.compare_exchange_weak(count, count - 1)) {}
+    return count > 1 ? count - 1 : 1;   // the hub's own reference stays
+}
+inline const DeviceInfo* GI_CALL info(Device* self) { return &self->info; }
+inline uint32_t GI_CALL status(Device* self) {
+    std::lock_guard<std::mutex> lock(hub().mutex);
+    return hub().status(self->index);
+}
+inline void GI_CALL battery(Device*, BatteryState* out) {
+    // No battery source: GameInputBatteryUnknown with no figures.
+    if (out) *out = {0, 0, 0, 0, -1};
+}
+inline HR GI_CALL no_effect(Device*, uint32_t, const void*, void** out) { if (out) *out = nullptr; return e_notimpl; }
+inline bool GI_CALL motor_on(Device*, uint32_t) { return false; }
+inline void GI_CALL motor_gain(Device*, uint32_t, float) {}
+inline HR GI_CALL haptic(Device*, uint32_t, const void*) { return e_notimpl; }
+inline void GI_CALL rumble(Device* self, const RumbleParams* params) {
+    Hub& h = hub();
+    if (self->index >= pad_slots || !h.source.rumble) return;
+    {
+        std::lock_guard<std::mutex> lock(h.mutex);
+        if (!self->connected || !self->info.supportedRumbleMotors) return;
+    }
+    auto motor = [](float v) { return uint16_t(v <= 0.f ? 0 : v >= 1.f ? 65535 : uint16_t(v * 65535.f)); };
+    h.source.rumble(self->index, params ? motor(params->lowFrequency) : 0, params ? motor(params->highFrequency) : 0);
+}
+inline void GI_CALL sync_state(Device*, bool) {}
+inline void GI_CALL nothing(Device*) {}
+inline HR GI_CALL raw_create(Device*, uint32_t, uint32_t, void** out) { if (out) *out = nullptr; return e_notimpl; }
+inline HR GI_CALL raw_get(Device*, uint32_t, void** out) { if (out) *out = nullptr; return e_notimpl; }
+inline HR GI_CALL raw_send(Device*, void*) { return e_notimpl; }
+inline HR GI_CALL raw_send_response(Device*, void*, void** out) { if (out) *out = nullptr; return e_notimpl; }
+inline HR GI_CALL raw_ioctl(Device*, uint32_t, size_t, const void*, size_t, void*, size_t* written) {
+    if (written) *written = 0;
+    return e_notimpl;
+}
+inline bool GI_CALL raw_acquire(Device*, uint64_t) { return false; }
+inline const DeviceVtbl table = {
+    query, add_ref, release, info, status, battery, no_effect, motor_on, motor_gain, haptic, rumble,
+    sync_state, nothing, nothing, raw_create, raw_get, raw_send, raw_send, raw_send_response, raw_ioctl,
+    raw_acquire, nothing,
+};
+} // namespace device
+
+// ---- IGameInput -------------------------------------------------------------
+namespace factory {
+inline HR GI_CALL query(Factory* self, const Guid* iid, void** out) {
+    if (!out) return e_pointer;
+    *out = nullptr;
+    if (!iid) return e_invalidarg;
+    // v0 only. v1..v4 IGameInput are different contracts: E_NOINTERFACE.
+    if (!same(*iid, iid_unknown) && !same(*iid, iid_game_input[0])) return e_nointerface;
+    self->refs.fetch_add(1); *out = self; return s_ok;
+}
+inline uint32_t GI_CALL add_ref(Factory* self) { return self->refs.fetch_add(1) + 1; }
+inline uint32_t GI_CALL release(Factory* self) {
+    uint32_t count = self->refs.load();
+    while (count > 1 && !self->refs.compare_exchange_weak(count, count - 1)) {}
+    return count > 1 ? count - 1 : 1;   // process-wide singleton
+}
+inline uint64_t GI_CALL timestamp(Factory*) { return hub().now(); }
+inline bool ours(const Device* d) {
+    for (const Device& x : hub().devices) if (d == &x) return true;
+    return false;
+}
+inline HR GI_CALL current(Factory*, uint32_t kind, Device* device, Reading** out) {
+    if (!out) return e_pointer;
+    *out = nullptr;
+    if (device && !ours(device)) return e_invalidarg;
+    Hub& h = hub();
+    Entry best; bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(h.mutex);
+        h.sample_locked();
+        for (unsigned d = 0; d < device_count; ++d)
+            if (h.have[d] && h.devices[d].connected && h.matches(h.latest[d], kind, device) &&
+                (!found || h.latest[d].id > best.id)) { best = h.latest[d]; found = true; }
+    }
+    if (!found) return e_reading_not_found;
+    *out = make_reading(best);
+    return *out ? s_ok : e_outofmemory;
+}
+inline HR GI_CALL step(Reading* ref, uint32_t kind, Device* device, Reading** out, bool forward) {
+    if (!out) return e_pointer;
+    *out = nullptr;
+    if (!ref || (device && !ours(device))) return e_invalidarg;
+    Hub& h = hub();
+    Entry hit; bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(h.mutex);
+        if (forward) h.sample_locked();
+        // Readings after ref that the history already dropped cannot be replayed.
+        if (forward && !h.ring.empty() && ref->entry.id + 1 < h.ring.front().id) return e_reference_reading_too_old;
+        if (forward) {
+            for (const Entry& e : h.ring) if (e.id > ref->entry.id && h.matches(e, kind, device)) { hit = e; found = true; break; }
+        } else {
+            for (auto it = h.ring.rbegin(); it != h.ring.rend(); ++it)
+                if (it->id < ref->entry.id && h.matches(*it, kind, device)) { hit = *it; found = true; break; }
+        }
+    }
+    if (!found) return e_reading_not_found;
+    *out = make_reading(hit);
+    return *out ? s_ok : e_outofmemory;
+}
+inline HR GI_CALL next(Factory*, Reading* ref, uint32_t kind, Device* device, Reading** out) { return step(ref, kind, device, out, true); }
+inline HR GI_CALL previous(Factory*, Reading* ref, uint32_t kind, Device* device, Reading** out) { return step(ref, kind, device, out, false); }
+inline HR GI_CALL temporal(Factory*, uint64_t, Device*, Reading** out) { if (out) *out = nullptr; return e_notimpl; }
+inline HR add_callback(Callback c, uint64_t* token) {
+    Hub& h = hub();
+    std::lock_guard<std::mutex> lock(h.mutex);
+    h.sample_locked();
+    h.new_entries.clear(); h.new_status.clear();   // nothing before registration is owed
+    c.token = h.next_token++;
+    *token = c.token;
+    h.callbacks.push_back(c);
+    h.start_poller_locked();
+    h.wake.notify_all();
+    return s_ok;
+}
+inline HR GI_CALL on_reading(Factory*, Device* device, uint32_t kind, float, void* context, ReadingCallback fn, uint64_t* token) {
+    if (!token) return e_pointer;
+    *token = 0;
+    if (!fn || (device && !ours(device))) return e_invalidarg;
+    Callback c; c.reading = true; c.device = device; c.kind = kind; c.context = context; c.onReading = fn;
+    return add_callback(c, token);
+}
+inline HR GI_CALL on_device(Factory*, Device* device, uint32_t kind, uint32_t filter, uint32_t enumeration,
+                            void* context, DeviceCallback fn, uint64_t* token) {
+    if (!token) return e_pointer;
+    *token = 0;
+    if (!fn || (device && !ours(device)) || enumeration > enumerate_blocking) return e_invalidarg;
+    Callback c; c.device = device; c.kind = kind; c.statusFilter = filter; c.context = context; c.onDevice = fn;
+    c.enumerate = enumeration == enumerate_async;
+    HR hr = add_callback(c, token);
+    if (hr != s_ok || enumeration != enumerate_blocking) return hr;
+    // Blocking enumeration: every present device is reported before return.
+    Hub& h = hub();
+    std::vector<StatusEvent> present;
+    {
+        std::lock_guard<std::mutex> lock(h.mutex);
+        for (unsigned d = 0; d < device_count; ++d)
+            if (h.devices[d].connected) present.push_back({d, h.now(), h.status(d), status_none});
+    }
+    for (const StatusEvent& s : present) {
+        Device* d = &h.devices[s.device];
+        if ((device && device != d) || (kind && !(d->info.supportedInput & kind)) || !(s.current & filter)) continue;
+        fn(*token, context, d, s.timestamp, s.current, s.previous);
+    }
+    return s_ok;
+}
+inline HR GI_CALL on_system_button(Factory*, Device*, uint32_t, void*, void*, uint64_t* token) { if (token) *token = 0; return e_notimpl; }
+inline HR GI_CALL on_layout(Factory*, Device*, void*, void*, uint64_t* token) { if (token) *token = 0; return e_notimpl; }
+inline bool remove(uint64_t token) {
+    Hub& h = hub();
+    std::lock_guard<std::mutex> lock(h.mutex);
+    for (auto it = h.callbacks.begin(); it != h.callbacks.end(); ++it)
+        if (it->token == token) { h.callbacks.erase(it); return true; }
+    return false;
+}
+inline void GI_CALL stop(Factory*, uint64_t token) { remove(token); }
+inline bool GI_CALL unregister(Factory*, uint64_t token, uint64_t timeout_us) {
+    if (!remove(token)) return false;
+    Hub& h = hub();
+    // Wait out a callback in flight, unless this is that callback's own thread.
+    if (h.dispatcher.load() == std::this_thread::get_id()) return true;
+    if (!h.dispatching.try_lock_for(std::chrono::microseconds(timeout_us))) return false;
+    h.dispatching.unlock();
+    return true;
+}
+inline HR GI_CALL dispatcher(Factory*, void** out) { if (out) *out = nullptr; return e_notimpl; }
+inline HR GI_CALL aggregate(Factory*, uint32_t, Device** out) { if (out) *out = nullptr; return e_notimpl; }
+inline HR GI_CALL from_id(Factory*, const DeviceId* id, Device** out) {
+    if (!out) return e_pointer;
+    *out = nullptr;
+    if (!id) return e_invalidarg;
+    Hub& h = hub();
+    std::lock_guard<std::mutex> lock(h.mutex);
+    h.sample_locked();
+    for (Device& d : h.devices)
+        if (d.connected && !memcmp(d.info.deviceId.value, id->value, sizeof id->value)) {
+            d.refs.fetch_add(1); *out = &d; return s_ok;
+        }
+    return e_device_not_found;
+}
+inline HR GI_CALL from_object(Factory*, void*, Device** out) { if (out) *out = nullptr; return e_notimpl; }
+inline HR GI_CALL from_string(Factory*, const wchar_t*, Device** out) { if (out) *out = nullptr; return e_notimpl; }
+inline HR GI_CALL oem(Factory*, uint16_t, uint16_t, uint8_t, uint8_t) { return e_notimpl; }
+inline void GI_CALL focus(Factory*, uint32_t policy) {
+    // Recorded only: pads already go quiet while the guest window is inactive
+    // (xinput_core::set_active), and CoreWindow input reaches only the focused app.
+    std::lock_guard<std::mutex> lock(hub().mutex);
+    hub().focus_policy = policy;
+}
+inline const FactoryVtbl table = {
+    query, add_ref, release, timestamp, current, next, previous, temporal, on_reading, on_device,
+    on_system_button, on_layout, stop, unregister, dispatcher, aggregate, from_id, from_object,
+    from_object, from_string, oem, focus,
+};
+} // namespace factory
+
+inline Hub::Hub() : object{&factory::table, {1}} {
+    static const char* const names[device_count] = {"pad0", "pad1", "pad2", "pad3", "keyboard", "mouse"};
+    for (unsigned d = 0; d < device_count; ++d) {
+        Device& x = devices[d];
+        x.vtbl = &device::table; x.index = d;
+        DeviceInfo& i = x.info;
+        i.infoSize = sizeof(DeviceInfo);
+        i.deviceFamily = -1;   // GameInputFamilyVirtual: a Play bridge, no hardware IDs to report
+        i.usage.page = 0x01;
+        const char prefix[] = "uwph.gameinput.";
+        memcpy(i.deviceId.value, prefix, sizeof prefix - 1);
+        memcpy(i.deviceId.value + sizeof prefix - 1, names[d], strlen(names[d]));
+        i.deviceRootId = i.deviceId;
+        if (d < pad_slots) {
+            i.usage.id = 0x05; i.supportedInput = kind_gamepad;
+            // XInput is the Xbox layout by definition (GameInputLabelXbox*).
+            static const int32_t labels[14] = {4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 18, 17, 20};
+            memcpy(x.gamepad.labels, labels, sizeof labels);
+            i.gamepadInfo = &x.gamepad;
+        } else if (d == keyboard_index) {
+            i.usage.id = 0x06; i.supportedInput = kind_keyboard;
+            x.keyboard.kind = -1;   // GameInputUnknownKeyboard
+            x.keyboard.maxSimultaneousKeys = max_keys;
+            i.keyboardInfo = &x.keyboard;
+        } else {
+            i.usage.id = 0x02; i.supportedInput = kind_mouse;
+            x.mouse = {uwph_input::button_left | uwph_input::button_right | uwph_input::button_middle |
+                       uwph_input::button_4 | uwph_input::button_5, 0, 0, true, true};
+            i.mouseInfo = &x.mouse;
+        }
+    }
+}
+
+// ---- Exports ----------------------------------------------------------------
+// gameinput.dll / GameInputRedist.dll!GameInputCreate (v0 contract).
+inline HR GI_CALL create(void** out) {
+    if (!out) return e_pointer;
+    Factory* f = &hub().object;
+    f->refs.fetch_add(1); *out = f;
+    return s_ok;
+}
+// GameInputRedist.dll!GameInputInitialize: the requested IGameInput contract.
+inline HR GI_CALL initialize(const Guid* iid, void** out) {
+    if (!out) return e_pointer;
+    *out = nullptr;
+    Factory* f = &hub().object;
+    return f->vtbl->QueryInterface(f, iid, out);
+}
+
+// Every name a guest reaches GameInput by: the inbox/GDK gameinput.dll and the
+// redistributable's GameInputRedist.dll. Both serve both entry points; the
+// contract a caller gets is decided by the IID, not by the file.
+inline bool same_name(const char* a, const char* b) {
+    for (; *a && *b; ++a, ++b) {
+        const char x = *a >= 'A' && *a <= 'Z' ? char(*a + 32) : *a, y = *b >= 'A' && *b <= 'Z' ? char(*b + 32) : *b;
+        if (x != y) return false;
+    }
+    return *a == *b;
+}
+inline bool handles(const char* dll) {
+    return dll && (same_name(dll, "gameinput.dll") || same_name(dll, "gameinputredist.dll"));
+}
+inline uintptr_t resolve(const char* dll, const char* name) {
+    if (!handles(dll) || !name) return 0;   // neither DLL exports by ordinal only
+    if (!strcmp(name, "GameInputCreate")) return reinterpret_cast<uintptr_t>(&create);
+    if (!strcmp(name, "GameInputInitialize")) return reinterpret_cast<uintptr_t>(&initialize);
+    return 0;
+}
+
+} // namespace gameinput_core

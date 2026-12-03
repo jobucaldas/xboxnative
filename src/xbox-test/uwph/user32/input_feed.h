@@ -17,8 +17,12 @@ static corewindow_input::Feed& sharedFeed() {
     }();
     return feed;
 }
-extern "C" BOOL WINAPI uwph_u32c_input_key(UINT vk,UINT scan,BOOL extended,BOOL pressed,UINT repeats){std::lock_guard<std::recursive_mutex> l(mutex);return sharedFeed().key(vk,scan,extended!=FALSE,pressed!=FALSE,repeats);}
-extern "C" BOOL WINAPI uwph_u32c_input_pointer(double x,double y,double w,double h,UINT pressed){std::lock_guard<std::recursive_mutex> l(mutex);return sharedFeed().pointer(x,y,w,h,pressed);}
-extern "C" BOOL WINAPI uwph_u32c_input_wheel(double x,double y,double w,double h,int delta,BOOL horizontal){std::lock_guard<std::recursive_mutex> l(mutex);return sharedFeed().wheel(x,y,w,h,delta,horizontal!=FALSE);}
-extern "C" void WINAPI uwph_u32c_input_release_all(){std::lock_guard<std::recursive_mutex> l(mutex);sharedFeed().release_all();}
+// The launcher's exports below are the hardware feed: while one runs (under
+// mutex), raw packets also count toward GameInput's totals (core.cpp).
+struct HardwareFeed{HardwareFeed(){hardwareFeed=true;}~HardwareFeed(){hardwareFeed=false;}};
+extern "C" BOOL WINAPI uwph_u32c_input_key(UINT vk,UINT scan,BOOL extended,BOOL pressed,UINT repeats){std::lock_guard<std::recursive_mutex> l(mutex);HardwareFeed feed;return sharedFeed().key(vk,scan,extended!=FALSE,pressed!=FALSE,repeats);}
+extern "C" BOOL WINAPI uwph_u32c_input_pointer(double x,double y,double w,double h,UINT pressed){std::lock_guard<std::recursive_mutex> l(mutex);HardwareFeed feed;return sharedFeed().pointer(x,y,w,h,pressed);}
+extern "C" BOOL WINAPI uwph_u32c_input_wheel(double x,double y,double w,double h,int delta,BOOL horizontal){std::lock_guard<std::recursive_mutex> l(mutex);HardwareFeed feed;return sharedFeed().wheel(x,y,w,h,delta,horizontal!=FALSE);}
+extern "C" void WINAPI uwph_u32c_input_release_all(){std::lock_guard<std::recursive_mutex> l(mutex);HardwareFeed feed;sharedFeed().release_all();}
+extern "C" BOOL WINAPI uwph_u32c_input_totals(uwph_input::Totals* out){if(!out)return FALSE;std::lock_guard<std::recursive_mutex> l(mutex);*out=hardwareTotals;return TRUE;}
 extern "C" void WINAPI uwph_u32c_input_set_fallback(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);sharedFeed().fallback=h;}

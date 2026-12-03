@@ -101,6 +101,7 @@ static void collectGuestModules() {
 }
 static BOOL WINAPI freeLibrary(HMODULE handle) {
     if(auto input=xinput_core::module(handle))return xinput_core::release_module(input);
+    if(auto input=gameinput_core::module(handle))return gameinput_core::release_module(input);
     if(auto gl=opengl32_core::module(handle))return opengl32_core::release_module(gl);
     std::lock_guard<LoaderMutex> lock(state->loaderMutex);
     if(auto module=find(handle)) {

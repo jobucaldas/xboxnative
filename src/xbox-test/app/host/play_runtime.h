@@ -1,5 +1,6 @@
 #pragma once
 #include "../../uwph/xinput/modules.h"
+#include "../../uwph/gameinput/route.h"
 #include "../../uwph/opengl32/modules.h"
 // Play tracks mapped image ownership and dependencies. Windows owns the
 // actual AppContainer PEB/TEB, native threads and static TLS carrier slots.
@@ -269,6 +270,7 @@ static HMODULE WINAPI moduleW(LPCWSTR name) {
     if(name) {
         const std::string key=basename(name);
         if(auto input=xinput_core::find_module(key.c_str(),false))return input;
+        if(auto input=gameinput_core::find_module(key.c_str(),false))return input;
         if(auto gl=opengl32_core::find_module(key.c_str(),false))return gl;
         // Never fall through to Wine's host OpenGL module. Play owns this
         // name, but GetModuleHandle must remain NULL until the guest loads it.
@@ -363,6 +365,12 @@ static HMODULE WINAPI loadExW(LPCWSTR name,HANDLE file,DWORD flags) {
     // game's original steam_api64.dll maps unmodified like any other game DLL
     // and its SteamAPI_Init fails naturally without a client.
     auto key=basename(requested);
+    // GameInput needs the Windows GameInput service; Play's bridge answers every
+    // copy, including a GameInputRedist.dll shipped next to the game.
+    if(auto input=gameinput_core::find_module(key.c_str(),true)) {
+        state->event("GameInput LoadLibrary "+narrow(requested)+" -> Play's GameInput v0 bridge");
+        return input;
+    }
     if(key=="steamclient64.dll") {
         if(steamClient.empty()) {
             state->event("LoadLibrary refused name="+narrow(requested)+": no genuine Steam client (item 36)");
@@ -1303,6 +1311,7 @@ struct ExportLookup {
 };
 static FARPROC WINAPI proc(HMODULE h,LPCSTR name) {
     if(auto input=xinput_core::module(h))return xinput_core::module_proc(input,name);
+    if(auto input=gameinput_core::module(h))return gameinput_core::module_proc(input,name);
     if(auto gl=opengl32_core::module(h))return opengl32_core::module_proc(gl,name);
     // A probed Wine donor's handle (the D3D10 shim's compiler): exports come
     // from the gate-published image, not the native loader.
