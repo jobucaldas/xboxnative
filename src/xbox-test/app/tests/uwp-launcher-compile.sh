@@ -60,7 +60,9 @@ check_unit() {
   printf '%s\n' "UWP launcher syntax check PASS: $unit"
 }
 check_unit 1 main.cpp
+check_unit 1 x86_host.cpp
 check_unit 1 qrcodegen.cpp
 check_unit 1 host/tls_slot0.cpp
 check_unit "" tests/play-runner.cpp
 check_unit "" tests/play-runner-launch.cpp
+check_unit "" x86_host.cpp

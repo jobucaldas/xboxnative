@@ -7,9 +7,10 @@
 // unresolved import or the unsupported opcode instead of falling back silently.
 #pragma once
 #include <algorithm>
+#include <cstdio>
 #include <string>
 #include <vector>
-#include "host/x86/x86_play.h"
+#include "host/x86/x86_play_result.h"
 
 namespace x86_route {
 struct Report {

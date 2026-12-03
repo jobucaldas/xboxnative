@@ -337,7 +337,7 @@ if [[ -z $cc32 ]]; then cc32=$(ls -d /nix/store/*-i686-w64-mingw32-gcc-wrapper-*
 "$cc32" -O1 -Wall -Wextra -Werror -ffreestanding -fno-builtin -fno-stack-protector -fno-asynchronous-unwind-tables \
  -mno-sse -mno-mmx -mno-80387 -nostdlib -Wl,--entry,_fixture_start@0 -Wl,--subsystem,console -Wl,--dynamicbase \
  -Wl,--no-seh -Wl,--image-base,0x400000 -o "$out/play-x86-fixture.exe" tests/x86-fixture/fixture.c -lkernel32 -lmsvcrt
-UWP_OBJ_DIR="$out/obj/runner" "$CB/scripts/build.sh" --uwp --link-arg "$out/obj/sqlite3.lib" --link-arg bcrypt.lib --out "$out/play-runner.exe" host/tls_slot0.cpp tests/play-runner.cpp tests/play-runner-launch.cpp qrcodegen.cpp vendor/lzma/LzmaDec.c vendor/zstd/zstddeclib.c vendor/zlib/adler32.c vendor/zlib/crc32.c vendor/zlib/inffast.c vendor/zlib/inflate.c vendor/zlib/inftrees.c vendor/zlib/zutil.c -- /MT /O2 /Iout/obj /I../uwph/host/third_party/sqlite /I../../../out/ui-assets
+UWP_OBJ_DIR="$out/obj/runner" "$CB/scripts/build.sh" --uwp --link-arg "$out/obj/sqlite3.lib" --link-arg bcrypt.lib --out "$out/play-runner.exe" host/tls_slot0.cpp tests/play-runner.cpp tests/play-runner-launch.cpp x86_host.cpp qrcodegen.cpp vendor/lzma/LzmaDec.c vendor/zstd/zstddeclib.c vendor/zlib/adler32.c vendor/zlib/crc32.c vendor/zlib/inffast.c vendor/zlib/inflate.c vendor/zlib/inftrees.c vendor/zlib/zutil.c -- /MT /O2 /Iout/obj /I../uwph/host/third_party/sqlite /I../../../out/ui-assets
 # Use the exact packaged carriers from the launcher build.
 cp out/layout/play-tls-*.dll out/layout/uwph-u32c.dll "$out/"
 # A scheduled press exactly at the run boundary must publish before wait returns.

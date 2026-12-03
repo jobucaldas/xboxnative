@@ -26,7 +26,7 @@
 #include "selftest_plan.h"
 #include "../audio/probe.h"
 #include "net_probe.h"
-#include "host/x86/x86_dbt.h"
+#include "x86_host.h"
 
 namespace selftest {
 // A launcher restart that makes no progress must not loop: each fixture gets a
@@ -141,7 +141,7 @@ static void run_pe32(const std::string& mode, const std::wstring& path) {
         }
     };
     std::string cmdline = "\"" + name + "\"";
-    auto r = x86::run(path, std::wstring(), cmdline, tee, nullptr, x86::kGuestRunCap);
+    auto r = x86_host::run_fixture(path, cmdline, tee);
     char line[256];
     snprintf(line, sizeof line, "SELFTEST PRUN PE32 %s base=0x%08x entry=0x%08x imports=%u bound=%u relocs=%u instructions=%llu",
              r.loaded ? "loaded" : "NOT-LOADED", r.base, r.entry, r.imports, r.bound, r.relocations,
@@ -214,15 +214,7 @@ static bool step() {
         if (m && m->in_process) {
             q.pending.erase(q.pending.begin());
             if (mode == "dbt") {
-                bool pass = false;
-                try {
-                    const std::vector<uint8_t> code = {0xB8, 42, 0, 0, 0};
-                    auto translated = x86::dbt::runtime_translate(code, 0x10000);
-                    x86::dbt::Executable executable(translated);
-                    x86::dbt::RuntimeState state;
-                    state.eip = 0x10000;
-                    pass = executable(state) == 0x10005 && state.reg[0] == 42 && state.eip == 0x10005;
-                } catch (...) { pass = false; }
+                bool pass = x86_host::dbt_selftest();
                 result(mode, pass ? "PASS" : "FAIL dbt-diagnostic", "");
             } else if (mode == "audio") {
                 int code = audio_probe::run(lp_sink);

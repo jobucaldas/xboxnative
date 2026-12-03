@@ -20,5 +20,5 @@ i686-w64-mingw32-dlltool -m i386 -d "$out/crtheap.def" -l "$out/libcrtheap.a"
   -L"$out" -lxinput -lcrtheap -lkernel32
 GAP_FIXTURE_DIR="$out" python3 -I "$here/../../../tools/xbox/tests/test_gap_lines.py"
 "${CXX:-c++}" -std=c++17 -O1 -Wall -Wextra \
-  -o "$out/wine-gap-x86" "$here/wine-gap-x86.cpp"
+  -o "$out/wine-gap-x86" "$here/wine-gap-x86.cpp" "$here/../x86_host.cpp"
 "$out/wine-gap-x86" "$out" --assert-fixture

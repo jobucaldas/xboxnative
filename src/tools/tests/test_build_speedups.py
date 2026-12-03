@@ -23,6 +23,7 @@ MODIFIED_SCRIPTS = [
     ROOT / "src" / "xbox-test" / "uwph" / "dsound" / "build.sh",
     APP / "tests" / "build-diag-fixtures.sh",
     APP / "tests" / "uwp-launcher-compile.sh",
+    APP / "tests" / "play-runtime.sh",
     TOOLS / "build-wine-donors.sh",
     TOOLS / "build-d3d9-translator.sh",
     TOOLS / "build-vulkan-loader.sh",
@@ -76,7 +77,16 @@ class PchAndLayoutInvariantsTest(unittest.TestCase):
         self.assertIn("play-tls-00.dll", text)
         self.assertNotRegex(text, r"seq\s+-w\s+0\s+15[^\n]*build\.sh")
 
-        self.assertRegex(text, r"(?m)^\s*host/tls_slot0\.cpp\s+main\.cpp\b")
+        self.assertRegex(text, r"(?m)^\s*host/tls_slot0\.cpp\s+main\.cpp\s+\\$")
+        self.assertIn('--link-arg "$out/obj/x86_host.lib"', text)
+        self.assertIn('--out "$out/obj/x86_host.lib" x86_host.cpp', text)
+        self.assertLess(text.index("run_par build_x86_host_lib"), text.index("run_par build_xbtest"))
+
+        runner = (APP / "tests" / "play-runtime.sh").read_text(encoding="utf-8")
+        self.assertIn("host/tls_slot0.cpp tests/play-runner.cpp tests/play-runner-launch.cpp x86_host.cpp", runner)
+        smoke = (APP / "tests" / "uwp-launcher-compile.sh").read_text(encoding="utf-8")
+        self.assertIn("check_unit 1 x86_host.cpp", smoke)
+        self.assertIn('check_unit "" x86_host.cpp', smoke)
 
         mono_idx = text.find("fetch-mono.sh")
         fna_idx = text.find("build-fna.sh")
@@ -99,6 +109,37 @@ class PchAndLayoutInvariantsTest(unittest.TestCase):
 
 
 class StampCachingBehaviorTest(unittest.TestCase):
+    def test_x86_archive_reuses_ui_edits_and_tracks_transitive_headers(self) -> None:
+        script = (APP / "build.sh").read_text(encoding="utf-8")
+        function = script[script.index("build_x86_host_lib() {"):script.index("# Phase A:")]
+        command = 'set -eu; out=out; CB=cb; clang_ver=clang; FORCE_REBUILD=$1\n' + function + 'build_x86_host_lib'
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name in ("out/obj", "cb/include", "cb/scripts", "host/x86", "shared", "uwph"):
+                (root / name).mkdir(parents=True)
+            for name, contents in {
+                "x86_host.cpp": '#include "host/x86/core.h"\n',
+                "host/x86/core.h": '#include "../../shared/api.h"\n',
+                "shared/api.h": '#include "../uwph/types.h"\n',
+                "uwph/types.h": "// first version\n",
+                "x86_route.h": "// report\n",
+                "cb/include/msvc-compat.h": "// shim\n",
+            }.items():
+                (root / name).write_text(contents, encoding="utf-8")
+            _make_exec(root / "cb/scripts/build.sh", '#!/bin/bash\nprintf x >> calls\nprintf archive > "$4"\n')
+
+            def archive(force: str = "0") -> str:
+                res = subprocess.run(["bash", "-c", command, "build.sh", force], cwd=root, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                return (root / "calls").read_text(encoding="utf-8")
+
+            self.assertEqual(archive(), "x")
+            (root / "main.cpp").write_text("// UI-only edit\n", encoding="utf-8")
+            self.assertEqual(archive(), "x")
+            (root / "uwph/types.h").write_text("// new version\n", encoding="utf-8")
+            self.assertEqual(archive(), "xx")
+            self.assertEqual(archive(force="1"), "xxx")
+
     def _stub_toolchain_env(self, bin_dir: Path, log_file: Path) -> dict[str, str]:
         _make_exec(
             bin_dir / "x86_64-w64-mingw32-g++",

@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include "../host/x86/x86_mem.h"
 
 using DWORD = unsigned long;
 using HANDLE = void*;
