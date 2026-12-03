@@ -1205,7 +1205,16 @@ inline bool GI_CALL unregister(Factory*, uint64_t token, uint64_t timeout_us) {
         h.prune_queues_locked();
         h.request_poller_stop_locked();
         const uint32_t local_active = current_thread_active(token);
-        const bool idle = state->idle.wait_for(lock, std::chrono::microseconds(timeout_us), [&] { return state->active <= local_active; });
+        auto is_idle = [&] { return state->active <= local_active; };
+        bool idle = true;
+        if (timeout_us == ~uint64_t(0)) {
+            state->idle.wait(lock, is_idle);
+        } else {
+            // Clamp huge finite waits so steady_clock/system_clock + duration never overflows signed nanoseconds.
+            constexpr uint64_t max_wait_us = uint64_t(1) << 48;
+            const uint64_t clamped_us = timeout_us < max_wait_us ? timeout_us : max_wait_us;
+            idle = state->idle.wait_for(lock, std::chrono::microseconds(clamped_us), is_idle);
+        }
         if (!idle) return false;
         for (auto current = h.callbacks.begin(); current != h.callbacks.end(); ++current)
             if (current->token == token) { h.callbacks.erase(current); h.request_poller_stop_locked(); break; }

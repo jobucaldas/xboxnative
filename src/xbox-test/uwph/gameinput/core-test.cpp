@@ -919,6 +919,40 @@ int main() {
     run_poller_race(false);
     CHECK(!poller_attached && poller_attach_count == poller_detach_count);
 
+    // Infinite (~uint64_t(0)) and large finite ((~uint64_t(0)) >> 1) timeouts wait without negative cast or signed overflow.
+    for (uint64_t timeout_us : {~uint64_t(0), (~uint64_t(0)) >> 1}) {
+        uint64_t tok = 0;
+        {
+            std::lock_guard<std::mutex> lock(poller_race_mutex);
+            poller_race_entered = false; poller_race_release = false;
+        }
+        std::atomic<HR> reg_e{e_notimpl};
+        std::thread cb_thread([&] {
+            reg_e.store(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_blocking,
+                                                         nullptr, blocking_poller_race, &tok));
+        });
+        {
+            std::unique_lock<std::mutex> lock(poller_race_mutex);
+            CHECK(poller_race_cv.wait_for(lock, std::chrono::seconds(2), [] { return poller_race_entered; }));
+        }
+        std::thread releaser([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            std::lock_guard<std::mutex> lock(poller_race_mutex);
+            poller_race_release = true;
+            poller_race_cv.notify_all();
+        });
+        const bool ok = gi->vtbl->UnregisterCallback(gi, tok, timeout_us);
+        bool released = false;
+        {
+            std::lock_guard<std::mutex> lock(poller_race_mutex);
+            released = poller_race_release;
+        }
+        releaser.join();
+        cb_thread.join();
+        CHECK(ok && released && reg_e.load() == s_ok);
+    }
+    CHECK(!poller_attached && poller_attach_count == poller_detach_count);
+
     // Live-poller teardown detaches cleanly even while a callback remains registered.
     const unsigned before_live = poller_attach_count.load();
     poller_callback_saw_attach.store(false);
