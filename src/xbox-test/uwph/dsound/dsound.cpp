@@ -11,6 +11,12 @@
 #include <math.h>
 #include <new>
 #include "ring.h"
+#include "engine_state.h"
+
+static_assert(dsound_core::kDsNoDriver == DSERR_NODRIVER);
+static_assert(dsound_core::kDsInvalidCall == DSERR_INVALIDCALL);
+static_assert(dsound_core::kXAudio2Invalidated == XAUDIO2_E_DEVICE_INVALIDATED);
+static_assert(dsound_core::kXAudio2InvalidCall == XAUDIO2_E_INVALID_CALL);
 
 extern "C" void *memcpy(void *to,const void *from,size_t count){auto *d=static_cast<unsigned char*>(to);auto *s=static_cast<const unsigned char*>(from);for(size_t i=0;i<count;++i)d[i]=s[i];return to;}
 extern "C" void *memset(void *to,int value,size_t count){auto *d=static_cast<unsigned char*>(to);for(size_t i=0;i<count;++i)d[i]=static_cast<unsigned char>(value);return to;}
@@ -23,11 +29,22 @@ static HMODULE wave_user_module;
 static IXAudio2 *engine;
 static IXAudio2MasteringVoice *master;
 static HRESULT engine_result = E_PENDING;
+static SRWLOCK engine_lock = SRWLOCK_INIT;
+static volatile LONG engine_error;
+class EngineEvents final : public IXAudio2EngineCallback {
+public:
+    void STDMETHODCALLTYPE OnProcessingPassStart() override {}
+    void STDMETHODCALLTYPE OnProcessingPassEnd() override {}
+    void STDMETHODCALLTYPE OnCriticalError(HRESULT hr) override { InterlockedCompareExchange(&engine_error, FAILED(hr) ? hr : E_FAIL, 0); }
+};
+static EngineEvents engine_events;
+static HRESULT live_engine_status() {
+    return dsound_core::engine_status(engine_result, InterlockedCompareExchange(&engine_error, 0, 0));
+}
 static WAVEFORMATEX primary_format = {WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
 static GUID default_playback_id = {0xDEF00000,0x9C6D,0x47ED,{0xAA,0xF1,0x4D,0xDA,0x8F,0x2B,0x5C,0x03}};
 
-static HRESULT ensure_engine() {
-    if (engine_result != E_PENDING) return engine_result;
+static HRESULT create_engine() {
     using WaveGetNumDevs = UINT (WINAPI *)();
     HMODULE winmm = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     auto get_num_devs = winmm ? reinterpret_cast<WaveGetNumDevs>(GetProcAddress(winmm, "waveOutGetNumDevs")) : nullptr;
@@ -40,17 +57,37 @@ static HRESULT ensure_engine() {
     engine_module = LoadLibraryExW(L"xaudio2_9.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!engine_module) engine_module = LoadLibraryExW(L"xaudio2_8.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     auto create = engine_module ? reinterpret_cast<CreateEngine>(GetProcAddress(engine_module, "XAudio2Create")) : nullptr;
-    engine_result = create ? create(&engine, 0, XAUDIO2_DEFAULT_PROCESSOR) : DSERR_NODRIVER;
-    if (SUCCEEDED(engine_result) && engine) engine_result = engine->CreateMasteringVoice(&master, 2, 48000, 0, nullptr, nullptr, AudioCategory_GameEffects);
-    else if (SUCCEEDED(engine_result)) engine_result = DSERR_NODRIVER;
-    if (SUCCEEDED(engine_result) && !master) engine_result = DSERR_NODRIVER;
-    if (FAILED(engine_result)) {
+    for (unsigned attempt = 1; ; ++attempt) {
+        InterlockedExchange(&engine_error, 0);
+        bool registered = false;
+        engine_result = create ? create(&engine, 0, XAUDIO2_DEFAULT_PROCESSOR) : DSERR_NODRIVER;
+        if (SUCCEEDED(engine_result) && !engine) engine_result = E_FAIL;
+        if (SUCCEEDED(engine_result)) {
+            engine_result = engine->RegisterForCallbacks(&engine_events);
+            registered = SUCCEEDED(engine_result);
+        }
+        if (SUCCEEDED(engine_result)) engine_result = engine->CreateMasteringVoice(&master, 2, 48000, 0, nullptr, nullptr, AudioCategory_GameEffects);
+        if (SUCCEEDED(engine_result) && !master) engine_result = E_FAIL;
+        if (SUCCEEDED(engine_result)) {
+            HRESULT critical = InterlockedCompareExchange(&engine_error, 0, 0);
+            if (FAILED(critical)) engine_result = critical;
+        }
+        if (SUCCEEDED(engine_result)) break;
         if (master) { master->DestroyVoice(); master = nullptr; }
-        if (engine) { engine->Release(); engine = nullptr; }
-        if (engine_module) { FreeLibrary(engine_module); engine_module = nullptr; }
-        engine_result = DSERR_NODRIVER;
+        if (engine) { if (registered) engine->UnregisterForCallbacks(&engine_events); engine->Release(); engine = nullptr; }
+        if (!dsound_core::retry_engine(engine_result, attempt)) break;
+        Sleep(10 * attempt);
     }
-    return engine_result;
+    if (FAILED(engine_result) && engine_module) { FreeLibrary(engine_module); engine_module = nullptr; }
+    return live_engine_status();
+}
+
+static HRESULT ensure_engine() {
+    AcquireSRWLockExclusive(&engine_lock);
+    if (engine_result == E_PENDING) create_engine();
+    HRESULT hr = live_engine_status();
+    ReleaseSRWLockExclusive(&engine_lock);
+    return hr;
 }
 
 struct WaveOutput;
@@ -279,6 +316,7 @@ public:
     }
     HRESULT STDMETHODCALLTYPE GetCurrentPosition(LPDWORD play,LPDWORD write) override {
         if(primary_) {if(play)*play=0;if(write)*write=0;return S_OK;}
+        HRESULT hr=voice_status();if(FAILED(hr))return hr;
         uint32_t p=current_cursor(); if(play)*play=p;
         if(write){uint32_t lead=frequency_*block_align_/50;uint32_t w=(p+lead)%byte_count_;*write=w-w%block_align_;}
         return S_OK;
@@ -290,7 +328,7 @@ public:
     HRESULT STDMETHODCALLTYPE GetVolume(LPLONG out) override {if(!out)return DSERR_INVALIDPARAM;*out=volume_;return S_OK;}
     HRESULT STDMETHODCALLTYPE GetPan(LPLONG out) override {if(!out)return DSERR_INVALIDPARAM;*out=pan_;return S_OK;}
     HRESULT STDMETHODCALLTYPE GetFrequency(LPDWORD out) override {if(!out)return DSERR_INVALIDPARAM;*out=frequency_;return S_OK;}
-    HRESULT STDMETHODCALLTYPE GetStatus(LPDWORD out) override {if(!out)return DSERR_INVALIDPARAM;*out=playing_?DSBSTATUS_PLAYING|(looping_?DSBSTATUS_LOOPING:0):0;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetStatus(LPDWORD out) override {if(!out)return DSERR_INVALIDPARAM;*out=dsound_core::play_status(playing_,looping_,voice_status());return S_OK;}
     HRESULT STDMETHODCALLTYPE Initialize(LPDIRECTSOUND,LPCDSBUFFERDESC) override {return DSERR_ALREADYINITIALIZED;}
     HRESULT STDMETHODCALLTYPE Lock(DWORD offset,DWORD bytes,LPVOID *p1,LPDWORD n1,LPVOID *p2,LPDWORD n2,DWORD flags) override {
         if(!p1||!n1||!p2||!n2||primary_||!data_)return DSERR_INVALIDPARAM;
@@ -303,20 +341,21 @@ public:
     }
     HRESULT STDMETHODCALLTYPE Play(DWORD,DWORD,DWORD flags) override {
         if(primary_)return DSERR_INVALIDCALL;
-        if(FAILED(ensure_engine())||!engine||!master)return DSERR_NODRIVER;
-        if(!voice_){HRESULT hr=engine->CreateSourceVoice(&voice_,&format_,0,XAUDIO2_DEFAULT_FREQ_RATIO,&voice_callback_);if(SUCCEEDED(hr)&&!voice_)hr=E_FAIL;if(FAILED(hr))return DSERR_NODRIVER;apply_controls();}
-        if(playing_)voice_->Stop(0);
-        InterlockedIncrement(&generation_);voice_->FlushSourceBuffers();
+        HRESULT hr=ensure_engine();if(FAILED(hr))return hr;
+        hr=voice_status();if(FAILED(hr))return hr;
+        if(!voice_){hr=engine->CreateSourceVoice(&voice_,&format_,0,XAUDIO2_DEFAULT_FREQ_RATIO,&voice_callback_);if(SUCCEEDED(hr)&&!voice_)hr=E_FAIL;if(FAILED(hr)){if(voice_){voice_->DestroyVoice();voice_=nullptr;}return voice_result(hr);}hr=apply_controls();if(FAILED(hr)){voice_->DestroyVoice();voice_=nullptr;return voice_result(hr);}}
+        InterlockedIncrement(&generation_);
         XAUDIO2_BUFFER b{};b.AudioBytes=byte_count_;b.pAudioData=data_;b.pContext=reinterpret_cast<void*>(static_cast<uintptr_t>(generation_));b.PlayBegin=play_cursor_/block_align_;b.PlayLength=byte_count_/block_align_-b.PlayBegin;
         looping_=(flags&DSBPLAY_LOOPING)!=0;if(looping_){b.LoopBegin=0;b.LoopLength=byte_count_/block_align_;b.LoopCount=XAUDIO2_LOOP_INFINITE;}
-        HRESULT hr=voice_->SubmitSourceBuffer(&b);if(FAILED(hr))return hr;
+        hr=dsound_core::submit_buffer(voice_,&b,playing_);if(FAILED(hr))return voice_result(hr);
         XAUDIO2_VOICE_STATE state{};voice_->GetState(&state,0);start_samples_=state.SamplesPlayed;
-        start_cursor_=play_cursor_;last_notify_samples_=0;playing_=true;
-        hr=voice_->Start(0);if(FAILED(hr))playing_=false;return hr;
+        start_cursor_=play_cursor_;last_notify_samples_=0;
+        hr=dsound_core::start_buffer(voice_,playing_);return FAILED(hr)?voice_result(hr):voice_status();
     }
     HRESULT STDMETHODCALLTYPE SetCurrentPosition(DWORD position) override {
         if(primary_||!byte_count_||position>=byte_count_||position%block_align_)return DSERR_INVALIDPARAM;
-        bool restart=playing_;if(restart){voice_->Stop(0);InterlockedIncrement(&generation_);voice_->FlushSourceBuffers();playing_=false;}
+        HRESULT status=voice_status();if(FAILED(status))return status;
+        bool restart=playing_;if(restart){HRESULT hr=voice_->Stop(0);playing_=false;if(FAILED(hr))return voice_result(hr);InterlockedIncrement(&generation_);hr=voice_->FlushSourceBuffers();if(FAILED(hr))return voice_result(hr);}
         play_cursor_=position;if(restart)return Play(0,0,looping_?DSBPLAY_LOOPING:0);return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetFormat(LPCWAVEFORMATEX format) override {
@@ -324,24 +363,24 @@ public:
     }
     HRESULT STDMETHODCALLTYPE SetVolume(LONG value) override {
         if(!(flags_&DSBCAPS_CTRLVOLUME))return DSERR_CONTROLUNAVAIL;if(value<DSBVOLUME_MIN||value>DSBVOLUME_MAX)return DSERR_INVALIDPARAM;
-        volume_=value;if(voice_)return voice_->SetVolume(volume_scalar(value),0);return S_OK;
+        volume_=value;if(voice_){HRESULT hr=voice_status();return FAILED(hr)?hr:voice_result(voice_->SetVolume(volume_scalar(value),0));}return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetPan(LONG value) override {
         if(!(flags_&DSBCAPS_CTRLPAN))return DSERR_CONTROLUNAVAIL;if(value<DSBPAN_LEFT||value>DSBPAN_RIGHT)return DSERR_INVALIDPARAM;
-        pan_=value;if(voice_)apply_pan();return S_OK;
+        pan_=value;if(voice_){HRESULT hr=voice_status();return FAILED(hr)?hr:voice_result(apply_pan());}return S_OK;
     }
     HRESULT STDMETHODCALLTYPE SetFrequency(DWORD value) override {
         if(!(flags_&DSBCAPS_CTRLFREQUENCY))return DSERR_CONTROLUNAVAIL;if(value!=DSBFREQUENCY_ORIGINAL&&(value<DSBFREQUENCY_MIN||value>DSBFREQUENCY_MAX))return DSERR_INVALIDPARAM;
-        frequency_=value==DSBFREQUENCY_ORIGINAL?format_.nSamplesPerSec:value;return voice_?voice_->SetFrequencyRatio(float(frequency_)/format_.nSamplesPerSec,0):S_OK;
+        frequency_=value==DSBFREQUENCY_ORIGINAL?format_.nSamplesPerSec:value;if(voice_){HRESULT hr=voice_status();return FAILED(hr)?hr:voice_result(voice_->SetFrequencyRatio(float(frequency_)/format_.nSamplesPerSec,0));}return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Stop() override {if(voice_&&playing_){play_cursor_=current_cursor();voice_->Stop(0);}playing_=false;signal_stop();return S_OK;}
+    HRESULT STDMETHODCALLTYPE Stop() override {HRESULT hr=voice_status();if(voice_&&playing_){play_cursor_=current_cursor();HRESULT stop=voice_->Stop(0);if(SUCCEEDED(hr))hr=voice_result(stop);}playing_=false;signal_stop();return hr;}
     HRESULT STDMETHODCALLTYPE Unlock(LPVOID p1,DWORD n1,LPVOID p2,DWORD n2) override {
         if(!locked_||p1!=data_+lock_offset_||n1>lock_bytes_||((n2!=0)!=(p2==data_))||n1+n2!=lock_bytes_)return DSERR_INVALIDPARAM;
         DWORD expected_first=byte_count_-lock_offset_;if(expected_first>lock_bytes_)expected_first=lock_bytes_;
         if(n1!=expected_first||n2!=lock_bytes_-expected_first)return DSERR_INVALIDPARAM;
         locked_=false;lock_bytes_=0;return S_OK;
     }
-    HRESULT STDMETHODCALLTYPE Restore() override {return S_OK;}
+    HRESULT STDMETHODCALLTYPE Restore() override {return voice_status();}
     HRESULT STDMETHODCALLTYPE SetFX(DWORD,LPDSEFFECTDESC,LPDWORD) override {return DSERR_FXUNAVAILABLE;}
     HRESULT STDMETHODCALLTYPE AcquireResources(DWORD,DWORD,LPDWORD) override {return DSERR_UNSUPPORTED;}
     HRESULT STDMETHODCALLTYPE GetObjectInPath(REFGUID,DWORD,REFGUID,LPVOID *out) override {if(out)*out=nullptr;return DSERR_OBJECTNOTFOUND;}
@@ -354,7 +393,7 @@ public:
         return S_OK;
     }
     uint32_t current_cursor() {
-        if(!voice_||!playing_)return play_cursor_;
+        if(!voice_||!playing_||FAILED(voice_status()))return play_cursor_;
         XAUDIO2_VOICE_STATE state{};voice_->GetState(&state,0);
         uint64_t played=state.SamplesPlayed>=start_samples_?state.SamplesPlayed-start_samples_:0;
         uint64_t position=uint64_t(start_cursor_)+played*block_align_;
@@ -363,7 +402,7 @@ public:
     }
     uint32_t write_cursor(){uint32_t p=current_cursor();uint32_t lead=frequency_*block_align_/50;uint32_t w=byte_count_?(p+lead)%byte_count_:0;return w-w%block_align_;}
     void callback_pass() {
-        if(!playing_||!byte_count_)return;
+        if(!playing_||!byte_count_||FAILED(voice_status()))return;
         XAUDIO2_VOICE_STATE state{};voice_->GetState(&state,0);
         uint64_t played=state.SamplesPlayed>=start_samples_?state.SamplesPlayed-start_samples_:0;
         dsound_core::Ring ring(data_,byte_count_,block_align_);
@@ -373,16 +412,19 @@ public:
         last_notify_samples_=played;
     }
     void callback_end(void* context){if(reinterpret_cast<uintptr_t>(context)!=static_cast<uintptr_t>(generation_))return;playing_=false;signal_stop();}
-    void callback_error(){playing_=false;}
+    void callback_error(HRESULT hr){InterlockedCompareExchange(&voice_error_,FAILED(hr)?hr:E_FAIL,0);playing_=false;}
     bool is_primary()const{return primary_;}
     DWORD bytes()const{return byte_count_;}
     void copy_from(const Buffer& other){if(!primary_&&data_&&other.data_&&byte_count_==other.byte_count_)memcpy(data_,other.data_,byte_count_);}
 private:
     void stop_voice(){if(voice_){voice_->Stop(0);voice_->FlushSourceBuffers();voice_->DestroyVoice();voice_=nullptr;}}
-    void apply_controls(){if(voice_){voice_->SetVolume(volume_scalar(volume_),0);apply_pan();voice_->SetFrequencyRatio(float(frequency_)/format_.nSamplesPerSec,0);}}
-    void apply_pan(){if(!voice_)return;float left=pan_>0?1.0f-float(pan_)/DSBPAN_RIGHT:1.0f;float right=pan_<0?1.0f+float(pan_)/-DSBPAN_LEFT:1.0f;if(format_.nChannels==1){float matrix[2]={left,right};voice_->SetOutputMatrix(master,1,2,matrix,0);}else{float matrix[4]={left,0.0f,0.0f,right};voice_->SetOutputMatrix(master,2,2,matrix,0);}}
+    HRESULT voice_status(){HRESULT hr=live_engine_status();return FAILED(hr)?hr:dsound_core::to_dsound(InterlockedCompareExchange(&voice_error_,0,0));}
+    HRESULT voice_result(HRESULT hr){if(dsound_core::device_invalidated(hr))callback_error(hr);return dsound_core::to_dsound(hr);}
+    HRESULT apply_controls(){HRESULT hr=voice_->SetVolume(volume_scalar(volume_),0);if(SUCCEEDED(hr))hr=apply_pan();if(SUCCEEDED(hr))hr=voice_->SetFrequencyRatio(float(frequency_)/format_.nSamplesPerSec,0);return hr;}
+    HRESULT apply_pan(){float left=pan_>0?1.0f-float(pan_)/DSBPAN_RIGHT:1.0f;float right=pan_<0?1.0f+float(pan_)/-DSBPAN_LEFT:1.0f;if(format_.nChannels==1){float matrix[2]={left,right};return voice_->SetOutputMatrix(master,1,2,matrix,0);}else{float matrix[4]={left,0.0f,0.0f,right};return voice_->SetOutputMatrix(master,2,2,matrix,0);}}
     void signal_stop(){for(DWORD i=0;i<notification_count_;++i)if(notifications_[i].offset==DSBPN_OFFSETSTOP)SetEvent(notifications_[i].event);}
     bool primary_;DWORD flags_,byte_count_;LONG refs_;WAVEFORMATEX format_{};DWORD block_align_;uint8_t *data_=nullptr;
+    volatile LONG voice_error_=0;
     volatile LONG generation_=0;   // bumped before every flush: stale OnBufferEnd callbacks carry an old value
     DWORD play_cursor_,frequency_;LONG volume_,pan_;bool looping_,playing_,locked_;DWORD lock_offset_,lock_bytes_;
     IXAudio2SourceVoice *voice_;VoiceEvents voice_callback_;DWORD start_cursor_;uint64_t start_samples_,last_notify_samples_;
@@ -392,7 +434,7 @@ private:
 void VoiceEvents::OnVoiceProcessingPassStart(UINT32){owner_->callback_pass();}
 void VoiceEvents::OnBufferEnd(void* context){owner_->callback_end(context);}
 void VoiceEvents::OnLoopEnd(void*){owner_->callback_pass();}
-void VoiceEvents::OnVoiceError(void*,HRESULT){owner_->callback_error();}
+void VoiceEvents::OnVoiceError(void*,HRESULT hr){owner_->callback_error(hr);}
 
 class Device final : public IDirectSound8 {
 public:
@@ -402,7 +444,7 @@ public:
     ULONG STDMETHODCALLTYPE Release()override{ULONG n=(ULONG)InterlockedDecrement(&refs_);if(!n){this->~Device();HeapFree(GetProcessHeap(),0,this);}return n;}
     HRESULT STDMETHODCALLTYPE CreateSoundBuffer(LPCDSBUFFERDESC desc,LPLPDIRECTSOUNDBUFFER out,IUnknown *outer)override{
         if(!out)return E_POINTER;*out=nullptr;if(outer)return DSERR_NOAGGREGATION;if(!desc||desc->dwSize<sizeof(DSBUFFERDESC))return DSERR_INVALIDPARAM;
-        HRESULT hr=ensure_engine();if(FAILED(hr))return DSERR_NODRIVER;
+        HRESULT hr=ensure_engine();if(FAILED(hr))return hr;
         bool primary=(desc->dwFlags&DSBCAPS_PRIMARYBUFFER)!=0;const WAVEFORMATEX *format=primary?&primary_format:desc->lpwfxFormat;
         if(!format)format=&primary_format;if(!valid_format(format))return DSERR_BADFORMAT;
         DWORD bytes=primary?0:desc->dwBufferBytes;if(!primary&&(!bytes||bytes>16u*1024u*1024u||bytes%format->nBlockAlign))return DSERR_INVALIDPARAM;
@@ -428,9 +470,9 @@ private:
     LONG refs_;
 };
 
-static HRESULT enumerate_a(LPDSENUMCALLBACKA callback,LPVOID context){if(!callback)return DSERR_INVALIDPARAM;if(FAILED(ensure_engine()))return DSERR_NODRIVER;callback(&default_playback_id,"Default Audio Device","XAudio2 default render device",context);return S_OK;}
-static HRESULT enumerate_w(LPDSENUMCALLBACKW callback,LPVOID context){if(!callback)return DSERR_INVALIDPARAM;if(FAILED(ensure_engine()))return DSERR_NODRIVER;callback(&default_playback_id,L"Default Audio Device",L"XAudio2 default render device",context);return S_OK;}
-static HRESULT create_device(LPCGUID id,LPDIRECTSOUND8 *out,IUnknown *outer){if(!out)return E_POINTER;*out=nullptr;if(outer)return DSERR_NOAGGREGATION;if(id&&!IsEqualGUID(*id,default_playback_id))return DSERR_NODRIVER;if(FAILED(ensure_engine()))return DSERR_NODRIVER;void *mem=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(Device));if(!mem)return E_OUTOFMEMORY;*out=new(mem)Device;return S_OK;}
+static HRESULT enumerate_a(LPDSENUMCALLBACKA callback,LPVOID context){if(!callback)return DSERR_INVALIDPARAM;HRESULT hr=ensure_engine();if(FAILED(hr))return hr;callback(&default_playback_id,"Default Audio Device","XAudio2 default render device",context);return S_OK;}
+static HRESULT enumerate_w(LPDSENUMCALLBACKW callback,LPVOID context){if(!callback)return DSERR_INVALIDPARAM;HRESULT hr=ensure_engine();if(FAILED(hr))return hr;callback(&default_playback_id,L"Default Audio Device",L"XAudio2 default render device",context);return S_OK;}
+static HRESULT create_device(LPCGUID id,LPDIRECTSOUND8 *out,IUnknown *outer){if(!out)return E_POINTER;*out=nullptr;if(outer)return DSERR_NOAGGREGATION;if(id&&!IsEqualGUID(*id,default_playback_id))return DSERR_NODRIVER;HRESULT hr=ensure_engine();if(FAILED(hr))return hr;void *mem=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(Device));if(!mem)return E_OUTOFMEMORY;*out=new(mem)Device;return S_OK;}
 }
 
 extern "C" __declspec(dllexport) UINT WINAPI XbnWaveOutGetNumDevs(){return SUCCEEDED(ensure_engine())?1:0;}
