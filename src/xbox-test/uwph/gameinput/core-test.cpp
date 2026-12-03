@@ -26,7 +26,12 @@ static unsigned rumbled_slot = 99, rumble_calls; static uint64_t rumbled_connect
 static bool block_rumble, rumble_entered, rumble_release;
 static std::mutex rumble_mutex;
 static std::condition_variable rumble_cv;
-static bool fake_pad(unsigned slot, PadSample* out) { if (slot >= 4 || !pads[slot].connected) return false; *out = pads[slot]; return true; }
+static bool fake_pad(unsigned slot, PadSample* out) {
+    std::lock_guard<std::mutex> lock(hardware_snapshot_mutex);
+    if (slot >= 4 || !pads[slot].connected) return false;
+    *out = pads[slot];
+    return true;
+}
 static bool fake_totals(uwph_input::Totals* out) {
     bool available;
     {
@@ -112,6 +117,31 @@ static void GI_CALL exit_cleanup_reading(uint64_t token, void*, void*, bool) {
         exit_cleanup_unregistered.store(exit_cleanup_factory->vtbl->UnregisterCallback(exit_cleanup_factory, token, 0));
     });
     probe.join();
+}
+static std::atomic<bool> exit_enum_seen{false}, exit_enum_cleaned{false}, exit_enum_unregistered{false};
+static void GI_CALL exit_cleanup_enum(uint64_t token, void*, void*, uint64_t, uint32_t, uint32_t) {
+    if (exit_enum_seen.exchange(true)) return;
+    gameinput_core::drain_exit_cleanups();
+    std::thread probe([token] {
+        bool zero_enums = false;
+        {
+            std::lock_guard<std::mutex> lock(exit_cleanup_hub->mutex);
+            zero_enums = exit_cleanup_hub->active_enumerations == 0;
+        }
+        exit_enum_cleaned.store(zero_enums);
+        exit_enum_unregistered.store(exit_cleanup_factory->vtbl->UnregisterCallback(exit_cleanup_factory, token, 0));
+    });
+    probe.join();
+}
+static void GI_CALL noop_device(uint64_t, void*, void*, uint64_t, uint32_t, uint32_t) {}
+static std::mutex poller_race_mutex;
+static std::condition_variable poller_race_cv;
+static bool poller_race_entered = false, poller_race_release = false;
+static void GI_CALL blocking_poller_race(uint64_t, void*, void*, uint64_t, uint32_t, uint32_t) {
+    std::unique_lock<std::mutex> lock(poller_race_mutex);
+    poller_race_entered = true;
+    poller_race_cv.notify_all();
+    poller_race_cv.wait(lock, [] { return poller_race_release; });
 }
 static Factory* callback_factory = nullptr;
 static std::mutex overlap_mutex;
@@ -734,6 +764,59 @@ int main() {
     pads[2].buttons ^= 0x2000; h.pump();
     CHECK(exit_cleanup_unregistered.load() && exit_cleanup_unlocked.load());
 
+    // ExitThread inside blocking enumeration on a non-poller thread clears active_enumerations so reclamation continues.
+    exit_cleanup_factory = gi; exit_cleanup_hub = &h;
+    exit_enum_seen.store(false); exit_enum_cleaned.store(false); exit_enum_unregistered.store(false);
+    uint64_t exit_enum_token = 0;
+    CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_gamepad, status_connected, enumerate_blocking,
+                                           nullptr, exit_cleanup_enum, &exit_enum_token) == s_ok);
+    CHECK(exit_enum_seen.load() && exit_enum_cleaned.load() && exit_enum_unregistered.load());
+    {
+        std::lock_guard<std::mutex> lock(hardware_snapshot_mutex);
+        pads[0].connected = true; pads[0].connection_id = 1200; pads[0].buttons = 1;
+    }
+    h.pump();
+    for (unsigned i = 0; i < uwph_input::transition_capacity + 8; ++i) {
+        { std::lock_guard<std::mutex> lock(hardware_snapshot_mutex); uwph_input::note_mouse(totals, 1, 0, 0, 0); }
+        h.sample();
+    }
+    CHECK(h.generations.size() <= pad_slots);
+
+    // Concurrent GetCurrentReading/GetPreviousReading/GetNextReading never UAFs while sample() purges retired devices.
+    std::atomic<bool> uaf_stress_done{false};
+    std::thread uaf_reader([&] {
+        while (!uaf_stress_done.load(std::memory_order_acquire)) {
+            Reading* cur = nullptr;
+            if (gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &cur) == s_ok && cur) {
+                Device* dev = nullptr;
+                cur->vtbl->GetDevice(cur, &dev);
+                if (dev) dev->vtbl->Release(dev);
+                Reading* prev = nullptr;
+                if (gi->vtbl->GetPreviousReading(gi, cur, kind_gamepad, nullptr, &prev) == s_ok && prev) {
+                    Reading* nxt = nullptr;
+                    if (gi->vtbl->GetNextReading(gi, prev, kind_gamepad, nullptr, &nxt) == s_ok && nxt) nxt->vtbl->Release(nxt);
+                    prev->vtbl->Release(prev);
+                }
+                cur->vtbl->Release(cur);
+            }
+        }
+    });
+    for (unsigned cycle = 0; cycle < 40; ++cycle) {
+        {
+            std::lock_guard<std::mutex> lock(hardware_snapshot_mutex);
+            pads[0].connected = true; pads[0].connection_id = 2000 + cycle; pads[0].buttons = uint16_t(cycle);
+        }
+        h.sample();
+        for (unsigned i = 0; i < 72; ++i) {
+            { std::lock_guard<std::mutex> lock(hardware_snapshot_mutex); uwph_input::note_mouse(totals, 1, 0, 0, 0); }
+            h.sample();
+        }
+    }
+    uaf_stress_done.store(true, std::memory_order_release);
+    uaf_reader.join();
+    h.sample();
+    CHECK(h.generations.size() <= pad_slots);
+
     // A callback exception still runs active-count cleanup and wakes unregister.
     h.set_thread_hooks({nullptr, fake_callback_invoke});
     uint64_t throwing_token = 0;
@@ -789,7 +872,55 @@ int main() {
     CHECK(gi->vtbl->UnregisterCallback(gi, reentrant_nested_token, 1000000));
     CHECK(poller_attach_count == 3 && poller_detach_count == 3 && !poller_attached);
 
+    // Concurrent StopCallback + UnregisterCallback (+ optional RegisterDeviceCallback) never deadlocks while another thread blocks in enumerate_blocking.
+    auto run_poller_race = [&](bool start_register) {
+        uint64_t t1 = 0, t2 = 0, t3 = 0;
+        CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_async,
+                                               nullptr, noop_device, &t1) == s_ok);
+        {
+            std::lock_guard<std::mutex> lock(poller_race_mutex);
+            poller_race_entered = false; poller_race_release = false;
+        }
+        std::atomic<HR> reg_e{e_notimpl};
+        std::thread thread_e([&] {
+            reg_e.store(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_blocking,
+                                                         nullptr, blocking_poller_race, &t2));
+        });
+        {
+            std::unique_lock<std::mutex> lock(poller_race_mutex);
+            CHECK(poller_race_cv.wait_for(lock, std::chrono::seconds(2), [] { return poller_race_entered; }));
+        }
+        gi->vtbl->StopCallback(gi, t2);
+        std::atomic<HR> reg_r{s_ok};
+        std::atomic<bool> unreg_u{false};
+        std::thread thread_u([&] { unreg_u.store(gi->vtbl->UnregisterCallback(gi, t1, 1000000)); });
+        std::thread thread_r;
+        if (start_register) {
+            reg_r.store(e_notimpl);
+            thread_r = std::thread([&] {
+                reg_r.store(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_async,
+                                                             nullptr, noop_device, &t3));
+            });
+        }
+        thread_u.join();
+        if (thread_r.joinable()) thread_r.join();
+        CHECK(unreg_u.load() && (!start_register || reg_r.load() == s_ok));
+        {
+            std::lock_guard<std::mutex> lock(poller_race_mutex);
+            poller_race_release = true;
+            poller_race_cv.notify_all();
+        }
+        thread_e.join();
+        CHECK(reg_e.load() == s_ok);
+        CHECK(gi->vtbl->UnregisterCallback(gi, t2, 1000000));
+        if (start_register) CHECK(gi->vtbl->UnregisterCallback(gi, t3, 1000000));
+    };
+    for (unsigned iter = 0; iter < 20; ++iter) run_poller_race(true);
+    run_poller_race(false);
+    CHECK(!poller_attached && poller_attach_count == poller_detach_count);
+
     // Live-poller teardown detaches cleanly even while a callback remains registered.
+    const unsigned before_live = poller_attach_count.load();
     poller_callback_saw_attach.store(false);
     uint64_t live_shutdown_token = 0;
     CHECK(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_keyboard, status_connected, enumerate_async,
@@ -799,7 +930,7 @@ int main() {
         CHECK(poller_cv.wait_for(lock, std::chrono::seconds(2), [] { return poller_callback_saw_attach.load(); }));
     }
     h.shutdown_poller();
-    CHECK(poller_attach_count == 4 && poller_detach_count == 4 && !poller_attached);
+    CHECK(poller_attach_count == before_live + 1 && poller_detach_count == before_live + 1 && !poller_attached);
     CHECK(gi->vtbl->UnregisterCallback(gi, live_shutdown_token, 1000000));
 
     std::printf("gameinput core: %u checks passed\n", checks);

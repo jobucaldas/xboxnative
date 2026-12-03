@@ -16,6 +16,7 @@ static void WINAPI kernelExitThread(DWORD code) {
     if(!nativeExit) {stopMissing("kernel32.dll!ExitThread");return;}
     const bool initial=GetCurrentThreadId()==state->thread.load();
     state->loaderMutex.abandon();
+    gameinput_core::drain_exit_cleanups();
     if(gameInputPollerThread||initial)shutdownGameInputPoller();
     if(guestThread){
         detachGuestThread();

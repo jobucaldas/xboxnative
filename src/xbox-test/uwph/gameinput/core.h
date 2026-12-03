@@ -498,7 +498,9 @@ struct Hub {
     }
     void end_callback(const Callback& c) {
         std::lock_guard<std::mutex> lock(mutex);
-        if (--c.state->active == 0 || c.state->removing) c.state->idle.notify_all();
+        const uint32_t remaining = --c.state->active;
+        if (remaining == 0 || c.state->removing) c.state->idle.notify_all();
+        if (remaining == 0 && poller_shutdown) wake.notify_all();
     }
     void invoke_guest_call(GuestCall call, void* context) {
         if (thread_hooks.invoke) thread_hooks.invoke(call, context); else call(context);
@@ -673,6 +675,7 @@ struct Hub {
             Device* candidate = generations[i].get();
             bool referenced = candidate->refs.load() != 1;
             for (Device* current : current_devices) if (current == candidate) referenced = true;
+            for (unsigned d = 0; d < device_count; ++d) if (have[d] && latest[d].instance == candidate) referenced = true;
             for (const Entry& entry : ring) if (entry.instance == candidate) referenced = true;
             for (const Entry& entry : new_entries) if (entry.instance == candidate) referenced = true;
             for (const StatusEvent& event : new_status) if (event.instance == candidate) referenced = true;
@@ -728,10 +731,16 @@ struct Hub {
         std::vector<StatusEvent> owed;
         struct OwedGuard {
             std::vector<StatusEvent>& events;
-            ~OwedGuard() {
-                for (const StatusEvent& s : events) if (s.instance) release_device(s.instance);
+            ExitCleanupFrame exit_frame;
+            static void cleanup(void* context) {
+                auto& self = *static_cast<OwedGuard*>(context);
+                for (const StatusEvent& s : self.events) if (s.instance) release_device(s.instance);
             }
-        } owed_guard{owed};
+            explicit OwedGuard(std::vector<StatusEvent>& e) : events(e) {
+                push_exit_cleanup(exit_frame, &OwedGuard::cleanup, this);
+            }
+            ~OwedGuard() { pop_exit_cleanup(exit_frame); }
+        } owed_guard(owed);
         {
             std::lock_guard<std::mutex> lock(mutex);
             entries.swap(new_entries); status_events.swap(new_status); list = callbacks;
@@ -791,10 +800,6 @@ struct Hub {
         for (const Callback& c : callbacks) if (listens(c)) return true;
         return false;
     }
-    bool callbacks_idle_locked() const {
-        for (const Callback& c : callbacks) if (c.state->active) return false;
-        return true;
-    }
     void request_poller_stop_locked() {
         if (poller_started && !has_dispatchable_locked()) {
             poller_shutdown = true;
@@ -807,14 +812,16 @@ struct Hub {
             {
                 std::unique_lock<std::mutex> lock(h.mutex);
                 h.wake.wait(lock, [&h] {
-                    return h.poller_permanent_shutdown || h.poller_exiting || h.has_dispatchable_locked() ||
-                        (h.poller_shutdown && h.callbacks_idle_locked());
+                    return h.poller_permanent_shutdown || h.poller_exiting || h.has_dispatchable_locked() || h.poller_shutdown;
                 });
-                if (h.poller_permanent_shutdown || (h.poller_shutdown && h.callbacks_idle_locked())) {
+                if (h.poller_permanent_shutdown || (h.poller_shutdown && !h.has_dispatchable_locked())) {
                     h.poller_exiting = true; h.poller_started = false; h.wake.notify_all(); return;
                 }
                 if (h.poller_exiting) return;
-                if (h.poller_shutdown && h.has_dispatchable_locked()) h.poller_shutdown = false;
+                if (h.poller_shutdown && h.has_dispatchable_locked()) {
+                    h.poller_shutdown = false;
+                    h.wake.notify_all();
+                }
             }
             h.pump();
             std::this_thread::sleep_for(std::chrono::milliseconds(8));
@@ -1065,15 +1072,13 @@ inline HR GI_CALL current(Factory*, uint32_t kind, Device* device, Reading** out
     if (device && !ours(device)) return e_invalidarg;
     Hub& h = hub();
     h.sample();
-    Entry best; bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(h.mutex);
-        for (unsigned d = 0; d < device_count; ++d)
-            if (h.have[d] && h.current_devices[d] && h.current_devices[d]->connected && h.matches(h.latest[d], kind, device) &&
-                (!found || h.latest[d].id > best.id)) { best = h.latest[d]; found = true; }
-    }
-    if (!found) return e_reading_not_found;
-    *out = make_reading(best);
+    std::lock_guard<std::mutex> lock(h.mutex);
+    const Entry* best = nullptr;
+    for (unsigned d = 0; d < device_count; ++d)
+        if (h.have[d] && h.current_devices[d] && h.current_devices[d]->connected && h.matches(h.latest[d], kind, device) &&
+            (!best || h.latest[d].id > best->id)) best = &h.latest[d];
+    if (!best) return e_reading_not_found;
+    *out = make_reading(*best);
     return *out ? s_ok : e_outofmemory;
 }
 inline HR GI_CALL step(Reading* ref, uint32_t kind, Device* device, Reading** out, bool forward) {
@@ -1082,20 +1087,18 @@ inline HR GI_CALL step(Reading* ref, uint32_t kind, Device* device, Reading** ou
     if (!ref || (device && !ours(device))) return e_invalidarg;
     Hub& h = hub();
     if (forward) h.sample();
-    Entry hit; bool found = false;
-    {
-        std::lock_guard<std::mutex> lock(h.mutex);
-        // Readings after ref that the history already dropped cannot be replayed.
-        if (forward && !h.ring.empty() && ref->entry.id + 1 < h.ring.front().id) return e_reference_reading_too_old;
-        if (forward) {
-            for (const Entry& e : h.ring) if (e.id > ref->entry.id && h.matches(e, kind, device)) { hit = e; found = true; break; }
-        } else {
-            for (auto it = h.ring.rbegin(); it != h.ring.rend(); ++it)
-                if (it->id < ref->entry.id && h.matches(*it, kind, device)) { hit = *it; found = true; break; }
-        }
+    std::lock_guard<std::mutex> lock(h.mutex);
+    // Readings after ref that the history already dropped cannot be replayed.
+    if (forward && !h.ring.empty() && ref->entry.id + 1 < h.ring.front().id) return e_reference_reading_too_old;
+    const Entry* hit = nullptr;
+    if (forward) {
+        for (const Entry& e : h.ring) if (e.id > ref->entry.id && h.matches(e, kind, device)) { hit = &e; break; }
+    } else {
+        for (auto it = h.ring.rbegin(); it != h.ring.rend(); ++it)
+            if (it->id < ref->entry.id && h.matches(*it, kind, device)) { hit = &*it; break; }
     }
-    if (!found) return e_reading_not_found;
-    *out = make_reading(hit);
+    if (!hit) return e_reading_not_found;
+    *out = make_reading(*hit);
     return *out ? s_ok : e_outofmemory;
 }
 inline HR GI_CALL next(Factory*, Reading* ref, uint32_t kind, Device* device, Reading** out) { return step(ref, kind, device, out, true); }
@@ -1119,6 +1122,7 @@ inline HR add_callback(Callback c, uint64_t* token, std::vector<StatusEvent>* bl
                 }
         }
         h.callbacks.push_back(c);
+        if (h.poller_started && !h.poller_exiting && !h.poller_permanent_shutdown) h.poller_shutdown = false;
         h.wake.notify_all();
     }
     h.ensure_poller_started();

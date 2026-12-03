@@ -1994,7 +1994,7 @@ static void configureGameInputPoller() {
     gameinput_core::hub().set_thread_hooks({&runGameInputPoller,&invokeGameInputCallback});
 }
 static void shutdownGameInputPoller() {
-    if(gameInputPollerThread)gameinput_core::drain_exit_cleanups();
+    gameinput_core::drain_exit_cleanups();
     gameinput_core::hub().shutdown_poller();
     if(!gameInputPollerThread)return;
     if(guestThread) {
