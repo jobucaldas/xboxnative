@@ -7,7 +7,9 @@
 #include <stdarg.h>
 #include <string.h>
 #include <new>
+#include "wasapi_resilience.h"
 // Bounded diagnostic formatter; avoid a desktop/UCRT stdio dependency.
+// Supports %s and integer %u/%lu/%llu/%x conversions; widths are skipped.
 static void aud_format(char* out, size_t cap, const char* pattern, ...) {
     va_list args;va_start(args,pattern);size_t used=0;
     auto put=[&](char c){if(used+1<cap)out[used++]=c;};
@@ -16,6 +18,7 @@ static void aud_format(char* out, size_t cap, const char* pattern, ...) {
         ++pattern;while(*pattern=='0'||(*pattern>='1'&&*pattern<='9'))++pattern;
         unsigned longs=0;while(*pattern=='l'){++longs;++pattern;}
         char type=*pattern++;
+        if(type=='s'){for(const char* text=va_arg(args,const char*);text&&*text;)put(*text++);continue;}
         uint64_t value=longs==2?va_arg(args,unsigned long long):longs==1?va_arg(args,unsigned long):va_arg(args,unsigned int);
         unsigned base=type=='x'?16:10;char digits[32];unsigned count=0;
         do{digits[count++]="0123456789abcdef"[value%base];value/=base;}while(value);
@@ -66,6 +69,53 @@ struct ActivationHandler : IActivateAudioInterfaceCompletionHandler {
         SetEvent(ready);return S_OK;
     }
 };
+// IMMDevice::Activate(IID_IAudioClient), GetMixFormat and a shared-mode
+// Initialize, rebuilt from the endpoint whenever the client is invalidated
+// (bounded; see wasapi_resilience.h). One GetBufferSize/GetCurrentPadding
+// pump proves the client answers. The stream never starts: the XAudio2 tone
+// below stays the playback verdict and no samples are written or counted.
+static void probe_wasapi_client(Log log, IMMDeviceEnumerator* enumerator) {
+    using namespace wasapi_resilience;
+    Recovery recovery(3);
+    IMMDevice* device=nullptr;IAudioClient* client=nullptr;WAVEFORMATEX* mix=nullptr;
+    auto release=[&]{
+        if(mix){CoTaskMemFree(mix);mix=nullptr;}
+        if(client){client->Release();client=nullptr;}
+        if(device){device->Release();device=nullptr;}
+    };
+    char line[192];bool pumped=false;
+    while(!recovery.failed()&&!pumped) {
+        Step step=recovery.next();unsigned attempt=recovery.reactivations()+1;
+        HRESULT hr=E_UNEXPECTED;UINT32 frames=0,padding=0;
+        switch(step) {
+        case Step::Endpoint:
+            hr=enumerator->GetDefaultAudioEndpoint(eRender,eConsole,&device);if(SUCCEEDED(hr)&&!device)hr=E_POINTER;break;
+        case Step::Activate:
+            hr=device->Activate(iidAudioClient,CLSCTX_ALL,nullptr,reinterpret_cast<void**>(&client));if(SUCCEEDED(hr)&&!client)hr=E_POINTER;break;
+        case Step::GetMixFormat:
+            hr=client->GetMixFormat(&mix);if(SUCCEEDED(hr)&&!mix)hr=E_POINTER;break;
+        case Step::Initialize:
+            hr=client->Initialize(AUDCLNT_SHAREMODE_SHARED,0,2000000,0,mix,nullptr);break;
+        case Step::Render:
+            hr=client->GetBufferSize(&frames);if(SUCCEEDED(hr))hr=client->GetCurrentPadding(&padding);break;
+        }
+        Action action=recovery.report(step,int32_t(hr));
+        aud_format(line,sizeof line,"AUD WASAPI %s attempt=%u hr=0x%08lx action=%s",step_name(step),attempt,(unsigned long)hr,action_name(action));log(line);
+        if(step==Step::GetMixFormat&&SUCCEEDED(hr)) {
+            aud_format(line,sizeof line,"AUD WASAPI MixFormat tag=0x%x channels=%u rate=%lu bits=%u",
+                       (unsigned)mix->wFormatTag,(unsigned)mix->nChannels,(unsigned long)mix->nSamplesPerSec,(unsigned)mix->wBitsPerSample);log(line);
+        }
+        if(step==Step::Render&&SUCCEEDED(hr)) {
+            aud_format(line,sizeof line,"AUD WASAPI Pump frames=%u padding=%u",(unsigned)frames,(unsigned)padding);log(line);
+        }
+        if(action==Action::Reactivate){release();Sleep(recovery.backoff_ms());}
+        else if(action==Action::Continue&&step==Step::Render)pumped=true;
+    }
+    release();
+    aud_format(line,sizeof line,"AUD WASAPI RESULT hr=0x%08lx state=%s step=%s reactivations=%u max=%u",
+               (unsigned long)recovery.error(),recovery.failed()?"failed":"ready",step_name(recovery.failed()?recovery.failed_step():Step::Render),
+               recovery.reactivations(),recovery.max_reactivations());log(line);
+}
 static void probe_audio_endpoints(Log log, bool winrtReady) {
     HMODULE base=LoadLibraryExW(L"combase.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
     auto createString=base?reinterpret_cast<WindowsCreateStringFn>(GetProcAddress(base,"WindowsCreateString")):nullptr;
@@ -114,7 +164,10 @@ static void probe_audio_endpoints(Log log, bool winrtReady) {
     IMMDevice* device=nullptr;
     HRESULT endpointHr=SUCCEEDED(enumHr)?enumerator->GetDefaultAudioEndpoint(eRender,eConsole,&device):enumHr;
     aud_format(line,sizeof line,"AUD STAGE IMMDeviceEnumerator.GetDefaultAudioEndpoint hr=0x%08lx",(unsigned long)endpointHr);log(line);
-    if(device)device->Release();if(enumerator)enumerator->Release();
+    if(device)device->Release();
+    if(enumerator) probe_wasapi_client(log,enumerator);
+    else { aud_format(line,sizeof line,"AUD WASAPI RESULT hr=0x%08lx state=failed step=Endpoint reactivations=0 max=0",(unsigned long)(SUCCEEDED(enumHr)?E_POINTER:enumHr));log(line); }
+    if(enumerator)enumerator->Release();
 }
 extern "C" __declspec(dllexport) int WINAPI aud_test(Log log) {
     // The Play worker is distinct from the UI apartment. Initialize this thread
