@@ -5,6 +5,7 @@
 #include "core.h"
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 
 using namespace gameinput_core;
 
@@ -31,6 +32,20 @@ static void GI_CALL on_reading(uint64_t, void*, void* reading, bool) {
     auto r = static_cast<Reading*>(reading);
     GamepadState g{};
     if (r->vtbl->GetGamepadState(r, &g)) reading_events.push_back(g);
+}
+static unsigned reading_a, reading_b;
+static void GI_CALL on_reading_a(uint64_t, void*, void*, bool) { ++reading_a; }
+static void GI_CALL on_reading_b(uint64_t, void*, void*, bool) { ++reading_b; }
+static std::mutex blocking_mutex;
+static std::condition_variable blocking_cv;
+static bool blocking_entered, blocking_release;
+static std::atomic<uint64_t> blocking_token{0};
+static void GI_CALL blocking_device(uint64_t token, void*, void*, uint64_t, uint32_t, uint32_t) {
+    blocking_token.store(token);
+    std::unique_lock<std::mutex> lock(blocking_mutex);
+    blocking_entered = true;
+    blocking_cv.notify_all();
+    blocking_cv.wait(lock, [] { return blocking_release; });
 }
 
 int main() {
@@ -90,8 +105,32 @@ int main() {
                                            nullptr, on_device, &device_token) == s_ok && device_token);
     CHECK(device_events.size() == 1 && device_events[0] == (1u << 8 | (status_connected | status_input | status_output)));
 
+    // A timed-out unregister leaves an active blocking-enumeration token retryable.
+    blocking_entered = false; blocking_release = false; blocking_token.store(0);
+    std::atomic<HR> blocking_result{e_notimpl};
+    std::thread registering([&] {
+        uint64_t ignored = 0;
+        blocking_result.store(gi->vtbl->RegisterDeviceCallback(gi, nullptr, kind_gamepad, status_connected, enumerate_blocking,
+                                                               nullptr, blocking_device, &ignored));
+    });
+    {
+        std::unique_lock<std::mutex> lock(blocking_mutex);
+        blocking_cv.wait(lock, [] { return blocking_entered; });
+    }
+    const uint64_t blocking_id = blocking_token.load();
+    CHECK(blocking_id && !gi->vtbl->UnregisterCallback(gi, blocking_id, 0));
+    {
+        std::lock_guard<std::mutex> lock(blocking_mutex);
+        blocking_release = true;
+    }
+    blocking_cv.notify_all();
+    registering.join();
+    CHECK(blocking_result.load() == s_ok && gi->vtbl->UnregisterCallback(gi, blocking_id, 1000000));
+
     // Pad snapshot through IGameInputReading.
+    const uint32_t pad_refs_before_reading = h.devices[1].refs.load();
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &r) == s_ok && r);
+    CHECK(h.devices[1].refs.load() == pad_refs_before_reading + 1);
     GamepadState g{};
     CHECK(r->vtbl->GetInputKind(r) == kind_gamepad);
     CHECK(r->vtbl->GetGamepadState(r, &g));
@@ -123,6 +162,7 @@ int main() {
     DeviceId unknown{};
     CHECK(gi->vtbl->FindDeviceFromId(gi, &unknown, &found) == e_device_not_found && !found);
     d->vtbl->Release(d);
+    CHECK(h.devices[1].refs.load() == pad_refs_before_reading + 1);
 
     // A change is a new reading; history walks both ways; nothing is invented after the latest.
     Reading* first = r;
@@ -135,6 +175,36 @@ int main() {
     CHECK(gi->vtbl->GetPreviousReading(gi, next, kind_gamepad, nullptr, &prev) == s_ok && prev);
     CHECK(prev->vtbl->GetGamepadState(prev, &g) && g.buttons == (pad_a | pad_menu | pad_up));
     prev->vtbl->Release(prev); next->vtbl->Release(next); first->vtbl->Release(first);
+    CHECK(h.devices[1].refs.load() == pad_refs_before_reading);
+
+    // Concurrent polling cannot mutate the device-info snapshot returned to callers.
+    std::atomic<uint32_t> info_reads{0};
+    std::thread poller([&] {
+        for (unsigned i = 0; i < 1000; ++i) {
+            Reading* sample = nullptr;
+            if (gi->vtbl->GetCurrentReading(gi, kind_gamepad, &h.devices[1], &sample) == s_ok) sample->vtbl->Release(sample);
+        }
+    });
+    std::thread info_reader([&] {
+        for (unsigned i = 0; i < 1000; ++i)
+            if (h.devices[1].vtbl->GetDeviceInfo(&h.devices[1])->supportedRumbleMotors == 0x3) ++info_reads;
+    });
+    poller.join(); info_reader.join();
+    CHECK(info_reads == 1000);
+
+    // Registering a second subscriber does not consume the first subscriber's queued event.
+    uint64_t reading_a_token = 0, reading_b_token = 0;
+    CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, on_reading_a, &reading_a_token) == s_ok);
+    clock_us = 2500; pads[1].buttons = 0x8000;
+    { std::lock_guard<std::mutex> lock(h.mutex); h.sample_locked(); }
+    CHECK(gi->vtbl->RegisterReadingCallback(gi, nullptr, kind_gamepad, 0, nullptr, on_reading_b, &reading_b_token) == s_ok);
+    h.pump();
+    CHECK(reading_a == 1 && reading_b == 0);
+    clock_us = 2600; pads[1].buttons = 0x2000;
+    h.pump();
+    CHECK(reading_a == 2 && reading_b == 1);
+    CHECK(gi->vtbl->UnregisterCallback(gi, reading_a_token, 0));
+    CHECK(gi->vtbl->UnregisterCallback(gi, reading_b_token, 0));
 
     // Reading callbacks see changes after registration.
     uint64_t reading_token = 0;
@@ -154,7 +224,7 @@ int main() {
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_gamepad, &h.devices[1], &r) == e_reading_not_found);
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_gamepad, nullptr, &r) == s_ok);
     r->vtbl->GetDevice(r, &d);
-    CHECK(d == &h.devices[2] && d->info.supportedRumbleMotors == 0);   // no rumble source on that slot
+    CHECK(d == &h.devices[2] && d->info.supportedRumbleMotors == 0x3);   // immutable XInput capability; no live rumble source
     d->vtbl->Release(d); r->vtbl->Release(r);
     CHECK(gi->vtbl->UnregisterCallback(gi, device_token, 0));
 
@@ -177,6 +247,12 @@ int main() {
     uwph_input::note_key(totals, 0x26, 0x48, true, true);
     CHECK(gi->vtbl->GetCurrentReading(gi, kind_keyboard, nullptr, &r) == s_ok);
     CHECK(r->vtbl->GetKeyState(r, 4, keys) == 3 && keys[2].scanCode == 0xE048);
+    const uint64_t keyboard_sequence = r->vtbl->GetSequenceNumber(r, kind_keyboard);
+    r->vtbl->Release(r);
+    uwph_input::note_key(totals, 0x41, 0x1E, false, false);
+    uwph_input::note_key(totals, 0x41, 0x1E, false, true);
+    CHECK(gi->vtbl->GetCurrentReading(gi, kind_keyboard, nullptr, &r) == s_ok);
+    CHECK(r->vtbl->GetSequenceNumber(r, kind_keyboard) == keyboard_sequence + 1);
     r->vtbl->Release(r);
 
     uwph_input::note_mouse(totals, 5, -3, uwph_input::mouse_left_down, 0);
@@ -186,6 +262,13 @@ int main() {
     CHECK(r->vtbl->GetMouseState(r, &m));
     CHECK(m.buttons == uwph_input::button_4 && m.positionX == 7 && m.positionY == -2 && m.wheelY == -120 && m.wheelX == 0);
     CHECK(!r->vtbl->GetGamepadState(r, &g) && r->vtbl->GetKeyCount(r) == 0);
+    const uint64_t mouse_sequence = r->vtbl->GetSequenceNumber(r, kind_mouse);
+    r->vtbl->Release(r);
+    uwph_input::note_mouse(totals, 0, 0, uwph_input::mouse_left_down, 0);
+    uwph_input::note_mouse(totals, 0, 0, uwph_input::mouse_left_up, 0);
+    CHECK(gi->vtbl->GetCurrentReading(gi, kind_mouse, nullptr, &r) == s_ok);
+    CHECK(r->vtbl->GetSequenceNumber(r, kind_mouse) == mouse_sequence + 1);
+    CHECK(r->vtbl->GetMouseState(r, &m) && m.buttons == uwph_input::button_4);
     r->vtbl->Release(r);
 
     // Unimplemented parts fail honestly.
