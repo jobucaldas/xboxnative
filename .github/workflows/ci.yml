@@ -264,6 +264,7 @@ jobs:
           bash src/xbox-test/app/tests/ui-guide.sh
           bash src/xbox-test/app/tests/ui-nav.sh
           bash src/xbox-test/app/tests/ui-unlocks.sh
+          bash src/xbox-test/app/tests/pc-ui-session.sh
       # The legacy->flip swap-chain conversion both guest routes share (the
       # factory's CreateSwapChain override and D3D11CreateDeviceAndSwapChain):
       # host logic, so Wine runs it headless.

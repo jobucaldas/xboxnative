@@ -32,6 +32,7 @@ commands
   build               Build the launcher package: src/xbox-test/app/out/xbtest.msix (+ test.cer).
                         --version A.B.C.D         stamp the package with this version (default: manifest's)
   local               check, then build. Everything that does not need a console.
+  ui                  Run the launcher UI natively on PC (SDL3) or headless via src/xbox-test/app/tools/ui-pc.sh.
   console             Deploy to the Xbox and run the automated console tests (needs .env).
                         --yes                     do not ask for confirmation (required without a terminal)
                         --dry-run                 validate .env and tools, print the plan, touch nothing (no network)
@@ -381,6 +382,7 @@ case "$cmd" in
   check) cmd_check "$@";;
   build) cmd_build "$@";;
   local) cmd_local "$@";;
+  ui) exec bash "$here/app/tools/ui-pc.sh" "$@";;
   console) cmd_console "$@";;
   *) echo "xn: unknown command '$cmd'" >&2; usage >&2; exit 2;;
 esac
