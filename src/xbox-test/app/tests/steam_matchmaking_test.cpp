@@ -624,6 +624,15 @@ std::string server_push(uint64_t lobby, uint32_t ip, uint32_t port, uint64_t ser
     std::string b; pb_u(b, 1, kAppId); pb_fixed64(b, 2, lobby); pb_u(b, 4, port); pb_fixed64(b, 5, server);
     pb_s(b, 6, steam_lobbies::ip_address(ip)); return b;
 }
+std::string chat_invite_push(uint64_t invited, uint64_t lobby, uint64_t patron, int32_t chatroom_type, uint64_t game_id) {
+    std::string b;
+    if (invited) pb_fixed64(b, 1, invited);
+    if (lobby) pb_fixed64(b, 2, lobby);
+    if (patron) pb_fixed64(b, 3, patron);
+    if (chatroom_type >= 0) pb_u(b, 4, uint64_t(chatroom_type));
+    if (game_id) pb_fixed64(b, 7, game_id);
+    return b;
+}
 
 // ---- 11: lobby data, members, owner, game server and chat answered from the CM state
 void lobby_data_members_chat() {
@@ -932,10 +941,89 @@ void cm_pushes() {
 
     // Not a lobby push: not ours.
     CHECK(!push(6000, "") && !push(steam_lobbies::CreateLobbyResponse, ""));
-    CHECK(Matchmaking::is_push(6612) && Matchmaking::is_push(6614) && Matchmaking::is_push(6618) &&
-          Matchmaking::is_push(6619) && Matchmaking::is_push(6620) && !Matchmaking::is_push(6613));
+    CHECK(Matchmaking::is_push(800) && Matchmaking::is_push(6612) && Matchmaking::is_push(6614) &&
+          Matchmaking::is_push(6618) && Matchmaking::is_push(6619) && Matchmaking::is_push(6620) &&
+          Matchmaking::is_push(6621) && !Matchmaking::is_push(6613));
     // Garbage never crashes and posts nothing.
-    for (uint32_t emsg : {6612u, 6614u, 6618u, 6619u, 6620u}) CHECK(push(emsg, std::string("\xff\xff\xff", 3)) && pump(hub).empty());
+    for (uint32_t emsg : {800u, 6612u, 6614u, 6618u, 6619u, 6620u, 6621u}) {
+        CHECK(push(emsg, std::string("\xff\xff\xff", 3)) && pump(hub).empty());
+    }
+
+    // Incoming lobby invites arrive via CMsgClientChatInvite (800) even before joining a lobby
+    {
+        Rig receiver(false);
+        receiver.game_starts();
+        const uint64_t invited_lobby = 0x1100001000088ull;
+        CHECK(!receiver.bridge->in_lobby());
+        CHECK(receiver.hub.on_push(steam_lobbies::ClientChatInvite,
+                                   chat_invite_push(kOwnerId, invited_lobby, kPeerId, steam_lobbies::ChatRoomTypeLobby, kAppId)));
+        auto inv_got = pump(receiver.hub);
+        CHECK(inv_got.size() == 1 && inv_got[0].callback == CallbackLobbyInvite && inv_got[0].data.size() == 24);
+        auto note = as<LobbyInvite_t>(inv_got[0]);
+        CHECK(note.m_ulSteamIDUser == kPeerId && note.m_ulSteamIDLobby == invited_lobby && note.m_ulGameID == kAppId);
+
+        // CGameID with upper bits preserves m_ulGameID while filtering by low 24-bit appid
+        const uint64_t mod_game_id = (0x42ull << 32) | uint64_t(kAppId);
+        CHECK(receiver.hub.on_push(steam_lobbies::ClientChatInvite,
+                                   chat_invite_push(kOwnerId, invited_lobby, kPeerId, steam_lobbies::ChatRoomTypeLobby, mod_game_id)));
+        inv_got = pump(receiver.hub);
+        CHECK(inv_got.size() == 1 && as<LobbyInvite_t>(inv_got[0]).m_ulGameID == mod_game_id);
+
+        // Non-lobby chat invites (e.g. MUC=2, friend=1, unset=0) are ignored
+        for (int32_t non_lobby : {0, 1, 2}) {
+            CHECK(receiver.hub.on_push(steam_lobbies::ClientChatInvite,
+                                       chat_invite_push(kOwnerId, invited_lobby, kPeerId, non_lobby, kAppId)) &&
+                  pump(receiver.hub).empty());
+        }
+
+        // Invites for another app, another user, or with lobby 0 are absorbed silently
+        CHECK(receiver.hub.on_push(steam_lobbies::ClientChatInvite,
+                                   chat_invite_push(kOwnerId, invited_lobby, kPeerId, steam_lobbies::ChatRoomTypeLobby, kAppId + 1)) &&
+              pump(receiver.hub).empty());
+        CHECK(receiver.hub.on_push(steam_lobbies::ClientChatInvite,
+                                   chat_invite_push(kPeerId, invited_lobby, kPeerId, steam_lobbies::ChatRoomTypeLobby, kAppId)) &&
+              pump(receiver.hub).empty());
+        CHECK(receiver.hub.on_push(steam_lobbies::ClientChatInvite,
+                                   chat_invite_push(kOwnerId, 0, kPeerId, steam_lobbies::ChatRoomTypeLobby, kAppId)) &&
+              pump(receiver.hub).empty());
+
+        // Missing game_id falls back to masked config appid; InviteToLobby (6621) uses header sender
+        CHECK(receiver.hub.on_push(steam_lobbies::ClientChatInvite,
+                                   chat_invite_push(kOwnerId, invited_lobby, kPeerId, steam_lobbies::ChatRoomTypeLobby, 0)));
+        inv_got = pump(receiver.hub);
+        CHECK(inv_got.size() == 1 && as<LobbyInvite_t>(inv_got[0]).m_ulGameID == kAppId);
+
+        CHECK(receiver.hub.on_push(steam_lobbies::InviteToLobby,
+                                   steam_lobbies::invite_body(0, invited_lobby, kOwnerId), kPeerId));
+        inv_got = pump(receiver.hub);
+        CHECK(inv_got.size() == 1 && inv_got[0].callback == CallbackLobbyInvite);
+        note = as<LobbyInvite_t>(inv_got[0]);
+        CHECK(note.m_ulSteamIDUser == kPeerId && note.m_ulSteamIDLobby == invited_lobby && note.m_ulGameID == kAppId);
+        CHECK(receiver.hub.on_push(steam_lobbies::InviteToLobby,
+                                   steam_lobbies::invite_body(kAppId + 1, invited_lobby, kOwnerId), kPeerId) &&
+              pump(receiver.hub).empty());
+
+        // Accepting an invite queues GameLobbyJoinRequested_t for the game to join
+        CHECK(receiver.hub.accept_invite(invited_lobby, kPeerId));
+        auto join_got = pump(receiver.hub);
+        CHECK(join_got.size() == 1 && join_got[0].callback == CallbackGameLobbyJoinRequested && join_got[0].data.size() == 16);
+        auto req = as<GameLobbyJoinRequested_t>(join_got[0]);
+        CHECK(req.m_steamIDLobby == invited_lobby && req.m_steamIDFriend == kPeerId);
+
+        // Direct friend join without a friend id (0) is allowed; lobby 0 is rejected
+        CHECK(receiver.hub.accept_invite(invited_lobby, 0));
+        join_got = pump(receiver.hub);
+        CHECK(join_got.size() == 1 && as<GameLobbyJoinRequested_t>(join_got[0]).m_steamIDFriend == 0);
+        CHECK(!receiver.hub.accept_invite(0, kPeerId) && pump(receiver.hub).empty());
+
+        // Inactive or torn-down taps ignore accept_invite
+        receiver.hub.set(nullptr);
+        CHECK(!receiver.hub.accept_invite(invited_lobby, kPeerId));
+    }
+    {
+        Rig idle_inv(false);
+        CHECK(!idle_inv.hub.accept_invite(0x1100001000088ull, kPeerId) && idle_inv.svc->queue().pending() == 0);
+    }
 
     // Nothing is queued for a game that is not reading launcher callbacks.
     Rig idle(false);

@@ -33,8 +33,9 @@
 
 namespace steam_lobbies {
 
-// EMsg values from enums_clientserver.proto (k_EMsgClientMMS*).
+// EMsg values from enums_clientserver.proto (k_EMsgClientChatInvite and k_EMsgClientMMS*)
 enum : uint32_t {
+    ClientChatInvite = 800,
     CreateLobby = 6601, CreateLobbyResponse = 6602,
     JoinLobby = 6603, JoinLobbyResponse = 6604,
     LeaveLobby = 6605, LeaveLobbyResponse = 6606,
@@ -48,6 +49,8 @@ enum : uint32_t {
     InviteToLobby = 6621, SetLobbyLinked = 6624,
     GetLobbyStatus = 6626, GetLobbyStatusResponse = 6627,
 };
+// EChatRoomType value for lobby chat invites (CMsgClientChatInvite.chatroom_type)
+enum : int32_t { ChatRoomTypeLobby = 3 };
 
 // ELobbyType / ELobbyFilterType / ELobbyComparison, as the game passes them.
 // ELobbyComparison is signed and centred on Equal: -2..3, not 0..5.
@@ -333,10 +336,44 @@ inline Membership parse_membership(const std::string& body, bool joined) {
     }
     return out;
 }
-// CMsgClientMMSInviteToLobby: app_id (1), steam_id_lobby (2),
-// steam_id_user_invited (3).
+// Incoming lobby invite fields normalized from CMsgClientChatInvite (800) or
+// CMsgClientMMSInviteToLobby (6621: app_id=1, steam_id_lobby=2, steam_id_user_invited=3).
+struct Invite {
+    uint32_t app_id = 0;
+    uint64_t steam_id_lobby = 0;
+    uint64_t steam_id_user_invited = 0;
+    uint64_t steam_id_sender = 0;
+    int32_t chatroom_type = 0;
+    uint64_t game_id = 0;
+};
 inline std::string invite_body(uint32_t appid, uint64_t lobby, uint64_t invitee) {
     std::string b; pb_u(b, 1, appid); pb_fixed64(b, 2, lobby); pb_fixed64(b, 3, invitee); return b;
+}
+inline Invite parse_invite(const std::string& body, uint64_t header_sender = 0) {
+    Invite out;
+    out.steam_id_sender = header_sender;
+    for (auto& f : pb_parse(body)) {
+        if (f.f == 1 && f.wt == 0) out.app_id = uint32_t(f.u);
+        else if (f.f == 2 && (f.wt == 1 || f.wt == 0)) out.steam_id_lobby = f.u;
+        else if (f.f == 3 && (f.wt == 1 || f.wt == 0)) out.steam_id_user_invited = f.u;
+    }
+    return out;
+}
+// CMsgClientChatInvite (EMsg 800): steam_id_invited (1), steam_id_chat (2),
+// steam_id_patron (3), chatroom_type (4, 3 == Lobby), game_id (7).
+inline Invite parse_chat_invite(const std::string& body) {
+    Invite out;
+    for (auto& f : pb_parse(body)) {
+        if (f.f == 1 && (f.wt == 1 || f.wt == 0)) out.steam_id_user_invited = f.u;
+        else if (f.f == 2 && (f.wt == 1 || f.wt == 0)) out.steam_id_lobby = f.u;
+        else if (f.f == 3 && (f.wt == 1 || f.wt == 0)) out.steam_id_sender = f.u;
+        else if (f.f == 4 && f.wt == 0) out.chatroom_type = int32_t(f.u);
+        else if (f.f == 7 && (f.wt == 1 || f.wt == 0)) {
+            out.game_id = f.u;
+            out.app_id = uint32_t(f.u & 0xFFFFFFu);
+        }
+    }
+    return out;
 }
 // CMsgClientMMSGetLobbyStatus: app_id (1), steam_id_lobby (2),
 // claim_membership (3), claim_ownership (4).

@@ -120,6 +120,8 @@ jobs:
           /tmp/steam-lobbies-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_matchmaking_test.cpp -o /tmp/steam-matchmaking-test
           /tmp/steam-matchmaking-test
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_a2s_test.cpp -o /tmp/steam-a2s-test
+          /tmp/steam-a2s-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_host_test.cpp -o /tmp/steam-host-test
           /tmp/steam-host-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/steam_ownership_gate_test.cpp -o /tmp/steam-ownership-gate-test
