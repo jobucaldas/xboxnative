@@ -29,6 +29,7 @@
 #include "tls_slot0.h"
 #include "guest_watchdog.h"   // contained_fault: which exceptions are real crashes
 #include "../../uwph/shell32/folder_chain.h" // launch.h uses folder_chain:: at global scope; include before the namespace
+#include "../../uwph/shell32/sh_dir.h" // global-scope Win32 ABI adapter for shell32 recursive directory creation
 namespace play_runtime {
 constexpr DWORD missingException=0xe0520001, exitException=0xe0520002;
 struct Module {
@@ -2630,6 +2631,8 @@ static uintptr_t resolve(const char* dll,const char* name,WORD ordinal) {
     }
     // Folder CSIDLs answer as the guest's known-folder route does (uwph/shell32).
     if(name && key=="shell32.dll" && !strcmp(name,"SHGetSpecialFolderPathW")) {record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return (uintptr_t)&shell_folder::getSpecialFolderPathW;}
+    if(name && key=="shell32.dll" && !strcmp(name,"SHCreateDirectoryExW")) {record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return (uintptr_t)&shell_dir::createDirectoryExW;}
+    if(name && key=="shell32.dll" && !strcmp(name,"SHCreateDirectoryExA")) {record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return (uintptr_t)&shell_dir::createDirectoryExA;}
     if(auto graphics=play_graphics::resolve(dll,name,ordinal)){record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return graphics;}
     if(name && (key=="kernel32.dll"||key=="kernelbase.dll"||key=="ntdll.dll"||key.find("api-ms-win-core-")==0)) if(auto p=processApi(name)) {record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return p;}
     if(name && (key=="ole32.dll"||key=="combase.dll"||key.find("api-ms-win-core-com-l1-")==0)) {

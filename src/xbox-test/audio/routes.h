@@ -1,7 +1,11 @@
 #pragma once
+#include <cstdint>
+#include <cstring>
 #include <string>
+#ifdef _WIN32
 #include "mm_timer.h"
 #include "joystick.h"
+#endif
 // Native x64 audio exports, plus PlaySoundA as the ANSI conversion to a native
 // PlaySoundW. No success stubs or fabricated device counters. The joystick family
 // (joystick.h) answers for the driver-less console; it is not a native export.
@@ -32,6 +36,25 @@ static const char* const com_symbols[]={
 };
 constexpr unsigned com_count=sizeof(com_symbols)/sizeof(com_symbols[0]);
 constexpr unsigned import_count=wave_count+com_count;
+template <typename Lookup>
+inline uintptr_t resolve_mm_time(const char* dll,const char* name,Lookup&& lookup) {
+    if(!dll||!name)return 0;
+    auto ci_eq=[](const char* a,const char* b) {
+        while(*a&&*b) {
+            unsigned char ca=static_cast<unsigned char>(*a++),cb=static_cast<unsigned char>(*b++);
+            if(ca>='A'&&ca<='Z')ca+=32;
+            if(cb>='A'&&cb<='Z')cb+=32;
+            if(ca!=cb)return false;
+        }
+        return *a==*b;
+    };
+    if(!ci_eq(dll,"api-ms-win-mm-time-l1-1-0.dll"))return 0;
+    if(!strcmp(name,"timeBeginPeriod")||!strcmp(name,"timeEndPeriod")||
+       !strcmp(name,"timeGetDevCaps")||!strcmp(name,"timeGetTime"))
+        return lookup(name);
+    return 0;
+}
+#ifdef _WIN32
 inline uintptr_t native(const char* name) {
     // Retain the module while mapped IATs contain its addresses.
     static HMODULE module=LoadLibraryExW(L"winmm.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -51,7 +74,10 @@ inline BOOL WINAPI play_sound_a(LPCSTR sound,HMODULE module,DWORD flags) {
     return wide(name.c_str(),module,flags);
 }
 inline uintptr_t resolve(const char* dll,const char* name) {
-    if(!name||_stricmp(dll,"winmm.dll"))return 0;
+    if(!dll||!name)return 0;
+    if(!_stricmp(dll,"api-ms-win-mm-time-l1-1-0.dll"))
+        return resolve_mm_time(dll,name,[](const char* s){return native(s);});
+    if(_stricmp(dll,"winmm.dll"))return 0;
     for(auto symbol:wave_symbols)if(!strcmp(symbol,name)) {
         uintptr_t p=native(name);
         if(!p&&!strcmp(name,"PlaySoundA")&&native("PlaySoundW"))p=reinterpret_cast<uintptr_t>(&play_sound_a);
@@ -78,4 +104,5 @@ inline void discover(void (*log)(const char*)) {
     }
     snprintf(line,sizeof line,"AUD IMPORTS total=%u resolved=%u missing=%u",import_count,import_count-missing-com_missing,missing+com_missing);log(line);
 }
+#endif
 }

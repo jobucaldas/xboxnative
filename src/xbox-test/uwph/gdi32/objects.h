@@ -7,6 +7,9 @@
 // Semantics follow Wine 10 win32u (bitmap.c, dc.c, region.c, dib.c); text
 // rasterization and colour profiles are not provided.
 #include <windows.h>
+#include <cstddef>
+#include <climits>
+#include <cmath>
 #include <cstring>
 #include <cwchar>
 #include <cstdint>
@@ -17,17 +20,29 @@
 #include <algorithm>
 
 namespace gdi32_core {
-enum class Kind { Bitmap, Brush, Font, Region, MemoryDc, DisplayDc };
+// Desktop GDI constants (the UWP SDK hides them under WINAPI_FAMILY_APP)
+constexpr int kTransparent = 1, kOpaque = 2;
+constexpr COLORREF kClrInvalid = 0xFFFFFFFFu;
+constexpr UINT kGdiError = 0xFFFFFFFFu;
+constexpr UINT kTaLeft = 0;
+constexpr int kPsSolid = 0, kPsNull = 5, kPsInsideFrame = 6;
+
+enum class Kind { Bitmap, Brush, Font, Region, Pen, MemoryDc, DisplayDc };
 struct Object {
     Kind kind;
     bool stock=false;                 // default DC objects: shared, never freed
+    bool hollow=false;                // NULL_BRUSH / NULL_PEN: draw/fill is a no-op
     // Bitmap: width/height/bpp, top-down rows of `stride` bytes at `bits`.
     int width=0,height=0,bpp=0,stride=0;bool topDown=false;BYTE* bits=nullptr;std::vector<BYTE> storage;bool section=false;
-    COLORREF color=0;                 // brush
+    COLORREF color=0;                 // brush / pen
+    UINT penStyle=0; int penWidth=0;  // pen
     LOGFONTW font{};                  // font
     std::vector<RECT> rects;          // region: disjoint rectangles
     Object* selectedBitmap=nullptr;   // memory DC
-    HGDIOBJ selectedBrush=nullptr,selectedFont=nullptr;
+    HGDIOBJ selectedBrush=nullptr,selectedFont=nullptr,selectedPen=nullptr;
+    int bkMode=kOpaque;
+    COLORREF bkColor=RGB(255,255,255),textColor=RGB(0,0,0);
+    UINT textAlign=kTaLeft;
     int selections=0;                 // bitmap selected into a DC
 };
 inline std::recursive_mutex objectsM;
@@ -37,15 +52,17 @@ inline Object* find(HGDIOBJ h,Kind kind) {
 }
 inline Object* any(HGDIOBJ h){auto it=objects.find(h);return it==objects.end()?nullptr:it->second.get();}
 inline HGDIOBJ add(std::unique_ptr<Object> o){void* h=o.get();objects.emplace(h,std::move(o));return (HGDIOBJ)h;}
-// A new memory DC holds the stock 1x1 bitmap, white brush and system font, so
-// the first SelectObject of each kind returns a real (stock) handle, as on Windows.
+// A new memory DC holds the stock 1x1 bitmap, white brush, system font and black pen,
+// so the first SelectObject of each kind returns a real (stock) handle, as on Windows.
 inline Object* stock(Kind kind) {
-    static Object* objectsByKind[3]{};int i=kind==Kind::Bitmap?0:kind==Kind::Brush?1:2;
+    static Object* objectsByKind[4]{};
+    int i=kind==Kind::Bitmap?0:kind==Kind::Brush?1:kind==Kind::Font?2:3;
     if(!objectsByKind[i]) {
         auto o=std::make_unique<Object>();o->kind=kind;o->stock=true;
         if(kind==Kind::Bitmap){o->width=o->height=1;o->bpp=32;o->stride=4;o->topDown=true;o->storage.assign(4,0);o->bits=o->storage.data();}
         if(kind==Kind::Brush)o->color=RGB(255,255,255);
         if(kind==Kind::Font){wcscpy_s(o->font.lfFaceName,L"System");o->font.lfHeight=16;o->font.lfWeight=FW_BOLD;}
+        if(kind==Kind::Pen){o->penStyle=kPsSolid;o->penWidth=0;o->color=RGB(0,0,0);}
         objectsByKind[i]=o.get();add(std::move(o));
     }
     return objectsByKind[i];
@@ -106,7 +123,8 @@ inline int WINAPI get_dibits(HDC,HBITMAP h,UINT start,UINT lines,void* out,BITMA
 inline HDC WINAPI create_compatible_dc(HDC) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto o=std::make_unique<Object>();o->kind=Kind::MemoryDc;
-    o->selectedBitmap=stock(Kind::Bitmap);o->selectedBrush=stock(Kind::Brush);o->selectedFont=stock(Kind::Font);
+    o->selectedBitmap=stock(Kind::Bitmap);o->selectedBrush=stock(Kind::Brush);
+    o->selectedFont=stock(Kind::Font);o->selectedPen=stock(Kind::Pen);
     return (HDC)add(std::move(o));
 }
 // Only the display driver exists ("DISPLAY" or \\.\DISPLAY1).
@@ -115,13 +133,14 @@ inline HDC WINAPI create_dc_w(LPCWSTR driver,LPCWSTR device,LPCWSTR,const void*)
     if(!display(driver)&&!display(device)){SetLastError(ERROR_INVALID_PARAMETER);return nullptr;}
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto o=std::make_unique<Object>();o->kind=Kind::DisplayDc;
-    o->selectedBrush=stock(Kind::Brush);o->selectedFont=stock(Kind::Font);
+    o->selectedBrush=stock(Kind::Brush);o->selectedFont=stock(Kind::Font);o->selectedPen=stock(Kind::Pen);
     return (HDC)add(std::move(o));
 }
 inline BOOL WINAPI delete_dc(HDC h) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto d=any(h);if(!d||(d->kind!=Kind::MemoryDc&&d->kind!=Kind::DisplayDc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
     if(d->selectedBitmap&&!d->selectedBitmap->stock)--d->selectedBitmap->selections;
+    if(auto pen=any(d->selectedPen);pen&&!pen->stock)--pen->selections;
     objects.erase(h);return TRUE;
 }
 inline HGDIOBJ WINAPI select_object(HDC dc,HGDIOBJ h) {
@@ -136,9 +155,61 @@ inline HGDIOBJ WINAPI select_object(HDC dc,HGDIOBJ h) {
     }
     case Kind::Brush:{auto old=d->selectedBrush;d->selectedBrush=h;return old;}
     case Kind::Font:{auto old=d->selectedFont;d->selectedFont=h;return old;}
+    case Kind::Pen:{
+        auto old=any(d->selectedPen);
+        if(old&&!old->stock)--old->selections;
+        auto oldHandle=d->selectedPen;
+        d->selectedPen=h;
+        if(!o->stock)++o->selections;
+        return oldHandle;
+    }
     case Kind::Region:return (HGDIOBJ)(ULONG_PTR)(o->rects.empty()?NULLREGION:o->rects.size()==1?SIMPLEREGION:COMPLEXREGION);
     default:SetLastError(ERROR_INVALID_HANDLE);return nullptr;
     }
+}
+inline Object* dc_obj(HDC dc){auto o=any(dc);return (o&&(o->kind==Kind::MemoryDc||o->kind==Kind::DisplayDc))?o:nullptr;}
+inline int WINAPI set_bk_mode(HDC dc,int mode) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return 0;}
+    if(mode!=kTransparent&&mode!=kOpaque){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
+    int old=d->bkMode;d->bkMode=mode;return old;
+}
+inline int WINAPI get_bk_mode(HDC dc) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return 0;}
+    return d->bkMode;
+}
+inline COLORREF WINAPI set_bk_color(HDC dc,COLORREF color) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return kClrInvalid;}
+    if(color==kClrInvalid){SetLastError(ERROR_INVALID_PARAMETER);return kClrInvalid;}
+    COLORREF old=d->bkColor;d->bkColor=color;return old;
+}
+inline COLORREF WINAPI get_bk_color(HDC dc) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return kClrInvalid;}
+    return d->bkColor;
+}
+inline COLORREF WINAPI set_text_color(HDC dc,COLORREF color) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return kClrInvalid;}
+    if(color==kClrInvalid){SetLastError(ERROR_INVALID_PARAMETER);return kClrInvalid;}
+    COLORREF old=d->textColor;d->textColor=color;return old;
+}
+inline COLORREF WINAPI get_text_color(HDC dc) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return kClrInvalid;}
+    return d->textColor;
+}
+inline UINT WINAPI set_text_align(HDC dc,UINT align) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return kGdiError;}
+    UINT old=d->textAlign;d->textAlign=align;return old;
+}
+inline UINT WINAPI get_text_align(HDC dc) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return kGdiError;}
+    return d->textAlign;
 }
 inline BOOL WINAPI delete_object(HGDIOBJ h) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
@@ -184,10 +255,104 @@ inline BOOL WINAPI stretch_blt(HDC dst,int x,int y,int w,int h,HDC src,int sx,in
     return TRUE;
 }
 
-// The UWP SDK hides DIBSECTION: its documented Win64 layout.
+inline DWORD color_to_bgra(COLORREF c){return (DWORD(GetRValue(c))<<16)|(DWORD(GetGValue(c))<<8)|DWORD(GetBValue(c));}
+inline void draw_pixel(Object* b,int x,int y,DWORD bgra) {
+    if(!b||!b->bits||b->bpp!=32||x<0||y<0||x>=b->width||y>=b->height)return;
+    int row=b->topDown?y:b->height-1-y;
+    ((DWORD*)(b->bits+size_t(row)*b->stride))[x]=bgra;
+}
+inline void draw_line(Object* b,int x0,int y0,int x1,int y1,DWORD bgra) {
+    auto in_bounds=[b](int x,int y){return x>=0&&y>=0&&x<b->width&&y<b->height;};
+    if(!in_bounds(x0,y0)||!in_bounds(x1,y1)) {
+        double t0=0.0,t1=1.0;
+        const double dx=double(x1)-double(x0),dy=double(y1)-double(y0);
+        auto clip=[&](double p,double q)->bool {
+            if(p==0.0)return q>=0.0;
+            const double r=q/p;
+            if(p<0.0){if(r>t1)return false;if(r>t0)t0=r;}
+            else{if(r<t0)return false;if(r<t1)t1=r;}
+            return true;
+        };
+        if(!clip(-dx,double(x0))||!clip(dx,double(b->width-1)-double(x0))||
+           !clip(-dy,double(y0))||!clip(dy,double(b->height-1)-double(y0)))return;
+        const double ox=double(x0),oy=double(y0);
+        x0=std::clamp(int(std::llround(ox+t0*dx)),0,b->width-1);
+        y0=std::clamp(int(std::llround(oy+t0*dy)),0,b->height-1);
+        x1=std::clamp(int(std::llround(ox+t1*dx)),0,b->width-1);
+        y1=std::clamp(int(std::llround(oy+t1*dy)),0,b->height-1);
+    }
+    int64_t cx=x0,cy=y0,tx=x1,ty=y1;
+    const int64_t dx=cx<tx?tx-cx:cx-tx,dy=-(cy<ty?ty-cy:cy-ty);
+    const int64_t sx=cx<tx?1:-1,sy=cy<ty?1:-1;
+    int64_t err=dx+dy;
+    for(;;) {
+        draw_pixel(b,int(cx),int(cy),bgra);
+        if(cx==tx&&cy==ty)break;
+        const int64_t e2=2*err;
+        if(e2>=dy){err+=dy;cx+=sx;}
+        if(e2<=dx){err+=dx;cy+=sy;}
+    }
+}
+inline BOOL WINAPI rectangle(HDC dc,int left,int top,int right,int bottom) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto o=any(dc);if(!dc||(o&&o->kind!=Kind::MemoryDc&&o->kind!=Kind::DisplayDc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
+    auto d=find(dc,Kind::MemoryDc);auto b=d?d->selectedBitmap:nullptr;
+    if(!b){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
+    const int64_t lx=std::min<int64_t>(left,right),rx=std::max<int64_t>(left,right);
+    const int64_t ty=std::min<int64_t>(top,bottom),by=std::max<int64_t>(top,bottom);
+    if(lx==rx||ty==by)return TRUE;
+    auto pen=any(d->selectedPen),brush=any(d->selectedBrush);
+    const bool draw_pen=pen&&pen->kind==Kind::Pen&&!pen->hollow;
+    const bool fill_brush=brush&&brush->kind==Kind::Brush&&!brush->hollow;
+    if(fill_brush) {
+        const DWORD fill=color_to_bgra(brush->color);
+        const int64_t inset=draw_pen?1:0;
+        const int64_t fx0=std::max<int64_t>(0,lx+inset),fx1=std::min<int64_t>(b->width,rx-inset);
+        const int64_t fy0=std::max<int64_t>(0,ty+inset),fy1=std::min<int64_t>(b->height,by-inset);
+        for(int64_t py=fy0;py<fy1;++py)for(int64_t px=fx0;px<fx1;++px)draw_pixel(b,int(px),int(py),fill);
+    }
+    if(draw_pen) {
+        const DWORD edge=color_to_bgra(pen->color);
+        const int64_t ex0=std::max<int64_t>(0,lx),ex1=std::min<int64_t>(b->width,rx);
+        const int64_t ey0=std::max<int64_t>(0,ty),ey1=std::min<int64_t>(b->height,by);
+        if(ex0<ex1) {
+            if(ty>=0&&ty<b->height)for(int64_t px=ex0;px<ex1;++px)draw_pixel(b,int(px),int(ty),edge);
+            if(by-1>ty&&by-1>=0&&by-1<b->height)for(int64_t px=ex0;px<ex1;++px)draw_pixel(b,int(px),int(by-1),edge);
+        }
+        if(ey0<ey1) {
+            if(lx>=0&&lx<b->width)for(int64_t py=ey0;py<ey1;++py)draw_pixel(b,int(lx),int(py),edge);
+            if(rx-1>lx&&rx-1>=0&&rx-1<b->width)for(int64_t py=ey0;py<ey1;++py)draw_pixel(b,int(rx-1),int(py),edge);
+        }
+    }
+    return TRUE;
+}
+inline BOOL WINAPI polyline(HDC dc,const POINT* pts,int count) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto o=any(dc);if(!dc||(o&&o->kind!=Kind::MemoryDc&&o->kind!=Kind::DisplayDc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
+    if(count<2||!pts){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    auto d=find(dc,Kind::MemoryDc);auto b=d?d->selectedBitmap:nullptr;
+    if(!b){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
+    auto pen=any(d->selectedPen);
+    if(pen&&pen->kind==Kind::Pen&&!pen->hollow) {
+        const DWORD edge=color_to_bgra(pen->color);
+        for(int i=0;i+1<count;++i)draw_line(b,pts[i].x,pts[i].y,pts[i+1].x,pts[i+1].y,edge);
+    }
+    return TRUE;
+}
+inline BOOL WINAPI text_out_w(HDC dc,int,int,LPCWSTR text,int count) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto o=any(dc);if(!dc||(o&&o->kind!=Kind::MemoryDc&&o->kind!=Kind::DisplayDc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
+    if(count<0||(count>0&&!text)){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    if(!dc_bitmap(dc)){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
+    return TRUE;
+}
+
+// The UWP SDK hides DIBSECTION and LOGPEN: their documented Win64 layouts
 struct DibSection { BITMAP dsBm; BITMAPINFOHEADER dsBmih; DWORD dsBitfields[3]; HANDLE dshSection; DWORD dsOffset; };
 static_assert(sizeof(DibSection)==104,"DIBSECTION layout");
-// ---- GetObject: BITMAP (or DIBSECTION for sections), LOGBRUSH, LOGFONT.
+struct LogPen { UINT lopnStyle; POINT lopnWidth; COLORREF lopnColor; };
+static_assert(sizeof(LogPen)==16,"LOGPEN layout");
+// ---- GetObject: BITMAP (or DIBSECTION for sections), LOGBRUSH, LOGPEN, LOGFONT
 // Unknown handles return 0 without touching the output (Wine win32u).
 inline int get_object(HGDIOBJ h,int size,void* out,bool wide) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
@@ -201,13 +366,21 @@ inline int get_object(HGDIOBJ h,int size,void* out,bool wide) {
             hd.biHeight=o->topDown?-o->height:o->height;hd.biPlanes=1;hd.biBitCount=32;hd.biCompression=BI_RGB;
             hd.biSizeImage=DWORD(o->stride*o->height);memcpy(out,&ds,sizeof ds);return sizeof ds;
         }
-        if(!out)return sizeof bm;if(size<int(sizeof bm))return 0;
+        if(!out)return sizeof bm;
+        if(size<int(sizeof bm))return 0;
         memcpy(out,&bm,sizeof bm);return sizeof bm;
     }
     case Kind::Brush: {
         LOGBRUSH lb{BS_SOLID,o->color,0};
-        if(!out)return sizeof lb;if(size<int(sizeof lb))return 0;
+        if(!out)return sizeof lb;
+        if(size<int(sizeof lb))return 0;
         memcpy(out,&lb,sizeof lb);return sizeof lb;
+    }
+    case Kind::Pen: {
+        LogPen lp{o->penStyle,{o->penWidth,0},o->color};
+        if(!out)return sizeof lp;
+        if(size<int(sizeof lp))return 0;
+        memcpy(out,&lp,sizeof lp);return sizeof lp;
     }
     case Kind::Font: {
         // A font may be read partially (a prefix of LOGFONT), but never with a
@@ -215,7 +388,13 @@ inline int get_object(HGDIOBJ h,int size,void* out,bool wide) {
         if(out&&size<=0)return 0;
         if(wide){int n=std::min(size,int(sizeof(LOGFONTW)));if(!out)return sizeof(LOGFONTW);memcpy(out,&o->font,size_t(n));return n;}
         LOGFONTA a{};memcpy(&a,&o->font,offsetof(LOGFONTA,lfFaceName));
-        WideCharToMultiByte(CP_ACP,0,o->font.lfFaceName,-1,a.lfFaceName,LF_FACESIZE,nullptr,nullptr);
+        const size_t wlen=wcsnlen(o->font.lfFaceName,LF_FACESIZE-1);
+        for(size_t k=wlen;k>0;--k) {
+            if(k<wlen&&o->font.lfFaceName[k-1]>=0xD800&&o->font.lfFaceName[k-1]<=0xDBFF&&
+               o->font.lfFaceName[k]>=0xDC00&&o->font.lfFaceName[k]<=0xDFFF) continue;
+            int n=WideCharToMultiByte(CP_ACP,0,o->font.lfFaceName,int(k),a.lfFaceName,LF_FACESIZE-1,nullptr,nullptr);
+            if(n>0){a.lfFaceName[n]='\0';break;}
+        }
         int n=std::min(size,int(sizeof a));if(!out)return sizeof a;memcpy(out,&a,size_t(n));return n;
     }
     default: return 0;
@@ -224,31 +403,68 @@ inline int get_object(HGDIOBJ h,int size,void* out,bool wide) {
 inline int WINAPI get_object_a(HGDIOBJ h,int size,void* out){return get_object(h,size,out,false);}
 inline int WINAPI get_object_w(HGDIOBJ h,int size,void* out){return get_object(h,size,out,true);}
 
-// ---- Brushes, fonts (no rasterizer: text measurement is refused)
+// ---- Brushes, pens, fonts (no rasterizer: text measurement is refused)
 inline HBRUSH WINAPI create_solid_brush(COLORREF c) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto o=std::make_unique<Object>();o->kind=Kind::Brush;o->color=c;return (HBRUSH)add(std::move(o));
 }
+inline HPEN WINAPI create_pen(int style,int width,COLORREF color) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto o=std::make_unique<Object>();o->kind=Kind::Pen;
+    if(style<kPsSolid||style>kPsInsideFrame)style=kPsSolid;
+    if(style==kPsNull){o->penStyle=kPsNull;o->penWidth=0;o->color=0;o->hollow=true;}
+    else{
+        const int64_t abs_w=width<0?-int64_t(width):int64_t(width);
+        o->penStyle=UINT(style);o->penWidth=abs_w>INT_MAX?INT_MAX:int(abs_w);o->color=color;
+    }
+    return (HPEN)add(std::move(o));
+}
 inline HFONT WINAPI create_font_indirect_w(const LOGFONTW* f) {
     if(!f){SetLastError(ERROR_INVALID_PARAMETER);return nullptr;}
     std::lock_guard<std::recursive_mutex> l(objectsM);
-    auto o=std::make_unique<Object>();o->kind=Kind::Font;o->font=*f;return (HFONT)add(std::move(o));
+    auto o=std::make_unique<Object>();o->kind=Kind::Font;o->font=*f;
+    o->font.lfFaceName[LF_FACESIZE-1]=L'\0';
+    return (HFONT)add(std::move(o));
 }
-// Stock objects (Wine win32u/gdiobj.c stock table): the six brushes and the
-// fonts, as registry objects created once and never deleted. Stock pens and
-// the default palette have no object kind here and return NULL.
+inline HFONT WINAPI create_font_indirect_a(const LOGFONTA* f) {
+    if(!f){SetLastError(ERROR_INVALID_PARAMETER);return nullptr;}
+    static_assert(offsetof(LOGFONTA,lfFaceName)==offsetof(LOGFONTW,lfFaceName),"LOGFONT prefix layout");
+    LOGFONTW w{};
+    memcpy(&w,f,offsetof(LOGFONTA,lfFaceName));
+    const size_t len=strnlen(f->lfFaceName,LF_FACESIZE);
+    if(len>0) {
+        wchar_t tmp[LF_FACESIZE+1]{};
+        int n=MultiByteToWideChar(CP_ACP,0,f->lfFaceName,int(len),tmp,LF_FACESIZE);
+        if(n>0) {
+            int copy=std::min(n,LF_FACESIZE-1);
+            if(n>copy&&copy>0&&tmp[copy-1]>=0xD800&&tmp[copy-1]<=0xDBFF)--copy;
+            memcpy(w.lfFaceName,tmp,size_t(copy)*sizeof(wchar_t));
+            w.lfFaceName[copy]=L'\0';
+        }
+    }
+    w.lfFaceName[LF_FACESIZE-1]=L'\0';
+    return create_font_indirect_w(&w);
+}
+// Stock objects (Wine win32u/gdiobj.c stock table): the brushes, pens, and
+// fonts, as registry objects created once and never deleted. The default
+// palette has no object kind here and returns NULL.
 inline HGDIOBJ WINAPI get_stock_object(int index) {
     static const COLORREF brushes[]={RGB(255,255,255),RGB(192,192,192),RGB(128,128,128),RGB(64,64,64),RGB(0,0,0)};
     static HGDIOBJ table[20]={};
     std::lock_guard<std::recursive_mutex> l(objectsM);
     if(index<0||index>=20)return nullptr;
     if(table[index])return table[index];
-    // A DC's default brush and font are these stock objects (WHITE_BRUSH, SYSTEM_FONT).
+    // A DC's default brush, pen and font are these stock objects (WHITE_BRUSH, BLACK_PEN, SYSTEM_FONT)
     if(index==0)return table[index]=(HGDIOBJ)stock(Kind::Brush);
+    if(index==7)return table[index]=(HGDIOBJ)stock(Kind::Pen);
     if(index==13)return table[index]=(HGDIOBJ)stock(Kind::Font);
     auto o=std::make_unique<Object>();o->stock=true;
     if(index<=4){o->kind=Kind::Brush;o->color=brushes[index];}
-    else if(index==5||index==18){o->kind=Kind::Brush;o->color=index==18?RGB(255,255,255):0;} // NULL_BRUSH, DC_BRUSH
+    else if(index==5||index==18){o->kind=Kind::Brush;o->color=index==18?RGB(255,255,255):0;o->hollow=index==5;} // NULL_BRUSH, DC_BRUSH
+    else if(index==6||index==8||index==19){ // WHITE_PEN, NULL_PEN, DC_PEN
+        o->kind=Kind::Pen;o->penStyle=index==8?kPsNull:kPsSolid;o->penWidth=0;
+        o->color=index==6?RGB(255,255,255):RGB(0,0,0);o->hollow=index==8;
+    }
     else if((index>=10&&index<=14)||index==16||index==17){ // OEM/ANSI fixed/var, system, device default, system fixed, default GUI
         o->kind=Kind::Font;o->font.lfHeight=index==17?-11:16;o->font.lfWeight=index==12||index==16?700:400;
         o->font.lfCharSet=index==10?255:0;o->font.lfPitchAndFamily=(index==10||index==11||index==16)?1:2;
@@ -268,6 +484,74 @@ inline HRGN WINAPI create_rect_rgn(int l,int t,int r,int b) {
     auto o=std::make_unique<Object>();o->kind=Kind::Region;
     RECT rc{std::min(l,r),std::min(t,b),std::max(l,r),std::max(t,b)};if(!empty(rc))o->rects.push_back(rc);
     return (HRGN)add(std::move(o));
+}
+inline HRGN WINAPI create_round_rect_rgn(int left,int top,int right,int bottom,int ellipse_w,int ellipse_h) {
+    if(left>right)std::swap(left,right);
+    if(top>bottom)std::swap(top,bottom);
+    if(left==right||top==bottom)return create_rect_rgn(0,0,0,0);
+    // Win32 / Wine win32u: interior excludes the outer right/bottom edge by 1
+    --right;--bottom;
+    if(left>=right||top>=bottom)return create_rect_rgn(0,0,0,0);
+    const int64_t abs_w=ellipse_w<0?-int64_t(ellipse_w):int64_t(ellipse_w);
+    const int64_t abs_h=ellipse_h<0?-int64_t(ellipse_h):int64_t(ellipse_h);
+    const int64_t ew64=std::min(int64_t(right)-left,abs_w);
+    const int64_t eh64=std::min(int64_t(bottom)-top,abs_h);
+    constexpr int64_t kMaxRoundDim=16384;
+    if(ew64<2||eh64<2||ew64>kMaxRoundDim||eh64>kMaxRoundDim)return create_rect_rgn(left,top,right,bottom);
+
+    const int ew=int(ew64),eh=int(eh64);
+    const int a=ew-1,b=eh-1;
+    const int64_t asq=8LL*a*a,bsq=8LL*b*b;
+    int64_t dx=4LL*b*b*(1-a),dy=4LL*a*a*(1+(b%2)),err=dx+dy+int64_t(a)*a*(b%2);
+    struct Run { int y0,y1,inset; };
+    std::vector<Run> runs;
+    auto add_row=[&](int ry,int inset) {
+        if(!runs.empty()&&runs.back().inset==inset&&runs.back().y1==ry)runs.back().y1=ry+1;
+        else runs.push_back({ry,ry+1,inset});
+    };
+    int x=0,y=eh/2;
+    add_row(y,0);
+    while(x<=ew/2) {
+        const int64_t e2=2*err;
+        if(e2>=dx){++x;dx+=bsq;err+=dx;}
+        if(e2<=dy) {
+            if(y+1<eh){++y;dy+=asq;err+=dy;add_row(y,std::min(x,ew/2));}
+            else break;
+        }
+    }
+    if(y+1<eh) {
+        const int inset=std::min(x,ew/2);
+        if(!runs.empty()&&runs.back().inset==inset&&runs.back().y1==y+1)runs.back().y1=eh;
+        else runs.push_back({y+1,eh,inset});
+    }
+
+    std::lock_guard<std::recursive_mutex> lk(objectsM);
+    auto o=std::make_unique<Object>();o->kind=Kind::Region;
+    auto push_band=[&](int l,int t,int r,int bot) {
+        RECT rc{l,t,r,bot};
+        if(empty(rc))return;
+        if(!o->rects.empty()&&o->rects.back().left==rc.left&&o->rects.back().right==rc.right&&o->rects.back().bottom==rc.top)
+            o->rects.back().bottom=rc.bottom;
+        else o->rects.push_back(rc);
+    };
+    const int mirror_lo=(eh+1)/2;
+    for(auto it=runs.rbegin();it!=runs.rend();++it) {
+        const int lo=std::max(it->y0,mirror_lo),hi=it->y1;
+        if(lo<hi)push_band(left+it->inset,top+eh-hi,right-it->inset,top+eh-lo);
+    }
+    push_band(left,top+eh/2,right,bottom-eh+eh/2+1);
+    const int bot_lo=eh/2+1;
+    for(const auto& run:runs) {
+        const int lo=std::max(run.y0,bot_lo),hi=run.y1;
+        if(lo<hi)push_band(left+run.inset,bottom-eh+lo,right-run.inset,bottom-eh+hi);
+    }
+    return (HRGN)add(std::move(o));
+}
+inline BOOL WINAPI pt_in_region(HRGN hrgn,int x,int y) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto r=find(hrgn,Kind::Region);if(!r)return FALSE;
+    for(const auto& rc:r->rects)if(x>=rc.left&&x<rc.right&&y>=rc.top&&y<rc.bottom)return TRUE;
+    return FALSE;
 }
 // Subtract b from a, appending the up-to-four remaining pieces.
 inline void subtract(const RECT& a,const RECT& b,std::vector<RECT>& out) {

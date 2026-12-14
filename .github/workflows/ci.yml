@@ -76,6 +76,10 @@ jobs:
           /tmp/x86-wsa-error-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/x86-console-ini-res-ws2.cpp -o /tmp/x86-console-ini-res-ws2-test
           /tmp/x86-console-ini-res-ws2-test
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/shell32-dir-test.cpp -o /tmp/shell32-dir-test
+          /tmp/shell32-dir-test
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/audio/tests/mm-time-test.cpp -o /tmp/mm-time-test
+          /tmp/mm-time-test
           python3 -I src/xbox-test/app/tests/launch-result-test.py
           python3 -I src/xbox-test/app/tests/wine-probe-test.py
           python3 -I src/xbox-test/app/tests/fna-driver-test.py
@@ -235,6 +239,49 @@ jobs:
         run: bash src/xbox-test/uwph/host/run-reg-selftest.sh
       - name: Vulkan driver registry replaces stale entries on upgrade
         run: bash src/xbox-test/app/tests/vulkan-registry-stale.sh
+      - name: GDI32 object, pen, text, region, and drawing Wine differential
+        run: bash src/xbox-test/uwph/gdi32/test.sh
+      - name: SHLWAPI path and registry Wine regression
+        run: bash src/xbox-test/uwph/sysx/path-test.sh
+      - name: Shell32 SHCreateDirectoryExW/A Win32 Wine regression
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror -static src/xbox-test/app/tests/shell32-dir-test.cpp -o "$work/shell32-dir-test.exe"
+          result=0
+          WINEDEBUG=-all timeout -k 5s 30s wine "$work/shell32-dir-test.exe" > "$work/wine.log" 2>&1 || result=$?
+          cat "$work/wine.log"
+          (( result == 0 )) || exit "$result"
+          if grep -Eq 'wine: Unhandled (page fault|exception)' "$work/wine.log"; then
+            echo 'FAIL: Wine reported an unhandled fault despite exit 0' >&2
+            exit 1
+          fi
+      - name: Audio api-ms-win-mm-time-l1-1-0.dll Wine regression
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror -static src/xbox-test/audio/tests/mm-time-test.cpp -o "$work/mm-time-test.exe"
+          result=0
+          WINEDEBUG=-all timeout -k 5s 30s wine "$work/mm-time-test.exe" > "$work/wine.log" 2>&1 || result=$?
+          cat "$work/wine.log"
+          (( result == 0 )) || exit "$result"
+          if grep -Eq 'wine: Unhandled (page fault|exception)' "$work/wine.log"; then
+            echo 'FAIL: Wine reported an unhandled fault despite exit 0' >&2
+            exit 1
+          fi
+      - name: XInput UAP alias route contract
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror -static src/xbox-test/app/tests/xinput-uap-test.cpp -o "$work/xinput-uap-test.exe"
+          result=0
+          WINEDEBUG=-all timeout -k 5s 30s wine "$work/xinput-uap-test.exe" > "$work/wine.log" 2>&1 || result=$?
+          cat "$work/wine.log"
+          (( result == 0 )) || exit "$result"
+          if grep -Eq 'wine: Unhandled (page fault|exception)' "$work/wine.log"; then
+            echo 'FAIL: Wine reported an unhandled fault despite exit 0' >&2
+            exit 1
+          fi
       - name: Owned x86 Steam provider gate and PE32 import resolution
         run: bash src/xbox-test/app/tests/x86-steam-provider.sh
       - name: "Audio ABI contract: XAudio2 and WASAPI SDK signatures"
