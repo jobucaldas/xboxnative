@@ -46,6 +46,15 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM p){
  if(m==WM_MOVE)++moveMessages;
  return DefWindowProcW(h,m,w,p);
 }static LRESULT CALLBACK ansiProc(HWND h,UINT m,WPARAM w,LPARAM p){return DefWindowProcA(h,m,w,p);}
+static bool testBoxCalled,testBoxTextOk,testBoxCapOk;
+static UINT testBoxFlags;
+static int WINAPI testBoxPresenter(LPCWSTR t,LPCWSTR c,UINT tp){
+ testBoxCalled=true;
+ testBoxTextOk=t&&wstreq(t,L"HelloOwned");
+ testBoxCapOk=c&&wstreq(c,L"Cap");
+ testBoxFlags=tp;
+ return IDYES;
+}
 
 static LRESULT CALLBACK subclass(HWND h,UINT m,WPARAM w,LPARAM p){if(m==WM_APP)return 42;return CallWindowProcW(proc,h,m,w,p);}
 // Publishing while another thread holds the record mutex inside a window proc.
@@ -498,6 +507,250 @@ extern "C" DWORD WINAPI u32c_entry(){
  check(LookupIconIdFromDirectoryEx((BYTE*)&cdir,FALSE,100,100,0)==202);
  CDir emptyCursor{0,2,0,{}};check(LookupIconIdFromDirectoryEx((BYTE*)&emptyCursor,FALSE,20,20,0)==0);
  Dir bad{1,1,1,{{16,16,0,0,1,32,0,1}}};check(LookupIconIdFromDirectoryEx((BYTE*)&bad,TRUE,16,16,0)==0); // idReserved!=0: invalid directory.
+ // batch 4: owned-game user32 routes (window queries/placement, find/class/text, capture, menu, keys, clipboard, strings, message boxes)
+ {
+  HMODULE u32cMod=GetModuleHandleW(L"uwph-u32c.dll");
+  if(!u32cMod)u32cMod=GetModuleHandleW(L"user32.dll");
+  check(u32cMod!=nullptr);
+
+  // IntersectRect + GetWindowRect
+  {
+   RECT ra{10,20,100,80},rb{50,40,150,120},rc{};
+   check(IntersectRect(&rc,&ra,&rb)&&rc.left==50&&rc.top==40&&rc.right==100&&rc.bottom==80);
+   rc=ra;check(IntersectRect(&rc,&rc,&rb)&&rc.left==50&&rc.bottom==80);
+   RECT touch{100,20,200,80};check(!IntersectRect(&rc,&ra,&touch)&&rc.left==0&&rc.right==0);
+  }
+
+  // DisableProcessWindowsGhosting preserves LastError
+  {
+   using GhostFn=void(WINAPI*)();
+   auto ghost=u32cMod?(GhostFn)(void*)GetProcAddress(u32cMod,"DisableProcessWindowsGhosting"):nullptr;
+   check(ghost!=nullptr);
+   if(ghost){SetLastError(0x1357);ghost();check(GetLastError()==0x1357);}
+  }
+
+  // Window hierarchy, GetClassNameA, FindWindowW/ExA, WindowFromPoint, GetWindowInfo, SetWindowPlacement, GetCapture, GetLastActivePopup, SetWindowTextA, GetWindowTextLengthA, GetSystemMenu
+  {
+   WNDCLASSW ow{};ow.lpfnWndProc=DefWindowProcW;ow.lpszClassName=L"U32cOwnedTop";
+   ATOM topAtom=RegisterClassW(&ow);check(topAtom!=0);
+   WNDCLASSW cw{};cw.lpfnWndProc=DefWindowProcW;cw.lpszClassName=L"U32cOwnedChild";
+   check(RegisterClassW(&cw)!=0);
+
+   HWND owner=CreateWindowExW(WS_EX_APPWINDOW,L"U32cOwnedTop",L"Top Title",WS_OVERLAPPEDWINDOW|WS_VISIBLE,50,60,320,240,0,0,0,0);
+   check(owner!=0);
+   check(SetForegroundWindow(owner)&&GetActiveWindow()==owner);
+
+   RECT owr{};check(GetWindowRect(owner,&owr)&&owr.left==50&&owr.top==60&&owr.right==370&&owr.bottom==300);
+   WINDOWINFO wi{};
+   check(GetWindowInfo(owner,&wi)&&wi.cbSize==sizeof(WINDOWINFO));
+   check(wi.rcWindow.left==50&&wi.rcWindow.top==60&&wi.rcWindow.right==370&&wi.rcWindow.bottom==300);
+   check(wi.rcClient.left>wi.rcWindow.left&&wi.rcClient.top>wi.rcWindow.top);
+   check(wi.dwWindowStatus==WS_ACTIVECAPTION&&wi.cxWindowBorders>0&&wi.cyWindowBorders>0);
+   check(wi.atomWindowType==topAtom&&wi.wCreatorVersion==0x0400);
+
+   WINDOWINFO dwi{};check(GetWindowInfo(GetDesktopWindow(),&dwi)&&dwi.atomWindowType==0x8001);
+   SetLastError(0);check(!GetWindowInfo((HWND)0x99999,&dwi)&&GetLastError()==ERROR_INVALID_WINDOW_HANDLE);
+
+   // GetClassNameA/W + truncation + desktop #32769
+   char cna[32]{};WCHAR cnw[32]{};
+   check(GetClassNameA(owner,cna,sizeof(cna))==12&&streq(cna,"U32cOwnedTop"));
+   check(GetClassNameA(owner,cna,5)==4&&streq(cna,"U32c"));
+   check(GetClassNameW(owner,cnw,32)==12&&wstreq(cnw,L"U32cOwnedTop"));
+   check(GetClassNameA(GetDesktopWindow(),cna,sizeof(cna))==6&&streq(cna,"#32769"));
+   SetLastError(0);check(GetClassNameA((HWND)0x99999,cna,sizeof(cna))==0&&GetLastError()==ERROR_INVALID_WINDOW_HANDLE);
+
+   // SetWindowTextA + GetWindowTextLengthA
+   check(SetWindowTextA(owner,"Owned Ansi Name"));
+   check(GetWindowTextLengthA(owner)==15);
+   char ta[32]{};check(GetWindowTextA(owner,ta,sizeof(ta))==15&&streq(ta,"Owned Ansi Name"));
+   check(SetWindowTextA(owner,"")&&GetWindowTextLengthA(owner)==0);
+   check(SetWindowTextA(owner,"Owned Restored")&&GetWindowTextLengthA(owner)==14);
+
+   // Child windows + FindWindowW + FindWindowExA + WindowFromPoint + GetCapture
+   HWND c1=CreateWindowExW(0,L"U32cOwnedChild",L"Child A",WS_CHILD|WS_VISIBLE,10,10,80,40,owner,(HMENU)1,0,0);
+   HWND c2=CreateWindowExW(0,L"U32cOwnedChild",L"Child B",WS_CHILD|WS_VISIBLE,10,60,80,40,owner,(HMENU)2,0,0);
+   HWND dis=CreateWindowExW(0,L"U32cOwnedChild",L"Disabled",WS_CHILD|WS_VISIBLE|WS_DISABLED,10,110,80,40,owner,(HMENU)3,0,0);
+   HWND msg=CreateWindowExW(0,L"U32cOwnedChild",L"MsgOnly",0,0,0,10,10,HWND_MESSAGE,0,0,0);
+   check(c1&&c2&&dis&&msg);
+
+   check(FindWindowW(L"u32cownedtop",L"owned restored")==owner);
+   check(FindWindowA("U32COWNEDTOP","Owned Restored")==owner);
+   check(FindWindowW((LPCWSTR)(ULONG_PTR)topAtom,L"Owned Restored")==owner);
+   check(FindWindowW(L"",L"Owned Restored")==0);
+   check(FindWindowW(L"U32cOwnedChild",L"Child A")==0); // top-level only
+   check(FindWindowExA(owner,0,"u32cownedchild","child a")==c1);
+   check(FindWindowExW(owner,c1,L"U32cOwnedChild",L"Child B")==c2);
+   check(FindWindowExA(owner,c1,"U32cOwnedChild",0)==c2);
+   check(FindWindowExA(owner,c2,"U32cOwnedChild",0)==dis);
+   check(FindWindowExA(HWND_MESSAGE,0,"U32cOwnedChild","MsgOnly")==msg);
+
+   // Point inside c1 in screen coords hits c1; point inside disabled hits owner; offscreen hits null
+   POINT ptHit{wi.rcClient.left+20,wi.rcClient.top+20};
+   check(WindowFromPoint(ptHit)==c1);
+   POINT ptDis{wi.rcClient.left+20,wi.rcClient.top+120};
+   check(WindowFromPoint(ptDis)==owner);
+   POINT ptDesk{1919,1079};check(WindowFromPoint(ptDesk)==GetDesktopWindow());
+   POINT ptOut{-10,5};check(WindowFromPoint(ptOut)==0);
+   POINT ptOut2{1920,0};check(WindowFromPoint(ptOut2)==0);
+
+   // GetCapture + destruction clearing capture
+   check(GetCapture()==0);
+   check(SetCapture(c1)==0&&GetCapture()==c1);
+   check(SetCapture(c2)==c1&&GetCapture()==c2);
+   check(!SetCapture((HWND)0x99999)&&GetCapture()==c2);
+   check(DestroyWindow(c2)&&GetCapture()==0);
+   check(DestroyWindow(c1)&&DestroyWindow(dis)&&DestroyWindow(msg));
+
+   // SetWindowPlacement + ShowWindow max/min/restore roundtrip
+   WINDOWPLACEMENT wp{};wp.length=sizeof(wp);
+   check(GetWindowPlacement(owner,&wp)&&wp.showCmd==SW_SHOWNORMAL&&wp.rcNormalPosition.left==50&&wp.rcNormalPosition.right==370);
+   wp.showCmd=SW_SHOWMAXIMIZED;wp.rcNormalPosition={40,50,360,290};
+   check(SetWindowPlacement(owner,&wp));
+   RECT maxR{};check(GetWindowRect(owner,&maxR)&&maxR.left==0&&maxR.top==0&&maxR.right==1920&&maxR.bottom==1080);
+   check(ShowWindow(owner,SW_RESTORE));
+   check(GetWindowRect(owner,&maxR)&&maxR.left==40&&maxR.top==50&&maxR.right==360&&maxR.bottom==290);
+   WINDOWPLACEMENT badWp{};badWp.length=4;
+   SetLastError(0);check(!SetWindowPlacement(owner,&badWp)&&GetLastError()==ERROR_INVALID_PARAMETER);
+   check(!SetWindowPlacement(GetDesktopWindow(),&wp));
+
+   HWND extremeWin=CreateWindowExW(0,L"U32cOwnedTop",L"Extreme",WS_POPUP|WS_VISIBLE,2147483640,2147483640,100,100,0,0,0,0);
+   check(extremeWin!=0);
+   WINDOWINFO ewi{};check(GetWindowInfo(extremeWin,&ewi)&&ewi.rcWindow.right==2147483647&&ewi.rcWindow.bottom==2147483647);
+   check(WindowFromPoint(POINT{2147483646,2147483646})==extremeWin);
+   check(DestroyWindow(extremeWin));
+
+   // GetLastActivePopup
+   check(GetLastActivePopup(GetDesktopWindow())==GetDesktopWindow());
+   SetLastError(0);check(GetLastActivePopup((HWND)0x99999)==0&&GetLastError()==ERROR_INVALID_WINDOW_HANDLE);
+   HWND pop=CreateWindowExW(0,L"U32cOwnedTop",L"OwnedPopup",WS_POPUP|WS_VISIBLE,10,10,100,100,owner,0,0,0);
+   check(pop!=0);
+   check(GetLastActivePopup(owner)==pop);
+   check(SetActiveWindow(owner)!=0);
+   check(GetLastActivePopup(owner)==owner);
+   check(ShowWindow(pop,SW_SHOW));
+   check(GetLastActivePopup(owner)==pop);
+   check(DestroyWindow(pop));
+   check(GetLastActivePopup(owner)==owner);
+
+   // GetSystemMenu (valid, revert, no-sysmenu) and popup menu APIs
+   HMENU sys=GetSystemMenu(owner,FALSE);check(sys!=0&&GetSystemMenu(owner,FALSE)==sys);
+   check(EnableMenuItem(sys,SC_CLOSE,MF_BYCOMMAND|MF_GRAYED)==0);
+   check(GetSystemMenu(owner,TRUE)==0);
+   HMENU sys2=GetSystemMenu(owner,FALSE);check(sys2!=0&&sys2!=sys);
+   check(EnableMenuItem(sys2,SC_CLOSE,MF_BYCOMMAND)==0);
+   HWND noSys=CreateWindowExW(0,L"U32cOwnedTop",L"Plain",WS_POPUP,0,0,20,20,0,0,0,0);
+   check(noSys!=0&&GetSystemMenu(noSys,FALSE)==0&&DestroyWindow(noSys));
+   HMENU popMenu=CreatePopupMenu();check(popMenu!=0);
+   check(InsertMenuW(popMenu,0,MF_BYPOSITION,501,L"Action"));
+   check(CheckMenuItem(popMenu,501,MF_BYCOMMAND|MF_CHECKED)==MF_UNCHECKED);
+   MENUITEMINFOW mii{};mii.cbSize=sizeof(mii);mii.fMask=MIIM_STATE|MIIM_STRING;
+   WCHAR mtext[16]{};mii.dwTypeData=mtext;mii.cch=16;
+   check(GetMenuItemInfoW(popMenu,501,FALSE,&mii)&&(mii.fState&MF_CHECKED)&&wstreq(mtext,L"Action"));
+   mii.fMask=MIIM_STRING;mii.dwTypeData=(LPWSTR)L"Done";
+   check(SetMenuItemInfoW(popMenu,501,FALSE,&mii));
+   SetLastError(0);check(!TrackPopupMenu(popMenu,0,0,0,0,owner,0)&&GetLastError()==ERROR_NOT_SUPPORTED);
+   check(DeleteMenu(popMenu,501,MF_BYCOMMAND));
+   check(DestroyMenu(popMenu));
+
+   // ChangeDisplaySettingsW / ChangeDisplaySettingsExW
+   DEVMODEW dm{};dm.dmSize=sizeof(dm);
+   dm.dmFields=DM_PELSWIDTH|DM_PELSHEIGHT|DM_BITSPERPEL|DM_DISPLAYFREQUENCY;
+   dm.dmPelsWidth=1920;dm.dmPelsHeight=1080;dm.dmBitsPerPel=32;dm.dmDisplayFrequency=60;
+   check(ChangeDisplaySettingsW(&dm,CDS_TEST)==DISP_CHANGE_SUCCESSFUL);
+   dm.dmPelsWidth=1280;
+   check(ChangeDisplaySettingsW(&dm,CDS_TEST)==DISP_CHANGE_BADMODE);
+   check(ChangeDisplaySettingsW(0,0)==DISP_CHANGE_SUCCESSFUL);
+   check(ChangeDisplaySettingsExW(L"\\\\.\\NOPE",0,0,0,0)==DISP_CHANGE_BADPARAM);
+
+   check(DestroyWindow(owner));
+   check(UnregisterClassW(L"U32cOwnedChild",0));
+   check(UnregisterClassW(L"U32cOwnedTop",0));
+  }
+
+  // GetKeyNameTextA, RegisterClipboardFormatA, ToAscii/ToAsciiEx
+  {
+   char kname[32]{};
+   check(GetKeyNameTextA(0x1eL<<16,kname,sizeof(kname))==1&&streq(kname,"A"));
+   check(GetKeyNameTextA(0x1cL<<16,kname,sizeof(kname))==5&&streq(kname,"Enter"));
+   check(GetKeyNameTextA((0x1cL<<16)|(1L<<24),kname,sizeof(kname))==9&&streq(kname,"Num Enter"));
+   check(GetKeyNameTextA((0x1cL<<16)|(1L<<24),kname,4)==3&&streq(kname,"Num"));
+   check(GetKeyNameTextA(0x7fL<<16,kname,sizeof(kname))==0&&streq(kname,""));
+
+   UINT cf1=RegisterClipboardFormatA("U32cTestClipFmt");
+   UINT cf2=RegisterClipboardFormatA("u32ctestclipfmt");
+   UINT cfw=RegisterClipboardFormatW(L"U32CTESTCLIPFMT");
+   check(cf1>=0xc000&&cf1==cf2&&cf1==cfw);
+   WCHAR cfwName[32]{};
+   check(GetClipboardFormatNameW(cf1,cfwName,32)==15&&wstreq(cfwName,L"U32cTestClipFmt"));
+   SetLastError(0);check(GetClipboardFormatNameW(cf1+0x10000u,cfwName,32)==0&&GetLastError()==ERROR_INVALID_PARAMETER);
+   SetLastError(0);check(RegisterClipboardFormatA("")==0&&GetLastError()==ERROR_INVALID_NAME);
+   SetLastError(0);check(RegisterClipboardFormatA(0)==0&&GetLastError()==ERROR_INVALID_NAME);
+
+   BYTE ks[256]{};WORD ch=0x55aa;
+   check(ToAscii('A',0x1e,ks,&ch,0)==1&&ch==(WORD)'a');
+   ks[VK_SHIFT]=0x80;
+   check(ToAscii('A',0x1e,ks,&ch,0)==1&&ch==(WORD)'A');
+   ch=0xbeef;
+   check(ToAscii('A',0x801e,ks,&ch,0)==0&&ch==0xbeef); // key break returns 0 without overwriting *lpChar
+   check(ToAsciiEx(VK_F1,0x3b,ks,&ch,0,0)==0);
+  }
+
+  // LoadStringA + MessageBoxIndirectA + MessageBoxTimeoutA/W using in-memory PE32+ image
+  {
+   alignas(4) static unsigned char pe[1024];
+   for(unsigned i=0;i<sizeof(pe);++i)pe[i]=0;
+   auto pu16=[&](unsigned off,WORD v){pe[off]=BYTE(v&0xff);pe[off+1]=BYTE(v>>8);};
+   auto pu32=[&](unsigned off,DWORD v){pe[off]=BYTE(v);pe[off+1]=BYTE(v>>8);pe[off+2]=BYTE(v>>16);pe[off+3]=BYTE(v>>24);};
+   const unsigned lfanew=0x80,opt=lfanew+24,root=0x200;
+   pu16(0,0x5a4d);pu32(60,lfanew);pu32(lfanew,0x4550);pu16(lfanew+20,240);
+   pu16(opt,0x020b);pu32(opt+56,sizeof(pe));pu32(opt+108,16);pu32(opt+112+2*8,root);
+   pu16(root+14,1);pu32(root+16,6);pu32(root+20,0x80000000u|24u);
+   const unsigned bdir=root+24;pu16(bdir+14,1);pu32(bdir+16,1);pu32(bdir+20,0x80000000u|(bdir-root+24));
+   const unsigned ldir=bdir+24;pu16(ldir+14,1);pu32(ldir+16,0x409);pu32(ldir+20,ldir-root+24);
+   const unsigned dent=ldir+24,sdata=dent+16;
+   unsigned pos=sdata;
+   // slot 0: empty, slot 1: "HelloOwned"
+   pu16(pos,0);pos+=2;
+   const wchar_t* txt=L"HelloOwned";
+   pu16(pos,10);pos+=2;
+   for(unsigned i=0;i<10;++i){pu16(pos,WORD(txt[i]));pos+=2;}
+   pu32(dent,sdata);pu32(dent+4,pos-sdata);
+
+   char sb[32]{};
+   check(LoadStringA((HINSTANCE)pe,1,sb,sizeof(sb))==10&&streq(sb,"HelloOwned"));
+   check(LoadStringA((HINSTANCE)pe,1,sb,6)==5&&streq(sb,"Hello"));
+   SetLastError(0);check(LoadStringA((HINSTANCE)pe,99,sb,sizeof(sb))==0&&GetLastError()==ERROR_RESOURCE_NAME_NOT_FOUND);
+
+   using Presenter=int(WINAPI*)(LPCWSTR,LPCWSTR,UINT);
+   using SetPresenterFn=void(WINAPI*)(Presenter);
+   using MsgTimeoutAFn=int(WINAPI*)(HWND,LPCSTR,LPCSTR,UINT,WORD,DWORD);
+   using MsgTimeoutWFn=int(WINAPI*)(HWND,LPCWSTR,LPCWSTR,UINT,WORD,DWORD);
+   auto setPresenter=u32cMod?(SetPresenterFn)(void*)GetProcAddress(u32cMod,"uwph_u32c_set_message_box"):nullptr;
+   auto msgTimeoutA=u32cMod?(MsgTimeoutAFn)(void*)GetProcAddress(u32cMod,"MessageBoxTimeoutA"):nullptr;
+   auto msgTimeoutW=u32cMod?(MsgTimeoutWFn)(void*)GetProcAddress(u32cMod,"MessageBoxTimeoutW"):nullptr;
+   check(setPresenter!=nullptr&&msgTimeoutA!=nullptr&&msgTimeoutW!=nullptr);
+
+   testBoxCalled=false;testBoxTextOk=false;testBoxCapOk=false;testBoxFlags=0;
+   MSGBOXPARAMSA mbp{};mbp.cbSize=sizeof(mbp);mbp.hInstance=(HINSTANCE)pe;
+   mbp.lpszText=MAKEINTRESOURCEA(1);mbp.lpszCaption="Cap";mbp.dwStyle=MB_YESNO|MB_ICONQUESTION;
+   SetLastError(0);check(MessageBoxIndirectA(&mbp)==0&&GetLastError()==ERROR_NOT_SUPPORTED);
+   if(setPresenter){
+    setPresenter(testBoxPresenter);
+    check(MessageBoxIndirectA(&mbp)==IDYES&&testBoxCalled&&testBoxTextOk&&testBoxCapOk&&testBoxFlags==(MB_YESNO|MB_ICONQUESTION));
+    testBoxCalled=false;testBoxTextOk=false;testBoxCapOk=false;
+    MSGBOXPARAMSW mbpw{};mbpw.cbSize=sizeof(mbpw);mbpw.hInstance=(HINSTANCE)pe;
+    mbpw.lpszText=MAKEINTRESOURCEW(1);mbpw.lpszCaption=L"Cap";mbpw.dwStyle=MB_OK;
+    check(MessageBoxIndirectW(&mbpw)==IDYES&&testBoxCalled&&testBoxTextOk&&testBoxCapOk&&testBoxFlags==MB_OK);
+    testBoxCalled=false;testBoxTextOk=false;testBoxCapOk=false;
+    if(msgTimeoutA)check(msgTimeoutA(0,"HelloOwned","Cap",MB_OK,0,500)==IDYES&&testBoxCalled&&testBoxTextOk&&testBoxCapOk);
+    testBoxCalled=false;testBoxTextOk=false;testBoxCapOk=false;
+    if(msgTimeoutW)check(msgTimeoutW(0,L"HelloOwned",L"Cap",MB_OKCANCEL,0,500)==IDYES&&testBoxCalled&&testBoxTextOk&&testBoxCapOk&&testBoxFlags==MB_OKCANCEL);
+    setPresenter(nullptr);
+   }
+   mbp.cbSize=4;SetLastError(0);check(MessageBoxIndirectA(&mbp)==0&&GetLastError()==ERROR_INVALID_PARAMETER);
+   if(msgTimeoutA){SetLastError(0);check(msgTimeoutA((HWND)0x99999,"x","y",0,0,1)==0&&GetLastError()==ERROR_INVALID_WINDOW_HANDLE);}
+  }
+ }
  check(DestroyWindow(h2));check(UnregisterClassW(wc2.lpszClassName,0));
  if(failures){OutputDebugStringA("U32C TEST FAILED");return 1;}OutputDebugStringA("U32C TEST PASS class/long/property/geometry/lifecycle");return 42;
 }

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The rest of the user32 surface SDL3 (and similar frameworks) import:
 // ANSI entry points over the W records, window-state queries, clipboard and
-// message bookkeeping, and the parts with no backend here (menus, hooks,
-// painting, layered composition) answered as Wine/Windows do when the object
+// message bookkeeping, record-only popup/system menus (menu_state.h), and
+// the parts with no backend here (hooks, painting, modal menu loops,
+// layered composition) answered as Wine/Windows do when the object
 // does not exist. Included inside namespace u32c after message_queue.h.
 
 // ---- ANSI class/window creation over the W records (message payloads are
@@ -119,16 +120,32 @@ extern "C" BOOL WINAPI c_SetProcessDPIAware(){c_SetProcessDpiAwarenessInternal(1
 // The window a GetDC/BeginPaint DC belongs to (NULL for others and the screen DC).
 extern "C" HWND WINAPI c_WindowFromDC(HDC dc){std::lock_guard<std::recursive_mutex> l(mutex);for(auto& d:dcs)if((HDC)d.get()==dc)return d->hwnd;return nullptr;}
 extern "C" UINT WINAPI c_RegisterWindowMessageW(LPCWSTR s){return c_GlobalAddAtomW(s);}   // same atom table (Wine)
-extern "C" UINT WINAPI c_RegisterClipboardFormatW(LPCWSTR s){return c_GlobalAddAtomW(s);}
+#ifndef ERROR_INVALID_NAME
+#define ERROR_INVALID_NAME 123L
+#endif
+extern "C" UINT WINAPI c_RegisterClipboardFormatW(LPCWSTR s){
+ if(integer(s)||!s[0]||wcslen(s)>255){SetLastError(ERROR_INVALID_NAME);return 0;}
+ return c_GlobalAddAtomW(s);
+}
+extern "C" UINT WINAPI c_RegisterClipboardFormatA(LPCSTR s){
+ if(integer(s)||!s[0]){SetLastError(ERROR_INVALID_NAME);return 0;}
+ auto w=wide(s);if(w.empty()||w.size()>255){SetLastError(ERROR_INVALID_NAME);return 0;}
+ return c_GlobalAddAtomW(w.c_str());
+}
 extern "C" int WINAPI c_GetClipboardFormatNameA(UINT format,LPSTR out,int size){
  std::lock_guard<std::recursive_mutex> l(mutex);
  if(!out||size<=0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
- auto a=atoms.find(ATOM(format));if(format<0xc000||a==atoms.end()){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
- // Convert in full, then copy what fits (truncated, always terminated).
- int need=WideCharToMultiByte(CP_ACP,0,a->second.name.c_str(),-1,nullptr,0,nullptr,nullptr);
- std::string name(need>0?size_t(need):1,'\0');
- if(need>0)WideCharToMultiByte(CP_ACP,0,a->second.name.c_str(),-1,&name[0],need,nullptr,nullptr);
- int n=std::min(size-1,int(strlen(name.c_str())));memcpy(out,name.data(),size_t(n));out[n]=0;return n;
+ if(format<0xc000u||format>0xffffu){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
+ auto a=atoms.find(ATOM(format));if(a==atoms.end()){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
+ std::string name=narrow(a->second.name);
+ int n=(std::min)(size-1,int(name.size()));memcpy(out,name.data(),size_t(n));out[n]=0;return n;
+}
+extern "C" int WINAPI c_GetClipboardFormatNameW(UINT format,LPWSTR out,int size){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ if(!out||size<=0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
+ if(format<0xc000u||format>0xffffu){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
+ auto a=atoms.find(ATOM(format));if(a==atoms.end()){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
+ int n=(std::min)(size-1,int(a->second.name.size()));memcpy(out,a->second.name.data(),size_t(n)*sizeof(WCHAR));out[n]=0;return n;
 }
 
 // ---- Window state on the records
@@ -150,8 +167,8 @@ extern "C" BOOL WINAPI c_EnableWindow(HWND h,BOOL enable){
 extern "C" BOOL WINAPI c_IsWindowEnabled(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return w&&!(w->style&WS_DISABLED);}
 extern "C" HWND WINAPI c_SetActiveWindow(HWND h){
  std::lock_guard<std::recursive_mutex> l(mutex);
- HWND old=activeWindow&&window(activeWindow)?activeWindow:nullptr;
- if(h){auto w=window(h);if(!w)return nullptr;if(w->thread!=GetCurrentThreadId()){SetLastError(ERROR_ACCESS_DENIED);return nullptr;}}
+ HWND old=activeWindow&&liveWindow(activeWindow)?activeWindow:nullptr;
+ if(h){auto w=window(h);if(!w)return nullptr;if(w->thread!=GetCurrentThreadId()){SetLastError(ERROR_ACCESS_DENIED);return nullptr;}noteWindowActivated(h,w);}
  activeWindow=h;SetLastError(ERROR_SUCCESS);return old;
 }
 extern "C" HWND WINAPI c_SetParent(HWND h,HWND parent){
@@ -163,11 +180,13 @@ extern "C" HWND WINAPI c_SetParent(HWND h,HWND parent){
  w->parent=parent==(HWND)desktop?nullptr:parent;w->messageOnly=false;return old;
 }
 extern "C" int WINAPI c_GetWindowTextLengthW(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return w?int(w->title.size()):0;}
+extern "C" int WINAPI c_GetWindowTextLengthA(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return (!w||w->title.empty())?0:int(narrow(w->title).size());}
+extern "C" BOOL WINAPI c_SetWindowTextA(HWND h,LPCSTR s){return (BOOL)c_SendMessageA(h,WM_SETTEXT,0,(LPARAM)s);}
 extern "C" int WINAPI c_GetWindowTextW(HWND h,LPWSTR out,int size){
  std::lock_guard<std::recursive_mutex> l(mutex);
  if(!out||size<=0)return 0;
  auto w=window(h);if(!w){out[0]=0;return 0;}
- int n=std::min(size-1,int(w->title.size()));memcpy(out,w->title.data(),size_t(n)*2);out[n]=0;return n;
+ int n=(std::min)(size-1,int(w->title.size()));memcpy(out,w->title.data(),size_t(n)*2);out[n]=0;return n;
 }
 // ANSI caller: the title converts to the ANSI code page, then truncates to size-1
 // bytes (the terminator takes one), as Windows does.
@@ -175,10 +194,9 @@ extern "C" int WINAPI c_GetWindowTextA(HWND h,LPSTR out,int size){
  std::lock_guard<std::recursive_mutex> l(mutex);
  if(!out||size<=0)return 0;
  auto w=window(h);if(!w||w->title.empty()){out[0]=0;return 0;}
- int need=WideCharToMultiByte(CP_ACP,0,w->title.c_str(),int(w->title.size()),nullptr,0,nullptr,nullptr);
- if(need<=0){out[0]=0;return 0;}
- std::string text(size_t(need),'\0');WideCharToMultiByte(CP_ACP,0,w->title.c_str(),int(w->title.size()),&text[0],need,nullptr,nullptr);
- int n=std::min(size-1,need);memcpy(out,text.data(),size_t(n));out[n]=0;return n;
+ std::string text=narrow(w->title);
+ if(text.empty()){out[0]=0;return 0;}
+ int n=(std::min)(size-1,int(text.size()));memcpy(out,text.data(),size_t(n));out[n]=0;return n;
 }
 // No compositor applies per-window alpha/colour keys or shapes here; the
 // calls are accepted for the window kinds Windows accepts them for.
@@ -206,7 +224,7 @@ extern "C" BOOL WINAPI c_SetRectEmpty(RECT* r){if(!r)return FALSE;*r={};return T
 extern "C" BOOL WINAPI c_IntersectRect(RECT* d,const RECT* a,const RECT* b){
  if(!d||!a||!b)return FALSE;
  if(c_IsRectEmpty(a)||c_IsRectEmpty(b)||a->left>=b->right||b->left>=a->right||a->top>=b->bottom||b->top>=a->bottom){*d={};return FALSE;}
- *d={std::max(a->left,b->left),std::max(a->top,b->top),std::min(a->right,b->right),std::min(a->bottom,b->bottom)};return TRUE;
+ *d={(std::max)(a->left,b->left),(std::max)(a->top,b->top),(std::min)(a->right,b->right),(std::min)(a->bottom,b->bottom)};return TRUE;
 }
 extern "C" HMONITOR WINAPI c_MonitorFromPoint(POINT p,DWORD flags){
  std::lock_guard<std::recursive_mutex> l(mutex);
@@ -221,12 +239,20 @@ extern "C" BOOL WINAPI c_GetClipCursor(RECT* r){
 extern "C" LONG WINAPI c_ChangeDisplaySettingsExW(LPCWSTR device,DEVMODEW* mode,HWND,DWORD,void*){
  if(device&&wcscmp(device,L"\\\\.\\DISPLAY1"))return DISP_CHANGE_BADPARAM;
  if(!mode)return DISP_CHANGE_SUCCESSFUL;   // restore the registry mode: already current
+ if(mode->dmSize<offsetof(DEVMODEW,dmFields)+sizeof(DWORD))return DISP_CHANGE_BADMODE;
+ auto has=[&](DWORD flag,size_t endOffset){return (mode->dmFields&flag)&&(mode->dmSize>=endOffset);};
+ if(((mode->dmFields&DM_PELSWIDTH)&&!has(DM_PELSWIDTH,offsetof(DEVMODEW,dmPelsWidth)+sizeof(DWORD)))||
+    ((mode->dmFields&DM_PELSHEIGHT)&&!has(DM_PELSHEIGHT,offsetof(DEVMODEW,dmPelsHeight)+sizeof(DWORD)))||
+    ((mode->dmFields&DM_BITSPERPEL)&&!has(DM_BITSPERPEL,offsetof(DEVMODEW,dmBitsPerPel)+sizeof(DWORD)))||
+    ((mode->dmFields&DM_DISPLAYFREQUENCY)&&!has(DM_DISPLAYFREQUENCY,offsetof(DEVMODEW,dmDisplayFrequency)+sizeof(DWORD))))
+  return DISP_CHANGE_BADMODE;
  std::lock_guard<std::recursive_mutex> l(mutex);
  if(((mode->dmFields&DM_PELSWIDTH)&&LONG(mode->dmPelsWidth)!=desktopWidth)||((mode->dmFields&DM_PELSHEIGHT)&&LONG(mode->dmPelsHeight)!=desktopHeight)||
     ((mode->dmFields&DM_BITSPERPEL)&&mode->dmBitsPerPel!=32)||((mode->dmFields&DM_DISPLAYFREQUENCY)&&mode->dmDisplayFrequency>1&&mode->dmDisplayFrequency!=60))
   return DISP_CHANGE_BADMODE;
  return DISP_CHANGE_SUCCESSFUL;
 }
+extern "C" LONG WINAPI c_ChangeDisplaySettingsW(DEVMODEW* mode,DWORD flags){return c_ChangeDisplaySettingsExW(nullptr,mode,nullptr,flags,nullptr);}
 extern "C" BOOL WINAPI c_EnumDisplayDevicesW(LPCWSTR device,DWORD num,DISPLAY_DEVICEW* dd,DWORD flags){
  if(!dd)return FALSE;
  std::string narrow;if(device){int n=WideCharToMultiByte(CP_ACP,0,device,-1,nullptr,0,nullptr,nullptr);narrow.resize(n?n:1);if(n)WideCharToMultiByte(CP_ACP,0,device,-1,&narrow[0],n,nullptr,nullptr);narrow.resize(n?n-1:0);}
@@ -287,18 +313,87 @@ extern "C" BOOL WINAPI c_GetUpdateRect(HWND h,RECT* r,BOOL){std::lock_guard<std:
 extern "C" int WINAPI c_FillRect(HDC,const RECT*,HBRUSH){SetLastError(ERROR_NOT_SUPPORTED);return 0;}
 extern "C" int WINAPI c_DrawTextW(HDC,LPCWSTR,int,RECT*,UINT){SetLastError(ERROR_NOT_SUPPORTED);return 0;}
 
-// ---- Menus: no window here has a menu, so no menu handle is ever valid.
+// Menus: UWP-safe record-only menu state (GetSystemMenu, popup menus, item state/queries; TrackPopupMenu fails honestly)
+static std::u16string menuTextFromWide(LPCWSTR text){
+ if(!text)return {};
+ return std::u16string(reinterpret_cast<const char16_t*>(text));
+}
+static std::uint32_t writeMenuTextWide(std::uintptr_t dstPtr,std::uint32_t cch,const std::u16string& text){
+ auto* out=reinterpret_cast<WCHAR*>(dstPtr);
+ const std::uint32_t n=(std::min)(cch-1,std::uint32_t(text.size()));
+ if(n)memcpy(out,text.data(),size_t(n)*sizeof(WCHAR));
+ out[n]=0;return n;
+}
 extern "C" HMENU WINAPI c_GetMenu(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);window(h);return nullptr;}
-extern "C" HMENU WINAPI c_CreatePopupMenu(){SetLastError(ERROR_NOT_SUPPORTED);return nullptr;}
-static void noMenu(){SetLastError(ERROR_INVALID_MENU_HANDLE);}
-extern "C" BOOL WINAPI c_DestroyMenu(HMENU){noMenu();return FALSE;}
-extern "C" BOOL WINAPI c_DeleteMenu(HMENU,UINT,UINT){noMenu();return FALSE;}
-extern "C" BOOL WINAPI c_InsertMenuW(HMENU,UINT,UINT,UINT_PTR,LPCWSTR){noMenu();return FALSE;}
-extern "C" DWORD WINAPI c_CheckMenuItem(HMENU,UINT,UINT){noMenu();return DWORD(-1);}
-extern "C" BOOL WINAPI c_EnableMenuItem(HMENU,UINT,UINT){noMenu();return -1;}
-extern "C" BOOL WINAPI c_GetMenuItemInfoW(HMENU,UINT,BOOL,void*){noMenu();return FALSE;}
-extern "C" BOOL WINAPI c_SetMenuItemInfoW(HMENU,UINT,BOOL,const void*){noMenu();return FALSE;}
-extern "C" BOOL WINAPI c_TrackPopupMenu(HMENU,UINT,int,int,int,HWND,const RECT*){noMenu();return FALSE;}
+extern "C" HMENU WINAPI c_GetSystemMenu(HWND h,BOOL revert){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ auto w=window(h);if(!w||w==desktop)return nullptr;
+ std::uint32_t err=0;
+ HMENU res=reinterpret_cast<HMENU>(menuState.get_system_menu(
+  reinterpret_cast<std::uintptr_t>(h),(w->style&WS_SYSMENU)!=0,(w->style&WS_CHILD)!=0,revert!=FALSE,err));
+ if(err)SetLastError(err);
+ return res;
+}
+extern "C" HMENU WINAPI c_CreatePopupMenu(){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t err=0;
+ HMENU h=reinterpret_cast<HMENU>(menuState.create_popup(err));
+ if(!h)SetLastError(err);
+ return h;
+}
+extern "C" BOOL WINAPI c_DestroyMenu(HMENU h){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t err=0;
+ if(!menuState.destroy_menu(reinterpret_cast<std::uintptr_t>(h),err)){SetLastError(err);return FALSE;}
+ return TRUE;
+}
+extern "C" BOOL WINAPI c_DeleteMenu(HMENU h,UINT pos,UINT flags){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t err=0;
+ if(!menuState.delete_menu(reinterpret_cast<std::uintptr_t>(h),pos,flags,err)){SetLastError(err);return FALSE;}
+ return TRUE;
+}
+extern "C" BOOL WINAPI c_InsertMenuW(HMENU h,UINT pos,UINT flags,UINT_PTR id,LPCWSTR item){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t err=0;
+ const std::u16string text=(flags&(u32c_menu::mf_bitmap|u32c_menu::mf_ownerdraw|u32c_menu::mf_separator))?std::u16string():menuTextFromWide(item);
+ if(!menuState.insert_menu(reinterpret_cast<std::uintptr_t>(h),pos,flags,std::uintptr_t(id),text,err)){SetLastError(err);return FALSE;}
+ return TRUE;
+}
+extern "C" DWORD WINAPI c_CheckMenuItem(HMENU h,UINT id,UINT flags){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t err=0;
+ std::uint32_t prev=menuState.check_menu_item(reinterpret_cast<std::uintptr_t>(h),id,flags,err);
+ if(err)SetLastError(err);
+ return DWORD(prev);
+}
+extern "C" BOOL WINAPI c_EnableMenuItem(HMENU h,UINT id,UINT flags){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t err=0;
+ std::uint32_t prev=menuState.enable_menu_item(reinterpret_cast<std::uintptr_t>(h),id,flags,err);
+ if(err)SetLastError(err);
+ return BOOL(std::int32_t(prev));
+}
+extern "C" BOOL WINAPI c_GetMenuItemInfoW(HMENU h,UINT item,BOOL byPos,void* info){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t err=0;
+ if(!menuState.get_menu_item_info(reinterpret_cast<std::uintptr_t>(h),item,byPos!=FALSE,
+  static_cast<u32c_menu::MenuItemInfoW*>(info),err,writeMenuTextWide)){SetLastError(err);return FALSE;}
+ return TRUE;
+}
+extern "C" BOOL WINAPI c_SetMenuItemInfoW(HMENU h,UINT item,BOOL byPos,const void* info){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::uint32_t err=0;
+ auto readText=[](std::uintptr_t ptr){return menuTextFromWide(reinterpret_cast<LPCWSTR>(ptr));};
+ if(!menuState.set_menu_item_info(reinterpret_cast<std::uintptr_t>(h),item,byPos!=FALSE,
+  static_cast<const u32c_menu::MenuItemInfoW*>(info),err,readText)){SetLastError(err);return FALSE;}
+ return TRUE;
+}
+extern "C" BOOL WINAPI c_TrackPopupMenu(HMENU h,UINT,int,int,int,HWND,const RECT*){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ SetLastError(menuState.is_menu(reinterpret_cast<std::uintptr_t>(h))?ERROR_NOT_SUPPORTED:u32c_menu::err_invalid_menu_handle);
+ return FALSE;
+}
 extern "C" INT_PTR WINAPI c_DialogBoxIndirectParamW(HINSTANCE i,const void*,HWND owner,DLGPROC proc,LPARAM p){return c_DialogBoxParamW(i,nullptr,owner,proc,p);}
 
 // ---- Clipboard enumeration and change counter
@@ -313,12 +408,50 @@ extern "C" DWORD WINAPI c_GetClipboardSequenceNumber(){std::lock_guard<std::recu
 // ---- Message boxes: shown by the host (the launcher) when it registers a
 // presenter, e.g. as a full-screen dialog; otherwise none can be displayed.
 using MessageBoxPresenter=int(WINAPI*)(LPCWSTR text,LPCWSTR caption,UINT type);
-static MessageBoxPresenter messageBoxPresenter=nullptr;
-extern "C" void WINAPI uwph_u32c_set_message_box(MessageBoxPresenter p){messageBoxPresenter=p;}
+static std::atomic<MessageBoxPresenter> messageBoxPresenter{nullptr};
+extern "C" void WINAPI uwph_u32c_set_message_box(MessageBoxPresenter p){messageBoxPresenter.store(p,std::memory_order_release);}
 extern "C" int WINAPI c_MessageBoxW(HWND,LPCWSTR text,LPCWSTR caption,UINT type){
- if(!messageBoxPresenter){SetLastError(ERROR_NOT_SUPPORTED);return 0;}
- return messageBoxPresenter(text?text:L"",caption?caption:L"Error",type);
+ auto presenter=messageBoxPresenter.load(std::memory_order_acquire);
+ if(!presenter){SetLastError(ERROR_NOT_SUPPORTED);return 0;}
+ return presenter(text?text:L"",caption?caption:L"Error",type);
 }
 extern "C" int WINAPI c_MessageBoxA(HWND h,LPCSTR text,LPCSTR caption,UINT type){
  auto t=wide(text),c=wide(caption);return c_MessageBoxW(h,text?t.c_str():nullptr,caption?c.c_str():nullptr,type);
+}
+static bool resolveMsgBoxParamString(HINSTANCE inst,std::uintptr_t value,bool ansi,std::wstring& out){
+ if(!value)return false;
+ if(value<=0xffffu){
+  u32c_resources::StringView sv{};
+  if(u32c_resources::find_module_string(inst?inst:GetModuleHandleW(nullptr),std::uint32_t(value),sv)&&sv.length){
+   out.resize(sv.length);
+   memcpy(&out[0],sv.bytes,sv.length*sizeof(WCHAR));
+  } else out.clear();
+  return true;
+ }
+ out=ansi?wide(reinterpret_cast<LPCSTR>(value)):std::wstring(reinterpret_cast<LPCWSTR>(value));
+ return true;
+}
+static int messageBoxIndirectImpl(const u32c_placement::MsgBoxParamsA* p,bool ansi){
+ if(!p||p->cbSize!=sizeof(*p)){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
+ HWND owner=reinterpret_cast<HWND>(p->hwndOwner);
+ if(owner){std::lock_guard<std::recursive_mutex> l(mutex);if(!window(owner))return 0;}
+ HINSTANCE inst=reinterpret_cast<HINSTANCE>(p->hInstance);
+ std::wstring text,caption;
+ bool hasText=resolveMsgBoxParamString(inst,p->lpszText,ansi,text);
+ bool hasCaption=resolveMsgBoxParamString(inst,p->lpszCaption,ansi,caption);
+ return c_MessageBoxW(owner,hasText?text.c_str():nullptr,hasCaption?caption.c_str():nullptr,p->dwStyle);
+}
+extern "C" int WINAPI c_MessageBoxIndirectA(const void* params){
+ return messageBoxIndirectImpl(static_cast<const u32c_placement::MsgBoxParamsA*>(params),true);
+}
+extern "C" int WINAPI c_MessageBoxIndirectW(const void* params){
+ return messageBoxIndirectImpl(static_cast<const u32c_placement::MsgBoxParamsA*>(params),false);
+}
+extern "C" int WINAPI c_MessageBoxTimeoutA(HWND h,LPCSTR text,LPCSTR caption,UINT type,WORD,DWORD){
+ if(h){std::lock_guard<std::recursive_mutex> l(mutex);if(!window(h))return 0;}
+ return c_MessageBoxA(h,text,caption,type);
+}
+extern "C" int WINAPI c_MessageBoxTimeoutW(HWND h,LPCWSTR text,LPCWSTR caption,UINT type,WORD,DWORD){
+ if(h){std::lock_guard<std::recursive_mutex> l(mutex);if(!window(h))return 0;}
+ return c_MessageBoxW(h,text,caption,type);
 }

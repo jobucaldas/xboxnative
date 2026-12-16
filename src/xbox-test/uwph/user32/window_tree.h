@@ -126,3 +126,132 @@ extern "C" LRESULT WINAPI c_SendMessageTimeoutW(HWND h,UINT m,WPARAM w,LPARAM p,
 // Play starts no child processes, so no handle names a GUI process with an
 // input queue to become idle.
 extern "C" DWORD WINAPI c_WaitForInputIdle(HANDLE,DWORD){SetLastError(1471 /*ERROR_NOT_GUI_PROCESS*/);return WAIT_FAILED;}
+extern "C" void WINAPI c_DisableProcessWindowsGhosting(void){ghostingDisabled.store(true,std::memory_order_relaxed);}
+static bool windowClassName(HWND h,std::wstring& out){
+ auto w=window(h);if(!w)return false;
+ out=w->cls?w->cls->name:L"#32769";
+ return true;
+}
+extern "C" int WINAPI c_GetClassNameW(HWND h,LPWSTR out,int size){
+ if(!out||size<=0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::wstring name;if(!windowClassName(h,name))return 0;
+ int n=(std::min)(size-1,int(name.size()));
+ memcpy(out,name.data(),size_t(n)*sizeof(WCHAR));out[n]=0;return n;
+}
+extern "C" int WINAPI c_GetClassNameA(HWND h,LPSTR out,int size){
+ if(!out||size<=0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::wstring name;if(!windowClassName(h,name))return 0;
+ std::string text=narrow(name);
+ int n=(std::min)(size-1,int(text.size()));
+ memcpy(out,text.data(),size_t(n));out[n]=0;return n;
+}
+extern "C" HWND WINAPI c_FindWindowExW(HWND parent,HWND childAfter,LPCWSTR cls,LPCWSTR title){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ std::vector<Window*> list;
+ if(parent==HWND_MESSAGE){
+  for(auto it=windows.rbegin();it!=windows.rend();++it){
+   Window* w=it->get();
+   if(w->alive&&w->messageOnly)list.push_back(w);
+  }
+ } else if(!parent||parent==(HWND)desktop){
+  c_GetDesktopWindow();
+  list=zOrder(desktop);
+ } else {
+  Window* p=window(parent);if(!p)return nullptr;
+  list=zOrder(p);
+ }
+ size_t start=0;
+ if(childAfter){
+  if(!window(childAfter))return nullptr;
+  bool foundAfter=false;
+  for(size_t i=0;i<list.size();++i){
+   if((HWND)list[i]==childAfter){start=i+1;foundAfter=true;break;}
+  }
+  if(!foundAfter)return nullptr;
+ }
+ const bool filterClass=cls!=nullptr;
+ const bool classIsAtom=filterClass&&integer(cls);
+ std::wstring wantedClass;
+ if(filterClass&&!classIsAtom){
+  if(!cls[0])return nullptr;
+  wantedClass=fold(cls);
+ }
+ const bool filterTitle=title!=nullptr;
+ const std::wstring wantedTitle=filterTitle?fold(title):std::wstring();
+ const ATOM wantedAtom=classIsAtom?LOWORD(ULONG_PTR(cls)):0;
+ for(size_t i=start;i<list.size();++i){
+  Window* w=list[i];
+  if(filterClass){
+   if(!w->cls)continue;
+   if(classIsAtom){if(w->cls->atom!=wantedAtom)continue;}
+   else if(fold(w->cls->name)!=wantedClass)continue;
+  }
+  if(filterTitle&&fold(w->title)!=wantedTitle)continue;
+  return (HWND)w;
+ }
+ return nullptr;
+}
+extern "C" HWND WINAPI c_FindWindowW(LPCWSTR cls,LPCWSTR title){return c_FindWindowExW(nullptr,nullptr,cls,title);}
+extern "C" HWND WINAPI c_FindWindowExA(HWND parent,HWND childAfter,LPCSTR cls,LPCSTR title){
+ std::wstring wcls,wtitle;
+ LPCWSTR clsW=nullptr,titleW=nullptr;
+ if(cls){if(integer(cls))clsW=(LPCWSTR)cls;else{wcls=wide(cls);clsW=wcls.c_str();}}
+ if(title){wtitle=wide(title);titleW=wtitle.c_str();}
+ return c_FindWindowExW(parent,childAfter,clsW,titleW);
+}
+extern "C" HWND WINAPI c_FindWindowA(LPCSTR cls,LPCSTR title){return c_FindWindowExA(nullptr,nullptr,cls,title);}
+static HWND hitTestChildren(const Window* parent,POINT pt){
+ for(Window* w:zOrder(parent)){
+  if(!(w->style&WS_VISIBLE)||(w->style&WS_MINIMIZE)||(w->style&WS_DISABLED))continue;
+  LONG x=0,y=0;
+  if(!origin((HWND)w,x,y))continue;
+  const std::int64_t right=static_cast<std::int64_t>(x)+static_cast<std::int64_t>(w->cx);
+  const std::int64_t bottom=static_cast<std::int64_t>(y)+static_cast<std::int64_t>(w->cy);
+  if(pt.x>=x&&static_cast<std::int64_t>(pt.x)<right&&pt.y>=y&&static_cast<std::int64_t>(pt.y)<bottom){
+   HWND child=hitTestChildren(w,pt);
+   return child?child:(HWND)w;
+  }
+ }
+ return nullptr;
+}
+extern "C" HWND WINAPI c_WindowFromPoint(POINT pt){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ c_GetDesktopWindow();
+ if(HWND hit=hitTestChildren(desktop,pt))return hit;
+ if(pt.x>=0&&pt.x<desktopWidth&&pt.y>=0&&pt.y<desktopHeight)return (HWND)desktop;
+ return nullptr;
+}
+extern "C" HWND WINAPI c_GetLastActivePopup(HWND h){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ Window* w=window(h);if(!w)return nullptr;
+ if(w==desktop)return h;
+ if(w->lastActivePopup){
+  Window* pop=liveWindow(w->lastActivePopup);
+  if(pop&&!(pop->style&WS_CHILD)&&(pop->style&WS_VISIBLE))return w->lastActivePopup;
+ }
+ return h;
+}
+#if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
+static_assert(std::is_same<decltype(&c_DisableProcessWindowsGhosting),decltype(&DisableProcessWindowsGhosting)>::value,"DisableProcessWindowsGhosting signature");
+static_assert(std::is_same<decltype(&c_GetClassNameA),decltype(&GetClassNameA)>::value,"GetClassNameA signature");
+static_assert(std::is_same<decltype(&c_FindWindowW),decltype(&FindWindowW)>::value,"FindWindowW signature");
+static_assert(std::is_same<decltype(&c_FindWindowExA),decltype(&FindWindowExA)>::value,"FindWindowExA signature");
+static_assert(std::is_same<decltype(&c_WindowFromPoint),decltype(&WindowFromPoint)>::value,"WindowFromPoint signature");
+static_assert(std::is_same<decltype(&c_GetLastActivePopup),decltype(&GetLastActivePopup)>::value,"GetLastActivePopup signature");
+static_assert(std::is_same<decltype(&c_GetSystemMenu),decltype(&GetSystemMenu)>::value,"GetSystemMenu signature");
+static_assert(std::is_same<decltype(&c_ChangeDisplaySettingsW),decltype(&ChangeDisplaySettingsW)>::value,"ChangeDisplaySettingsW signature");
+static_assert(std::is_same<decltype(&c_GetKeyNameTextA),decltype(&GetKeyNameTextA)>::value,"GetKeyNameTextA signature");
+static_assert(std::is_same<decltype(&c_RegisterClipboardFormatA),decltype(&RegisterClipboardFormatA)>::value,"RegisterClipboardFormatA signature");
+static_assert(std::is_same<decltype(&c_SetWindowTextA),decltype(&SetWindowTextA)>::value,"SetWindowTextA signature");
+static_assert(std::is_same<decltype(&c_GetWindowTextLengthA),decltype(&GetWindowTextLengthA)>::value,"GetWindowTextLengthA signature");
+static_assert(sizeof(u32c_placement::MsgBoxParamsA)==sizeof(MSGBOXPARAMSA)&&
+ offsetof(u32c_placement::MsgBoxParamsA,dwStyle)==offsetof(MSGBOXPARAMSA,dwStyle)&&
+ offsetof(u32c_placement::MsgBoxParamsA,dwLanguageId)==offsetof(MSGBOXPARAMSA,dwLanguageId)&&
+ std::is_same<decltype(&c_MessageBoxIndirectA),int(WINAPI*)(const void*)>::value,"MessageBoxIndirectA layout");
+static_assert(sizeof(u32c_menu::MenuItemInfoW)==sizeof(MENUITEMINFOW)&&
+ offsetof(u32c_menu::MenuItemInfoW,hSubMenu)==offsetof(MENUITEMINFOW,hSubMenu)&&
+ offsetof(u32c_menu::MenuItemInfoW,dwTypeData)==offsetof(MENUITEMINFOW,dwTypeData)&&
+ offsetof(u32c_menu::MenuItemInfoW,hbmpItem)==offsetof(MENUITEMINFOW,hbmpItem),"MENUITEMINFOW layout");
+#endif
