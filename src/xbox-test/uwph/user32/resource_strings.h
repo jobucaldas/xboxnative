@@ -59,12 +59,14 @@ inline bool find_string_in(const std::uint8_t* base, std::size_t maxBytes, std::
     // PE signature (4) + COFF header (20) + PE32+ optional header fixed part (112) = 136 bytes
     if (maxBytes < lfanew + 136) return false;
     if (read_u32(base + lfanew) != 0x00004550u) return false;
+    const std::uint16_t optSize = read_u16(base + lfanew + 20);
+    if (optSize < 136u) return false;
     const std::size_t opt = lfanew + 24;
     if (read_u16(base + opt) != 0x020bu) return false;
     const std::size_t peImageSize = read_u32(base + opt + 56);
-    const std::size_t imageSize = std::min(peImageSize, maxBytes);
+    const std::size_t imageSize = (std::min)(peImageSize, maxBytes);
     const std::uint32_t dirCount = read_u32(base + opt + 108);
-    if (dirCount <= 2 || imageSize < opt + 112 + 3 * 8) return false;
+    if (dirCount <= 2 || imageSize < opt + 136u) return false;
     const std::size_t root = read_u32(base + opt + 112 + 2 * 8);
     if (!root || root >= imageSize) return false;
 
@@ -110,6 +112,12 @@ inline bool find_string_in(const std::uint8_t* base, std::size_t maxBytes, std::
 
 inline bool find_string(const std::uint8_t* base, std::uint32_t id, StringView& out) {
     return find_string_in(base, ~std::size_t(0), id, out);
+}
+
+inline bool find_module_string(const void* moduleHandle, std::uint32_t id, StringView& out) {
+    const std::uintptr_t raw = reinterpret_cast<std::uintptr_t>(moduleHandle);
+    const auto* base = reinterpret_cast<const std::uint8_t*>(raw & ~std::uintptr_t(3));
+    return find_string(base, id, out);
 }
 
 inline std::u16string to_u16string(const StringView& sv) {

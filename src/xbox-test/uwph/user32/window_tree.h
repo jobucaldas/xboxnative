@@ -136,7 +136,7 @@ extern "C" int WINAPI c_GetClassNameW(HWND h,LPWSTR out,int size){
  if(!out||size<=0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
  std::lock_guard<std::recursive_mutex> l(mutex);
  std::wstring name;if(!windowClassName(h,name))return 0;
- int n=std::min(size-1,int(name.size()));
+ int n=(std::min)(size-1,int(name.size()));
  memcpy(out,name.data(),size_t(n)*sizeof(WCHAR));out[n]=0;return n;
 }
 extern "C" int WINAPI c_GetClassNameA(HWND h,LPSTR out,int size){
@@ -144,7 +144,7 @@ extern "C" int WINAPI c_GetClassNameA(HWND h,LPSTR out,int size){
  std::lock_guard<std::recursive_mutex> l(mutex);
  std::wstring name;if(!windowClassName(h,name))return 0;
  std::string text=narrow(name);
- int n=std::min(size-1,int(text.size()));
+ int n=(std::min)(size-1,int(text.size()));
  memcpy(out,text.data(),size_t(n));out[n]=0;return n;
 }
 extern "C" HWND WINAPI c_FindWindowExW(HWND parent,HWND childAfter,LPCWSTR cls,LPCWSTR title){
@@ -207,7 +207,9 @@ static HWND hitTestChildren(const Window* parent,POINT pt){
   if(!(w->style&WS_VISIBLE)||(w->style&WS_MINIMIZE)||(w->style&WS_DISABLED))continue;
   LONG x=0,y=0;
   if(!origin((HWND)w,x,y))continue;
-  if(pt.x>=x&&pt.x<x+w->cx&&pt.y>=y&&pt.y<y+w->cy){
+  const std::int64_t right=static_cast<std::int64_t>(x)+static_cast<std::int64_t>(w->cx);
+  const std::int64_t bottom=static_cast<std::int64_t>(y)+static_cast<std::int64_t>(w->cy);
+  if(pt.x>=x&&static_cast<std::int64_t>(pt.x)<right&&pt.y>=y&&static_cast<std::int64_t>(pt.y)<bottom){
    HWND child=hitTestChildren(w,pt);
    return child?child:(HWND)w;
   }

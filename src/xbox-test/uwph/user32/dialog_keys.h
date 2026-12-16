@@ -48,7 +48,7 @@ extern "C" int WINAPI c_GetKeyNameTextA(LONG lParam,LPSTR buffer,int size) {
  wchar_t printable[2]={0,0};const wchar_t* name=lookupKeyName(lParam,printable);
  if(!name){buffer[0]=0;return 0;}
  std::string text=narrow(name);
- int n=std::min(size-1,int(text.size()));
+ int n=(std::min)(size-1,int(text.size()));
  memcpy(buffer,text.data(),size_t(n));buffer[n]=0;return n;
 }
 // No dialog manager or template loader: the dialog cannot be created. Windows

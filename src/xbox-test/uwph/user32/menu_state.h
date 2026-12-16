@@ -192,11 +192,9 @@ struct State {
         std::uintptr_t targetMenu = handle;
         std::size_t insertAt = 0;
         const bool byPos = (flags & mf_byposition) != 0;
-        if (position == std::uint32_t(-1)) {
-            insertAt = menus[handle].size();
-        } else if (byPos) {
+        if (byPos) {
             const auto& items = menus[handle];
-            insertAt = std::min<std::size_t>(position, items.size());
+            insertAt = (std::min)(std::size_t(position), items.size());
         } else {
             if (!find_item(handle, position, false, targetMenu, insertAt)) {
                 err = err_menu_item_not_found;
@@ -316,12 +314,16 @@ struct State {
                 info->cch = 0;
             }
         }
-        if ((mask & miim_string) || ((mask & miim_type) && !(item.type & (mf_separator | mf_bitmap | mf_ownerdraw)))) {
+        if (!(item.type & (mf_separator | mf_bitmap | mf_ownerdraw)) &&
+            ((mask & miim_string) || (mask & miim_type))) {
             if (!info->dwTypeData || !info->cch) {
                 info->cch = static_cast<std::uint32_t>(item.text.size());
             } else {
                 info->cch = writeText(info->dwTypeData, info->cch, item.text);
             }
+        } else if ((mask & miim_string) && !(mask & miim_type)) {
+            if (info->dwTypeData && info->cch) writeText(info->dwTypeData, info->cch, std::u16string());
+            info->cch = 0;
         }
         return true;
     }
@@ -376,7 +378,7 @@ private:
         for (std::size_t i = 0; i < items.size(); ++i) {
             const Item& item = items[i];
             if (item.subMenu) {
-                if (item.subMenu == id) {
+                if (item.id == id || item.subMenu == id) {
                     owner = handle;
                     index = i;
                     return true;

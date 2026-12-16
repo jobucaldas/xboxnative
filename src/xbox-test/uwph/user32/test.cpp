@@ -611,6 +611,13 @@ extern "C" DWORD WINAPI u32c_entry(){
    check(GetWindowRect(owner,&maxR)&&maxR.left==40&&maxR.top==50&&maxR.right==360&&maxR.bottom==290);
    WINDOWPLACEMENT badWp{};badWp.length=4;
    SetLastError(0);check(!SetWindowPlacement(owner,&badWp)&&GetLastError()==ERROR_INVALID_PARAMETER);
+   check(!SetWindowPlacement(GetDesktopWindow(),&wp));
+
+   HWND extremeWin=CreateWindowExW(0,L"U32cOwnedTop",L"Extreme",WS_POPUP|WS_VISIBLE,2147483640,2147483640,100,100,0,0,0,0);
+   check(extremeWin!=0);
+   WINDOWINFO ewi{};check(GetWindowInfo(extremeWin,&ewi)&&ewi.rcWindow.right==2147483647&&ewi.rcWindow.bottom==2147483647);
+   check(WindowFromPoint(POINT{2147483646,2147483646})==extremeWin);
+   check(DestroyWindow(extremeWin));
 
    // GetLastActivePopup
    check(GetLastActivePopup(GetDesktopWindow())==GetDesktopWindow());
@@ -675,6 +682,7 @@ extern "C" DWORD WINAPI u32c_entry(){
    check(cf1>=0xc000&&cf1==cf2&&cf1==cfw);
    WCHAR cfwName[32]{};
    check(GetClipboardFormatNameW(cf1,cfwName,32)==15&&wstreq(cfwName,L"U32cTestClipFmt"));
+   SetLastError(0);check(GetClipboardFormatNameW(cf1+0x10000u,cfwName,32)==0&&GetLastError()==ERROR_INVALID_PARAMETER);
    SetLastError(0);check(RegisterClipboardFormatA("")==0&&GetLastError()==ERROR_INVALID_NAME);
    SetLastError(0);check(RegisterClipboardFormatA(0)==0&&GetLastError()==ERROR_INVALID_NAME);
 
