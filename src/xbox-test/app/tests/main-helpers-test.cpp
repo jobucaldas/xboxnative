@@ -416,6 +416,71 @@ void test_app_helpers() {
     assert(app_helpers::sanitize_rel_path(std::string(241, 'a'), out) == app_helpers::RelPathStatus::rejected);
 }
 
+void test_app_helpers_config_and_qr() {
+    std::string refresh, access;
+    const std::string longRefresh(25, 'r');
+    assert(app_helpers::parse_token_pair(longRefresh + "\naccess123\r\n", refresh, access));
+    assert(refresh == longRefresh && access == "access123");
+    assert(app_helpers::parse_token_pair(longRefresh, refresh, access));
+    assert(refresh == longRefresh && access.empty());
+    assert(!app_helpers::parse_token_pair("short\naccess", refresh, access));
+
+    const auto ids = app_helpers::parse_autodownload_ids("480, 1007\n# 3405340\t999\r\n");
+    assert(ids.size() == 4);
+    assert(ids[0] == 480 && ids[1] == 1007 && ids[2] == 3405340 && ids[3] == 999);
+    assert(app_helpers::parse_autodownload_ids("none here").empty());
+
+    const std::string longShortCmd(41, 'x');
+    const std::string longAuthCmd = "authcode " + std::string(200, 'a');
+    const std::string tooLongAuthCmd = "authcode " + std::string(2040, 'a');
+    const auto cmds = app_helpers::parse_cmd_lines(
+        "  \r\n  press \n" + longShortCmd + "\n" + longAuthCmd + "\n" + tooLongAuthCmd + "\n  back\t\n");
+    assert(cmds.size() == 3);
+    assert(cmds[0] == "press" && cmds[1] == longAuthCmd && cmds[2] == "back");
+    assert(app_helpers::parse_cmd_lines("a\nb\nc\n", 2).size() == 2);
+
+    assert(app_helpers::fallback_scan_code('1') == 0x02);
+    assert(app_helpers::fallback_scan_code('0') == 0x0B);
+    assert(app_helpers::fallback_scan_code('Q') == 0x10);
+    assert(app_helpers::fallback_scan_code('A') == 0x1E);
+    assert(app_helpers::fallback_scan_code('Z') == 0x2C);
+    assert(app_helpers::fallback_scan_code(0x1B) == 0x01);  // VK_ESCAPE
+    assert(app_helpers::fallback_scan_code(0x26) == 0xE048);  // VK_UP
+    assert(app_helpers::fallback_scan_code(0x79) == 0x44);  // VK_F10
+    assert(app_helpers::fallback_scan_code(0xFE) == 0);
+
+    assert(app_helpers::parse_deep_draw_shader_limit("") == 0);
+    assert(app_helpers::parse_deep_draw_shader_limit("shaderdump=abc") == 0);
+    assert(app_helpers::parse_deep_draw_shader_limit("trace shaderdump=12") == 12);
+    assert(app_helpers::parse_deep_draw_shader_limit("shaderdump=999") == 32);
+
+    assert(!app_helpers::parse_overlay_fps(""));
+    assert(app_helpers::parse_overlay_fps("fps=1\n"));
+    assert(app_helpers::parse_resize_elide_enabled(""));
+    assert(app_helpers::parse_resize_elide_enabled("on"));
+    assert(!app_helpers::parse_resize_elide_enabled("mode=off"));
+
+    const auto sw = app_helpers::parse_swapchain_overrides("buffers=4 nomodeswitch sequential stretch");
+    assert(sw.hasBuffers && sw.buffers == 4 && sw.noModeSwitch && sw.sequential && sw.stretch);
+    const auto swEmpty = app_helpers::parse_swapchain_overrides("");
+    assert(!swEmpty.hasBuffers && !swEmpty.noModeSwitch && !swEmpty.sequential && !swEmpty.stretch);
+
+    struct TestQrRun { uint8_t y, x, w; };
+    const int grid[3][4] = {
+        {1, 1, 0, 1},
+        {0, 0, 0, 0},
+        {1, 1, 1, 1},
+    };
+    TestQrRun runs[4]{};
+    const int count = app_helpers::encode_qr_runs(
+        4, [&](int x, int y) { return y < 3 && grid[y][x] != 0; }, runs, 4);
+    assert(count == 3);
+    assert(runs[0].y == 0 && runs[0].x == 0 && runs[0].w == 2);
+    assert(runs[1].y == 0 && runs[1].x == 3 && runs[1].w == 1);
+    assert(runs[2].y == 2 && runs[2].x == 0 && runs[2].w == 4);
+    assert(app_helpers::encode_qr_runs(4, [&](int x, int y) { return y < 3 && grid[y][x] != 0; }, runs, 2) == 2);
+}
+
 }  // namespace
 
 int main() {
@@ -424,6 +489,7 @@ int main() {
     test_cm_flatten_multi();
     test_ui_pad_repeat();
     test_app_helpers();
+    test_app_helpers_config_and_qr();
     std::puts("MAIN-HELPERS PASS: steam_cm_frame, ui_pad_repeat, and app_helpers");
     return 0;
 }
