@@ -100,8 +100,10 @@ rendering exists in this module. LoadCursorA/LoadIconA/W/LoadImageA/W resolve
 only standard shared system cursor/icon IDs (hInstance==NULL, integer
 resource ID, mirroring Wine's LoadCursorA/LoadIconA/W -> LoadImage call
 chain); loading a module's own resource (hInstance!=NULL), LR_LOADFROMFILE,
-or IMAGE_BITMAP honestly fail (no PE resource-section parser, file/codec
-backend, or GDI bitmap backend here) rather than fabricate a handle.
+or IMAGE_BITMAP honestly fail (no bitmap/icon resource-section loader, file/codec
+backend, or GDI bitmap backend here) rather than fabricate a handle;
+LoadStringA/W and MessageBoxIndirectA/W read RT_STRING string tables through
+`resource_strings.h`.
 DestroyIcon/DestroyCursor share one handle table (same as Wine): shared
 system handles no-op TRUE, this module's own CreateIconFromResourceEx
 handles are actually freed. GetIconInfo never claims real hbmMask/hbmColor

@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The rest of the user32 surface SDL3 (and similar frameworks) import:
 // ANSI entry points over the W records, window-state queries, clipboard and
-// message bookkeeping, and the parts with no backend here (menus, hooks,
-// painting, layered composition) answered as Wine/Windows do when the object
+// message bookkeeping, record-only popup/system menus (menu_state.h), and
+// the parts with no backend here (hooks, painting, modal menu loops,
+// layered composition) answered as Wine/Windows do when the object
 // does not exist. Included inside namespace u32c after message_queue.h.
 
 // ---- ANSI class/window creation over the W records (message payloads are
@@ -134,15 +135,17 @@ extern "C" UINT WINAPI c_RegisterClipboardFormatA(LPCSTR s){
 extern "C" int WINAPI c_GetClipboardFormatNameA(UINT format,LPSTR out,int size){
  std::lock_guard<std::recursive_mutex> l(mutex);
  if(!out||size<=0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
- auto a=atoms.find(ATOM(format));if(format<0xc000||a==atoms.end()){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
+ if(format<0xc000u||format>0xffffu){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
+ auto a=atoms.find(ATOM(format));if(a==atoms.end()){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
  std::string name=narrow(a->second.name);
- int n=std::min(size-1,int(name.size()));memcpy(out,name.data(),size_t(n));out[n]=0;return n;
+ int n=(std::min)(size-1,int(name.size()));memcpy(out,name.data(),size_t(n));out[n]=0;return n;
 }
 extern "C" int WINAPI c_GetClipboardFormatNameW(UINT format,LPWSTR out,int size){
  std::lock_guard<std::recursive_mutex> l(mutex);
  if(!out||size<=0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
- auto a=atoms.find(ATOM(format));if(format<0xc000||a==atoms.end()){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
- int n=std::min(size-1,int(a->second.name.size()));memcpy(out,a->second.name.data(),size_t(n)*sizeof(WCHAR));out[n]=0;return n;
+ if(format<0xc000u||format>0xffffu){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
+ auto a=atoms.find(ATOM(format));if(a==atoms.end()){SetLastError(ERROR_INVALID_PARAMETER);out[0]=0;return 0;}
+ int n=(std::min)(size-1,int(a->second.name.size()));memcpy(out,a->second.name.data(),size_t(n)*sizeof(WCHAR));out[n]=0;return n;
 }
 
 // ---- Window state on the records
@@ -183,7 +186,7 @@ extern "C" int WINAPI c_GetWindowTextW(HWND h,LPWSTR out,int size){
  std::lock_guard<std::recursive_mutex> l(mutex);
  if(!out||size<=0)return 0;
  auto w=window(h);if(!w){out[0]=0;return 0;}
- int n=std::min(size-1,int(w->title.size()));memcpy(out,w->title.data(),size_t(n)*2);out[n]=0;return n;
+ int n=(std::min)(size-1,int(w->title.size()));memcpy(out,w->title.data(),size_t(n)*2);out[n]=0;return n;
 }
 // ANSI caller: the title converts to the ANSI code page, then truncates to size-1
 // bytes (the terminator takes one), as Windows does.
@@ -193,7 +196,7 @@ extern "C" int WINAPI c_GetWindowTextA(HWND h,LPSTR out,int size){
  auto w=window(h);if(!w||w->title.empty()){out[0]=0;return 0;}
  std::string text=narrow(w->title);
  if(text.empty()){out[0]=0;return 0;}
- int n=std::min(size-1,int(text.size()));memcpy(out,text.data(),size_t(n));out[n]=0;return n;
+ int n=(std::min)(size-1,int(text.size()));memcpy(out,text.data(),size_t(n));out[n]=0;return n;
 }
 // No compositor applies per-window alpha/colour keys or shapes here; the
 // calls are accepted for the window kinds Windows accepts them for.
@@ -221,7 +224,7 @@ extern "C" BOOL WINAPI c_SetRectEmpty(RECT* r){if(!r)return FALSE;*r={};return T
 extern "C" BOOL WINAPI c_IntersectRect(RECT* d,const RECT* a,const RECT* b){
  if(!d||!a||!b)return FALSE;
  if(c_IsRectEmpty(a)||c_IsRectEmpty(b)||a->left>=b->right||b->left>=a->right||a->top>=b->bottom||b->top>=a->bottom){*d={};return FALSE;}
- *d={std::max(a->left,b->left),std::max(a->top,b->top),std::min(a->right,b->right),std::min(a->bottom,b->bottom)};return TRUE;
+ *d={(std::max)(a->left,b->left),(std::max)(a->top,b->top),(std::min)(a->right,b->right),(std::min)(a->bottom,b->bottom)};return TRUE;
 }
 extern "C" HMONITOR WINAPI c_MonitorFromPoint(POINT p,DWORD flags){
  std::lock_guard<std::recursive_mutex> l(mutex);
@@ -317,7 +320,7 @@ static std::u16string menuTextFromWide(LPCWSTR text){
 }
 static std::uint32_t writeMenuTextWide(std::uintptr_t dstPtr,std::uint32_t cch,const std::u16string& text){
  auto* out=reinterpret_cast<WCHAR*>(dstPtr);
- const std::uint32_t n=std::min<std::uint32_t>(cch-1,std::uint32_t(text.size()));
+ const std::uint32_t n=(std::min)(cch-1,std::uint32_t(text.size()));
  if(n)memcpy(out,text.data(),size_t(n)*sizeof(WCHAR));
  out[n]=0;return n;
 }
@@ -405,11 +408,12 @@ extern "C" DWORD WINAPI c_GetClipboardSequenceNumber(){std::lock_guard<std::recu
 // ---- Message boxes: shown by the host (the launcher) when it registers a
 // presenter, e.g. as a full-screen dialog; otherwise none can be displayed.
 using MessageBoxPresenter=int(WINAPI*)(LPCWSTR text,LPCWSTR caption,UINT type);
-static MessageBoxPresenter messageBoxPresenter=nullptr;
-extern "C" void WINAPI uwph_u32c_set_message_box(MessageBoxPresenter p){messageBoxPresenter=p;}
+static std::atomic<MessageBoxPresenter> messageBoxPresenter{nullptr};
+extern "C" void WINAPI uwph_u32c_set_message_box(MessageBoxPresenter p){messageBoxPresenter.store(p,std::memory_order_release);}
 extern "C" int WINAPI c_MessageBoxW(HWND,LPCWSTR text,LPCWSTR caption,UINT type){
- if(!messageBoxPresenter){SetLastError(ERROR_NOT_SUPPORTED);return 0;}
- return messageBoxPresenter(text?text:L"",caption?caption:L"Error",type);
+ auto presenter=messageBoxPresenter.load(std::memory_order_acquire);
+ if(!presenter){SetLastError(ERROR_NOT_SUPPORTED);return 0;}
+ return presenter(text?text:L"",caption?caption:L"Error",type);
 }
 extern "C" int WINAPI c_MessageBoxA(HWND h,LPCSTR text,LPCSTR caption,UINT type){
  auto t=wide(text),c=wide(caption);return c_MessageBoxW(h,text?t.c_str():nullptr,caption?c.c_str():nullptr,type);
@@ -418,8 +422,7 @@ static bool resolveMsgBoxParamString(HINSTANCE inst,std::uintptr_t value,bool an
  if(!value)return false;
  if(value<=0xffffu){
   u32c_resources::StringView sv{};
-  const auto* base=reinterpret_cast<const std::uint8_t*>(inst?inst:GetModuleHandleW(nullptr));
-  if(u32c_resources::find_string(base,std::uint32_t(value),sv)&&sv.length){
+  if(u32c_resources::find_module_string(inst?inst:GetModuleHandleW(nullptr),std::uint32_t(value),sv)&&sv.length){
    out.resize(sv.length);
    memcpy(&out[0],sv.bytes,sv.length*sizeof(WCHAR));
   } else out.clear();

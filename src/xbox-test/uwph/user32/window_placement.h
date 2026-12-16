@@ -89,9 +89,27 @@ inline bool intersect_rect(Rect& dst, const Rect& a, const Rect& b) {
         dst = {};
         return false;
     }
-    dst = {std::max(a.left, b.left), std::max(a.top, b.top),
-           std::min(a.right, b.right), std::min(a.bottom, b.bottom)};
+    dst = {(std::max)(a.left, b.left), (std::max)(a.top, b.top),
+           (std::min)(a.right, b.right), (std::min)(a.bottom, b.bottom)};
     return true;
+}
+
+inline std::int32_t clamp_i32(std::int64_t v) {
+    constexpr std::int64_t lo = -2147483647LL - 1LL;
+    constexpr std::int64_t hi = 2147483647LL;
+    if (v < lo) return static_cast<std::int32_t>(lo);
+    if (v > hi) return static_cast<std::int32_t>(hi);
+    return static_cast<std::int32_t>(v);
+}
+
+inline std::int32_t extent_to_right(std::int32_t origin, std::int32_t extent) {
+    return clamp_i32(static_cast<std::int64_t>(origin) + static_cast<std::int64_t>(extent));
+}
+
+inline std::int32_t rect_extent(std::int32_t lo, std::int32_t hi) {
+    const std::int64_t diff = static_cast<std::int64_t>(hi) - static_cast<std::int64_t>(lo);
+    if (diff <= 0) return 0;
+    return clamp_i32(diff);
 }
 
 struct PlacementState {
@@ -100,15 +118,13 @@ struct PlacementState {
     Point maxPos{-1, -1};
     std::uint32_t flags = 0;
 
-    void init(std::int32_t x, std::int32_t y, std::int32_t cx, std::int32_t cy, std::uint32_t style) {
-        if (!(style & (ws_minimize | ws_maximize))) {
-            normalRect = {x, y, x + cx, y + cy};
-        }
+    void init(std::int32_t x, std::int32_t y, std::int32_t cx, std::int32_t cy) {
+        normalRect = {x, y, extent_to_right(x, cx), extent_to_right(y, cy)};
     }
 
     void note_rect(std::int32_t x, std::int32_t y, std::int32_t cx, std::int32_t cy, std::uint32_t style) {
         if (!(style & (ws_minimize | ws_maximize))) {
-            normalRect = {x, y, x + cx, y + cy};
+            normalRect = {x, y, extent_to_right(x, cx), extent_to_right(y, cy)};
         }
     }
 
@@ -135,8 +151,8 @@ struct PlacementState {
         maxPos = wp.ptMaxPosition;
 
         const std::uint32_t cmd = wp.showCmd;
-        const std::int32_t normW = std::max<std::int32_t>(0, normalRect.right - normalRect.left);
-        const std::int32_t normH = std::max<std::int32_t>(0, normalRect.bottom - normalRect.top);
+        const std::int32_t normW = rect_extent(normalRect.left, normalRect.right);
+        const std::int32_t normH = rect_extent(normalRect.top, normalRect.bottom);
         if (cmd == sw_showminimized || cmd == sw_minimize || cmd == sw_showminnoactive || cmd == sw_forceminimize) {
             style = (style & ~ws_maximize) | ws_minimize | ws_visible;
             return;

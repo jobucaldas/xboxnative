@@ -132,6 +132,8 @@ static unsigned test_menu_state() {
     CHECK(state.insert_menu(root, std::uint32_t(-1), u32c_menu::mf_byposition | u32c_menu::mf_separator, 0, u"", err));
     CHECK(state.insert_menu(root, std::uint32_t(-1), u32c_menu::mf_byposition | u32c_menu::mf_popup, sub, u"More", err));
     CHECK(state.insert_menu(root, 1001u, u32c_menu::mf_bycommand | u32c_menu::mf_checked, 1000u, u"Zero", err));
+    CHECK(!state.insert_menu(root, std::uint32_t(-1), u32c_menu::mf_bycommand, 7777u, u"BadNegOne", err));
+    CHECK(err == u32c_menu::err_menu_item_not_found);
     CHECK(!state.insert_menu(root, 0, u32c_menu::mf_byposition | u32c_menu::mf_popup, 0xdeadbeefu, u"BadSub", err));
     CHECK(err == u32c_menu::err_invalid_menu_handle);
     ++n;
@@ -151,7 +153,7 @@ static unsigned test_menu_state() {
     char16_t textBuf[4]{};
     auto writeText = [](std::uintptr_t dst, std::uint32_t cch, const std::u16string& s) -> std::uint32_t {
         auto* out = reinterpret_cast<char16_t*>(dst);
-        const std::uint32_t copied = std::min<std::uint32_t>(cch - 1, static_cast<std::uint32_t>(s.size()));
+        const std::uint32_t copied = (std::min)(cch - 1, static_cast<std::uint32_t>(s.size()));
         if (copied) std::memcpy(out, s.data(), copied * sizeof(char16_t));
         out[copied] = 0;
         return copied;
@@ -182,6 +184,51 @@ static unsigned test_menu_state() {
     info.cbSize = 44u;
     CHECK(!state.get_menu_item_info(root, 2001u, false, &info, err, writeText) &&
            err == u32c_menu::err_invalid_parameter);
+
+    // MIIM_TYPE | MIIM_STRING on separator and bitmap must not clobber dwTypeData or invoke string write
+    CHECK(state.insert_menu(root, std::uint32_t(-1), u32c_menu::mf_byposition | u32c_menu::mf_bitmap, 3001u, u"", err));
+    u32c_menu::MenuItemInfoW setBmp{};
+    setBmp.cbSize = sizeof(setBmp);
+    setBmp.fMask = u32c_menu::miim_bitmap;
+    setBmp.hbmpItem = 0xdead0001u;
+    CHECK(state.set_menu_item_info(root, 3001u, false, &setBmp, err, readText));
+    bool writeInvoked = false;
+    auto trapWrite = [&](std::uintptr_t dst, std::uint32_t cch, const std::u16string& s) -> std::uint32_t {
+        writeInvoked = true;
+        return writeText(dst, cch, s);
+    };
+    u32c_menu::MenuItemInfoW bmpInfo{};
+    bmpInfo.cbSize = sizeof(bmpInfo);
+    bmpInfo.fMask = u32c_menu::miim_type | u32c_menu::miim_string;
+    bmpInfo.cch = 16;
+    CHECK(state.get_menu_item_info(root, 3001u, false, &bmpInfo, err, trapWrite));
+    CHECK(!writeInvoked && bmpInfo.dwTypeData == 0xdead0001u && bmpInfo.cch == 0u);
+
+    // Separator at index 2 (Zero, First, separator, More, bitmap)
+    u32c_menu::MenuItemInfoW sepInfo{};
+    sepInfo.cbSize = sizeof(sepInfo);
+    sepInfo.fMask = u32c_menu::miim_type | u32c_menu::miim_string;
+    sepInfo.cch = 16;
+    sepInfo.dwTypeData = 0x1234u;
+    CHECK(state.get_menu_item_info(root, 2u, true, &sepInfo, err, trapWrite));
+    CHECK(!writeInvoked && sepInfo.dwTypeData == 0u && sepInfo.cch == 0u &&
+          (sepInfo.fType & u32c_menu::mf_separator) != 0);
+
+    char16_t sepStr[4]{u'X', u'Y', 0, 0};
+    sepInfo.fMask = u32c_menu::miim_string;
+    sepInfo.dwTypeData = reinterpret_cast<std::uintptr_t>(sepStr);
+    sepInfo.cch = 4;
+    CHECK(state.get_menu_item_info(root, 2u, true, &sepInfo, err, writeText));
+    CHECK(sepInfo.cch == 0u && sepStr[0] == 0);
+
+    // Submenu item remains findable by updated wID as well as subMenu handle
+    u32c_menu::MenuItemInfoW reId{};
+    reId.cbSize = sizeof(reId);
+    reId.fMask = u32c_menu::miim_id;
+    reId.wID = 4444u;
+    CHECK(state.set_menu_item_info(root, 3u, true, &reId, err, readText));
+    CHECK(state.check_menu_item(root, 4444u, u32c_menu::mf_bycommand | u32c_menu::mf_checked, err) == 0u);
+    CHECK(state.check_menu_item(root, sub, u32c_menu::mf_bycommand, err) == u32c_menu::mf_checked);
     ++n;
 
     // DeleteMenu removes submenu item and destroys its subMenu recursively
@@ -293,6 +340,19 @@ static unsigned test_resource_strings() {
     auto badSize = pe;
     put_u32(badSize, opt + 56, static_cast<std::uint32_t>(root));
     CHECK(!u32c_resources::find_string_in(badSize.data(), badSize.size(), 1u, sv));
+
+    // Reject too-small SizeOfOptionalHeader
+    auto badOptSize = pe;
+    put_u16(badOptSize, 0x80 + 20, 112u);
+    CHECK(!u32c_resources::find_string_in(badOptSize.data(), badOptSize.size(), 1u, sv));
+
+    // Handle LOAD_LIBRARY_AS_DATAFILE / LOAD_LIBRARY_AS_IMAGE_RESOURCE low-bit flags
+    const auto baseAddr = reinterpret_cast<std::uintptr_t>(pe.data());
+    CHECK((baseAddr & 3u) == 0u);
+    CHECK(u32c_resources::find_module_string(reinterpret_cast<const void*>(baseAddr | 1u), 1u, sv));
+    CHECK(u32c_resources::to_u16string(sv) == u"first");
+    CHECK(u32c_resources::find_module_string(reinterpret_cast<const void*>(baseAddr | 2u), 17u, sv));
+    CHECK(u32c_resources::to_u16string(sv) == u"next block");
     ++n;
 
     return n;
@@ -332,9 +392,9 @@ static unsigned test_window_placement() {
     CHECK(!u32c_placement::intersect_rect(r, inv, b));
     ++n;
 
-    // PlacementState transitions
+    // PlacementState transitions (init sets normalRect unconditionally, even for extreme bounds)
     u32c_placement::PlacementState ps;
-    ps.init(100, 120, 640, 480, u32c_placement::ws_visible);
+    ps.init(100, 120, 640, 480);
     u32c_placement::WindowPlacement wp{};
     wp.length = sizeof(wp);
     ps.fill(wp, u32c_placement::ws_visible);
@@ -377,6 +437,17 @@ static unsigned test_window_placement() {
     wp.rcNormalPosition = {500, 400, 100, 200};
     ps.apply(wp, 1920, 1080, x, y, cx, cy, style);
     CHECK((style & u32c_placement::ws_visible) == 0 && cx == 0 && cy == 0);
+
+    // Extreme signed 32-bit coordinates clamp safely with zero signed overflow UB
+    u32c_placement::PlacementState extreme;
+    extreme.init(2147483640, -2147483640, 200, -200);
+    CHECK(extreme.normalRect.right == 2147483647 && extreme.normalRect.bottom == -2147483647 - 1);
+    extreme.note_rect(-2147483640, 2147483640, -500, 500, u32c_placement::ws_visible);
+    CHECK(extreme.normalRect.right == -2147483647 - 1 && extreme.normalRect.bottom == 2147483647);
+    wp.showCmd = u32c_placement::sw_shownormal;
+    wp.rcNormalPosition = {-2000000000, -2000000000, 2000000000, 2000000000};
+    extreme.apply(wp, 1920, 1080, x, y, cx, cy, style);
+    CHECK(x == -2000000000 && y == -2000000000 && cx == 2147483647 && cy == 2147483647);
     ++n;
 
     return n;

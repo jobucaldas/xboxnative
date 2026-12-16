@@ -106,7 +106,7 @@ extern "C" BOOL WINAPI c_GetClassInfoExW(HINSTANCE i,LPCWSTR n,ClassEx* p){std::
 extern "C" BOOL WINAPI c_DestroyWindow(HWND);
 extern "C" LRESULT WINAPI c_DefWindowProcW(HWND h,UINT m,WPARAM w,LPARAM p){std::lock_guard<std::recursive_mutex> l(mutex);auto v=window(h);if(!v)return 0;switch(m){case WM_NCCREATE:return TRUE;case u32c_raw_input::wm_input:rawInput.retire(std::uintptr_t(p));return 0;case WM_CLOSE:c_DestroyWindow(h);return 0;case WM_SETTEXT:v->title=p?(LPCWSTR)p:L"";return TRUE;case WM_GETTEXTLENGTH:return v->title.size();case WM_GETTEXT:if(!p||!w)return 0;{size_t n=std::min(size_t(w-1),v->title.size());memcpy((void*)p,v->title.data(),n*2);((WCHAR*)p)[n]=0;return n;}default:return 0;}}
 static void sendInitialSizeMove(HWND h,Window* w);static bool isFrameless(const Window* w);static LONG clientWidth(const Window* w);static LONG clientHeight(const Window* w);
-extern "C" HWND WINAPI c_CreateWindowExW(DWORD ex,LPCWSTR n,LPCWSTR title,DWORD style,int x,int y,int cx,int cy,HWND parent,HMENU menu,HINSTANCE i,void* param){std::lock_guard<std::recursive_mutex> l(mutex);auto c=klass(n,i);if(!c){SetLastError(ERROR_CANNOT_FIND_WND_CLASS);return nullptr;}bool messageOnly=parent==HWND_MESSAGE;if(messageOnly)parent=nullptr;if(parent&&!window(parent))return nullptr;if(windows.size()>=4096){SetLastError(ERROR_NOT_ENOUGH_MEMORY);return nullptr;}auto v=std::make_unique<Window>();v->cls=c;v->proc=c->info.proc;v->thread=GetCurrentThreadId();v->instance=i;v->parent=parent;v->messageOnly=messageOnly;v->id=(LONG_PTR)menu;v->style=style;v->ex=ex;v->x=x==CW_USEDEFAULT?0:x;v->y=y==CW_USEDEFAULT?0:y;v->cx=cx==CW_USEDEFAULT?640:std::max(0,cx);v->cy=cy==CW_USEDEFAULT?480:std::max(0,cy);v->placement.init(v->x,v->y,v->cx,v->cy,DWORD(v->style));v->title=title?title:L"";v->extra.resize(c->info.wndExtra);auto p=v.get();HWND h=(HWND)p;windows.push_back(std::move(v));Create cs{param,i,menu,parent,cy,cx,y,x,(LONG)style,title,n,ex};if(!p->proc(h,WM_NCCREATE,0,(LPARAM)&cs)){if(p->alive)p->proc(h,WM_NCDESTROY,0,0);p->alive=false;p->props.clear();return nullptr;}if(!p->alive)return nullptr;if(p->proc(h,WM_CREATE,0,(LPARAM)&cs)==-1){c_DestroyWindow(h);return nullptr;}if(p->alive){p->needSize=true;if((p->style&WS_VISIBLE)||isFrameless(p))sendInitialSizeMove(h,p);if(p->alive){if(p->style&WS_VISIBLE)noteWindowActivated(h,p);activateFirst(h,p);}}return p->alive?h:nullptr;}
+extern "C" HWND WINAPI c_CreateWindowExW(DWORD ex,LPCWSTR n,LPCWSTR title,DWORD style,int x,int y,int cx,int cy,HWND parent,HMENU menu,HINSTANCE i,void* param){std::lock_guard<std::recursive_mutex> l(mutex);auto c=klass(n,i);if(!c){SetLastError(ERROR_CANNOT_FIND_WND_CLASS);return nullptr;}bool messageOnly=parent==HWND_MESSAGE;if(messageOnly)parent=nullptr;if(parent&&!window(parent))return nullptr;if(windows.size()>=4096){SetLastError(ERROR_NOT_ENOUGH_MEMORY);return nullptr;}auto v=std::make_unique<Window>();v->cls=c;v->proc=c->info.proc;v->thread=GetCurrentThreadId();v->instance=i;v->parent=parent;v->messageOnly=messageOnly;v->id=(LONG_PTR)menu;v->style=style;v->ex=ex;v->x=x==CW_USEDEFAULT?0:x;v->y=y==CW_USEDEFAULT?0:y;v->cx=cx==CW_USEDEFAULT?640:(std::max)(0,cx);v->cy=cy==CW_USEDEFAULT?480:(std::max)(0,cy);v->placement.init(v->x,v->y,v->cx,v->cy);v->title=title?title:L"";v->extra.resize(c->info.wndExtra);auto p=v.get();HWND h=(HWND)p;windows.push_back(std::move(v));Create cs{param,i,menu,parent,cy,cx,y,x,(LONG)style,title,n,ex};if(!p->proc(h,WM_NCCREATE,0,(LPARAM)&cs)){if(p->alive)p->proc(h,WM_NCDESTROY,0,0);p->alive=false;p->props.clear();return nullptr;}if(!p->alive)return nullptr;if(p->proc(h,WM_CREATE,0,(LPARAM)&cs)==-1){c_DestroyWindow(h);return nullptr;}if(p->alive){p->needSize=true;if((p->style&WS_VISIBLE)||isFrameless(p))sendInitialSizeMove(h,p);if(p->alive){if(p->style&WS_VISIBLE)noteWindowActivated(h,p);activateFirst(h,p);}}return p->alive?h:nullptr;}
 extern "C" BOOL WINAPI c_DestroyWindow(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w||w->destroying||w==desktop)return FALSE;if(w->thread!=GetCurrentThreadId()){SetLastError(ERROR_ACCESS_DENIED);return FALSE;}w->destroying=true;w->proc(h,WM_DESTROY,0,0);std::vector<HWND> children;for(auto& child:windows)if(child->alive&&child->parent==h&&(child->style&WS_CHILD))children.push_back((HWND)child.get());for(auto child:children)c_DestroyWindow(child);w->proc(h,WM_NCDESTROY,0,0);bool wasForeground=foregroundWindow==h;if(focusWindow==h)focusWindow=nullptr;if(activeWindow==h)activeWindow=nullptr;if(captureWindow==h)captureWindow=nullptr;if(wasForeground){foregroundWindow=nullptr;activeWindow=nullptr;focusWindow=nullptr;}w->alive=false;w->props.clear();clearPopupRefs(h);menuState.on_destroy_window(reinterpret_cast<std::uintptr_t>(h));rawInput.on_destroy_window(reinterpret_cast<std::uintptr_t>(h));if(wasForeground)for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}return TRUE;}
 static LONG_PTR value(Window* w,int index,size_t size,bool set,LONG_PTR v){LONG_PTR old=0;if(size==sizeof(LONG)&&(index==GWLP_WNDPROC||index==GWLP_HINSTANCE||index==GWLP_HWNDPARENT)){SetLastError(ERROR_INVALID_INDEX);return 0;}if(index>=0){if(size_t(index)>w->extra.size()||size>w->extra.size()-index){SetLastError(ERROR_INVALID_INDEX);return 0;}memcpy(&old,w->extra.data()+index,size);if(set)memcpy(w->extra.data()+index,&v,size);return old;}switch(index){case GWLP_USERDATA:old=w->user;if(set)w->user=v;break;case GWLP_WNDPROC:old=(LONG_PTR)w->proc;if(set)w->proc=(Proc)v;break;case GWLP_HINSTANCE:old=(LONG_PTR)w->instance;if(set)w->instance=(HINSTANCE)v;break;case GWLP_ID:old=w->id;if(set)w->id=v;break;case GWLP_HWNDPARENT:old=(LONG_PTR)w->parent;if(set){if(v&&!window((HWND)v))return 0;w->parent=(HWND)v;}break;case GWL_STYLE:old=w->style;if(set)w->style=(LONG)v;break;case GWL_EXSTYLE:old=w->ex;if(set)w->ex=(LONG)v;break;default:SetLastError(ERROR_INVALID_INDEX);}return old;}
 extern "C" LONG_PTR WINAPI c_GetWindowLongPtrW(HWND h,int n){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return w?value(w,n,sizeof(LONG_PTR),false,0):0;}
@@ -146,8 +146,8 @@ extern "C" BOOL WINAPI c_ShowWindow(HWND h,int cmd){
    } else {
     w->style=(w->style&~(WS_MINIMIZE|WS_MAXIMIZE))|WS_VISIBLE;
     w->x=w->placement.normalRect.left;w->y=w->placement.normalRect.top;
-    w->cx=std::max<LONG>(0,w->placement.normalRect.right-w->placement.normalRect.left);
-    w->cy=std::max<LONG>(0,w->placement.normalRect.bottom-w->placement.normalRect.top);
+    w->cx=u32c_placement::rect_extent(w->placement.normalRect.left,w->placement.normalRect.right);
+    w->cy=u32c_placement::rect_extent(w->placement.normalRect.top,w->placement.normalRect.bottom);
    }
    if(!w->needSize&&w->alive){
     if(w->x!=oldX||w->y!=oldY)w->proc(h,WM_MOVE,0,MAKELPARAM(w->x,w->y));
@@ -172,8 +172,8 @@ extern "C" BOOL WINAPI c_ShowWindow(HWND h,int cmd){
 // "client + frame" and expect GetClientRect/WM_SIZE to give the client back.
 extern "C" BOOL WINAPI c_AdjustWindowRectEx(RECT* r,DWORD style,BOOL menu,DWORD ex);
 static RECT frame(const Window* w){RECT r{};c_AdjustWindowRectEx(&r,w->style,!(w->style&WS_CHILD)&&w->id,w->ex);return {-r.left,-r.top,r.right,r.bottom};}
-static LONG clientWidth(const Window* w){RECT f=frame(w);return std::max<LONG>(0,w->cx-f.left-f.right);}
-static LONG clientHeight(const Window* w){RECT f=frame(w);return std::max<LONG>(0,w->cy-f.top-f.bottom);}
+static LONG clientWidth(const Window* w){RECT f=frame(w);const std::int64_t cw=std::int64_t(w->cx)-f.left-f.right;return cw<=0?0:u32c_placement::clamp_i32(cw);}
+static LONG clientHeight(const Window* w){RECT f=frame(w);const std::int64_t ch=std::int64_t(w->cy)-f.top-f.bottom;return ch<=0?0:u32c_placement::clamp_i32(ch);}
 // Wine's model of the first size messages (what Windows games are tested
 // against): a visible window, or one with no frame, gets WM_SIZE then WM_MOVE
 // (client size, client origin) before CreateWindowEx returns; any other window
@@ -221,7 +221,7 @@ extern "C" int WINAPI c_MapWindowPoints(HWND from,HWND to,POINT* p,UINT n){
  const LONG dx=fx-tx,dy=fy-ty;if(p)for(UINT i=0;i<n;++i){p[i].x+=dx;p[i].y+=dy;}
  SetLastError(ERROR_SUCCESS);return MAKELONG(LOWORD(dx),LOWORD(dy));
 }
-extern "C" BOOL WINAPI c_GetWindowRect(HWND h,RECT* r){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w||!r)return FALSE;LONG x=0,y=0;if(!origin(h,x,y))return FALSE;*r={x,y,x+w->cx,y+w->cy};return TRUE;}
+extern "C" BOOL WINAPI c_GetWindowRect(HWND h,RECT* r){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w||!r)return FALSE;LONG x=0,y=0;if(!origin(h,x,y))return FALSE;*r={x,y,u32c_placement::extent_to_right(x,w->cx),u32c_placement::extent_to_right(y,w->cy)};return TRUE;}
 static LRESULT sendRaw(HWND h,UINT m,WPARAM w,LPARAM p){std::lock_guard<std::recursive_mutex> l(mutex);auto v=window(h);if(!v)return 0;if(v->thread!=GetCurrentThreadId()){SetLastError(ERROR_NOT_SUPPORTED);return 0;}return v->proc(h,m,w,p);}
 static bool ansiWindow(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto v=window(h);return v&&v->cls&&v->cls->ansi;}
 // An ANSI window procedure (RegisterClass(Ex)A) receives window text as ANSI:
@@ -375,7 +375,7 @@ extern "C" BOOL WINAPI c_GetWindowPlacement(HWND h,WindowPlacement2* wp){
 }
 extern "C" BOOL WINAPI c_SetWindowPlacement(HWND h,const WindowPlacement2* wp){
  std::lock_guard<std::recursive_mutex> l(mutex);
- auto w=window(h);if(!w)return FALSE;
+ auto w=window(h);if(!w||w==desktop)return FALSE;
  if(!wp||wp->length!=sizeof(WindowPlacement2)){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
  const int oldX=w->x,oldY=w->y,oldCx=w->cx,oldCy=w->cy;
  std::uint32_t style=static_cast<std::uint32_t>(w->style);
@@ -406,8 +406,8 @@ extern "C" BOOL WINAPI c_GetWindowInfo(HWND h,WindowInfo2* pwi){
  if(!origin(h,wx,wy,false)||!origin(h,cx,cy,true))return FALSE;
  RECT f=frame(w);
  pwi->cbSize=sizeof(WindowInfo2);
- pwi->rcWindow={wx,wy,wx+w->cx,wy+w->cy};
- pwi->rcClient={cx,cy,cx+clientWidth(w),cy+clientHeight(w)};
+ pwi->rcWindow={wx,wy,u32c_placement::extent_to_right(wx,w->cx),u32c_placement::extent_to_right(wy,w->cy)};
+ pwi->rcClient={cx,cy,u32c_placement::extent_to_right(cx,clientWidth(w)),u32c_placement::extent_to_right(cy,clientHeight(w))};
  pwi->dwStyle=DWORD(w->style);
  pwi->dwExStyle=DWORD(w->ex);
  pwi->dwWindowStatus=(activeWindow==h)?1u:0u;
@@ -552,8 +552,7 @@ extern "C" int WINAPI c_GetKeyboardType(int type){return type==0?4:type==2?12:0;
 // String tables come straight from the module's resource directory, so this
 // serves images Play mapped itself as well as system modules.
 static bool stringResource(HINSTANCE h,UINT id,u32c_resources::StringView& out){
- auto base=(const std::uint8_t*)(h?h:GetModuleHandleW(nullptr));
- return u32c_resources::find_string(base,LOWORD(id),out);
+ return u32c_resources::find_module_string(h?h:GetModuleHandleW(nullptr),LOWORD(id),out);
 }
 // As Wine: a missing or empty string yields "" (and 0).
 extern "C" int WINAPI c_LoadStringW(HINSTANCE h,UINT id,LPWSTR buffer,int max){
