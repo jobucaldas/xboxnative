@@ -2889,7 +2889,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             m_dInst.installed, m_dInst.bytes, down, g_dl.done, g_dl.total,
             si != nullptr, st, si && si->want_depot,
             si ? (int)si->depot : 0, si ? si->depot_bytes : 0,
-            si ? si->download_size : std::string());
+            installing ? si->download_size : std::string());
         vLoc = app_models::detail_location(m_dInst.installed, m_dInst.root, m_roots);
         vUpdated = "Not tracked";   // no install-timestamp marker exists yet
         CloudStatus cs = cloud_status(m_dApp);
@@ -3936,6 +3936,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         rows.clear(); rowNames.clear(); rowStatus.clear(); rowArts.clear();
         std::deque<uint32_t> dq; uint32_t dlApp = 0; int dlState = 0; double dlPct = 0; std::string dlName, dlMsg;
         { std::lock_guard<std::mutex> l(g_dqm); dq = g_dq; }
+        rowNames.reserve(1 + dq.size()); rowStatus.reserve(1 + dq.size());
+        rowArts.reserve(1 + dq.size()); rows.reserve(1 + dq.size());
         dlApp = g_dl.appid.load(); dlState = g_dl.state.load();
         dlPct = g_dl.total ? (double)g_dl.done / (double)g_dl.total : 0;
         { std::lock_guard<std::mutex> l(g_dl.m); dlName = g_dl.name; dlMsg = g_dl.msg; }

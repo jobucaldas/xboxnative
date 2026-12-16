@@ -183,7 +183,7 @@ inline unsigned fallback_scan_code(unsigned vk) {
 // Run-length encodes dark QR modules row-by-row into `{row, col, width}` spans
 template <class QrRunOut, class GetModule>
 inline int encode_qr_runs(int size, GetModule&& getModule, QrRunOut* out, int maxRuns) {
-    if (size <= 0 || !out || maxRuns <= 0) return 0;
+    if (size <= 0 || size > 255 || !out || maxRuns <= 0) return 0;
     int count = 0;
     for (int y = 0; y < size && count < maxRuns; ++y) {
         for (int x = 0; x < size && count < maxRuns;) {

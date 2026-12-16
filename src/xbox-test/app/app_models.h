@@ -136,7 +136,7 @@ inline std::string library_count_label(bool loading, bool onlyInstalled, size_t 
     }
     size_t total = static_cast<size_t>(ownedCount);
     if (!isStoreView) {
-        total += allGamesCount - steamGamesCount;
+        total += allGamesCount >= steamGamesCount ? allGamesCount - steamGamesCount : 0;
     } else if (!isSteamStore) {
         total = storeGamesCount;
     }

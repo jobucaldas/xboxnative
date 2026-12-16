@@ -209,6 +209,7 @@ void test_app_models_library_and_empty_states() {
     assert(app_models::library_count_label(true, false, 0, 10, 10, 10, false, false, 0, false).empty());
     assert(app_models::library_count_label(false, true, 3, 10, 10, 10, false, false, 0, false) == "3 installed of 10 games");
     assert(app_models::library_count_label(false, false, 15, 10, 15, 10, false, false, 0, false) == "15 games");
+    assert(app_models::library_count_label(false, false, 2, 10, 5, 10, false, false, 0, true) == "2 of 10 games");
     assert(app_models::library_count_label(false, false, 2, 10, 15, 10, true, false, 5, true) == "2 of 5 games");
 
     const auto empEpicOff = app_models::library_empty_state(

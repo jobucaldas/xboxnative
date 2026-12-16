@@ -479,6 +479,7 @@ void test_app_helpers_config_and_qr() {
     assert(runs[1].y == 0 && runs[1].x == 3 && runs[1].w == 1);
     assert(runs[2].y == 2 && runs[2].x == 0 && runs[2].w == 4);
     assert(app_helpers::encode_qr_runs(4, [&](int x, int y) { return y < 3 && grid[y][x] != 0; }, runs, 2) == 2);
+    assert(app_helpers::encode_qr_runs(256, [&](int, int) { return true; }, runs, 4) == 0);
 }
 
 }  // namespace
