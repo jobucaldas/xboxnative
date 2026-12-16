@@ -3005,7 +3005,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         g.cloud_saves = cloudShort;
 
         ui::Canvas c(g_fb.data(), W, H, W);
-        ui_launcher::draw_game(c, g_font, g, !(m_confirmDelete || m_cloudOpen || m_optOpen));   // item 17: a sheet brings its own hint bar
+        ui_launcher::draw_game(c, g_font, g, !(m_confirmDelete || m_cloudOpen || m_optOpen || m_pick.open));   // item 17: a sheet brings its own hint bar
         ui_launcher::draw_game_note(c, g_font, g, vNote.c_str());
         if (m_pick.open) draw_picker(c);
         if (m_optOpen) draw_options(c);   // item D10: the game options popup

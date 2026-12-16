@@ -351,6 +351,152 @@ int main(int argc, char** argv) {
     check(wrote, "PNG written");
     if (wrote) std::printf("render: %s\n", png.c_str());
 
+    // ---- regression checks: U+2026 ellipsis, font kerning/cache, AA shapes ----
+    {
+        // U+2026 in Selawik has a clipped glyf header; shape bounds must render all 3 dots
+        auto measure_dots = [&](ui::Face face, float size, int& clusters, int& span_w) {
+            const int BW = 128, BH = 128;
+            std::vector<uint32_t> buf(size_t(BW) * BH, 0xFF000000u);
+            ui::Canvas gc(buf.data(), BW, BH, BW);
+            font.draw(gc, face, size, 16.0f, 80.0f, "\xE2\x80\xA6", 0xFFFFFFFFu);
+            int x0 = BW, x1 = -1;
+            clusters = 0;
+            bool in_run = false;
+            for (int x = 0; x < BW; ++x) {
+                bool col = false;
+                for (int y = 0; y < BH; ++y)
+                    if ((buf[size_t(y) * BW + x] & 0xFFu) > 20u) { col = true; break; }
+                if (col) {
+                    x0 = std::min(x0, x);
+                    x1 = std::max(x1, x);
+                    if (!in_run) { ++clusters; in_run = true; }
+                } else {
+                    in_run = false;
+                }
+            }
+            span_w = x1 >= x0 ? (x1 - x0 + 1) : 0;
+        };
+        auto dot_width = [&](ui::Face face, float size) {
+            const int BW = 128, BH = 128;
+            std::vector<uint32_t> buf(size_t(BW) * BH, 0xFF000000u);
+            ui::Canvas gc(buf.data(), BW, BH, BW);
+            font.draw(gc, face, size, 16.0f, 80.0f, ".", 0xFFFFFFFFu);
+            int x0 = BW, x1 = -1;
+            for (int x = 0; x < BW; ++x)
+                for (int y = 0; y < BH; ++y)
+                    if ((buf[size_t(y) * BW + x] & 0xFFu) > 20u) { x0 = std::min(x0, x); x1 = std::max(x1, x); }
+            return x1 >= x0 ? (x1 - x0 + 1) : 0;
+        };
+        int c_reg = 0, w_reg = 0, c_semi = 0, w_semi = 0;
+        measure_dots(ui::Face::Regular, 32.0f, c_reg, w_reg);
+        measure_dots(ui::Face::Semibold, 32.0f, c_semi, w_semi);
+        const int dw_reg = dot_width(ui::Face::Regular, 32.0f);
+        const int dw_semi = dot_width(ui::Face::Semibold, 32.0f);
+        check(c_reg == 3 && w_reg > dw_reg * 2, "ellipsis (Regular 32px) renders 3 distinct dots > 2x period width");
+        check(c_semi == 3 && w_semi > dw_semi * 2, "ellipsis (Semibold 32px) renders 3 distinct dots > 2x period width");
+
+        // Cache key bit packing at px >= 64 must not collide between faces
+        auto ink_pixels = [&](ui::Face face, float size) {
+            const int BW = 128, BH = 128;
+            std::vector<uint32_t> buf(size_t(BW) * BH, 0xFF000000u);
+            ui::Canvas gc(buf.data(), BW, BH, BW);
+            font.draw(gc, face, size, 16.0f, 96.0f, "H", 0xFFFFFFFFu);
+            int sum = 0;
+            for (uint32_t p : buf) if ((p & 0xFFu) > 20u) ++sum;
+            return sum;
+        };
+        check(ink_pixels(ui::Face::Bold, 72.0f) > ink_pixels(ui::Face::Regular, 72.0f),
+              "glyph cache distinguishes faces at px >= 64 (no bit overlap)");
+
+        // Kerning pairs use glyph indices (not Unicode codepoints) across measure, draw, and string_ink_box
+        std::vector<uint8_t> kern_reg = reg;
+        const int ntables = (int(kern_reg[4]) << 8) | int(kern_reg[5]);
+        for (int i = 0; i < ntables; ++i) {
+            uint8_t* rec = kern_reg.data() + 12 + i * 16;
+            if (std::memcmp(rec, "GPOS", 4) == 0) {
+                std::memcpy(rec, "kern", 4);
+                const uint32_t off = uint32_t(kern_reg.size());
+                const uint32_t len = 24u;
+                rec[8] = uint8_t(off >> 24); rec[9] = uint8_t(off >> 16); rec[10] = uint8_t(off >> 8); rec[11] = uint8_t(off);
+                rec[12] = uint8_t(len >> 24); rec[13] = uint8_t(len >> 16); rec[14] = uint8_t(len >> 8); rec[15] = uint8_t(len);
+                // Selawik glyph index: 'A'=2, 'V'=100 (distinct from codepoints 65, 86)
+                const uint16_t kern_tbl[12] = {0, 1, 0, 20, 1, 1, 6, 0, 0, 2, 100, uint16_t(int16_t(-200))};
+                for (uint16_t w : kern_tbl) { kern_reg.push_back(uint8_t(w >> 8)); kern_reg.push_back(uint8_t(w)); }
+                break;
+            }
+        }
+        ui::Font kfont;
+        check(kfont.load(ui::Face::Regular, kern_reg.data(), kern_reg.size()), "kerned test font loads");
+        const float m_av = kfont.measure(ui::Face::Regular, 48.0f, "AV");
+        const float m_a = kfont.measure(ui::Face::Regular, 48.0f, "A");
+        const float m_v = kfont.measure(ui::Face::Regular, 48.0f, "V");
+        check(m_av < m_a + m_v - 2.0f, "measure applies glyph-index pair kerning (AV)");
+        std::vector<uint32_t> kbuf(size_t(200) * 80, 0xFF000000u);
+        ui::Canvas kc(kbuf.data(), 200, 80, 200);
+        const float d_av = kfont.draw(kc, ui::Face::Regular, 48.0f, 10.0f, 60.0f, "AV", 0xFFFFFFFFu);
+        check(std::fabs(d_av - m_av) < 0.05f, "draw advance matches measure with glyph-index pair kerning");
+        float ix0 = 0, iy0 = 0, ix1 = 0, iy1 = 0;
+        const bool got_ink = kfont.string_ink_box(ui::Face::Regular, 48.0f, "AV", ix0, iy0, ix1, iy1);
+        check(got_ink && ix1 < m_a + m_v - 2.0f, "string_ink_box applies glyph-index pair kerning");
+    }
+
+    {
+        // stroke_circle cardinal extrema are never clipped into octagons
+        const int S = 64;
+        std::vector<uint32_t> buf(size_t(S) * S, 0xFF000000u);
+        ui::Canvas sc(buf.data(), S, S, S);
+        sc.stroke_circle(32.5f, 32.5f, 20.0f, 6.0f, 0xFFFFFFFFu, ui::Align::Center);
+        auto at_s = [&](int x, int y) { return buf[size_t(y) * S + x]; };
+        // Outer edge is at radius + half = 23 from (32.5, 32.5): solid at 10..54, AA at 9 and 55
+        check(at_s(32, 10) == 0xFFFFFFFFu && at_s(32, 54) == 0xFFFFFFFFu &&
+              at_s(10, 32) == 0xFFFFFFFFu && at_s(54, 32) == 0xFFFFFFFFu &&
+              (at_s(32, 9) & 0xFFu) > 100u && (at_s(32, 55) & 0xFFu) > 100u &&
+              (at_s(9, 32) & 0xFFu) > 100u && (at_s(55, 32) & 0xFFu) > 100u,
+              "stroke_circle Align::Center reaches full outer cardinal extrema");
+
+        // Align::Outside (radius 16, width 6 -> outer 22 from (32.5, 32.5)): solid at 11..53, AA at 10 and 54
+        buf.assign(size_t(S) * S, 0xFF000000u);
+        sc.stroke_circle(32.5f, 32.5f, 16.0f, 6.0f, 0xFFFFFFFFu, ui::Align::Outside);
+        check(at_s(32, 11) == 0xFFFFFFFFu && at_s(32, 53) == 0xFFFFFFFFu &&
+              at_s(11, 32) == 0xFFFFFFFFu && at_s(53, 32) == 0xFFFFFFFFu &&
+              (at_s(32, 10) & 0xFFu) > 100u && (at_s(32, 54) & 0xFFu) > 100u,
+              "stroke_circle Align::Outside reaches full outer cardinal extrema");
+
+        // fill_circle with fractional center preserves cardinal AA pixels
+        buf.assign(size_t(S) * S, 0xFF000000u);
+        sc.fill_circle(32.5f, 32.5f, 10.0f, 0xFFFFFFFFu);
+        check((at_s(22, 32) & 0xFFu) > 80u && (at_s(42, 32) & 0xFFu) > 80u &&
+              (at_s(32, 22) & 0xFFu) > 80u && (at_s(32, 42) & 0xFFu) > 80u,
+              "fill_circle fractional center preserves cardinal AA edge");
+
+        // fill_round_rect edge AA coverage (not inverted), thin sliver (no double blend), alpha < 255
+        buf.assign(size_t(S) * S, 0xFF000000u);
+        sc.fill_round_rect(ui::rect(10.2f, 10.0f, 20.6f, 20.0f), 4.0f, 0xFFFFFFFFu);
+        const unsigned left_edge = at_s(10, 20) & 0xFFu;
+        const unsigned right_edge = at_s(30, 20) & 0xFFu;
+        check(left_edge >= 190u && left_edge <= 220u && right_edge >= 190u && right_edge <= 220u,
+              "fill_round_rect horizontal edge coverage uses inside overlap, not outside");
+        // Rounded corner row coverage decreases monotonically outward
+        check((at_s(12, 10) & 0xFFu) >= (at_s(11, 10) & 0xFFu) &&
+              (at_s(11, 10) & 0xFFu) >= (at_s(10, 10) & 0xFFu),
+              "fill_round_rect corner row AA is monotonic");
+
+        // Thin sliver (solid0 >= solid1) blends once with true overlap
+        buf.assign(size_t(S) * S, 0xFF000000u);
+        sc.fill_round_rect(ui::rect(10.2f, 10.0f, 0.5f, 10.0f), 0.1f, 0xFFFFFFFFu);
+        const unsigned sliver = at_s(10, 15) & 0xFFu;
+        check(sliver >= 115u && sliver <= 140u, "fill_round_rect thin sliver computes exact overlap once");
+
+        // Translucent fill_round_rect composites to opaque 0xFF alpha
+        buf.assign(size_t(S) * S, 0xFFFFFFFFu);
+        sc.fill_round_rect(ui::rect(10.0f, 10.0f, 40.0f, 40.0f), 8.0f, ui::theme::argb(180, 0, 0, 0));
+        bool all_opaque = true;
+        for (uint32_t p : buf) if ((p >> 24) != 0xFFu) { all_opaque = false; break; }
+        const unsigned mid_v = at_s(30, 30) & 0xFFu;
+        check(all_opaque && mid_v >= 70u && mid_v <= 80u,
+              "fill_round_rect with alpha < 255 composites cleanly into opaque pixels");
+    }
+
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "OK", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

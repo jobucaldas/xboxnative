@@ -132,6 +132,16 @@ std::vector<ui_launcher::TileVM> make_tiles(int n) {
         {0xFF1E2A37, 0xFF5A7999, 0xFF0E161D},  // Spelunky 2
         {0xFF281F36, 0xFF7969A7, 0xFF0B060E},  // Tunic
     };
+    static std::vector<std::vector<uint32_t>> covers;
+    if (covers.empty()) {
+        for (const Art& a : arts) {
+            std::vector<uint32_t> px(size_t(64) * 96);
+            for (int y = 0; y < 96; ++y)
+                for (int x = 0; x < 64; ++x)
+                    px[size_t(y) * 64 + x] = ui_launcher::grad3(a.top, a.mid, a.bot, (float(x) / 63.0f + float(y) / 95.0f) * 0.5f);
+            covers.push_back(std::move(px));
+        }
+    }
     const char* names[21] = {
         "Megabonk", "Hades", "Celeste", "Hollow Knight", "Stardew Valley", "Terraria", "Dead Cells",
         "Cuphead", "Subnautica", "Portal 2", "Slay the Spire", "Balatro", "Inscryption", "Factorio",
@@ -139,9 +149,8 @@ std::vector<ui_launcher::TileVM> make_tiles(int n) {
     };
     for (int i = 0; i < n; ++i) {
         t[i].name = names[i % 21];
-        t[i].art_top = arts[i % 21].top;
-        t[i].art_mid = arts[i % 21].mid;
-        t[i].art_bot = arts[i % 21].bot;
+        t[i].no_cover = false;
+        t[i].art = ui::Image{covers[size_t(i % 21)].data(), 64, 96, 64};
         t[i].installed = i == 0 || i == 7;   // the mockup badges Megabonk and Cuphead only
     }
     return t;  // implicit move
@@ -584,7 +593,7 @@ int main(int argc, char** argv) {
         g.achievement_sub = "Unlocked 2 days ago";
         g.progress_pct = 196.0f / 456.0f;
         c.fill(ui::theme::page);
-        draw_game(c, font, g);
+        draw_game(c, font, g, false);
         DeleteVM d;
         draw_delete_sheet(c, font, d);
         snap("launcher-05-delete-confirm");
@@ -620,7 +629,7 @@ int main(int argc, char** argv) {
         g.achievement_sub = "Unlocked 2 days ago";
         g.progress_pct = 196.0f / 456.0f;
         c.fill(ui::theme::page);
-        draw_game(c, font, g);
+        draw_game(c, font, g, false);
         CloudSlotVM slots[3] = {
             {"Slot 1  \xC2\xB7  Autosave", "12 Oct 2026, 18:42  \xC2\xB7  1.2 MB"},
             {"Slot 2  \xC2\xB7  Manual save", "11 Oct 2026, 21:07  \xC2\xB7  1.1 MB"},
@@ -726,7 +735,7 @@ int main(int argc, char** argv) {
         SidebarVM sb; sb.all_count = 772; sb.installed_count = 4;
         LibraryVM lib; lib.tiles = big.data(); lib.tile_count = int(big.size());
         c.fill(ui::theme::page);
-        draw_library(c, font, sb, lib);
+        draw_library(c, font, sb, lib, false);
         LogoutVM lo;
         draw_logout_sheet(c, font, lo);
         snap("launcher-realistic-logout");
@@ -1382,8 +1391,9 @@ int main(int argc, char** argv) {
     // bottom half lands in the header band) must not paint over the Sort
     // control, the count or the title. The tiles are solid-colour stand-ins.
     {
+        static std::vector<uint32_t> green_art(size_t(64) * 96, 0xFF00FF00u);
         std::vector<TileVM> many(40);
-        for (auto& t : many) { t.name = "Tile"; t.art_top = 0xFF00FF00; t.art_mid = 0xFF00FF00; t.art_bot = 0xFF00FF00; }
+        for (auto& t : many) { t.name = "Tile"; t.no_cover = false; t.art = ui::Image{green_art.data(), 64, 96, 64}; }
         SidebarVM sb; sb.all_count = 40; sb.installed_count = 0;
         LibraryVM lib; lib.tiles = many.data(); lib.tile_count = int(many.size());
         lib.top_row = 1; lib.sel = 5; lib.count_label = "40 games";
@@ -2619,8 +2629,9 @@ int main(int argc, char** argv) {
                     if (img[size_t(y) * W + int(x)] == ui::theme::accent) ++n;
                 return n;
             };
-            const float caret0_x = p.query_x + 1.0f, caret4_x = p.query_x + font.measure(ui::Face::Regular, 28, "halo") + 1.0f;
-            check(accent_col(at0, caret0_x) > 0, "D13: the caret is drawn at the start when the caret is 0");
+            const float caret0_x = p.query_x - 3.0f, caret4_x = p.query_x + font.measure(ui::Face::Regular, 28, "halo") + 1.0f;
+            check(accent_col(at0, caret0_x) > 0, "D13: the caret is drawn before the first char when the caret is 0");
+            check(accent_col(at0, p.query_x + 1.0f) == 0, "D13: caret at 0 does not sit on top of the first glyph");
             check(accent_col(px, caret4_x) > 0, "D13: the caret follows the caret position");
         }
     }
@@ -2702,7 +2713,8 @@ int main(int argc, char** argv) {
     // corner (the INSTALLED badge owns the left, so both can show at once)
     // and a star beside the game page's title.
     {
-        TileVM t; t.name = "Hades"; t.art_top = 0xFF421334; t.art_mid = 0xFFAF3A6E; t.art_bot = 0xFF200A18;
+        static std::vector<uint32_t> fav_art(size_t(64) * 96, 0xFF421334u);
+        TileVM t; t.name = "Hades"; t.no_cover = false; t.art = ui::Image{fav_art.data(), 64, 96, 64};
         t.installed = true;
         const Rect g = grid_tile(0, 0);
         const auto draw_t = [&](bool fav) {
@@ -2772,10 +2784,15 @@ int main(int argc, char** argv) {
         c.fill(ui::theme::page);
         draw_tile(c, font, t, g, false);
         check(corner_is_page(), "D31: a no-cover tile's corner is page, not the grey gradient");
-        TileVM a; a.name = "Hades";   // fixture gradient art + the label scrim
+        static std::vector<uint32_t> art31(size_t(64) * 96, 0xFF421334u);
+        TileVM a; a.name = "Hades"; a.no_cover = false; a.art = ui::Image{art31.data(), 64, 96, 64};
         c.fill(ui::theme::page);
         draw_tile(c, font, a, g, false);
-        check(corner_is_page(), "D31: a fixture-art tile's corner is page, not the scrim");
+        check(corner_is_page(), "D31: an image-art tile's corner is page, not the scrim");
+        TileVM dft; dft.name = "Hades"; dft.no_cover = false;
+        c.fill(ui::theme::page);
+        draw_tile(c, font, dft, g, false);
+        check(corner_is_page(), "D31: a tile without art defaults to rounded grey gradient");
         // and the fill really is there inside the shape (the test is not vacuous)
         check(px[size_t(int(g.y + g.h) - 2) * W + int(g.x + g.w * 0.5f)] != ui::theme::page,
               "D31: the tile still fills its interior");
@@ -2831,6 +2848,184 @@ int main(int argc, char** argv) {
         };
         check(row_has_label(ry) && row_has_label(row2y), "D10: both filter rows draw their labels");
         snap("launcher-d10-filters");
+    }
+
+    // ---- regression checks: placeholder purge, alpha badges, layout & hint bars ----
+    {
+        // Tiles without real art render strictly grey (R==G==B) vertical gradient with zero circle/square motifs
+        for (bool nc : {true, false}) {
+            TileVM tv; tv.name = "Placeholder Check"; tv.no_cover = nc;
+            const Rect g = grid_tile(0, 0);
+            c.fill(ui::theme::page);
+            draw_tile(c, font, tv, g, false);
+            bool pure_grey = true;
+            for (int y = int(g.y) + 4; y < int(g.y + g.h) - 40 && pure_grey; ++y)
+                for (int x = int(g.x) + 12; x < int(g.x + g.w) - 12; ++x) {
+                    const uint32_t p = px[size_t(y) * W + x];
+                    const unsigned r = (p >> 16) & 0xFFu, gr = (p >> 8) & 0xFFu, b = p & 0xFFu;
+                    if (r != gr || gr != b || (p >> 24) != 0xFFu) { pure_grey = false; break; }
+                }
+            const uint32_t top_px = px[size_t(int(g.y) + 10) * W + int(g.x + g.w * 0.5f)];
+            const uint32_t bot_px = px[size_t(int(g.y) + 188) * W + int(g.x + g.w * 0.5f)];
+            check(pure_grey && (top_px & 0xFFu) > (bot_px & 0xFFu),
+                  nc ? "no-cover tile (true) renders clean grey vertical gradient without motifs"
+                     : "no-cover tile (false, no art) renders clean grey vertical gradient without motifs");
+        }
+
+        // Translucent badges (store_tag alpha 200, favorite star disc alpha 180) leave every tile pixel opaque 0xFF
+        {
+            static std::vector<uint32_t> cover(size_t(64) * 96, 0xFF305080u);
+            TileVM tv; tv.name = "Tagged Favorite"; tv.store_tag = "Epic Games"; tv.favorite = true; tv.installed = true;
+            tv.no_cover = false; tv.art = ui::Image{cover.data(), 64, 96, 64};
+            const Rect g = grid_tile(0, 0);
+            c.fill(ui::theme::page);
+            draw_tile(c, font, tv, g, false);
+            bool all_opaque = true;
+            for (int y = int(g.y); y < int(g.y + g.h) && all_opaque; ++y)
+                for (int x = int(g.x); x < int(g.x + g.w); ++x)
+                    if ((px[size_t(y) * W + x] >> 24) != 0xFFu) { all_opaque = false; break; }
+            check(all_opaque, "translucent store_tag and favorite star composite cleanly to opaque 0xFF pixels");
+
+            // Scrim start on 252px-tall tiles must clamp k >= 0 (no uint8_t(-1) black line)
+            static std::vector<uint32_t> white_cover(size_t(64) * 96, 0xFFFFFFFFu);
+            TileVM wtv; wtv.name = "White"; wtv.no_cover = false; wtv.art = ui::Image{white_cover.data(), 64, 96, 64};
+            const Rect g252 = grid_tile(0, 0, 7);
+            c.fill(ui::theme::page);
+            draw_tile(c, font, wtv, g252, false);
+            const uint32_t seam_px = px[size_t(int(g252.y) + int(g252.h) * 55 / 100) * W + int(g252.x + g252.w * 0.5f)];
+            check((seam_px & 0xFFu) > 250u, "252px tile scrim start does not underflow to a black line");
+        }
+
+        // Game hero without hero art renders strictly grey vertical gradient (no blue wash/circle/disc/square)
+        for (bool nc : {true, false}) {
+            GameVM gv; gv.has_hero = false; gv.has_art = false; gv.no_cover = nc;
+            c.fill(ui::theme::page);
+            draw_game(c, font, gv, false);
+            bool hero_grey = true;
+            for (int y = 20; y < 350 && hero_grey; ++y)
+                for (int x = 900; x < 1500; ++x) {
+                    const uint32_t p = px[size_t(y) * W + x];
+                    const unsigned r = (p >> 16) & 0xFFu, gr = (p >> 8) & 0xFFu, b = p & 0xFFu;
+                    if (r != gr || gr != b) { hero_grey = false; break; }
+                }
+            check(hero_grey, nc ? "game hero (no_cover=true) renders pure grey gradient without blue/circle/square"
+                                : "game hero (no_cover=false, no hero) renders pure grey gradient without blue/circle/square");
+        }
+
+        // Queue card thumbnail has no kRingDark circle overlaid on top of it
+        {
+            static std::vector<uint32_t> solid_cover(size_t(64) * 96, 0xFF336699u);
+            QueueRowVM qr; qr.name = "Clean Thumb"; qr.status = "Queued";
+            qr.cover = ui::Image{solid_cover.data(), 64, 96, 64};
+            SidebarVM sb; sb.active = ui_nav::kSidebarQueue;
+            QueueVM q; q.rows = &qr; q.row_count = 1;
+            c.fill(ui::theme::page);
+            draw_download_queue(c, font, sb, q, false);
+            bool ring_found = false;
+            for (int y = 336; y < 408 && !ring_found; ++y)
+                for (int x = 540; x < 588; ++x)
+                    if (px[size_t(y) * W + x] == 0xFF0B1A2Eu) { ring_found = true; break; }
+            check(!ring_found, "queue thumbnail has no dark circle placeholder overlaid");
+        }
+
+        // Downloads sidebar active accent bar is visible inside w = (52, 808, 372, 104)
+        {
+            SidebarVM sb; sb.active = ui_nav::kSidebarQueue; sb.focus = -1;
+            c.fill(ui::theme::page);
+            draw_sidebar(c, font, sb);
+            check(px[size_t(860) * W + 421] == ui::theme::accent,
+                  "Downloads sidebar active row paints accent bar inside its right edge");
+        }
+
+        // draw_game install_status ellipsizes long text cleanly without colliding with "Status"
+        {
+            GameVM gv; gv.install_status = "Install support coming next in a future launcher update";
+            c.fill(ui::theme::page);
+            draw_game(c, font, gv, false);
+            const float status_label_w = font.measure(ui::Face::Regular, 24, "Status");
+            bool collision = false;
+            for (int y = 664; y < 698 && !collision; ++y)
+                for (int x = int(732.0f + status_label_w + 8.0f); x < 928; ++x) {
+                    const uint32_t p = px[size_t(y) * W + x];
+                    if (p == ui::theme::textDim || p == ui::theme::accentSoft) { collision = true; break; }
+                }
+            check(!collision, "draw_game install_status ellipsizes cleanly before Status label");
+        }
+
+        // draw_game achievement iconTile draws crisp fallback unlocked badge mark
+        {
+            GameVM gv; gv.achievement = "First Light"; gv.achievement_sub = "Unlocked 2 days ago";
+            c.fill(ui::theme::page);
+            draw_game(c, font, gv, false);
+            int mark_px = 0;
+            for (int y = 876; y < 932; ++y)
+                for (int x = 100; x < 156; ++x)
+                    if (px[size_t(y) * W + x] == ui::theme::accentSoft) ++mark_px;
+            check(mark_px > 20, "draw_game achievement iconTile renders fallback unlocked badge mark");
+        }
+
+        // Search overlay hint bar and modal sheet single-hint-bar invariant
+        {
+            const uint32_t bg_scrim = ui::theme::argb(
+                255, ((ui::theme::page >> 16) & 0xFF) * (255 - 140) / 255,
+                ((ui::theme::page >> 8) & 0xFF) * (255 - 140) / 255,
+                (ui::theme::page & 0xFF) * (255 - 140) / 255);
+            auto scan_hint_runs = [&](int x_max, int& first_x, int& last_x) {
+                const int y0 = int(kHintY), y1 = int(kHintY + kHintDiscPx) + 1;
+                int runs = 0, x = 524;
+                first_x = -1; last_x = -1;
+                while (x < x_max) {
+                    bool ink = false;
+                    for (int y = y0; y < y1; ++y)
+                        if (px[size_t(y) * W + x] != bg_scrim) { ink = true; break; }
+                    if (!ink) { ++x; continue; }
+                    const int run0 = x;
+                    while (x < x_max) {
+                        bool in2 = false;
+                        for (int y = y0; y < y1; ++y)
+                            if (px[size_t(y) * W + x] != bg_scrim) { in2 = true; break; }
+                        if (!in2) break;
+                        ++x;
+                    }
+                    if (first_x < 0) first_x = run0;
+                    last_x = x;
+                    float by0 = 1e9f, by1 = -1e9f;
+                    for (int yy = y0 - 2; yy < y1 + 2; ++yy)
+                        for (int xx = run0; xx < x; ++xx)
+                            if (px[size_t(yy) * W + xx] != bg_scrim) {
+                                if (yy < by0) by0 = float(yy);
+                                if (yy > by1) by1 = float(yy);
+                            }
+                    if (x - run0 >= int(kHintDiscPx) - 3 && by1 - by0 + 1 >= kHintDiscPx - 3.0f) ++runs;
+                }
+                return runs;
+            };
+
+            SidebarVM sb;
+            LibraryVM lib; lib.search_open = true;
+            c.fill(ui::theme::page);
+            draw_library(c, font, sb, lib);
+            int first_x = -1, last_x = -1;
+            const int search_runs = scan_hint_runs(1844, first_x, last_x);
+            check(search_runs == 6 && first_x >= 524 && last_x <= 1844,
+                  "search overlay hint bar paints 6 aligned key+label pairs inside 524..1844");
+
+            GameVM gv; gv.primary.installed = true;
+            c.fill(ui::theme::page);
+            draw_game(c, font, gv, false);
+            draw_delete_sheet(c, font, DeleteVM{});
+            check(scan_hint_runs(W, first_x, last_x) == 2,
+                  "draw_delete_sheet over draw_game(..., false) paints exactly 2 hint discs");
+
+            c.fill(ui::theme::page);
+            draw_game(c, font, gv, false);
+            CloudSlotVM slots[1] = {{"Slot 1", "Synced"}};
+            CloudOptVM opts[1] = {{"Close", "", true}};
+            CloudVM cv; cv.slots = slots; cv.slot_count = 1; cv.opts = opts; cv.opt_count = 1;
+            draw_cloud_sheet(c, font, cv);
+            check(scan_hint_runs(W, first_x, last_x) == 2,
+                  "draw_cloud_sheet over draw_game(..., false) paints exactly 2 hint discs");
+        }
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "OK", g_failures, g_failures == 1 ? "" : "s");
