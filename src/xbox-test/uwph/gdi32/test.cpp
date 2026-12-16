@@ -271,7 +271,9 @@ int main() {
         SetLastError(0); CHECK(get_text_align(nullptr) == GDI_ERROR && GetLastError() == ERROR_INVALID_HANDLE);
         SetLastError(0); CHECK(set_text_align(nullptr, TA_LEFT) == GDI_ERROR && GetLastError() == ERROR_INVALID_HANDLE);
         CHECK(get_bk_mode(nullptr) == w_get_bk_mode(nullptr) && get_bk_color(nullptr) == w_get_bk_color(nullptr));
-        CHECK(get_text_color(nullptr) == w_get_text_color(nullptr) && get_text_align(nullptr) == w_get_text_align(nullptr));
+        // Wine GetTextColor(NULL)/GetTextAlign(NULL) return 0 while SetTextColor/SetTextAlign return CLR_INVALID/GDI_ERROR
+        CHECK(set_text_color(nullptr, 0) == w_set_text_color(nullptr, 0) &&
+              set_text_align(nullptr, TA_LEFT) == w_set_text_align(nullptr, TA_LEFT));
 
         CHECK(gdi32_core::delete_dc(dc) && gdi32_core::delete_dc(disp) && w_delete_dc(wdc));
     }
@@ -345,10 +347,12 @@ int main() {
         struct { int l, t, r, b, w, h; } rgn_cases[] = {
             {0, 0, 10, 10, 0, 0},
             {0, 0, 20, 20, 6, 6},
-            {0, 0, 20, 20, 2, 10},
+            {0, 0, 20, 20, 4, 10},
+            {0, 0, 20, 20, 10, 4},
             {24, 18, 0, 0, 8, 8},
-            {0, 0, 0, 0, 4, 4},
             {0, 0, 1, 1, 2, 2},
+            {2, 3, 22, 17, 6, 8},
+            {0, 0, 20, 20, 20, 20},
         };
         for (auto tc : rgn_cases) {
             HRGN ours = create_rr(tc.l, tc.t, tc.r, tc.b, tc.w, tc.h);
@@ -363,8 +367,18 @@ int main() {
                     CHECK(pt_in(ours, x, y) == w_pt_in(theirs, x, y));
             CHECK(gdi32_core::delete_object(ours) && w_del_obj(theirs));
         }
+        // Empty input rectangle produces an empty region without Wine's (-1,-1,0,0) underflow,
+        // and narrow ellipse width (w=2, h=10) avoids Wine's uninitialized top/bottom scanline rows.
+        HRGN empty_rgn = create_rr(0, 0, 0, 0, 4, 4);
+        CHECK(empty_rgn && !pt_in(empty_rgn, -1, -1) && !pt_in(empty_rgn, 0, 0));
+        CHECK(gdi32_core::combine_rgn(empty_rgn, empty_rgn, nullptr, RGN_COPY) == NULLREGION);
+        CHECK(gdi32_core::delete_object(empty_rgn));
         HRGN narrow_rgn = create_rr(0, 0, 20, 20, 2, 10);
-        CHECK(narrow_rgn && pt_in(narrow_rgn, 10, 10) && !pt_in(narrow_rgn, 0, 0) && !pt_in(narrow_rgn, 20, 20));
+        CHECK(narrow_rgn && pt_in(narrow_rgn, 10, 10) && pt_in(narrow_rgn, 10, 0) &&
+              pt_in(narrow_rgn, 10, 18) && pt_in(narrow_rgn, 0, 9) && pt_in(narrow_rgn, 18, 9));
+        CHECK(!pt_in(narrow_rgn, 0, 0) && !pt_in(narrow_rgn, 18, 0) &&
+              !pt_in(narrow_rgn, 0, 18) && !pt_in(narrow_rgn, 18, 18) &&
+              !pt_in(narrow_rgn, 19, 10) && !pt_in(narrow_rgn, 10, 19));
         HRGN rect_rgn = gdi32_core::create_rect_rgn(5, 5, 15, 15);
         CHECK(gdi32_core::combine_rgn(rect_rgn, narrow_rgn, rect_rgn, RGN_AND) != ERROR);
         CHECK(pt_in(rect_rgn, 10, 10) && !pt_in(rect_rgn, 2, 10));

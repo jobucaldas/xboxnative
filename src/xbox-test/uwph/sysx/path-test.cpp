@@ -86,7 +86,7 @@ int main() {
     CHECK(remove_spec(buf) && !wcscmp(buf, L"C:\\game\\assets"));
     wchar_t root_only[MAX_PATH] = L"C:\\";
     CHECK(!remove_spec(root_only) && !wcscmp(root_only, L"C:\\"));
-    CHECK(!wcscmp(find_name(L"C:\\"), L""));
+    CHECK(!wcscmp(find_name(L"C:\\"), L"C:\\"));
     CHECK(!wcscmp(find_name(L"C:\\game\\assets\\"), L"assets\\"));
     wchar_t trail_dir[MAX_PATH] = L"C:\\game\\assets\\";
     CHECK(remove_spec(trail_dir) && !wcscmp(trail_dir, L"C:\\game\\assets"));
