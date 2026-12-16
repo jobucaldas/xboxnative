@@ -26,19 +26,30 @@ static const wchar_t* keyName(WORD vk,bool ext,bool dontCare) {
  default: return nullptr;
  }
 }
-extern "C" int WINAPI c_GetKeyNameTextW(LONG lParam,LPWSTR buffer,int size) {
- if(!buffer||size<=0)return 0;
+static const wchar_t* lookupKeyName(LONG lParam,wchar_t (&printable)[2]) {
  BYTE scan=BYTE((lParam>>16)&0xFF);bool ext=(lParam>>24)&1,dontCare=(lParam>>25)&1;
- wchar_t printable[2]={0,0};const wchar_t* name=nullptr;
  for(auto& r:u32c_keymap::rows) {
   if(r.scan!=scan||r.ext!=ext)continue;
-  name=keyName(r.vk,ext,dontCare);
-  if(!name&&r.ch){printable[0]=wchar_t((r.ch>='a'&&r.ch<='z')?r.ch-32:r.ch);name=printable;}
-  break;
+  const wchar_t* name=keyName(r.vk,ext,dontCare);
+  if(!name&&r.ch){printable[0]=wchar_t((r.ch>='a'&&r.ch<='z')?r.ch-32:r.ch);return printable;}
+  return name;
  }
+ return nullptr;
+}
+extern "C" int WINAPI c_GetKeyNameTextW(LONG lParam,LPWSTR buffer,int size) {
+ if(!buffer||size<=0)return 0;
+ wchar_t printable[2]={0,0};const wchar_t* name=lookupKeyName(lParam,printable);
  if(!name){buffer[0]=0;return 0;}
  int n=0;for(;name[n]&&n<size-1;++n)buffer[n]=name[n];
  buffer[n]=0;return n;
+}
+extern "C" int WINAPI c_GetKeyNameTextA(LONG lParam,LPSTR buffer,int size) {
+ if(!buffer||size<=0)return 0;
+ wchar_t printable[2]={0,0};const wchar_t* name=lookupKeyName(lParam,printable);
+ if(!name){buffer[0]=0;return 0;}
+ std::string text=narrow(name);
+ int n=std::min(size-1,int(text.size()));
+ memcpy(buffer,text.data(),size_t(n));buffer[n]=0;return n;
 }
 // No dialog manager or template loader: the dialog cannot be created. Windows
 // returns -1 for a failure other than an invalid owner window.
