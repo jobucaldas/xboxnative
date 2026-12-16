@@ -23,6 +23,7 @@ extern "C" unsigned ZSTD_isError(size_t code);
 #include "detail_input.h"
 #include "playtime.h"
 #include "app_helpers.h"
+#include "app_models.h"
 #include "host/d3d12_diag.h"   // set_trace_requested: the LocalState\d3d12trace.txt probe
 #include "host/d3d12_sm_cap.h"
 #include "../uwph/display/gamepad.h"
@@ -331,7 +332,7 @@ struct CmResult { bool connected = false, gotResponse = false; int32_t eresult =
 static std::wstring token_path() { return g_dir + L"\\steam_session.bin"; }
 static bool load_token2(std::string& refresh, std::string& access) {   // file = refresh [\n access]
     std::string t; FILE* f = _wfopen((g_dir + L"\\steam_session.bin").c_str(), L"rb"); if (!f) return false; char b[8192]; size_t n = fread(b, 1, sizeof b, f); fclose(f); t.assign(b, n);
-    size_t nl = t.find('\n'); refresh = t.substr(0, nl); access = nl == std::string::npos ? "" : t.substr(nl + 1); while (!access.empty() && (access.back() == '\n' || access.back() == '\r')) access.pop_back(); return refresh.size() > 20;
+    return app_helpers::parse_token_pair(t, refresh, access);
 }
 static void save_token(const std::string& t) { FILE* f = _wfopen(token_path().c_str(), L"wb"); if (f) { fwrite(t.data(), 1, t.size(), f); fclose(f); } logf("session token saved (%zu bytes, not shown)", t.size()); }
 static void save_token2(const std::string& refresh, const std::string& access) { std::string t = refresh; if (!access.empty()) t += "\n" + access; save_token(t); }
@@ -608,19 +609,25 @@ static void store_cover(Game& g) {
 // cover: 0 = not loaded, 3 = queued/loading, 1 = ready, 2 = failed
 static std::atomic<bool> g_quit{false};
 static std::mutex g_qm; static std::condition_variable g_qcv; static std::deque<std::shared_ptr<Game>> g_q;
+static bool decode_steam_cover(uint32_t appid, Game& g, const char* tag) {
+    const char* kinds[] = {"library_600x900.jpg", "header.jpg"};
+    for (int k = 0; k < 2; k++) {
+        std::string url = "https://cdn.cloudflare.steamstatic.com/steam/apps/" + std::to_string(appid) + "/" + kinds[k];
+        Resp r = http(false, url, "", tag);
+        if (r.status != 200 || r.body.size() < 100) continue;
+        int hr = 0;
+        if (wic_decode(r.body, g, hr)) return true;
+        logf("%s appid=%u %s WIC decode failed hr=0x%08x", tag, appid, kinds[k], (unsigned)hr);
+    }
+    return false;
+}
 static void cover_worker() {
     init_apartment(apartment_type::multi_threaded);
     for (;;) {
         std::shared_ptr<Game> g;
         { std::unique_lock<std::mutex> l(g_qm); g_qcv.wait(l, [] { return !g_q.empty() || g_quit; }); if (g_quit) return; g = g_q.front(); g_q.pop_front(); }
         if (g->store != store::StoreKind::Steam) { store_cover(*g); continue; }   // Epic / GOG / Amazon: their own art URL, cached in LocalState
-        const char* kinds[] = {"library_600x900.jpg", "header.jpg"}; bool ok = false;
-        for (int k = 0; k < 2 && !ok; k++) {
-            std::string url = "https://cdn.cloudflare.steamstatic.com/steam/apps/" + std::to_string(g->appid) + "/" + kinds[k];
-            Resp r = http(false, url, "", "cover");
-            if (r.status != 200 || r.body.size() < 100) continue;
-            int hr = 0; if (wic_decode(r.body, *g, hr)) ok = true; else logf("cover appid=%u %s WIC decode failed hr=0x%08x", g->appid, kinds[k], (unsigned)hr);
-        }
+        const bool ok = decode_steam_cover(g->appid, *g, "cover");
         if (!ok) { g->pix.clear(); g->pix.shrink_to_fit(); }
         g->cover = ok ? 1 : 2;
     }
@@ -637,13 +644,7 @@ static void queue_cover_fetch(uint32_t appid) {
     init_apartment(apartment_type::multi_threaded);
     auto g = std::make_shared<Game>();
     g->appid = appid;
-    const char* kinds[] = {"library_600x900.jpg", "header.jpg"}; bool ok = false;
-    for (int k = 0; k < 2 && !ok; k++) {
-        std::string url = "https://cdn.cloudflare.steamstatic.com/steam/apps/" + std::to_string(appid) + "/" + kinds[k];
-        Resp r = http(false, url, "", "qcover");
-        if (r.status != 200 || r.body.size() < 100) continue;
-        int hr = 0; if (wic_decode(r.body, *g, hr)) ok = true; else logf("qcover appid=%u %s WIC decode failed hr=0x%08x", appid, kinds[k], (unsigned)hr);
-    }
+    const bool ok = decode_steam_cover(appid, *g, "qcover");
     if (!ok) { g->pix.clear(); logf("qcover: appid=%u no art", appid); }
     g->cover = ok ? 1 : 2;
     std::lock_guard<std::mutex> l(g_qcoverM);
@@ -738,13 +739,10 @@ static std::shared_ptr<CmSession> user_session();   // store.h asks Steam for th
 static std::atomic<int> g_sortMode{ui_nav::kSortAlphabetical};   // item 25: the launcher opens on Alphabetical
 // item 25: mode order 0 Alphabetical, 1 Most played, 2 Recently played —
 // the same indexes the sort popup shows (ui_nav::kSortAlphabetical...).
-static const char* SORT_NAMES[] = {"Alphabetical", "Most played", "Recently played"};
+static_assert(app_models::kSortAlphabetical == ui_nav::kSortAlphabetical && app_models::kSortMostPlayed == ui_nav::kSortMostPlayed && app_models::kSortRecentlyPlayed == ui_nav::kSortRecentlyPlayed, "sort mode constants");
 static void sort_games(int mode) {   // caller holds g_gm
     logf("grid list resort/reload mode=%d count=%zu (position unchanged)", mode, g_games.size());
-    std::stable_sort(g_games.begin(), g_games.end(), [mode](const std::shared_ptr<Game>& a, const std::shared_ptr<Game>& b) {
-        if (mode == ui_nav::kSortMostPlayed) return a->playtime > b->playtime;
-        if (mode == ui_nav::kSortRecentlyPlayed) return a->lastPlayed > b->lastPlayed;
-        return store::ascii_lower(a->name) < store::ascii_lower(b->name); });
+    app_models::sort_games(g_games, mode);
 }
 // Multi-store: g_games holds every store's games side by side. A store's fetch
 // replaces only that store's entries (a Steam reload must not wipe the Epic
@@ -983,7 +981,7 @@ static void store_set_games(store::StoreKind k, const std::vector<store::StoreGa
 }
 // A failure that reached the server (HTTP 4xx from the token endpoint) means the session is
 // no longer good; anything else (no response) is just offline and retried by the next start.
-static std::string store_failure_text(const std::string& err) { return err.find(": HTTP ") != std::string::npos ? "Session expired" : "Offline"; }
+static std::string store_failure_text(const std::string& err) { return app_models::store_failure_text(err); }
 // Fetches the library with the stored session. One refresh-and-retry covers a token that looked
 // fresh but was refused. `gen` retires the work when a sign-in or logout happened meanwhile.
 static bool store_load_library(store::StoreKind k, int gen) {
@@ -1080,21 +1078,25 @@ static bool store_signed_in(store::StoreKind k) { return k == store::StoreKind::
 // The sidebar tab's figure: games listed, -1 signed out, -2 still connecting.
 static int store_sidebar_count(store::StoreKind k) {
     if (k == store::StoreKind::Steam) {
-        if (g_steamSignedIn.load()) { std::lock_guard<std::mutex> l(g_gm); return count_store_games(k); }
-        return g_steamRestore.load() <= 1 ? -2 : -1;
+        const bool signedIn = g_steamSignedIn.load();
+        int n = 0;
+        if (signedIn) { std::lock_guard<std::mutex> l(g_gm); n = count_store_games(k); }
+        return app_models::store_sidebar_count(true, signedIn, g_steamRestore.load(), 0, n);
     }
     StoreRt& r = store_rt(k);
-    if (r.state.load() == 1) return -2;
-    if (!r.signedIn.load()) return -1;
-    const int n = r.count.load();
-    return n < 0 ? 0 : n;
+    return app_models::store_sidebar_count(false, r.signedIn.load(), 0, r.state.load(), r.count.load());
 }
 static std::string store_status_text(store::StoreKind k) {   // the accounts sheet's right-hand text
     StoreRt& r = store_rt(k);
-    if (r.signedIn.load()) { std::lock_guard<std::mutex> l(r.m); return r.session.displayName.empty() ? "Signed in" : r.session.displayName; }
-    if (r.state.load() == 1) return "Connecting...";
-    if (r.state.load() == 3) { std::lock_guard<std::mutex> l(r.m); return r.error.empty() ? "Not signed in" : r.error; }
-    return "Not signed in";
+    const bool signedIn = r.signedIn.load();
+    const int st = r.state.load();
+    std::string displayName, err;
+    if (signedIn || st == 3) {
+        std::lock_guard<std::mutex> l(r.m);
+        displayName = r.session.displayName;
+        err = r.error;
+    }
+    return app_models::store_status_text(signedIn, st, displayName, err);
 }
 
 // ---- QR sign-in for the other stores. Steam keeps its own flow (net_thread) and its own
@@ -1393,7 +1395,7 @@ static void dl_thread() {
     std::wstring ap = g_dir + L"\\autodownload.txt";
     if (file_exists(ap)) {
         FILE* f = _wfopen(ap.c_str(), L"rb"); std::string t; if (f) { char b[512]; size_t n = fread(b, 1, sizeof b, f); fclose(f); t.assign(b, n); }
-        std::vector<uint32_t> ids; size_t i = 0; while (i < t.size()) { while (i < t.size() && !isdigit((unsigned char)t[i])) i++; size_t j = i; while (j < t.size() && isdigit((unsigned char)t[j])) j++; if (j > i) ids.push_back((uint32_t)strtoul(t.substr(i, j - i).c_str(), nullptr, 10)); i = j; }
+        std::vector<uint32_t> ids = app_helpers::parse_autodownload_ids(t);
         logf("autodownload.txt: %zu appids", ids.size());
         for (int k = 0; k < 600 && !g_authResolved && !g_quit; k++) Sleep(100);
         bool allOk = true;
@@ -1751,23 +1753,22 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // The empty grid of a store tab: what it offers and what A does there. A signed-out store
     // starts its QR sign-in; a store whose restore or library fetch failed retries (an expired
     // session signs in again). Nothing while the store is still connecting.
-    enum class EmptyAct { none, sign_in, retry };
+    using EmptyAct = app_models::EmptyAction;
     bool sign_in_available(store::StoreKind k) {
         return k == store::StoreKind::Steam ? g_steamRestore.load() >= 2 : store_rt(k).state.load() != 1;
     }
     EmptyAct store_empty_act() {
-        if (!ui_nav::is_store_view(m_view)) return EmptyAct::none;
-        const store::StoreKind k = view_store();
-        if (k == store::StoreKind::Steam) return !g_steamSignedIn.load() && g_steamRestore.load() == 4 ? EmptyAct::sign_in : EmptyAct::none;
-        StoreRt& r = store_rt(k);
-        const int st = r.state.load();
-        if (st == 1) return EmptyAct::none;
-        if (!r.signedIn.load()) {
-            if (st != 3) return EmptyAct::sign_in;
-            std::lock_guard<std::mutex> l(r.m);
-            return r.error == "Offline" ? EmptyAct::retry : EmptyAct::sign_in;
+        const bool isStore = ui_nav::is_store_view(m_view);
+        const store::StoreKind k = isStore ? view_store() : store::StoreKind::Steam;
+        if (!isStore || k == store::StoreKind::Steam) {
+            return app_models::store_empty_action(isStore, true, g_steamSignedIn.load(), g_steamRestore.load(), false, 0, "");
         }
-        return st == 3 ? EmptyAct::retry : EmptyAct::none;
+        StoreRt& r = store_rt(k);
+        const bool signedIn = r.signedIn.load();
+        const int st = r.state.load();
+        std::string err;
+        if (!signedIn && st == 3) { std::lock_guard<std::mutex> l(r.m); err = r.error; }
+        return app_models::store_empty_action(true, false, false, 0, signedIn, st, err);
     }
     bool run_empty_action(const char* source) {
         const EmptyAct act = store_empty_act();
@@ -1818,36 +1819,39 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // a drive's list). Options: one 'Move to <label>' per other usable root
     // (disabled with the plan refusal's reason), then Delete, then Cancel
     // (default focus, item 14). Nothing runs until A on an enabled row.
-    void storage_open_action(uint32_t appid, uint64_t bytes, const char* via) {
+    std::vector<app_models::MoveTarget> collect_move_targets(const std::string& srcRoot, int skipIndex, const std::string& dirName, uint64_t bytes) {
         bool busy = false;
         { std::lock_guard<std::mutex> l(g_dqm); busy = g_fsDownloading || g_fsDeleting || !g_dq.empty(); }
+        std::vector<app_models::MoveTarget> moves;
+        for (size_t i = 0; i < m_roots.size(); ++i) {
+            if (skipIndex >= 0 && i == (size_t)skipIndex) continue;
+            const storage_roots::Choice& dst = m_roots[i];
+            if (skipIndex < 0 && dst.root == srcRoot) continue;
+            std::wstring dstDir = (dst.root.empty() ? g_dir : installs::ascii(dst.root)) + L"\\" + installs::ascii(dirName);
+            const bool dstExists = !dirName.empty() && GetFileAttributesW(dstDir.c_str()) != INVALID_FILE_ATTRIBUTES;
+            const auto ref = move_game::plan_check(busy, srcRoot, dst.root, bytes, dstExists, dst.freeBytes);
+            app_models::MoveTarget mt;
+            mt.dstIndex = (int)i;
+            mt.driveName = dst.name;
+            mt.refusalReason = ref == move_game::Refusal::none ? std::string() : move_game::refusal_text(ref);
+            moves.push_back(std::move(mt));
+        }
+        return moves;
+    }
+    void storage_open_action(uint32_t appid, uint64_t bytes, const char* via) {
         m_stConfirmApp = 0;
         m_stActionApp = appid;
         m_stActionBytes = bytes;
-        m_stActionLabels.clear();
-        m_stActionReasons.clear();
-        m_actionDst.clear();
-        if (m_stSel < (int)m_roots.size()) {
-            const std::string src_root = m_roots[m_stSel].root;
+        std::vector<app_models::MoveTarget> moves;
+        if (m_stSel >= 0 && m_stSel < (int)m_roots.size()) {
             installs::Info ii = installs::read(g_dir, appid);
-            for (size_t i = 0; i < m_roots.size(); ++i) {
-                if (i == (size_t)m_stSel) continue;   // no 'Move to' onto the same drive
-                const storage_roots::Choice& dst = m_roots[i];
-                std::wstring dstDir = (dst.root.empty() ? g_dir : installs::ascii(dst.root)) + L"\\" + installs::ascii(ii.dir);
-                bool dst_exists = !ii.dir.empty() && GetFileAttributesW(dstDir.c_str()) != INVALID_FILE_ATTRIBUTES;
-                auto ref = move_game::plan_check(busy, src_root, dst.root, bytes, dst_exists, dst.freeBytes);
-                m_actionDst.push_back((int)i);   // Move row → its target drive index
-                m_stActionLabels.push_back("Move to " + dst.name);
-                m_stActionReasons.push_back(ref == move_game::Refusal::none ? std::string() : move_game::refusal_text(ref));
-            }
+            moves = collect_move_targets(m_roots[m_stSel].root, m_stSel, ii.dir, bytes);
         }
-        m_actionDst.push_back(-1);   // Delete row
-        m_stActionLabels.push_back("Delete");
-        m_stActionReasons.push_back(std::string());
-        m_actionDst.push_back(-1);   // Cancel row
-        m_stActionLabels.push_back("Cancel");
-        m_stActionReasons.push_back(std::string());
-        m_stActionSel = (int)m_stActionLabels.size() - 1;   // item 14: default focus on Cancel
+        auto sheet = app_models::build_storage_action_sheet(moves);
+        m_stActionLabels = std::move(sheet.labels);
+        m_stActionReasons = std::move(sheet.reasons);
+        m_actionDst = std::move(sheet.dstIndices);
+        m_stActionSel = sheet.defaultSel;   // item 14: default focus on Cancel
         m_stActionOpen = true;
         logf("storage: action sheet open appid=%u (%s)", appid, via);
     }
@@ -1931,29 +1935,11 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // live search query (case-insensitive substring on the name). The caller
     // sorts afterwards (sort_games), so order is the library's.
     std::vector<std::shared_ptr<Game>> shown_games() {   // caller holds g_gm
-        auto tab = game_library::shown(g_games, m_onlyInstalled, m_installed);
-        if (ui_nav::is_store_view(m_view)) {   // a store tab: only that store's games
-            const store::StoreKind sk = view_store();
-            std::vector<std::shared_ptr<Game>> mine;
-            for (auto& g : tab) if (g->store == sk) mine.push_back(g);
-            tab.swap(mine);
-        }
-        if (m_filterPlayable) tab = ui_nav::tab_games(tab, true, [this](uint32_t a) { return is_playable(a); });
-        if (m_filterFavorites) {   // item D10: the Favorites filter row
-            load_favorites();
-            std::vector<std::shared_ptr<Game>> only;
-            for (auto& g : tab) if (favorites::contains(m_favorites, g->appid)) only.push_back(g);
-            tab.swap(only);
-        }
-        if (!m_search.query.empty()) {
-            const std::string q = store::ascii_lower(m_search.query);
-            std::vector<std::shared_ptr<Game>> out;
-            for (auto& g : tab) {
-                if (store::ascii_lower(g->name).find(q) != std::string::npos) out.push_back(g);
-            }
-            tab.swap(out);
-        }
-        return tab;
+        if (m_filterFavorites) load_favorites();
+        const int storeIdx = ui_nav::is_store_view(m_view) ? ui_nav::view_store_index(m_view) : -1;
+        return app_models::filter_games(g_games, m_onlyInstalled, m_installed, storeIdx,
+            m_filterPlayable, [this](uint32_t a) { return is_playable(a); },
+            m_filterFavorites, m_favorites, m_search.query);
     }
     static constexpr int COLS = ui_launcher::kGridCols;   // same 7 columns the grid draws
 
@@ -2019,7 +2005,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     std::string m_optName;                // its name (sheet title)
     std::vector<std::string> m_optLabels, m_optReasons;   // rows (owned strings)
     std::vector<int> m_optKind, m_optDst; // per row: OptKind, and the Move row's drive index
-    enum OptKind { kOptFavorite = 0, kOptMove = 1, kOptCloud = 2, kOptDelete = 3, kOptLocation = 4, kOptCancel = 5 };
+    using OptKind = app_models::OptKind;
     // Item D10: favorites live in LocalState\favorites.txt and survive
     // restarts; the set is the source of truth for the tile/header markers.
     std::set<uint32_t> m_favorites;
@@ -2090,7 +2076,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         logf("detail: Play pressed appid=%u option=\"%s\" (%s)", m_dApp, exe.c_str(), via);
         if (std::string why = start_launch(m_dApp, m_dName, m_dInst.dir, via, &identity); !why.empty()) m_dNote = why;
     }
-    std::string game_name(uint32_t id) { std::lock_guard<std::mutex> l(g_gm); for (auto& g : g_games) if (g->appid == id && g->store == store::StoreKind::Steam) return g->name; return id == 480 ? "Spacewar" : id == 3405340 ? "Megabonk" : id == 1007 ? "Steamworks SDK Redist" : ""; }
+    std::string game_name(uint32_t id) { std::lock_guard<std::mutex> l(g_gm); for (auto& g : g_games) if (g->appid == id && g->store == store::StoreKind::Steam) return g->name; return app_models::known_app_name(id); }
     bool owned(uint32_t id) { std::lock_guard<std::mutex> l(g_gm); for (auto& g : g_games) if (g->appid == id && g->store == store::StoreKind::Steam) return true; return false; }
     // Multi-store: the game page of an Epic / GOG / Amazon game. It is a read-only page
     // (title, store, developer, cover): the Steam depot download and Play paths key on an
@@ -2106,7 +2092,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     }
     void open_detail(uint32_t id, const std::string& nm, const char* via) {
         m_dStoreGame.reset();
-        m_dApp = id; m_dName = nm.empty() ? "App " + std::to_string(id) : nm; m_dNote.clear(); m_dScroll = 0; m_dInstT = -10; m_dBroken = false; m_confirmDelete = false; m_delYes = false; m_dlStartT = -1e9; m_dlWatch = 0;
+        m_dApp = id; m_dName = app_models::display_title(id, nm); m_dNote.clear(); m_dScroll = 0; m_dInstT = -10; m_dBroken = false; m_confirmDelete = false; m_delYes = false; m_dlStartT = -1e9; m_dlWatch = 0;
         launch_picker::close(m_pick);   // a picker left open belongs to the previous game
         // header popups are closed with the screen (item 15: only one can be open)
         m_sortOpen = false; m_sortFocus = 0; m_hdrFocus = -1; m_filtersOpen = false; m_filtersFocus = 0; m_searchOpen = false;
@@ -2184,37 +2170,17 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         refresh_install(now_s());
         InstallInfo ii = appid == m_dApp ? m_dInst : read_install(appid);
         m_optGame = appid;
-        m_optName = game_name(appid);
-        if (m_optName.empty()) m_optName = "App " + std::to_string(appid);
-        m_optLabels.clear(); m_optReasons.clear(); m_optKind.clear(); m_optDst.clear();
-        m_optLabels.push_back(favorites::contains(m_favorites, appid) ? "Remove from favorites" : "Add to favorites");
-        m_optReasons.push_back(std::string()); m_optKind.push_back(kOptFavorite); m_optDst.push_back(-1);
+        m_optName = app_models::display_title(appid, game_name(appid));
+        std::vector<app_models::MoveTarget> moves;
         if (ii.installed) {
             refresh_roots("game options");
-            bool busy = false;
-            { std::lock_guard<std::mutex> l(g_dqm); busy = g_fsDownloading || g_fsDeleting || !g_dq.empty(); }
-            for (size_t i = 0; i < m_roots.size(); ++i) {
-                const storage_roots::Choice& dst = m_roots[i];
-                if (dst.root == ii.root) continue;   // no 'Move to' onto the drive it already sits on
-                std::wstring dstDir = (dst.root.empty() ? g_dir : installs::ascii(dst.root)) + L"\\" + installs::ascii(ii.dir);
-                bool dst_exists = !ii.dir.empty() && GetFileAttributesW(dstDir.c_str()) != INVALID_FILE_ATTRIBUTES;
-                auto ref = move_game::plan_check(busy, ii.root, dst.root, ii.bytes, dst_exists, dst.freeBytes);
-                m_optLabels.push_back("Move to " + dst.name);
-                m_optReasons.push_back(ref == move_game::Refusal::none ? std::string() : move_game::refusal_text(ref));
-                m_optKind.push_back(kOptMove); m_optDst.push_back((int)i);
-            }
-            m_optLabels.push_back("Sync cloud saves");
-            m_optReasons.push_back(std::string()); m_optKind.push_back(kOptCloud); m_optDst.push_back(-1);
-            m_optLabels.push_back("Delete");
-            m_optReasons.push_back(std::string()); m_optKind.push_back(kOptDelete); m_optDst.push_back(-1);
-        } else {
-            // the cog used to cycle the install location; that option lives
-            // in this popup now, so the cog no longer hides it
-            m_optLabels.push_back("Change install location");
-            m_optReasons.push_back(std::string()); m_optKind.push_back(kOptLocation); m_optDst.push_back(-1);
+            moves = collect_move_targets(ii.root, -1, ii.dir, ii.bytes);
         }
-        m_optLabels.push_back("Cancel");
-        m_optReasons.push_back(std::string()); m_optKind.push_back(kOptCancel); m_optDst.push_back(-1);
+        auto sheet = app_models::build_game_options_sheet(favorites::contains(m_favorites, appid), ii.installed, moves);
+        m_optLabels = std::move(sheet.labels);
+        m_optReasons = std::move(sheet.reasons);
+        m_optKind = std::move(sheet.kinds);
+        m_optDst = std::move(sheet.dstIndices);
         m_optSel = ui_nav::options_open_sel((int)m_optLabels.size());   // item 14/D10: Cancel is the default focus
         m_optOpen = true;
         logf("options: sheet open appid=%u rows=%zu (%s)", appid, m_optLabels.size(), via);
@@ -2230,10 +2196,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         const int kind = m_optKind[(size_t)m_optSel];
         const uint32_t appid = m_optGame;
         m_optOpen = false;
-        if (kind == kOptCancel) { logf("options: closed (%s)", via); return; }
-        if (kind == kOptFavorite) { toggle_favorite(appid, via); return; }
-        if (kind == kOptLocation) { detail_storage(via); return; }
-        if (kind == kOptMove) {
+        if (kind == OptKind::kOptCancel) { logf("options: closed (%s)", via); return; }
+        if (kind == OptKind::kOptFavorite) { toggle_favorite(appid, via); return; }
+        if (kind == OptKind::kOptLocation) { detail_storage(via); return; }
+        if (kind == OptKind::kOptMove) {
             const int dsti = m_optDst[(size_t)m_optSel];
             if (dsti < 0 || dsti >= (int)m_roots.size()) return;
             // the move job's source is the game's own drive, not the storage
@@ -2249,8 +2215,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             return;
         }
         if (appid != m_dApp) { m_dStoreGame.reset(); g_screen = S_DETAIL; m_dApp = appid; m_dName = m_optName; m_dInstT = -10; m_dFocus = 0; }
-        if (kind == kOptCloud) { detail_cloud("game options"); return; }
-        if (kind == kOptDelete) { detail_delete("game options"); return; }
+        if (kind == OptKind::kOptCloud) { detail_cloud("game options"); return; }
+        if (kind == OptKind::kOptDelete) { detail_delete("game options"); return; }
     }
     // Up/down walk every row (disabled ones stay focusable, like the storage
     // sheet); B closes. Returns true when the popup owned the press.
@@ -2307,17 +2273,19 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         names.clear(); sources.clear(); namePtrs.clear(); sourcePtrs.clear(); avatars.clear();
         start_xbox_users_fetch();
         const ui::Image xbPic = xbox_user_picture();
-        for (const std::string& n : xbox_user_names()) { names.push_back(n); sources.push_back("Xbox"); avatars.push_back(xbPic); }
         // Item D16: the Steam row is the persona when signed in, else the
         // sign-in action; the action row below it says what A will do.
-        const bool signedIn = g_steamSignedIn.load();
-        const std::string steam = signedIn ? persona_name() : std::string();
-        names.push_back(signedIn ? (steam.empty() ? "Steam" : steam) : "Sign in to Steam");
-        sources.push_back(signedIn ? "Steam" : "Not signed in");
         // Item D25: the Steam account's own face — this is the profile page,
         // the one place the Steam identity is shown.
+        const bool signedIn = g_steamSignedIn.load();
+        const std::string steam = signedIn ? persona_name() : std::string();
         if (signedIn) start_avatar_fetch();
-        avatars.push_back(signedIn ? steam_avatar() : ui::Image{});
+        const ui::Image steamPic = signedIn ? steam_avatar() : ui::Image{};
+        for (auto& row : app_models::build_accounts_rows(xbox_user_names(), signedIn, steam)) {
+            names.push_back(std::move(row.name));
+            sources.push_back(std::move(row.source));
+            avatars.push_back(row.isSteam ? steamPic : xbPic);
+        }
         for (size_t i = 0; i < names.size(); ++i) { namePtrs.push_back(names[i].c_str()); sourcePtrs.push_back(sources[i].c_str()); }
         ui_launcher::AccountVM v;
         v.names = namePtrs.empty() ? nullptr : namePtrs.data();
@@ -2345,13 +2313,9 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         ui_launcher::ActionSheetVM a;
         static std::string aTitle, aSubtitle;
         static std::vector<const char*> labelPtrs, reasonPtrs;
-        aTitle = clip(m_optName.empty() ? "App " + std::to_string(m_optGame) : m_optName, 36);
+        aTitle = app_models::clipped_title(m_optGame, m_optName, 36);
         InstallInfo ii = read_install(m_optGame);
-        if (ii.installed) {
-            std::string where = "Internal";
-            for (auto& rc : m_roots) if (rc.root == ii.root) { where = rc.name; break; }
-            aSubtitle = (ii.bytes ? storage_roots::size_text(ii.bytes) : std::string("Installed")) + " \xC2\xB7 " + where;
-        } else aSubtitle = "Not installed";
+        aSubtitle = app_models::options_sheet_subtitle(ii.installed, ii.bytes, ii.root, m_roots);
         labelPtrs.clear(); reasonPtrs.clear();
         for (const std::string& l : m_optLabels) labelPtrs.push_back(l.c_str());
         for (const std::string& r : m_optReasons) reasonPtrs.push_back(r.c_str());
@@ -2866,11 +2830,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         m_leaving=true;m_quitClosing=false;
         if(ok){back_to_games("game quit");return;}
         // A crash: explain it above the retained guest frame, then go back.
-        std::string message=result.find("real client prerequisite item 36")!=std::string::npos?
-            "This game needs the genuine Steam client. This runtime cannot start that client yet.":
-            !m_guestSurface?"The game failed while starting. The launcher restarts to unload it; then you can play another game.":
-            "The game stopped unexpectedly. Saves and achievements were uploaded if Steam was reachable.";
-        message+="\n\n"+clip(result,500);
+        const std::string message = app_models::build_guest_crash_message(result, m_guestSurface);
         try {
             winrt::Windows::UI::Popups::MessageDialog dialog(to_hstring(message),L"Game ended");
             dialog.Commands().Append(winrt::Windows::UI::Popups::UICommand(L"Back to games",[this](auto&&){back_to_games("after crash dialog");}));
@@ -2901,11 +2861,11 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // ---- view model (statics keep the c_str()s alive while drawing) ----
         static std::string vTitle, vSub, vTime, vAch, vLast, vStatus, vSize, vLoc, vUpdated, vCloud, vAbout, vPlayers, vLang, vNote;
         vTitle = title;
-        if (installing) vSub = si->dev.empty() ? si->genres : si->dev + "  \xC2\xB7  " + si->genres;
-        else vSub = "App " + std::to_string(m_dApp);
-        { const std::string gd = apib::describe(gfx); if (!gd.empty() && gfx.ready) vSub += "  \xC2\xB7  " + gd; }   // graphics API (was the tile badge)
+        vSub = app_models::detail_subtitle(
+            m_dApp, installing, installing ? si->dev : std::string(),
+            installing ? si->genres : std::string(), apib::describe(gfx), gfx.ready);
         Game* gm = nullptr; { std::lock_guard<std::mutex> l(g_gm); for (auto& g : g_games) if (g->appid == m_dApp) { gm = g.get(); break; } }
-        if (gm && gm->playtime > 0) vTime = playtime::format_minutes(gm->playtime); else vTime = "Not played yet";
+        vTime = app_models::detail_playtime(gm ? gm->playtime : 0);
         // item D6: the achievement count comes from the files the last sync
         // prepared (schema names + gbe's earned set); without them the row says
         // so instead of showing a made-up figure.
@@ -2916,37 +2876,24 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             vAch = ach.empty() ? "Not tracked yet" : ach;
         }
         if (gm && gm->lastPlayed > 0) { time_t lt = (time_t)gm->lastPlayed; char b[32]; struct tm tmv{}; localtime_s(&tmv, &lt); strftime(b, sizeof b, "%d %b %Y", &tmv); vLast = b; } else vLast = "Never";
-        if (deleting) vStatus = "Deleting...";
-        else if (down) { char b[48]; snprintf(b, sizeof b, "Downloading %.0f%%", pct * 100); vStatus = b; }
-        else if (queued) vStatus = "Queued...";
-        else if (m_dInst.installed) {
-            // a marker whose payload is gone (deploy wipe, a move that left the
-            // marker, a crash) is not an installed game: say so and offer the
-            // reinstall instead of a Play that cannot find its files.
-            installs::Health h = installs::health_of(g_dir, m_dInst);
-            if (h == installs::Health::ok) { vStatus = "Installed"; m_dBroken = false; }
-            else { vStatus = h == installs::Health::empty ? "Install broken: files missing" : "Install broken: folder missing"; m_dBroken = true; }
+        {
+            const installs::Health h = (!deleting && !down && !queued && m_dInst.installed)
+                ? installs::health_of(g_dir, m_dInst) : installs::Health::ok;
+            const auto instSt = app_models::detail_install_status(
+                deleting, down, pct, queued, m_dInst.installed,
+                h == installs::Health::ok, h == installs::Health::empty);
+            vStatus = instSt.text;
+            m_dBroken = instSt.broken;
         }
-        else vStatus = "Not installed";
-        // Item D9: ONE size row. Installed -> the size on disk. Not installed
-        // -> the depots' own download size (what the download will fetch), the
-        // store's "Storage:" line while that is still being asked for, and
-        // "Unknown" when neither is available.
-        if (m_dInst.installed) vSize = m_dInst.bytes ? storage_roots::size_text(m_dInst.bytes) : "Unknown";
-        else if (down) { char b[48]; snprintf(b, sizeof b, "%s of %s", storage_roots::size_text(g_dl.done).c_str(),
-                                              g_dl.total ? storage_roots::size_text(g_dl.total).c_str() : "?"); vSize = b; }
-        else if (si && si->depot == 1) vSize = storage_roots::size_text(si->depot_bytes);
-        else if (si && si->depot == 2) vSize = (si->state == 1 && !si->download_size.empty()) ? si->download_size : "Unknown";
-        else if (si && st == 2 && !si->want_depot) vSize = "Unknown";   // the store could not be read
-        else vSize = "Calculating...";
-        vLoc = "Internal storage";
-        if (m_dInst.installed && !m_dInst.root.empty()) {
-            vLoc = m_dInst.root; for (auto& rc : m_roots) if (rc.root == m_dInst.root) { vLoc = rc.name; break; }
-        }
+        vSize = app_models::detail_size_text(
+            m_dInst.installed, m_dInst.bytes, down, g_dl.done, g_dl.total,
+            si != nullptr, st, si && si->want_depot,
+            si ? si->depot.load() : 0, si ? si->depot_bytes.load() : uint64_t(0),
+            installing ? si->download_size : std::string());
+        vLoc = app_models::detail_location(m_dInst.installed, m_dInst.root, m_roots);
         vUpdated = "Not tracked";   // no install-timestamp marker exists yet
         CloudStatus cs = cloud_status(m_dApp);
-        if (m_dInst.installed) { std::string ct = cs.text; vCloud = (cs.phase != 0 && !ct.empty()) ? ct : "Checking..."; }
-        else vCloud = "Not installed";
+        vCloud = app_models::detail_cloud_text(m_dInst.installed, cs.phase, cs.text);
         vAbout = (installing && !si->desc.empty()) ? si->desc : "No store description for this game yet.";
         vPlayers = "1"; vLang = "English";   // the store schema carries no players/language rows
 
@@ -2990,14 +2937,16 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         }
 
         // transient note: refusals, cloud warnings, launch panel (one line, newlines flattened)
-        vNote.clear();
-        if (!m_dNote.empty()) { vNote = m_dNote; for (auto& ch : vNote) if (ch == '\n') ch = ' '; }
-        else if (m_dBroken && m_dInst.installed) vNote = "The files behind the install are gone. Press A to reinstall.";
-        else if (launching) { if (g_launch.phase == 3) vNote = "Guest running (playability unverified)"; else { char b[64]; snprintf(b, sizeof b, "Launching... (%.0f s)", now_s() - g_launch.started); vNote = b; } }
-        else if (retained) vNote = "Launch failed - restarting the launcher to unload it";
-        else if (delDone && !m_dInst.installed) vNote = g_del.state == 2 ? "Deleted. Saves were kept." : "Deleted with items left behind; see boot.log";
-        else if (deleting) { char b[64]; snprintf(b, sizeof b, "%llu files removed", (unsigned long long)g_del.progress.removed.load()); vNote = b; }
-        else if (mine && (dl == 3 || dl == 4) && !m_dInst.installed) { std::string ms; { std::lock_guard<std::mutex> l(g_dl.m); ms = g_dl.msg; } vNote = (dl == 4 ? "Cancelled: " : "Failed: ") + ms; }
+        {
+            std::string dlMsg;
+            if (mine && (dl == 3 || dl == 4) && !m_dInst.installed) { std::lock_guard<std::mutex> l(g_dl.m); dlMsg = g_dl.msg; }
+            vNote = app_models::detail_note_text(
+                m_dNote, m_dBroken, m_dInst.installed, launching, g_launch.phase,
+                launching && g_launch.phase != 3 ? now_s() - g_launch.started : 0.0,
+                retained, delDone, g_del.state, deleting,
+                deleting ? (uint64_t)g_del.progress.removed.load() : 0ULL,
+                mine, dl, dlMsg);
+        }
         g.focus = m_dFocus;
         // item 7: the Cloud saves row takes the shortened value ("Synced 10 Nov")
         static char cloudShort[64];
@@ -3011,26 +2960,21 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (m_optOpen) draw_options(c);   // item D10: the game options popup
         if (m_confirmDelete) {
             ui_launcher::DeleteVM d;
-            static std::string dTitle, dBody;
-            dTitle = "Delete " + clip(m_dName, 30) + "?";
-            if (m_delKind == game_library::DeleteKind::shared) dBody = "Its files are shared with another installed game and stay.";
-            else if (m_delKind == game_library::DeleteKind::unknown_folder) dBody = "Leaves the installed list. Its folder is unknown, so files stay.";
-            else if (m_dInst.bytes >= 107374182) dBody = "Frees " + storage_roots::size_text(m_dInst.bytes) + " on this console. Saves are kept.";
-            else if (m_dInst.bytes) dBody = "Frees " + storage_roots::size_text(m_dInst.bytes) + " on this console. Saves are kept.";
-            else dBody = "Removes the game files from this console. Saves are kept.";
-            d.title = dTitle.c_str(); d.body = dBody.c_str(); d.focus_delete = m_delYes;   // item 14: false = the ring sits on Cancel
+            static app_models::DeleteSheetText delText;
+            delText = app_models::build_delete_sheet_text(m_dApp, m_dName, m_delKind, m_dInst.bytes);
+            d.title = delText.title.c_str(); d.body = delText.body.c_str(); d.focus_delete = m_delYes;   // item 14: false = the ring sits on Cancel
             ui_launcher::draw_delete_sheet(c, g_font, d);
         }
         if (m_cloudOpen) {
             ui_launcher::CloudVM v;
-            static std::string synced; synced = cs.phase != 0 && !cs.text.empty() ? cs.text : std::string("Never synced");
-            static ui_launcher::CloudSlotVM slot; slot.name = "Status"; slot.detail = synced.c_str();
+            static app_models::CloudSheetModel cm;
+            cm = app_models::detail_cloud_sheet(cs.phase, cs.text);
+            static ui_launcher::CloudSlotVM slot; slot.name = "Status"; slot.detail = cm.synced.c_str();
             static ui_launcher::CloudOptVM opts[3];
-            bool conflict = cs.text.find("LB: use cloud") != std::string::npos;
             opts[0] = {"Sync now", "", true};
-            opts[1] = {"Use the cloud copy", "", conflict};
-            opts[2] = {"Keep this console's copy", "", conflict};
-            v.synced = synced.c_str(); v.slots = &slot; v.slot_count = 1;
+            opts[1] = {"Use the cloud copy", "", cm.conflict};
+            opts[2] = {"Keep this console's copy", "", cm.conflict};
+            v.synced = cm.synced.c_str(); v.slots = &slot; v.slot_count = 1;
             v.opts = opts; v.opt_count = 3; v.focus_opt = m_cloudFocus;
             ui_launcher::draw_cloud_sheet(c, g_font, v);
         }
@@ -3042,17 +2986,17 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         Game* gm = m_dStoreGame.get();
         if (!gm) { g_screen = S_LIBRARY; return; }
         const char* label = store::store_label(gm->store);
-        static std::string vTitle, vSub, vAbout, vNote;
+        static std::string vTitle, vNote;
+        static app_models::StoreDetailText vDetail;
         vTitle = gm->name;
-        vSub = gm->developer.empty() ? std::string(label) : std::string(label) + "  \xC2\xB7  " + gm->developer;
-        vAbout = std::string("Owned on ") + label + ". Installing and playing " + label + " games is not available in this launcher yet.";
+        vDetail = app_models::build_store_detail_text(label, gm->developer);
         vNote = m_dNote;
         ui_launcher::GameVM g;
-        g.title = vTitle.c_str(); g.subtitle = vSub.c_str();
+        g.title = vTitle.c_str(); g.subtitle = vDetail.subtitle.c_str();
         g.time_played = "Not played yet"; g.achievements = "Not tracked yet"; g.last_played = "Never";
         g.install_status = "Install support coming next"; g.game_size = "Unknown"; g.location = "Not installed";
         g.last_updated = "Not tracked"; g.cloud_saves = "Not installed";
-        g.about = vAbout.c_str(); g.players = "Unknown"; g.language = "Unknown";
+        g.about = vDetail.about.c_str(); g.players = "Unknown"; g.language = "Unknown";
         g.primary_text = "COMING SOON"; g.primary_hint_text = "Not available yet";
         g.primary_focus = m_dFocus == 0; g.focus = m_dFocus;
         // the cover: loaded lazily by the cover workers (the grid already has it when the page opens from a tile)
@@ -3098,16 +3042,11 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // chip is gone; the sidebar's Installed entry switches the view).
     // Never periodic, never present unless a tester/script writes it; every executed line is logged as SYNTHETIC.
     static UINT fallback_scan(unsigned vk) {
-        static const char row1[]="1234567890",qwerty[]="QWERTYUIOPASDFGHJKLZXCVBNM";
-        static const unsigned char qscan[]={0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1E,0x1F,0x20,0x21,0x22,0x23,0x24,0x25,0x26,0x2C,0x2D,0x2E,0x2F,0x30,0x31,0x32};
-        for(unsigned i=0;i<10;++i) if(vk==unsigned(row1[i])) return 0x02+i;
-        for(unsigned i=0;i<26;++i) if(vk==unsigned(qwerty[i])) return qscan[i];
-        switch(vk) {
-        case VK_ESCAPE: return 0x01; case VK_BACK: return 0x0E; case VK_TAB: return 0x0F; case VK_RETURN: return 0x1C;
-        case VK_CONTROL: return 0x1D; case VK_SHIFT: return 0x2A; case VK_MENU: return 0x38; case VK_SPACE: return 0x39;
-        case VK_UP: return 0xE048; case VK_DOWN: return 0xE050; case VK_LEFT: return 0xE04B; case VK_RIGHT: return 0xE04D;
-        default: return (vk>=VK_F1&&vk<=VK_F10)?0x3B+(vk-VK_F1):0;
-        }
+        static_assert(VK_BACK == 0x08 && VK_TAB == 0x09 && VK_RETURN == 0x0D && VK_SHIFT == 0x10 &&
+                      VK_CONTROL == 0x11 && VK_MENU == 0x12 && VK_ESCAPE == 0x1B && VK_SPACE == 0x20 &&
+                      VK_LEFT == 0x25 && VK_UP == 0x26 && VK_RIGHT == 0x27 && VK_DOWN == 0x28 &&
+                      VK_F1 == 0x70 && VK_F10 == 0x79, "VK constants mismatch");
+        return app_helpers::fallback_scan_code(vk);
     }
     bool scripted_key_event(unsigned vk,bool pressed) {
         // user32 is not linked into the UWP launcher (and may be absent on the console), so
@@ -3148,9 +3087,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             if (!read_file_s(path, all)) continue;
             char nb[16]; size_t nl = 0; while (nl + 1 < sizeof nb && name[nl + 1]) { nb[nl] = (char)name[nl + 1]; nl++; } nb[nl] = 0;
             if (!DeleteFileW(path.c_str())) { logf("%s: consume failed; no input", nb); }
-            else { unsigned n = 0; size_t pos = 0; while (pos <= all.size() && n < 64) { size_t e = all.find('\n', pos); if (e == std::string::npos) e = all.size(); std::string l = all.substr(pos, e - pos); pos = e + 1;
-                    while (!l.empty() && isspace((unsigned char)l.back())) l.pop_back(); while (!l.empty() && isspace((unsigned char)l.front())) l.erase(l.begin()); if (l.empty() || l.size() > (l.rfind("authcode ", 0) == 0 ? 2048u : 40u)) continue; q.push_back(l); n++; }   // authcode carries a pasted code or URL
-                logf("%s: consumed file; queued %u SYNTHETIC command(s)", nb, n); }
+            else { auto cmds = app_helpers::parse_cmd_lines(all); for (auto& l : cmds) q.push_back(std::move(l));
+                logf("%s: consumed file; queued %zu SYNTHETIC command(s)", nb, cmds.size()); }
             break;
         }
         if (q.empty() || t < holdUntil) return;
@@ -3337,8 +3275,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             FILE* file=_wfopen((g_dir+L"\\d3d11deep.txt").c_str(),L"rb");
             if(!file)return false;
             char text[256]{};size_t bytes=fread(text,1,sizeof(text)-1,file);fclose(file);text[bytes]='\0';
-            unsigned limit=0;const char* option=strstr(text,"shaderdump=");
-            if(option){char* end=nullptr;unsigned long parsed=strtoul(option+11,&end,10);if(end!=option+11)limit=static_cast<unsigned>(std::min<unsigned long>(parsed,32));}
+            unsigned limit=app_helpers::parse_deep_draw_shader_limit(text);
             d3d11_diag::shaderDumpLimit.store(limit,std::memory_order_release);
             d3d11_diag::writeShaderDump=write_d3d11_shader_dump;
             return true;
@@ -3539,10 +3476,11 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                         // Test overrides (LocalState\swapchain.txt), e.g. "buffers=3 nomodeswitch sequential",
                         // to compare presentation behaviour on the console without a rebuild.
                         {std::string o;if(read_file_s(g_dir+L"\\swapchain.txt",o)) {
-                            if(auto at=o.find("buffers=");at!=std::string::npos)desc.BufferCount=UINT(atoi(o.c_str()+at+8));
-                            if(o.find("nomodeswitch")!=std::string::npos)desc.Flags&=~UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
-                            if(o.find("sequential")!=std::string::npos)desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
-                            if(o.find("stretch")!=std::string::npos)desc.Scaling=DXGI_SCALING_STRETCH;
+                            const auto sw=app_helpers::parse_swapchain_overrides(o);
+                            if(sw.hasBuffers)desc.BufferCount=UINT(sw.buffers);
+                            if(sw.noModeSwitch)desc.Flags&=~UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH);
+                            if(sw.sequential)desc.SwapEffect=DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                            if(sw.stretch)desc.Scaling=DXGI_SCALING_STRETCH;
                             logf("guest swapchain overrides: %s",o.c_str());
                         }}
                         logf("guest swapchain %ux%u format=%u buffers=%u effect=%u scaling=%u alpha=%u flags=0x%x (requested 0x%x)",
@@ -3560,7 +3498,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                             // is still bound; a second would fail with
                             // DXGI_ERROR_INVALID_CALL).
                             app->m_guestChain.copy_from(*chain);
-                            std::string saved;guest_overlay::fpsOn=read_file_s(g_dir+L"\\overlay.txt",saved)&&saved.find("fps=1")!=std::string::npos;
+                            std::string saved;guest_overlay::fpsOn=read_file_s(g_dir+L"\\overlay.txt",saved)&&app_helpers::parse_overlay_fps(saved);
                             // RCA experiment: lockmode.txt present => the chain keeps its
                             // first mode (later ResizeBuffers suppressed with S_OK).
                             guest_overlay::lockFirstMode=read_file_s(g_dir+L"\\lockmode.txt",saved);
@@ -3581,7 +3519,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                             // containing "off" forwards every ResizeBuffers to the real
                             // chain (A/B testing the same-mode elision mitigation).
                             {std::string o;if(read_file_s(g_dir+L"\\resizeelide.txt",o))
-                                resize_drain::elideEnabled=o.find("off")==std::string::npos;}
+                                resize_drain::elideEnabled=app_helpers::parse_resize_elide_enabled(o);}
                             DeleteFileW((g_dir+L"\\frametimes.csv").c_str());
                             logf("overlay: present hooks %s (View+Menu opens the launcher menu)%s",guest_overlay::install(*chain)?"installed":"unavailable",
                                  guest_overlay::lockFirstMode.load()?" [lockmode: chain locked to its first mode]":"");
@@ -3617,40 +3555,29 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         int n = qr.getSize();
         if (n > 45) { logf("sign-in: QR of %d modules does not fit the card; not drawn", n); return; }   // g_qrRuns and the 360 px card are sized for version 7
         g_qrSize = n;
-        for (int y = 0; y < n && g_qrRunCount < (int)(sizeof(g_qrRuns) / sizeof(g_qrRuns[0])); y++) {
-            for (int x = 0; x < n;) {
-                if (!qr.getModule(x, y)) { x++; continue; }
-                int w = 0;
-                while (x + w < n && qr.getModule(x + w, y)) w++;
-                g_qrRuns[g_qrRunCount++] = {uint8_t(y), uint8_t(x), uint8_t(w > 255 ? 255 : w)};
-                x += w;
-            }
-        }
+        g_qrRunCount = app_helpers::encode_qr_runs(n, [&](int x, int y) { return qr.getModule(x, y); },
+                                                   g_qrRuns, int(sizeof(g_qrRuns) / sizeof(g_qrRuns[0])));
     }
 
     // Item D15: the launch/loading screen (S_BOOT and S_LOADING) in the new
     // design language. The net thread owns every transition and retry; this
     // only reports what it is doing, in the same words the log uses.
     void draw_startup(double t) {
-        static std::string status_buf, detail_buf;
-        { std::lock_guard<std::mutex> l(g_sm); status_buf = g_status; }
-        std::string err; { std::lock_guard<std::mutex> l(g_sm); err = g_err; }
-        ui_launcher::StartupVM v;
-        v.status = status_buf.c_str();
-        v.failed = !err.empty();
-        if (v.failed) { v.status = err.c_str(); detail_buf = "Press A to retry, or check boot.log"; }
-        else if (!g_steamSignedIn.load()) {   // item D16: the transient connecting state
-            v.status = ui_nav::session_hint(ui_nav::session_state(false, g_steamRestore.load()));
-            detail_buf = "The library is ready - this only fills in your games";
-        }
-        else detail_buf = "This can take a few seconds";
-        v.detail = detail_buf.c_str();
-        v.phase = float(std::fmod(t * 0.5, 1.0));
+        std::string netStatus, err;
+        { std::lock_guard<std::mutex> l(g_sm); netStatus = g_status; err = g_err; }
+        const bool steamSigned = g_steamSignedIn.load();
+        const char* hint = steamSigned ? "" : ui_nav::session_hint(ui_nav::session_state(false, g_steamRestore.load()));
         // the console's user, when Windows.System.User has answered
         start_xbox_users_fetch();
-        static std::string who;
-        { std::vector<std::string> xb = xbox_user_names(); who = xb.empty() ? "Not signed in" : xb.front(); }
-        v.persona = who.c_str();
+        const std::vector<std::string> xb = xbox_user_names();
+        static app_models::StartupViewText sv;
+        sv = app_models::build_startup_view(err, netStatus, steamSigned, hint, xb.empty() ? std::string() : xb.front());
+        ui_launcher::StartupVM v;
+        v.status = sv.status.c_str();
+        v.failed = sv.failed;
+        v.detail = sv.detail.c_str();
+        v.phase = float(std::fmod(t * 0.5, 1.0));
+        v.persona = sv.persona.c_str();
         ui::Canvas c(g_fb.data(), W, H, W);
         ui_launcher::draw_startup(c, g_font, v);
     }
@@ -3662,32 +3589,33 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // (their code, a countdown only where the code expires, the LAN hint).
         const store::StoreKind flow = g_loginStore.load();
         const bool other = flow != store::StoreKind::Steam;
-        static std::string status_buf, code_buf, hint_buf, title_buf, timer_buf;
+        std::string storeStatus, storeCode, storeHint, steamStatus;
+        bool scanned = false;
         {   // fill the view-model from the shared login state
             std::lock_guard<std::mutex> l(g_sm);
-            if (other) { status_buf = g_storeStatus; code_buf = g_storeUserCode; hint_buf = g_storeAltHint; }
-            else { status_buf = g_scanned ? "Scanned - approve the sign-in on your phone" : g_status; code_buf.clear(); hint_buf.clear(); }
+            if (other) { storeStatus = g_storeStatus; storeCode = g_storeUserCode; storeHint = g_storeAltHint; }
+            else { scanned = g_scanned; steamStatus = g_status; }
         }
-        if (other) {
-            const double expiry = g_storeExpiry.load(std::memory_order_relaxed);
-            timer_buf = expiry > 0 ? app_helpers::format_refresh_countdown(expiry - now_s()) : "Waiting for your phone";
-        } else {
-            timer_buf = app_helpers::format_refresh_countdown(270 - (now_s() - g_qrStart.load(std::memory_order_relaxed)));
-        }
+        static app_models::SigninViewText sv;
+        sv = app_models::build_signin_view(
+            other, other ? store::store_label(flow) : "Steam",
+            storeStatus, storeCode, storeHint,
+            other ? g_storeExpiry.load(std::memory_order_relaxed) : 0.0, now_s(),
+            scanned, steamStatus,
+            other ? 0.0 : g_qrStart.load(std::memory_order_relaxed));
         ui::Canvas c(g_fb.data(), W, H, W);
         ui_launcher::SignVM s;
-        s.status = status_buf.c_str();
-        s.timer = timer_buf.c_str();
+        s.status = sv.status.c_str();
+        s.timer = sv.timer.c_str();
         s.persona = "Not signed in";
         s.qr = g_qrRuns;
         s.qr_count = g_qrRunCount;
         s.qr_size = g_qrSize;
         if (other) {
-            title_buf = std::string("Sign in to ") + store::store_label(flow);
-            s.title = title_buf.c_str();
-            s.store_name = store::store_label(flow);
-            s.user_code = code_buf.c_str();
-            s.alt_hint = hint_buf.c_str();
+            s.title = sv.title.c_str();
+            s.store_name = sv.storeName.c_str();
+            s.user_code = sv.userCode.c_str();
+            s.alt_hint = sv.altHint.c_str();
         }
         s.refresh_focused = true;
         ui_launcher::draw_signin(c, g_font, s);
@@ -3706,16 +3634,13 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // Steam persona is the profile page's identity, not the library's; it
         // only stands in here when the console reports no user at all.
         start_xbox_users_fetch();
-        static std::string persona; static const char* personaSource = "";
-        persona = persona_name();
+        static app_models::SidebarIdentity ident;
         {
-            std::vector<std::string> xb = xbox_user_names();
-            if (!xb.empty()) { persona = xb.front(); personaSource = "Xbox"; }
-            else if (!persona.empty()) personaSource = "Steam";
-            else personaSource = "";
+            const std::vector<std::string> xb = xbox_user_names();
+            ident = app_models::build_sidebar_identity(xb.empty() ? std::string() : xb.front(), persona_name());
         }
-        sb.persona = persona.c_str();
-        sb.persona_source = personaSource;
+        sb.persona = ident.persona.c_str();
+        sb.persona_source = ident.source.c_str();
         // Item D16: the background Steam session's state, in the account row.
         sb.session_hint = ui_nav::session_hint(ui_nav::session_state(g_steamSignedIn.load(), g_steamRestore.load()));
         // Item D25: the Xbox user's own picture; the Steam avatar is the
@@ -3736,14 +3661,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             int state = g_dl.state.load();
             if (state == 1) {
                 { std::lock_guard<std::mutex> l(g_dl.m); dlName = g_dl.name; }
-                if (dlName.empty()) dlName = "App " + std::to_string(g_dl.appid.load());
-                const uint64_t total = g_dl.total.load(), done = g_dl.done.load();
-                sb.dl_pct = total ? float(std::min<double>(1.0, double(done) / double(total))) : 0.0f;
-                char b[48];
-                std::snprintf(b, sizeof b, "%.1f MB/s", g_dl.speed.load() / 1048576.0);
-                dlStatus = b;
+                dlName = app_models::display_title(g_dl.appid.load(), dlName);
+                sb.dl_pct = app_models::download_progress(g_dl.done.load(), g_dl.total.load());
+                dlStatus = app_models::format_mb_per_sec(g_dl.speed.load());
             }
-            size_t q; { std::lock_guard<std::mutex> ql(g_dqm); q = g_dq.size(); }
             sb.dl_name = dlName.c_str();
             sb.dl_status = dlStatus.c_str();
         }
@@ -3848,14 +3769,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             art = it->second;
         }
         static std::string title, status;
-        title = game_name(appid);
-        if (title.empty()) title = "App " + std::to_string(appid);
-        char b[96];
+        title = app_models::display_title(appid, game_name(appid));
         // Item D29: the banner now covers the guest's own start too, so its
         // line says which half of the launch this is instead of a bare timer.
-        if (g_launch.phase.load() == 3) snprintf(b, sizeof b, "Starting the game...  (%.0f s)", now_s() - g_launch.started);
-        else snprintf(b, sizeof b, "Launching...  (%.0f s)", now_s() - g_launch.started);
-        status = b;
+        status = app_models::format_launch_banner_status(g_launch.phase.load(), now_s() - g_launch.started);
         ui_launcher::LaunchBannerVM v;
         v.title = title.c_str();
         v.status = status.c_str();
@@ -3877,15 +3794,23 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         static std::vector<ui_launcher::TileVM> tiles;
         static std::vector<ui::Image> arts;   // pixel memory the TileVMs point into
         std::vector<std::shared_ptr<Game>> frameGames;   // keeps every TileVM name / pixel buffer alive until draw_library returns
-        size_t listed = 0; bool loading = false;
+        const bool isStore = ui_nav::is_store_view(m_view);
+        const store::StoreKind vk = view_store();
+        const bool isSteam = vk == store::StoreKind::Steam;
+        size_t listed = 0, allGamesCount = 0, steamGamesCount = 0, storeGamesCount = 0;
+        bool loading = false;
         { std::lock_guard<std::mutex> l(g_gm);
           auto list = shown_games();
           frameGames = list;
           listed = list.size();
+          allGamesCount = g_games.size();
+          steamGamesCount = (size_t)count_store_games(store::StoreKind::Steam);
+          storeGamesCount = isStore ? (isSteam ? steamGamesCount : (size_t)count_store_games(vk)) : 0;
           // Item D16: "Loading..." only while the background restore is still
           // running; signed out (or offline) the grid is simply empty.
-          if (ui_nav::is_store_view(m_view)) { const store::StoreKind vk = view_store(); loading = count_store_games(vk) == 0 && (vk == store::StoreKind::Steam ? g_steamRestore.load() == 1 : store_rt(vk).state.load() == 1); }
-          else loading = g_games.empty() && g_steamRestore.load() == 1;
+          loading = app_models::library_loading(
+              isStore, isSteam, storeGamesCount, allGamesCount,
+              g_steamRestore.load(), isStore && !isSteam ? store_rt(vk).state.load() : 0);
           if (!list.empty() && m_sel >= (int)list.size()) { int ns = game_library::clamp_selection(m_sel, list.size()); grid_position(ns, std::min(m_top, ns / COLS), "shown list shrank"); }
           int lo = std::max(0, (m_top - 1) * COLS), hi = (int)std::min<size_t>(list.size(), (size_t)(m_top + 3) * COLS);
           auto evict = [](Game& g) { int cc = g.cover; if (cc == 1 || cc == 2) { g.cover = 0; std::vector<uint32_t>().swap(g.pix); } };
@@ -3934,55 +3859,36 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         static std::string query_buf; query_buf = m_search.query;
         lib.query = query_buf.c_str();
         lib.t = float(t);   // item 11: marquee clock for the focused tile
-        static std::string sort_label; sort_label = std::string("Sort by ") + SORT_NAMES[g_sortMode.load(std::memory_order_relaxed)];
+        static std::string sort_label, count;
+        sort_label = app_models::sort_button_label(g_sortMode.load(std::memory_order_relaxed));
         lib.sort_label = sort_label.c_str();
-        static char count[128];
         // Item D7: a filtered grid says how much of the library is showing
         // ("12 of 772 games"), so the count is never mistaken for the total.
         const bool searching = !m_search.query.empty();
+        count = app_models::library_count_label(
+            loading, m_onlyInstalled, listed, (int)g_ownedCount.load(),
+            allGamesCount, steamGamesCount, isStore, isSteam, storeGamesCount, searching);
         if (loading) lib.loading = true;
-        else if (m_onlyInstalled) snprintf(count, sizeof count, "%zu installed of %d games", listed, (int)g_ownedCount.load()), lib.count_label = count;
-        else {
-            // All games counts every store's games; a store tab counts its own (Steam: its owned figure)
-            size_t total = (size_t)g_ownedCount.load();
-            { std::lock_guard<std::mutex> l(g_gm);
-              if (!ui_nav::is_store_view(m_view)) total += g_games.size() - (size_t)count_store_games(store::StoreKind::Steam);
-              else if (view_store() != store::StoreKind::Steam) total = (size_t)count_store_games(view_store()); }
-            snprintf(count, sizeof count, "%s", game_library::count_label(listed, total, searching).c_str()); lib.count_label = count;
-        }
+        else lib.count_label = count.c_str();
         // Item D16: an empty grid says what the session is doing, so the first
         // frame reads as a real screen instead of a blank page.
-        static std::string emptyTitle, emptyDetail;
-        emptyTitle.clear(); emptyDetail.clear();
-        if (listed == 0 && !searching && ui_nav::is_store_view(m_view) && view_store() != store::StoreKind::Steam) {
-            // Multi-store: an Epic / GOG / Amazon tab says what its account is doing, and on a signed-out
-            // one offers the QR sign-in (A runs it, see run_empty_action)
-            const store::StoreKind sk = view_store();
-            const char* nm = store::store_label(sk);
-            StoreRt& r = store_rt(sk);
-            std::string reason; { std::lock_guard<std::mutex> l(r.m); reason = r.error; }
-            const int st = r.state.load();
-            if (st == 1) { emptyTitle = std::string("Connecting to ") + nm + "..."; emptyDetail = "Your library appears here when the session is ready"; }
-            else if (!r.signedIn.load()) {
-                if (st == 3 && reason == "Offline") { emptyTitle = std::string(nm) + " is offline"; emptyDetail = "Check the network, then press A to retry"; }
-                else { emptyTitle = std::string("Sign in to ") + nm + " with QR code"; emptyDetail = st == 3 ? "Your session expired. Press A to sign in again" : "Press A to sign in"; }
-            }
-            else if (st == 3) { emptyTitle = std::string("Could not load your ") + nm + " games"; emptyDetail = reason + ". Press A to retry"; }
-            else { emptyTitle = std::string("No ") + nm + " games found"; emptyDetail = "Only owned Windows games are listed"; }
-        } else if (listed == 0 && !m_onlyInstalled && !searching) {
-            switch (ui_nav::session_state(g_steamSignedIn.load(), g_steamRestore.load())) {
-            case ui_nav::SessionState::connecting: emptyTitle = "Connecting to Steam..."; emptyDetail = "Your library appears here when the session is ready"; break;
-            case ui_nav::SessionState::offline: emptyTitle = "Steam is offline"; emptyDetail = "Check the network, then sign in from the profile row"; break;
-            case ui_nav::SessionState::signed_out: emptyTitle = "No Steam account"; emptyDetail = "A on the profile row, then Sign in to Steam"; break;
-            default: break;
-            }
+        const char* storeLbl = isStore ? store::store_label(vk) : "";
+        bool storeSigned = false;
+        int storeSt = 0;
+        std::string storeErr;
+        if (isStore && !isSteam) {
+            StoreRt& r = store_rt(vk);
+            storeSigned = r.signedIn.load();
+            storeSt = r.state.load();
+            { std::lock_guard<std::mutex> l(r.m); storeErr = r.error; }
         }
-        lib.empty_title = emptyTitle.c_str(); lib.empty_detail = emptyDetail.c_str();
-        if (listed == 0 && !searching) {   // the store tab's call to action
-            const EmptyAct act = store_empty_act();
-            lib.empty_action = act == EmptyAct::sign_in ? "SIGN IN WITH QR" : act == EmptyAct::retry ? "RETRY" : "";
-            if (act == EmptyAct::sign_in && view_store() == store::StoreKind::Steam) emptyDetail = "Press A to sign in", lib.empty_detail = emptyDetail.c_str();
-        }
+        static app_models::EmptyStateView emptyState;
+        emptyState = app_models::library_empty_state(
+            listed, searching, m_onlyInstalled, isStore, isSteam, storeLbl,
+            g_steamSignedIn.load(), g_steamRestore.load(), storeSigned, storeSt, storeErr);
+        lib.empty_title = emptyState.title.c_str();
+        lib.empty_detail = emptyState.detail.c_str();
+        if (listed == 0 && !searching) lib.empty_action = emptyState.actionLabel.c_str();
         ui_launcher::draw_library(c, g_font, sb, lib, !(m_confirmLogout || m_optOpen || m_accountsOpen));
         if (m_optOpen) draw_options(c);   // item D10: Menu on the focused tile
         if (m_accountsOpen) draw_accounts(c);   // item D14: A on the profile row
@@ -4002,11 +3908,14 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             // ring starts on CANCEL (item 14): only A on 'Log out' logs out.
             ui_launcher::LogoutVM lo;
             lo.focus_yes = m_logoutYes;
-            static std::string loTitle;
-            if (m_logoutStore != store::StoreKind::Steam) {   // multi-store: the same sheet, named for the account
-                loTitle = std::string("Log out of ") + store::store_label(m_logoutStore) + "?";
-                lo.title = loTitle.c_str();
-                if (m_logoutStore == store::StoreKind::Amazon) lo.note = "This console's registration is removed from your Amazon account too.";
+            static app_models::LogoutSheetText logoutText;
+            const bool isSteamLogout = m_logoutStore == store::StoreKind::Steam;
+            logoutText = app_models::build_logout_sheet(
+                isSteamLogout, isSteamLogout ? "" : store::store_label(m_logoutStore),
+                m_logoutStore == store::StoreKind::Amazon);
+            if (!isSteamLogout) {   // multi-store: the same sheet, named for the account
+                lo.title = logoutText.title.c_str();
+                if (!logoutText.note.empty()) lo.note = logoutText.note.c_str();
             }
             ui_launcher::draw_logout_sheet(c, g_font, lo);
         }
@@ -4027,15 +3936,16 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         rows.clear(); rowNames.clear(); rowStatus.clear(); rowArts.clear();
         std::deque<uint32_t> dq; uint32_t dlApp = 0; int dlState = 0; double dlPct = 0; std::string dlName, dlMsg;
         { std::lock_guard<std::mutex> l(g_dqm); dq = g_dq; }
+        rowNames.reserve(1 + dq.size()); rowStatus.reserve(1 + dq.size());
+        rowArts.reserve(1 + dq.size()); rows.reserve(1 + dq.size());
         dlApp = g_dl.appid.load(); dlState = g_dl.state.load();
         dlPct = g_dl.total ? (double)g_dl.done / (double)g_dl.total : 0;
         { std::lock_guard<std::mutex> l(g_dl.m); dlName = g_dl.name; dlMsg = g_dl.msg; }
         if (dlState == 1 || (dlState != 0 && dlApp)) {
-            rowNames.push_back(dlName.empty() ? "App " + std::to_string(dlApp) : dlName);
-            char b[96];
-            if (dlState == 1) snprintf(b, sizeof b, "Downloading  \xC2\xB7  %.0f%%  \xC2\xB7  %.1f MB/s", dlPct * 100, g_dl.speed / 1048576.0);
-            else snprintf(b, sizeof b, "%s", ui_nav::dl_status_text(dlState, 0, dlMsg.c_str()));
-            rowStatus.push_back(b);
+            rowNames.push_back(app_models::display_title(dlApp, dlName));
+            rowStatus.push_back(app_models::format_queue_active_status(
+                dlState, dlPct, g_dl.speed,
+                dlState == 1 ? "" : ui_nav::dl_status_text(dlState, 0, dlMsg.c_str())));
             ui_launcher::QueueRowVM r;
             r.name = rowNames.back().c_str();
             r.status = rowStatus.back().c_str();
@@ -4046,7 +3956,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             rows.push_back(r);
         }
         for (uint32_t id : dq) {
-            rowNames.push_back(game_name(id).empty() ? "App " + std::to_string(id) : game_name(id));
+            rowNames.push_back(app_models::display_title(id, game_name(id)));
             rowStatus.push_back("Queued");
             ui_launcher::QueueRowVM r;
             r.name = rowNames.back().c_str();
@@ -4081,23 +3991,20 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
 
         // view models (statics keep the c_str()s alive while drawing)
         static std::vector<ui_launcher::StorageDriveVM> drives;
-        static std::vector<std::string> driveTitles, driveDetails;
-        drives.clear(); driveTitles.clear(); driveDetails.clear();
+        static std::vector<app_models::StorageDriveView> driveViews;
+        drives.clear(); driveViews.clear();
+        driveViews.reserve(roots.size());
         for (size_t i = 0; i < roots.size(); ++i) {
-            const storage_roots::Choice& r = roots[i];
-            driveTitles.push_back(r.name);
-            int pct = -1;
-            if (r.space.ok && r.space.total) pct = (int)(100 - 100.0 * r.space.freeTotal / (double)r.space.total);
-            std::string used = pct >= 0
-                ? std::to_string(pct) + "% used of " + storage_roots::size_text(r.space.total)
-                : std::string("free ") + storage_roots::size_text(r.space.freeTotal);
-            driveDetails.push_back(used);
+            driveViews.push_back(app_models::build_storage_drive_view(
+                roots[i], (int)i == (int)m_rootSel, m_focus == ui_nav::Focus::grid && (int)i == m_stSel));
+        }
+        for (const auto& dv : driveViews) {
             ui_launcher::StorageDriveVM d;
-            d.title = driveTitles.back().c_str();
-            d.detail = driveDetails.back().c_str();
-            d.used_pct = pct;
-            d.install_target = (int)i == (int)m_rootSel;
-            d.focused = m_focus == ui_nav::Focus::grid && (int)i == m_stSel;
+            d.title = dv.title.c_str();
+            d.detail = dv.detail.c_str();
+            d.used_pct = dv.usedPct;
+            d.install_target = dv.installTarget;
+            d.focused = dv.focused;
             drives.push_back(d);
         }
 
@@ -4142,10 +4049,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (m_stActionOpen) {   // item 33: the action sheet over the dimmed page
             ui_launcher::ActionSheetVM a;
             static std::string aTitle, aSubtitle;
-            std::string nm = game_name(m_stActionApp);
-            aTitle = clip(!nm.empty() ? nm : "App " + std::to_string(m_stActionApp), 36);
-            aSubtitle = storage_roots::size_text(m_stActionBytes) + " \xC2\xB7 " +
-                        (m_stSel < (int)roots.size() ? roots[m_stSel].name : std::string("Drive"));
+            aTitle = app_models::clipped_title(m_stActionApp, game_name(m_stActionApp), 36);
+            aSubtitle = app_models::storage_sheet_subtitle(m_stActionBytes, m_stSel >= 0 ? (size_t)m_stSel : roots.size(), roots);
             static std::vector<const char*> labelPtrs, reasonPtrs;
             labelPtrs.clear(); reasonPtrs.clear();
             for (const std::string& l : m_stActionLabels) labelPtrs.push_back(l.c_str());
@@ -4158,8 +4063,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         } else if (m_moveSheetOpen) {   // item 33: the move job's progress sheet
             ui_launcher::ProgressSheetVM ps;
             static std::string psTitle, psDetail;
-            std::string nm = game_name(m_move.appid);
-            psTitle = clip(!nm.empty() ? nm : "App " + std::to_string(m_move.appid), 36);
+            psTitle = app_models::clipped_title(m_move.appid, game_name(m_move.appid), 36);
             psDetail = "Moving to " + m_move.dstName;
             ps.title = psTitle.c_str(); ps.detail = psDetail.c_str();
             ps.pct = m_moveProgress.pct();   // the worker's Progress (m_move.copied is never written)
@@ -4167,11 +4071,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             ui_launcher::draw_progress_sheet(c, g_font, ps);
         } else if (m_confirmDelete) {   // the SAME sheet component as the game page, focus on Cancel
             ui_launcher::DeleteVM d;
-            static std::string dTitle, dBody;
-            std::string nm = game_name(m_stConfirmApp);
-            dTitle = "Delete " + clip(nm.empty() ? "App " + std::to_string(m_stConfirmApp) : nm, 30) + "?";
-            dBody = "Removes the game files from this console. Saves are kept.";
-            d.title = dTitle.c_str(); d.body = dBody.c_str(); d.focus_delete = m_stDelYes;
+            static app_models::DeleteSheetText delText;
+            delText = app_models::build_delete_sheet_text(
+                m_stConfirmApp, game_name(m_stConfirmApp), game_library::DeleteKind::folder, 0);
+            d.title = delText.title.c_str(); d.body = delText.body.c_str(); d.focus_delete = m_stDelYes;
             ui_launcher::draw_delete_sheet(c, g_font, d);
         }
     }
@@ -4355,7 +4258,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 else if (has(edge, GamepadButtons::A)) {
                     int selected = g_sortMode.load();
                     if (ui_nav::sort_confirm(m_sortFocus, selected, m_sortOpen)) {
-                        g_sortMode = selected; { std::lock_guard<std::mutex> l(g_gm); sort_games(selected); } grid_position(0, 0, "sort confirm"); logf("sort mode -> %s", SORT_NAMES[selected]);                    }
+                        g_sortMode = selected; { std::lock_guard<std::mutex> l(g_gm); sort_games(selected); } grid_position(0, 0, "sort confirm"); logf("sort mode -> %s", app_models::sort_name(selected));                    }
                 }
                 else if (has(edge, GamepadButtons::B)) { ui_nav::sort_close(m_sortOpen); logf("sort popup closed (%s)", source); }
                 return;

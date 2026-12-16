@@ -12,6 +12,7 @@
 #include "../uwph/user32/probe.h"
 #include "launch_status.h"
 #include "launch_target.h"
+#include "launch_helpers.h"
 #include "x86_host.h"
 #include "x86_route.h"
 #include "installs.h"
@@ -39,9 +40,6 @@ static std::atomic<bool> g_selftest_busy{false};
 // ---- install state (marker dl_<appid>.done written by the downloader; see installs.h)
 using InstallInfo = installs::Info;
 static InstallInfo read_install(uint32_t appid) { return installs::read(g_dir, appid); }
-static std::string json_esc(const std::string& s) {
-    std::string o; for (unsigned char c : s) { if (c == '"' || c == '\\') { o += '\\'; o += (char)c; } else if (c < 32) o += ' '; else o += (char)c; } return o;
-}
 static std::string utc_iso() { SYSTEMTIME t; GetSystemTime(&t); char b[40]; snprintf(b, sizeof b, "%04d-%02d-%02dT%02d:%02d:%02dZ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond); return b; }
 static void write_text(const std::wstring& p, const std::string& s) { FILE* f = _wfopen(p.c_str(), L"wb"); if (f) { fwrite(s.data(), 1, s.size(), f); fclose(f); } }
 
@@ -80,7 +78,7 @@ static void lp_publish(int gen,uint32_t appid,const std::string& result,bool ok,
 struct LpCtx { std::wstring root, installRoot, args, cwd; std::vector<std::wstring> names; int gen = 0; uint32_t appid = 0; int mapped = 0; unsigned resolved = 0, stubbed = 0; std::string firstMissing, failName, fault; bool ok = false, timedOut = false; };
 static int pe_machine(const std::wstring& p) {   // 0 = unreadable/not PE, else IMAGE_FILE_MACHINE_*
     FILE* f = _wfopen(p.c_str(), L"rb"); if (!f) return 0; unsigned char h[1024]; size_t n = fread(h, 1, sizeof h, f); fclose(f);
-    if (n < 0x40 || h[0] != 'M' || h[1] != 'Z') return 0; uint32_t o = *(uint32_t*)(h + 0x3c); if (o + 6 > n || memcmp(h + o, "PE\0\0", 4)) return 0; return *(uint16_t*)(h + o + 4);
+    return launch_helpers::pe_machine_from_header(h, n);
 }
 // ---- Steam Auto-Cloud for the provider-served game (steam_cloud.h): download
 // the player's newer cloud saves before launch, then upload changed saves every
@@ -140,12 +138,7 @@ static bool owner_ticket(uint32_t appid,std::string& ticket) {
 static bool steamstub_wrapped(const std::wstring& exe) {
     FILE* f=_wfopen(exe.c_str(),L"rb"); if(!f) return false;
     unsigned char h[4096]; size_t n=fread(h,1,sizeof h,f); fclose(f);
-    if(n<0x40||h[0]!='M'||h[1]!='Z') return false;
-    uint32_t o=*(uint32_t*)(h+0x3c); if(o+24>n||memcmp(h+o,"PE\0\0",4)) return false;
-    uint16_t sections=*(uint16_t*)(h+o+6), optional=*(uint16_t*)(h+o+20);
-    size_t table=o+24+optional;
-    for(uint16_t i=0;i<sections&&table+40*(i+1)<=n;++i) if(!memcmp(h+table+40*i,".bind\0",6)) return true;
-    return false;
+    return launch_helpers::pe_has_bind_section(h,n);
 }
 static std::string sha256_hex(const std::string& data) {
     BCRYPT_HASH_HANDLE h=nullptr; UCHAR d[32]={};
@@ -155,6 +148,23 @@ static std::string sha256_hex(const std::string& data) {
     static const char* x="0123456789abcdef"; std::string out;
     for(UCHAR b:d){out+=x[b>>4];out+=x[b&15];}
     return out;
+}
+static bool raw_inflate(const char* data, size_t size, size_t expected, std::string& out) {
+    out.resize(expected); z_stream z{}; if(inflateInit2(&z,-15)!=Z_OK) return false;
+    z.next_in=(Bytef*)data; z.avail_in=(uInt)size; z.next_out=(Bytef*)&out[0]; z.avail_out=(uInt)expected;
+    int rc=inflate(&z,Z_FINISH); bool ok=rc==Z_STREAM_END&&z.total_out==expected; inflateEnd(&z); return ok;
+}
+static bool stage_client_member(const std::wstring& dir, const char* member, const std::string& contents) {
+    std::string rel=member;
+    const size_t slash=rel.find_last_of('/');
+    if(slash!=std::string::npos) CreateDirectoryW((dir+L"\\"+widen(rel.substr(0,slash))).c_str(),nullptr);
+    std::replace(rel.begin(),rel.end(),'/','\\');
+    const std::wstring target=dir+L"\\"+widen(rel), part=target+L".part";
+    write_text(part,contents);
+    if(read_bytes(part)!=contents||!MoveFileExW(part.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(part.c_str()); return false;
+    }
+    return true;
 }
 static bool stage_valve_runtime_package(const std::string& manifest, const char* package,
                                        const char* stamp_name, const char* const* files, size_t count) {
@@ -174,22 +184,10 @@ static bool stage_valve_runtime_package(const std::string& manifest, const char*
     std::string zip;
     if(cloud_http(false,true,pkg::host,std::string("/client/")+entry.file,{},{},zip)!=200||sha256_hex(zip)!=entry.sha256) return false;
     DeleteFileW(stamp.c_str()); // rewritten only after every member is stored; a partial store must not look cached
-    auto inflater=[](const char* data,size_t size,size_t expected,std::string& out){
-        out.resize(expected); z_stream z{}; if(inflateInit2(&z,-15)!=Z_OK) return false;
-        z.next_in=(Bytef*)data; z.avail_in=(uInt)size; z.next_out=(Bytef*)&out[0]; z.avail_out=(uInt)expected;
-        int rc=inflate(&z,Z_FINISH); bool ok=rc==Z_STREAM_END&&z.total_out==expected; inflateEnd(&z); return ok;};
     for(size_t i=0;i<count;++i) {
         std::string contents;
-        if(!pkg::zip_member(zip,files[i],inflater,contents)||contents.empty()) return false;
-        std::string rel=files[i];
-        const size_t slash=rel.find_last_of('/');
-        if(slash!=std::string::npos) CreateDirectoryW((dir+L"\\"+widen(rel.substr(0,slash))).c_str(),nullptr);
-        std::replace(rel.begin(),rel.end(),'/','\\');
-        const std::wstring target=dir+L"\\"+widen(rel), part=target+L".part";
-        write_text(part,contents);
-        if(read_bytes(part)!=contents||!MoveFileExW(part.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(part.c_str()); return false;
-        }
+        if(!pkg::zip_member(zip,files[i],raw_inflate,contents)||contents.empty()) return false;
+        if(!stage_client_member(dir,files[i],contents)) return false;
     }
     write_text(stamp,entry.sha256);
     return read_bytes(stamp)==entry.sha256;
@@ -229,26 +227,15 @@ static std::wstring valve_client() {
     if(cloud_http(false,true,pkg::host,std::string("/client/")+e.file,{},{},zip)!=200){lp_sink("STEAM client: package download failed");return {};}
     if(sha256_hex(zip)!=e.sha256){lp_sink("STEAM client: package SHA-256 differs from Valve's manifest; discarded");return {};}
     DeleteFileW(stamp.c_str()); // rewritten only after every member is stored; a partial store must not look cached
-    auto inflater=[](const char* data,size_t size,size_t expected,std::string& out){
-        out.resize(expected); z_stream z{}; if(inflateInit2(&z,-15)!=Z_OK) return false;
-        z.next_in=(Bytef*)data; z.avail_in=(uInt)size; z.next_out=(Bytef*)&out[0]; z.avail_out=(uInt)expected;
-        int rc=inflate(&z,Z_FINISH); bool ok=rc==Z_STREAM_END&&z.total_out==expected; inflateEnd(&z); return ok;};
     for(size_t i=0;i<pkg::runtime_file_count;++i) {
         const char* member=pkg::runtime_files[i];
         std::string contents;
-        if(!pkg::zip_member(zip,member,inflater,contents)||contents.empty()||
+        if(!pkg::zip_member(zip,member,raw_inflate,contents)||contents.empty()||
            (strcmp(member,pkg::member)==0&&!pkg::valve_signature_block(contents))) {
             lp_sink("STEAM client: package is missing a required signed-client runtime DLL; discarded");return {};
         }
-        std::string rel=member;
-        const size_t slash=rel.find_last_of('/');
-        if(slash!=std::string::npos) CreateDirectoryW((dir+L"\\"+widen(rel.substr(0,slash))).c_str(),nullptr);
-        std::replace(rel.begin(),rel.end(),'/','\\');
-        std::wstring target=dir+L"\\"+widen(rel);
-        std::wstring part=target+L".part";
-        write_text(part,contents);
-        if(read_bytes(part)!=contents||!MoveFileExW(part.c_str(),target.c_str(),MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH)){
-            DeleteFileW(part.c_str());lp_sink("STEAM client: could not store a required runtime DLL");return {};
+        if(!stage_client_member(dir,member,contents)){
+            lp_sink("STEAM client: could not store a required runtime DLL");return {};
         }
     }
     write_text(stamp,e.sha256);
@@ -547,20 +534,11 @@ static void cloud_note_synced(uint32_t appid) {
 // "<sha>\t<name>" line each): what tells "changed here" from "changed there".
 static std::wstring cloud_state_path(uint32_t appid) { return provider_dir(appid)+L"\\cloud_state.txt"; }
 static steam_cloud::Known cloud_known_load(uint32_t appid) {
-    steam_cloud::Known k;auto text=read_bytes(cloud_state_path(appid));size_t at=0;
-    while(at<text.size()){size_t end=text.find('\n',at);if(end==std::string::npos)end=text.size();
-        auto line=text.substr(at,end-at);at=end+1;size_t tab=line.find('\t');
-        if(tab!=40)continue;std::string sha;
-        for(size_t i=0;i<40;i+=2)sha+=char(strtoul(line.substr(i,2).c_str(),nullptr,16));
-        k[line.substr(41)]=sha;}
-    return k;
+    return launch_helpers::cloud_known_parse(read_bytes(cloud_state_path(appid)));
 }
 static void cloud_known_save(uint32_t appid,const steam_cloud::Known& k) {
     for(auto d:{g_dir+L"\\steam",provider_dir(appid)})CreateDirectoryW(d.c_str(),nullptr);
-    std::string text;static const char* hex="0123456789abcdef";
-    for(auto& [name,sha]:k){if(sha.size()!=20||name.find('\n')!=std::string::npos)continue;
-        for(unsigned char c:sha){text+=hex[c>>4];text+=hex[c&15];}text+='\t';text+=name;text+='\n';}
-    write_text(cloud_state_path(appid),text);
+    write_text(cloud_state_path(appid),launch_helpers::cloud_known_format(k));
 }
 static uint64_t cloud_last_synced(uint32_t appid) {
     auto text=read_bytes(cloud_stamp_path(appid));
@@ -594,10 +572,7 @@ static bool cloud_sync(uint32_t appid,const std::wstring& gameRoot,bool upload,u
     io.get=[](bool https,const std::string& host,const std::string& path,const steam_cloud::Headers& h,std::string& body){return cloud_http(false,https,host,path,h,{},body);};
     io.put=[](bool https,const std::string& host,const std::string& path,const steam_cloud::Headers& h,const std::string& body){std::string ignored;return cloud_http(true,https,host,path,h,body,ignored);};
     io.sha1=[](const std::string& data){return sha1_of(data.data(),data.size());};
-    io.inflate=[](const char* data,size_t size,size_t expected,std::string& out){
-        out.resize(expected); z_stream z{}; if(inflateInit2(&z,-15)!=Z_OK) return false;
-        z.next_in=(Bytef*)data; z.avail_in=(uInt)size; z.next_out=(Bytef*)&out[0]; z.avail_out=(uInt)expected;
-        int rc=inflate(&z,Z_FINISH); bool ok=rc==Z_STREAM_END&&z.total_out==expected; inflateEnd(&z); return ok;};
+    io.inflate=raw_inflate;
     // Cloud names and paths can carry the account's SteamID (e.g. a per-user save folder).
     io.log=[](const std::string& line){lp_sink(redact::steam_ids("STEAM "+line).c_str());};
     auto roots=cloud_roots(appid,gameRoot);
@@ -623,22 +598,14 @@ static std::string cloud_time(uint64_t t) {
     if(localtime_s(&local,&tt)!=0||!strftime(b,sizeof b,"%Y-%m-%d %H:%M",&local))return "at an unknown time";
     return b;
 }
-static std::string cloud_plural(unsigned n,const char* one,const char* many) { return std::to_string(n)+" "+(n==1?one:many); }
 static void cloud_describe(uint32_t appid,bool sync,const CloudOutcome& down,const CloudOutcome& up) {
-    if(!down.ran){cloud_set(appid,2,"Cloud: not synced ("+down.why+")",2);return;}
-    unsigned failed=down.r.failed+(up.ran?up.r.failed:0);
-    unsigned conflict=std::max(down.r.conflict,up.ran?up.r.conflict:0u);
-    if(conflict){cloud_set(appid,2,"Cloud: "+cloud_plural(conflict,"save differs","saves differ")+" here and in the cloud. LB: use cloud, RB: keep Xbox",2);return;}
-    if(sync) {
-        if(!up.ran){cloud_set(appid,2,"Cloud: not synced ("+(up.why.empty()?std::string("upload skipped"):up.why)+")",2);return;}
-        if(failed){cloud_set(appid,2,"Cloud: not synced ("+cloud_plural(failed,"file","files")+" failed; see the launch log)",2);return;}
-        cloud_set(appid,2,"Cloud: synced "+cloud_time((uint64_t)time(nullptr))+" ("+std::to_string(down.r.downloaded)+" down, "+std::to_string(up.r.uploaded)+" up)",1);
-        return;
-    }
-    if(down.r.newer){cloud_set(appid,2,"Cloud: "+cloud_plural(down.r.newer,"file is","files are")+" newer in the cloud",2);return;}
-    if(down.r.failed){cloud_set(appid,2,"Cloud: not synced ("+cloud_plural(down.r.failed,"file","files")+" could not be checked; see the launch log)",2);return;}
-    if(auto last=cloud_last_synced(appid)){cloud_set(appid,2,"Cloud: synced "+cloud_time(last),1);return;}
-    cloud_set(appid,2,"Cloud: up to date",1);
+    auto summary=[](const CloudOutcome& o)->launch_helpers::CloudSummary {
+        return {o.ran,o.r.downloaded,o.r.uploaded,o.r.newer,o.r.conflict,o.r.failed,o.why};
+    };
+    const uint64_t last=(!sync&&down.ran&&!down.r.newer&&!down.r.failed&&!down.r.conflict)?cloud_last_synced(appid):0;
+    const auto view=launch_helpers::cloud_status_describe(sync,summary(down),summary(up),
+        cloud_time((uint64_t)time(nullptr)),last?cloud_time(last):std::string(),last!=0);
+    cloud_set(appid,view.phase,view.text,view.tone);
 }
 // Off the UI thread. sync=false only checks (counts the files newer in the
 // cloud); sync=true downloads those and uploads newer local files.
@@ -1259,13 +1226,19 @@ static void dump_thread_stacks() {
 // user32/gdi32 imports bind to the u32c record shims; LoadPackagedLibrary would bind the system ones,
 // where WindowFromDC cannot see the guest's record DCs. Lazy: a PE32 guest that never uses GL leaves
 // the loader free. Once mapped it stays for the process, like the managed runtime.
+static std::wstring launch_package_dir() {
+    wchar_t self[2048]; DWORD n=GetModuleFileNameW(nullptr,self,2048);
+    if(!n||n>=2048) return {};
+    std::wstring dir(self,n);
+    const size_t slash=dir.find_last_of(L"\\/");
+    if(slash==std::wstring::npos) return {};
+    dir.resize(slash);
+    return dir;
+}
 static bool x86_mesa_map() {
     static const bool ok=[]{
-        wchar_t self[2048];DWORD n=GetModuleFileNameW(nullptr,self,2048);
-        std::wstring package=n&&n<2048?std::wstring(self,n):std::wstring();
-        auto slash=package.find_last_of(L"\\/");
-        if(slash==std::wstring::npos){lp_sink("x86 GL: launcher path unavailable; Mesa not mapped");return false;}
-        package.resize(slash);
+        const std::wstring package=launch_package_dir();
+        if(package.empty()){lp_sink("x86 GL: launcher path unavailable; Mesa not mapped");return false;}
         const bool mapped=play_runtime::map_opengl_runtime(package,lp_sink)!=nullptr;
         lp_sink(mapped?"x86 GL: Mesa mapped through Play's loader":"x86 GL: Play loader could not map runtime\\opengl32.dll (or another guest already owns it); GL calls report gaps");
         return mapped;
@@ -1300,13 +1273,8 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
     snprintf(line,sizeof line,"PRUN PE32 engine=x86-interpreter exe=%s",name.c_str());lp_sink(line);
     auto tee=[&name](const std::string& s) {
         // Guest output goes to the probe log line by line, bounded per line.
-        size_t start=0;
-        while(start<s.size()) {
-            size_t nl=s.find('\n',start);if(nl==std::string::npos)nl=s.size();
-            std::string row=s.substr(start,nl-start);
-            if(row.size()>400)row.resize(400);
+        for(const std::string& row:launch_helpers::split_tee_lines(s)) {
             char b[512];snprintf(b,sizeof b,"PE32 OUT %s: %s",name.c_str(),row.c_str());lp_sink(b);
-            start=nl+1;
         }
     };
     std::string cmdline="\""+name+"\"";
@@ -1320,10 +1288,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
         char b[96];snprintf(b,sizeof b,"PE32 guest entry 0x%08x",r.entry);
         lp_publish(c.gen,c.appid,b,false,1,1,"running",false);
     };
-    wchar_t self[2048]; DWORD selfLen=GetModuleFileNameW(nullptr,self,2048);
-    std::wstring packageDir=selfLen&&selfLen<2048?std::wstring(self,selfLen):std::wstring();
-    auto packageSlash=packageDir.find_last_of(L"\\/");
-    if(packageSlash!=std::wstring::npos)packageDir.resize(packageSlash);else packageDir.clear();
+    const std::wstring packageDir=launch_package_dir();
     bool traceFaultContext=GetFileAttributesW((g_dir+L"\\x86trace.txt").c_str())!=INVALID_FILE_ATTRIBUTES;
     const bool dbtRequested=GetFileAttributesW((g_dir+L"\\x86dbt.txt").c_str())!=INVALID_FILE_ATTRIBUTES;
     auto toU16=[](const std::wstring& s){return std::u16string(s.begin(),s.end());};
@@ -1396,11 +1361,8 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
 static void lp_run_managed(LpCtx& c,const std::wstring& path,const std::wstring& exe) {
     char line[512];
     g_launch.pe32Executed=false;g_launch.pe32Finished=false;g_launch.pe32ExitCode=0;
-    wchar_t self[2048];DWORD n=GetModuleFileNameW(nullptr,self,2048);
-    std::wstring package=n&&n<2048?std::wstring(self,n):std::wstring();
-    auto slash=package.find_last_of(L"\\/");
-    if(slash==std::wstring::npos){c.failName="Mono runtime: launcher path unavailable";return;}
-    package.resize(slash);
+    const std::wstring package=launch_package_dir();
+    if(package.empty()){c.failName="Mono runtime: launcher path unavailable";return;}
     std::string runtime=play_runtime::narrow(package+L"\\runtime\\mono");
     std::string assembly=play_runtime::narrow(path);
     std::vector<std::string> args;
@@ -1470,8 +1432,8 @@ static void lp_run_impl(LpCtx& c) {
     if(!g_signedClient.empty()&&!play_runtime::seed_steam_client_registry(g_signedClient,g_clientAccount))
         lp_sink("STEAM client: guest registry not seeded; the game's Steam client lookup will fail");
     {   // Wine's C++ runtime packaged beside the launcher (build.sh: layout\runtime).
-        wchar_t self[2048];DWORD n=GetModuleFileNameW(nullptr,self,2048);
-        if(n&&n<2048){std::wstring package(self,n);package.resize(package.find_last_of(L"\\/")+1);play_runtime::set_runtime_directory(package+L"runtime");}
+        const std::wstring package=launch_package_dir();
+        if(!package.empty()) play_runtime::set_runtime_directory(package+L"\\runtime");
     }
     // The watchdog may already have reported this launch as failed while Steam
     // was being prepared; then the game must not start behind that result.
@@ -1623,7 +1585,8 @@ static void lp_publish(int gen,uint32_t appid,const std::string& result,bool ok,
     bool success=runtime ? runtime->success : g_launch.pe32Finished.load();
     uint32_t code=runtime ? runtime->code : g_launch.pe32ExitCode.load();
     std::string last=runtime?runtime->snapshot():result;
-    std::string json="{\"appid\":"+std::to_string(appid)+",\"attemptId\":\""+g_launch.attempt+"\",\"time\":\""+utc_iso()+"\",\"stage\":\""+(executed?"guest-execution":"loader")+"\",\"state\":\""+status+"\",\"terminal\":"+(terminal?"true":"false")+",\"ok\":"+(ok?"true":"false")+",\"mapped\":"+std::to_string(mapped)+",\"total\":"+std::to_string(total)+",\"gameCodeExecuted\":"+(executed?"true":"false")+",\"exitCode\":"+(finished&&success?std::to_string(code):"null")+",\"lastEvent\":\""+json_esc(last)+"\",\"result\":\""+json_esc(result)+"\"}\n";
+    const std::string nowIso=utc_iso();
+    std::string json=launch_helpers::launch_result_json(appid,g_launch.attempt,nowIso,status,terminal,ok,mapped,total,executed,finished&&success,code,last,result);
     write_text(g_dir+L"\\launch_result.json",json);
     g_launch.result=result;g_launch.ok=ok;
     logf("launch: %s attempt=%s ok=%d mapped=%d/%d gameCodeExecuted=%s: %s",terminal?"RESULT":"RUNNING",g_launch.attempt.c_str(),ok?1:0,mapped,total,executed?"true":"false",result.c_str());
@@ -1633,10 +1596,8 @@ static void lp_publish(int gen,uint32_t appid,const std::string& result,bool ok,
         if(GetFileAttributesExW(history.c_str(),GetFileExInfoStandard,&a)&&(a.nFileSizeHigh||a.nFileSizeLow>(512u<<10)))
             MoveFileExW(history.c_str(),(history+L".old").c_str(),MOVEFILE_REPLACE_EXISTING);
         if(FILE* f=_wfopen(history.c_str(),L"ab")) {
-            std::string line=utc_iso()+" appid="+std::to_string(appid)+" attempt="+g_launch.attempt+" state="+status+" ok="+(ok?"1":"0")+
-                " gameCodeExecuted="+(executed?"1":"0")+" mapped="+std::to_string(mapped)+"/"+std::to_string(total)+" result="+result;
-            for(auto& ch:line) if(ch=='\r'||ch=='\n') ch=' ';
-            line+="\n";fwrite(line.data(),1,line.size(),f);fclose(f);
+            const std::string line=launch_helpers::launch_history_line(nowIso,appid,g_launch.attempt,status,ok,executed,mapped,total,result);
+            fwrite(line.data(),1,line.size(),f);fclose(f);
         }
     }
     g_launch.phase=terminal?2:3;
@@ -1644,11 +1605,8 @@ static void lp_publish(int gen,uint32_t appid,const std::string& result,bool ok,
 static void lp_finish(int gen,uint32_t appid,const std::string& result,bool ok,int mapped,int total,const char* status=nullptr) {
     auto runtime=play_runtime::observed.load(std::memory_order_acquire);
     const bool guestExited=(runtime&&runtime->finished.load(std::memory_order_acquire))||g_launch.pe32Finished.load(std::memory_order_acquire);
-    if(!status&&guestExited&&g_launch.quitRequested.load(std::memory_order_acquire)) {
-        lp_publish(gen,appid,"guest exited after quit request: "+result,ok,mapped,total,"quit",true);
-        return;
-    }
-    lp_publish(gen,appid,result,ok,mapped,total,status?status:ok?"completed":"failed",true);
+    const auto plan=launch_helpers::launch_finish_plan(result,ok,status,guestExited,g_launch.quitRequested.load(std::memory_order_acquire));
+    lp_publish(gen,appid,plan.result,ok,mapped,total,plan.status.c_str(),true);
 }
 // 120 s from the guest loader's start to a first frame or result. Preparing
 // Steam before that (ownership ticket, a first download of Valve's client,
@@ -1663,8 +1621,7 @@ static void lp_watchdog() {
     // The 32-bit interpreter's milestone is its own: the guest is running, and
     // a game that runs for minutes must not be reported as a timeout.
     if(!r && g_launch.pe32Executed.load())return;
-    lp_finish(g_launch.gen,g_launch.appid,loader?"watchdog timeout 120 s; last event: "+(r?r->snapshot():std::string("preparing guest loader")):
-        std::string("watchdog timeout 600 s preparing Steam before the game started; the game was not started"),false,0,0,"timeout");
+    lp_finish(g_launch.gen,g_launch.appid,launch_helpers::watchdog_timeout_text(loader!=0,r?r->snapshot():std::string()),false,0,0,"timeout");
 }
 
 // Item D22: B on the launch banner. A launch is cancelled only while it is
@@ -1683,7 +1640,7 @@ static bool cancel_launch(const char* via) {
     logf("launch: cancelled by the player before the game started (%s) attempt=%s",via,g_launch.attempt.c_str());
     // lp_publish refuses a stale generation, so the terminal record is written
     // here, in the same shape the worker writes it.
-    std::string json="{\"appid\":"+std::to_string(g_launch.appid.load())+",\"attemptId\":\""+g_launch.attempt+"\",\"time\":\""+utc_iso()+"\",\"stage\":\"loader\",\"state\":\"cancelled\",\"terminal\":true,\"ok\":false,\"mapped\":0,\"total\":0,\"gameCodeExecuted\":false,\"exitCode\":null,\"lastEvent\":\"launch cancelled\",\"result\":\"Launch cancelled\"}\n";
+    std::string json=launch_helpers::launch_result_json(g_launch.appid.load(),g_launch.attempt,utc_iso(),"cancelled",true,false,0,0,false,false,0,"launch cancelled","Launch cancelled");
     write_text(g_dir+L"\\launch_result.json",json);
     return true;
 }
@@ -1717,8 +1674,10 @@ static std::string start_launch(uint32_t appid, const std::string& name, const s
     const std::string args = target.args;
     // The chosen option's executable, arguments and working directory, so the
     // request says exactly what Play starts (a picker choice included).
-    char b[2048]; snprintf(b, sizeof b, "{\"appid\":%u,\"attemptId\":\"%s\",\"name\":\"%s\",\"installDir\":\"%s\",\"time\":\"%s\",\"exe\":\"%s\",\"args\":\"%s\",\"workingDir\":\"%s\",\"via\":\"%s\"}\n", appid, g_launch.attempt.c_str(), json_esc(name).c_str(), json_esc(dir).c_str(), utc_iso().c_str(), json_esc(play_runtime::narrow(target.exe)).c_str(), args.c_str(), json_esc(target.workdir).c_str(), via);
-    write_text(g_dir + L"\\launch_request.json", b);
+    const std::string requestJson=launch_helpers::launch_request_json(
+        appid,g_launch.attempt,name,dir,utc_iso(),
+        play_runtime::narrow(target.exe),args,target.workdir,via);
+    write_text(g_dir + L"\\launch_request.json", requestJson);
     logf("launch: request written LocalState\\launch_request.json appid=%u attempt=%s dir=%s via=%s", appid, g_launch.attempt.c_str(), dir.c_str(), via);
     logf("launch: target exe=\"%s\" args=\"%s\" workingDir=\"%s\" (%s)", play_runtime::narrow(target.exe).c_str(), target.args.c_str(), target.workdir.c_str(), target.why.c_str());
     std::thread([=] {
@@ -1738,14 +1697,12 @@ static std::string start_launch(uint32_t appid, const std::string& name, const s
             // the marker names a drive that is gone, or the drive is there but
             // the payload folder is missing/empty (see installs::payload_state).
             if (dir.empty() || names.empty()) {
-                std::string gone;
-                if (!dir.empty() && names.empty()) {
-                    if (!inst.root.empty() && GetFileAttributesW(installs::ascii(inst.root.substr(0, 3)).c_str()) == INVALID_FILE_ATTRIBUTES)
-                        gone = "the drive holding this game (" + inst.root.substr(0, 2) + ") is not connected";
-                    else if (installs::payload_state(folder) != installs::Health::ok)
-                        gone = "the install files are missing from " + game_library::join_root("LocalState", inst.root, dir) + " (reinstall from the game page)";
-                    else gone = "no runnable executable found";
-                } else gone = dir.empty() ? std::string("install directory unknown") : why;
+                const bool driveAbsent = !dir.empty() && !inst.root.empty() &&
+                    GetFileAttributesW(installs::ascii(inst.root.substr(0, 3)).c_str()) == INVALID_FILE_ATTRIBUTES;
+                const bool payloadBroken = !dir.empty() && !driveAbsent && installs::payload_state(folder) != installs::Health::ok;
+                const std::string gone = launch_helpers::missing_target_text(
+                    dir.empty(), !inst.root.empty(), inst.root.size() >= 2 ? inst.root.substr(0, 2) : std::string(),
+                    driveAbsent, payloadBroken, game_library::join_root("LocalState", inst.root, dir), why);
                 finish("cannot start: " + gone, false, 0, 0); return;
             }
             // Keep the previous attempt's log beside this one (launch_probe.previous.log).
@@ -1754,8 +1711,8 @@ static std::string start_launch(uint32_t appid, const std::string& name, const s
             LpCtx c; c.root = root; c.installRoot = inst.root.empty() ? std::wstring() : installs::ascii(inst.root); c.args = widen(args); c.cwd = target.workdir.empty() ? std::wstring() : root + L"\\" + widen(target.workdir); c.names = names;c.gen=gen;c.appid=appid; bool noFault = lp_run_seh(&c);
             { std::lock_guard<std::mutex> l(g_lpm); if (g_lpf) { fclose(g_lpf); g_lpf = nullptr; } }
             int total=play_runtime::state?int(play_runtime::state->moduleCount):int(names.size());
-            const std::string fault=noFault?(c.fault.empty()?c.failName:c.fault):
-                "loader SEH exception; last event: "+(play_runtime::state?play_runtime::state->snapshot():std::string("loader not entered"));
+            const std::string fault=launch_helpers::launch_fault_text(
+                noFault,c.fault,c.failName,play_runtime::state?play_runtime::state->snapshot():std::string());
             // Before publishing: the UI offers Play again only once nothing is retained.
             if(play_runtime::discard_unstarted()) logf("launch: no game code ran; loader released, another game can be played");
             lp_finish(gen,appid,fault,noFault&&c.ok,c.mapped,total,noFault&&c.timedOut?"timeout":nullptr);
