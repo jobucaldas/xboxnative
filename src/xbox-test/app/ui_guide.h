@@ -351,8 +351,10 @@ inline void trophy(Canvas& c, const Rect& r, uint32_t color, float strokePx) {
 inline void sliders(Canvas& c, const Rect& r, uint32_t color, float strokePx) {
     const float dw = 26.66663f, dh = 16.6666f;
     const float s = std::min(r.w / dw, r.h / dh);
-    auto X = [&](float x) { return r.x + x * s; };
-    auto Y = [&](float y) { return r.y + y * s; };
+    const float ox = r.x + (r.w - dw * s) * 0.5f;
+    const float oy = r.y + (r.h - dh * s) * 0.5f;
+    auto X = [&](float x) { return ox + x * s; };
+    auto Y = [&](float y) { return oy + y * s; };
     float p[4];
     for (int i = 0; i < 3; ++i) {
         const float y = Y(float(i) * 8.3333f);
@@ -361,10 +363,10 @@ inline void sliders(Canvas& c, const Rect& r, uint32_t color, float strokePx) {
     }
     // knobs: 10px discs filled with the card colour so the line breaks
     const float kx[3] = {8.3f, 18.3f, 6.3f};
-    const float ky[3] = {1.3f, 8.3f, 14.8f};
     for (int i = 0; i < 3; ++i) {
-        c.fill_circle(X(kx[i]), Y(ky[i]), 5.0f * s, 0xFF1F1F1F);
-        c.stroke_circle(X(kx[i]), Y(ky[i]), 5.0f * s, strokePx, color, ui::Align::Inside);
+        const float cy = Y(float(i) * 8.3333f);
+        c.fill_circle(X(kx[i]), cy, 5.0f * s, 0xFF1F1F1F);
+        c.stroke_circle(X(kx[i]), cy, 5.0f * s, strokePx, color, ui::Align::Inside);
     }
 }
 // FPS row icon: three bottom-aligned vertical ticks (the mockup's gauge vector).
@@ -418,11 +420,8 @@ inline void draw_ach_icon(Canvas& c, const Font& f, const Rect& r, const Achieve
     using namespace ui::theme;
     if (a.icon && a.iconW > 0 && a.iconH > 0) {
         c.draw_image(Image{a.icon, a.iconW, a.iconH, a.iconW}, r, ui::Fit::Cover, ui::theme::radiusTile);
-        if (!a.unlocked) {   // grey the locked icon in place
-            ui::Canvas::Clip saved = c.clip();
-            c.set_clip(rect(r.x, r.y, r.w, r.h));
-            c.fill_rect_alpha(int(r.x), int(r.y), int(r.w), int(r.h), scrim, 140);
-            c.set_clip(saved);
+        if (!a.unlocked) {   // grey the locked icon inside its rounded bounds
+            c.fill_round_rect(r, ui::theme::radiusTile, ui::theme::argb(140, 0, 0, 0));
         }
         return;
     }
@@ -533,13 +532,17 @@ inline void draw_achievements(Canvas& c, const Font& f, const Model& m) {
         const Rect row = rect(16, y, 528, kAchRowH);
         if (i == m.achSel && !m.busy) draw_focus_row(c, row, ui::theme::radiusCard);
         draw_ach_icon(c, f, rect(28, y + 12, 56, 56), a);
-        const std::string title = a.hidden && !a.unlocked ? "Hidden achievement" : a.name;
-        const std::string desc = a.hidden && !a.unlocked ? "Details are hidden until unlocked" : a.description;
-        f.draw(c, Face::Semibold, 22, 100, detail::baseline(f, Face::Semibold, 22, y + 14, 26), title, text);
-        f.draw(c, Face::Regular, 18, 100, detail::baseline(f, Face::Regular, 18, y + 44, 22), desc, textDim);
         const std::string meta = a.unlocked && !a.earned.empty() ? a.earned : "Locked";
+        const float meta_w = f.measure(Face::Regular, 18, meta);
         detail::draw_right(c, f, Face::Regular, 18, kAchRight, detail::baseline(f, Face::Regular, 18, y + 16, 22),
                            meta, rgb(143, 143, 143));
+        const std::string raw_title = a.hidden && !a.unlocked ? "Hidden achievement" : a.name;
+        const std::string raw_desc = a.hidden && !a.unlocked ? "Details are hidden until unlocked" : a.description;
+        const float title_max_w = std::max(0.0f, kAchRight - 100.0f - meta_w - 16.0f);
+        const std::string title = f.ellipsize(Face::Semibold, 22, raw_title, title_max_w);
+        const std::string desc = f.ellipsize(Face::Regular, 18, raw_desc, kAchRight - 100.0f);
+        f.draw(c, Face::Semibold, 22, 100, detail::baseline(f, Face::Semibold, 22, y + 14, 26), title, text);
+        f.draw(c, Face::Regular, 18, 100, detail::baseline(f, Face::Regular, 18, y + 44, 22), desc, textDim);
     }
 }
 
@@ -614,7 +617,8 @@ inline void draw_toast(Canvas& c, const Font& f, const Toast& t, float x = kToas
     }
     f.draw(c, Face::Semibold, 22, x + 88, detail::baseline(f, Face::Semibold, 22, y + 18, 26),
            "Achievement unlocked", text);
-    f.draw(c, Face::Regular, 18, x + 88, detail::baseline(f, Face::Regular, 18, y + 48, 22), t.title, textDim);
+    const std::string title = f.ellipsize(Face::Regular, 18, t.title, kToastW - 88.0f - 24.0f);
+    f.draw(c, Face::Regular, 18, x + 88, detail::baseline(f, Face::Regular, 18, y + 48, 22), title, textDim);
 }
 
 // Composites one canvas pixel (0xAARRGGBB) onto one back-buffer pixel, by

@@ -104,36 +104,7 @@ public:
         if (!alpha || r.w <= 0 || r.h <= 0) return;
         if (y < clip_.y0 || y >= clip_.y1) return;
         radius = detail::clampf(radius, 0, std::min(r.w, r.h) * 0.5f);
-        // the row's own coverage against the shape's top/bottom edge
-        float vy = std::min(float(y) + 1.0f, r.y + r.h) - std::max(float(y), r.y);
-        if (vy <= 0) return;
-        if (vy > 1) vy = 1;
-        const unsigned vy_cov = unsigned(vy * 255.0f + 0.5f);
-        if (!vy_cov) return;
-        const float py = float(y) + 0.5f;
-        const float cy0 = r.y + radius, cy1 = r.y + r.h - radius;
-        const float dy = py < cy0 ? cy0 - py : py > cy1 ? py - cy1 : 0.0f;
-        const float inset = dy > 0 ? radius - std::sqrt(std::max(0.0f, radius * radius - dy * dy)) : 0.0f;
-        const float xl = r.x + inset, xr = r.x + r.w - inset;
-        const int a = std::max(clip_.x0, int(std::floor(xl))), b = std::min(clip_.x1, int(std::ceil(xr)));
-        if (a >= b) return;
-        uint32_t* row = px_ + static_cast<std::size_t>(y) * stride_;
-        const int solid0 = std::max(a, int(std::ceil(xl))), solid1 = std::min(b, int(std::floor(xr)));
-        const unsigned ca = unsigned(alpha) * vy_cov / 255u;
-        if (solid0 < solid1) {
-            if (ca >= 255) std::fill(row + solid0, row + solid1, c);
-            else for (int x = solid0; x < solid1; ++x) row[x] = blend(row[x], c, ca);
-        }
-        for (int x = a; x < solid0; ++x) {
-            unsigned cov = unsigned(detail::clampf(xl - float(x), 0, 1) * 255.0f + 0.5f);
-            cov = cov * vy_cov / 255u * alpha / 255u;
-            if (cov) row[x] = blend(row[x], c, cov);
-        }
-        for (int x = std::max(solid1, a); x < b; ++x) {
-            unsigned cov = unsigned(detail::clampf(float(x + 1) - xr, 0, 1) * 255.0f + 0.5f);
-            cov = cov * vy_cov / 255u * alpha / 255u;
-            if (cov) row[x] = blend(row[x], c, cov);
-        }
+        paint_round_rect_row(r, radius, y, c, alpha, clip_.x0, clip_.x1);
     }
 
     // Coverage (0..1) of the rounded rect `r` at the pixel centre (px, py):
@@ -174,47 +145,20 @@ public:
 
     void fill_round_rect(Rect r, float radius, uint32_t c) {
         if (r.w <= 0 || r.h <= 0) return;
+        const unsigned sa = (c >> 24) & 0xFFu;
+        if (sa == 0) return;
         radius = detail::clampf(radius, 0, std::min(r.w, r.h) * 0.5f);
-        if (radius < 0.01f) { fill_rect(r.x, r.y, r.w, r.h, c); return; }
-        // The shape's own bounds, one pixel of slack for the anti-aliased edges.
+        if (radius < 0.01f) {
+            if (sa >= 255) fill_rect(r.x, r.y, r.w, r.h, c);
+            else fill_rect_alpha(r.x, r.y, r.w, r.h, c, uint8_t(sa));
+            return;
+        }
+        // The shape's own bounds, one pixel of slack for the anti-aliased edges
         int x0 = std::max(clip_.x0, detail::iround(r.x) - 1), x1 = std::min(clip_.x1, detail::iround(r.x + r.w) + 1);
         int y0 = std::max(clip_.y0, detail::iround(r.y) - 1), y1 = std::min(clip_.y1, detail::iround(r.y + r.h) + 1);
         if (x0 >= x1 || y0 >= y1) return;
-        // At any row a rounded rect is one horizontal interval [xl, xr]; only its two edge pixels need AA.
-        // The row's own coverage against the shape's top/bottom edge scales the whole row, so the
-        // horizontal edges are anti-aliased too (snapping them to whole rows made every card and
-        // button look square-cornered and hard-edged).
-        float cy0 = r.y + radius, cy1 = r.y + r.h - radius;
-        for (int y = y0; y < y1; ++y) {
-            const float row_top = float(y), row_bot = float(y) + 1.0f;
-            float vy = std::min(row_bot, r.y + r.h) - std::max(row_top, r.y);
-            if (vy <= 0) continue;
-            if (vy > 1) vy = 1;
-            const unsigned vy_cov = unsigned(vy * 255.0f + 0.5f);
-            if (!vy_cov) continue;
-            float py = float(y) + 0.5f;
-            float dy = py < cy0 ? cy0 - py : py > cy1 ? py - cy1 : 0.0f;
-            float inset = dy > 0 ? radius - std::sqrt(std::max(0.0f, radius * radius - dy * dy)) : 0.0f;
-            float xl = r.x + inset, xr = r.x + r.w - inset;
-            int a = std::max(x0, int(std::floor(xl))), b = std::min(x1, int(std::ceil(xr)));
-            if (a >= b) continue;
-            uint32_t* row = px_ + static_cast<std::size_t>(y) * stride_;
-            int solid0 = std::max(a, int(std::ceil(xl))), solid1 = std::min(b, int(std::floor(xr)));
-            if (solid0 < solid1) {
-                if (vy_cov >= 255) std::fill(row + solid0, row + solid1, c);
-                else for (int x = solid0; x < solid1; ++x) row[x] = blend(row[x], c, vy_cov);
-            }
-            for (int x = a; x < solid0; ++x) {
-                unsigned cov = unsigned(detail::clampf(xl - float(x), 0, 1) * 255.0f + 0.5f);
-                cov = cov * vy_cov / 255u;
-                if (cov) row[x] = blend(row[x], c, cov);
-            }
-            for (int x = std::max(solid1, a); x < b; ++x) {
-                unsigned cov = unsigned(detail::clampf(float(x + 1) - xr, 0, 1) * 255.0f + 0.5f);
-                cov = cov * vy_cov / 255u;
-                if (cov) row[x] = blend(row[x], c, cov);
-            }
-        }
+        for (int y = y0; y < y1; ++y)
+            paint_round_rect_row(r, radius, y, c, uint8_t(sa), x0, x1);
     }
 
     // Anti-aliased ring drawn on the shape's edge; `align` picks which side of the edge it occupies.
@@ -240,7 +184,8 @@ public:
 
     void fill_circle(float cx, float cy, float radius, uint32_t c, uint8_t alpha = 255) {
         if (radius <= 0 || !alpha) return;
-        aa_rect(Rect{cx - radius, cy - radius, radius * 2, radius * 2}, [&](float px, float py) {
+        const float ext = radius + 1.0f;
+        aa_rect(Rect{cx - ext, cy - ext, ext * 2.0f, ext * 2.0f}, [&](float px, float py) {
             float d = std::sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy)) - radius;
             return detail::clampf(0.5f - d, 0, 1) * (alpha / 255.0f);
         }, c);
@@ -248,9 +193,10 @@ public:
 
     void stroke_circle(float cx, float cy, float radius, float width, uint32_t c, Align align = Align::Center,
                        uint8_t alpha = 255) {
-        if (radius <= 0 || width <= 0) return;
+        if (radius <= 0 || width <= 0 || !alpha) return;
         float half = width * 0.5f, inner = radius - width, outer = radius;
-        aa_rect(Rect{cx - radius, cy - radius, radius * 2, radius * 2}, [&](float px, float py) {
+        const float ext = (align == Align::Outside ? radius + width : align == Align::Center ? radius + half : radius) + 1.0f;
+        aa_rect(Rect{cx - ext, cy - ext, ext * 2.0f, ext * 2.0f}, [&](float px, float py) {
             float d = std::sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
             float e;
             switch (align) {
@@ -268,7 +214,8 @@ public:
     void fill_donut(float cx, float cy, float radius, float thickness, float start, float sweep, uint32_t c) {
         if (radius <= 0 || thickness <= 0 || sweep <= 0) return;
         float inner = std::max(0.0f, radius - thickness);
-        aa_rect(Rect{cx - radius, cy - radius, radius * 2, radius * 2}, [&](float px, float py) {
+        const float ext = radius + 1.0f;
+        aa_rect(Rect{cx - ext, cy - ext, ext * 2.0f, ext * 2.0f}, [&](float px, float py) {
             float dx = px - cx, dy = py - cy, d = std::sqrt(dx * dx + dy * dy);
             float e = std::max(d - radius, inner - d);
             float cov = detail::clampf(0.5f - e, 0, 1);
@@ -453,6 +400,45 @@ public:
     }
 
 private:
+    // Shared row rasterizer using true pixel-interval overlap and source alpha
+    void paint_round_rect_row(Rect r, float radius, int y, uint32_t c, uint8_t alpha, int x_lo, int x_hi) {
+        const float y_lo = std::max(float(y), r.y);
+        const float y_hi = std::min(float(y) + 1.0f, r.y + r.h);
+        float vy = y_hi - y_lo;
+        if (vy <= 0.0f) return;
+        if (vy > 1.0f) vy = 1.0f;
+        const unsigned vy_cov = unsigned(vy * 255.0f + 0.5f);
+        if (!vy_cov) return;
+        const float py = (y_lo + y_hi) * 0.5f;
+        const float cy0 = r.y + radius, cy1 = r.y + r.h - radius;
+        const float dy = py < cy0 ? cy0 - py : py > cy1 ? py - cy1 : 0.0f;
+        const float inset = (dy > 0.0f && radius > 0.0f)
+                          ? radius - std::sqrt(std::max(0.0f, radius * radius - dy * dy))
+                          : 0.0f;
+        const float xl = r.x + inset, xr = r.x + r.w - inset;
+        const int a = std::max(x_lo, int(std::floor(xl))), b = std::min(x_hi, int(std::ceil(xr)));
+        if (a >= b) return;
+        uint32_t* row = px_ + static_cast<std::size_t>(y) * stride_;
+        const int solid0 = std::max(a, int(std::ceil(xl))), solid1 = std::min(b, int(std::floor(xr)));
+        const unsigned solid_a = (vy_cov * unsigned(alpha) + 127u) / 255u;
+        auto edge_blend = [&](int from, int to) {
+            for (int x = from; x < to; ++x) {
+                const float ov = detail::clampf(std::min(float(x + 1), xr) - std::max(float(x), xl), 0.0f, 1.0f);
+                const unsigned cov = unsigned(ov * 255.0f + 0.5f);
+                const unsigned ca = ((cov * vy_cov + 127u) / 255u * unsigned(alpha) + 127u) / 255u;
+                if (ca) row[x] = blend(row[x], c, ca);
+            }
+        };
+        if (solid0 < solid1) {
+            if (solid_a >= 255) std::fill(row + solid0, row + solid1, c | 0xFF000000u);
+            else if (solid_a > 0) for (int x = solid0; x < solid1; ++x) row[x] = blend(row[x], c, solid_a);
+            edge_blend(a, solid0);
+            edge_blend(solid1, b);
+        } else {
+            edge_blend(a, b);
+        }
+    }
+
     template <class Cov>
     void aa_rect(Rect r, Cov cov, uint32_t c) {
         int x0 = std::max(clip_.x0, detail::iround(r.x)), x1 = std::min(clip_.x1, detail::iround(r.x + r.w));

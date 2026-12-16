@@ -55,8 +55,6 @@ constexpr float kSidebarW   = 411.0f, kSidebarH = 1016.0f;
 
 // colors the theme does not name (measured from the mockups)
 constexpr uint32_t kAvatarBg  = 0xFF3A4656;
-constexpr uint32_t kHeroTop   = 0xFF16233A, kHeroMid = 0xFF2E5C8A, kHeroBot = 0xFF0A1018;
-constexpr uint32_t kRingDark  = 0xFF0B1A2E;
 constexpr uint32_t kIconLight = 0xFFE4E4E4;
 
 // ---- text helpers: mockup text nodes are top-anchored (y = top of line box) ----
@@ -239,10 +237,9 @@ struct TileVM {
     // Multi-store: a small store pill ("Epic Games"...) above the label; empty
     // draws nothing (Steam tiles and the single-store views stay unmarked).
     const char* store_tag = "";
-    uint32_t art_top = 0xFF1B2A4A, art_mid = 0xFF3E6FA8, art_bot = 0xFF0B1220;
     bool installed = false;
     bool favorite = false;   // item D10: a star badge in the tile's top-right corner
-    bool no_cover = false;   // item 12: grey gradient tile, not the motif
+    bool no_cover = true;    // item 12: grey gradient tile fallback when art is absent
     ui::Image art{};   // real cover art (main.cpp); empty falls back to the grey gradient
     float name_w = 0.0f;   // measured label width (font-dependent); 0 = fits, no marquee
 };
@@ -340,11 +337,10 @@ struct GameVM {
     bool primary_focus = false;
     float install_pct = 0.0f;   // 0..1 while installing
     bool has_art = false;
-    bool no_cover = false;   // item 12: grey-gradient fallbacks, not the wash
+    bool no_cover = true;    // item 12: grey-gradient fallbacks when art/hero is absent
     ui::Image art{};   // capsule art (library_600x900; main.cpp, header.jpg fallback)
     ui::Image hero{};  // wide hero banner (library_hero.jpg; main.cpp, item 13)
     bool has_hero = false;
-    uint32_t art_top = 0xFF1A3F6B, art_mid = 0xFF14304F, art_bottom = 0xFF0A0E14;
 };
 
 // logout confirm (item 8): the SAME sheet component as Delete — title, body,
@@ -713,7 +709,7 @@ inline void draw_sidebar(ui::Canvas& c, const Font& f, const SidebarVM& sb) {
                        radiusCard + ringRadiusDelta, ringWidth);
         } else if (active) {
             c.fill_round_rect(w, radiusCard, ui::theme::controlDark);
-            c.fill_rect_in_round_rect(rect(429, 808, 6, 104), w, radiusCard, ui::theme::accent);
+            c.fill_rect_in_round_rect(rect(w.x + w.w - 6.0f, w.y, 6.0f, w.h), w, radiusCard, ui::theme::accent);
         }
         const bool running = sb.dl_name && *sb.dl_name;
         text(c, f, Face::Semibold, 22, 64, 820.0f, "Downloads", ui::theme::text2);
@@ -878,38 +874,18 @@ inline void draw_tile(ui::Canvas& c, const Font& f, const TileVM& t, const ui::R
     const bool has_art = t.art.px && t.art.w > 0 && t.art.h > 0;
     if (has_art) {
         c.draw_image(t.art, g, ui::Fit::Cover, radiusTile);
-    } else if (t.no_cover) {
-        // item 12: plain grey vertical gradient, no motif. Item D31: it is
-        // painted per row inside the tile's rounded shape — a full-width fill
-        // left a square grey corner behind the rounded art.
+    } else {
+        // Plain grey vertical gradient inside the tile's rounded shape
         for (int yy = 0; yy < int(g.h); ++yy)
             c.fill_round_rect_row(g, radiusTile, int(g.y) + yy,
                                   grad3(kNoCoverTop, kNoCoverTop, kNoCoverBot, float(yy) / (g.h - 1)), 255);
-    } else {
-        // legacy gradient art (mockup fixtures). Item D31: the diagonal
-        // gradient stops at the tile's rounded edge, so the corner is not
-        // squared off by the art itself.
-        for (int yy = 0; yy < int(g.h); ++yy) {
-            const float v = float(yy) / (g.h - 1);
-            for (int xx = 0; xx < int(g.w); ++xx) {
-                const float u = float(xx) / (g.w - 1);
-                const float cov = ui::Canvas::round_rect_coverage(g, radiusTile, g.x + xx + 0.5f, g.y + yy + 0.5f);
-                if (cov <= 0.0f) continue;
-                c.fill_rect_alpha(g.x + xx, g.y + yy, 1, 1, grad3(t.art_top, t.art_mid, t.art_bot, (u + v) * 0.5f),
-                                  uint8_t(cov * 255.0f + 0.5f));
-            }
-        }
-        // art motif: dark ring + corner block in the tile's own dark color
-        // (mockup: ring centre sits 150px below the tile top, block at 0.22 alpha)
-        c.stroke_circle(g.x + g.w * 0.5f, g.y + 150, 48, 8, t.art_bot, Align::Center, 77);
-        c.fill_rect_alpha(float(g.x + 112), float(g.y + 12), 44.0f, 44.0f, t.art_bot, 56);
     }
     // item 23: the label scrim runs on EVERY tile (art, no-cover, fixtures):
     // transparent at ~55% height down to 0.85 black at the bottom edge.
     // Item D31: each row stops at the tile's rounded edge, so the scrim never
     // squares off the bottom corners of the art.
     for (int yy = int(g.h) * 55 / 100; yy < int(g.h); ++yy) {
-        const float k = (yy - g.h * 0.55f) / (g.h * 0.45f);
+        const float k = std::max(0.0f, (float(yy) - g.h * 0.55f) / (g.h * 0.45f));
         c.fill_round_rect_row(g, radiusTile, int(g.y) + yy, scrim, uint8_t(0.85f * 255.0f * k));
     }
     // item 23: the name sits at the BOTTOM of the card — semibold 22, white,
@@ -1098,9 +1074,10 @@ inline void draw_search_overlay(ui::Canvas& c, const Font& f, const LibraryVM& l
     } else {
         text(c, f, Face::Regular, 28, qx, p.query_y, "Search games", ui::theme::textDim);
     }
-    {   // the caret: a 2px accent bar on the text's line
+    {   // 2px accent caret; nudge left of qx at caret 0 so it sits before the first glyph
         const float lh = f.line_height(Face::Regular, 28);
-        c.fill_rect(qx + 1.0f, p.query_y + 4.0f, 2.0f, lh - 8.0f, ui::theme::accent);
+        const float cx = (lib.search_caret == 0 && *q) ? qx - 3.0f : qx + 1.0f;
+        c.fill_rect(cx, p.query_y + 4.0f, 2.0f, lh - 8.0f, ui::theme::accent);
     }
     if (lib.search_caps) {   // L3 state, so the letter keys' case is never a mystery
         const float bw = 78.0f, bh = 32.0f;
@@ -1120,7 +1097,7 @@ inline void draw_search_overlay(ui::Canvas& c, const Font& f, const LibraryVM& l
     }
     // Item D13: the keyboard's own controls — X deletes, LB/RB move the caret,
     // Y applies and closes, L3 toggles caps, A types, B closes.
-    const char* pairs[12] = {"A", "Type", "X", "Delete", "LB", "RB", "Move", "Y", "Search", "L3", "Caps", "B"};
+    const char* pairs[12] = {"A", "Type", "X", "Delete", "LB/RB", "Move", "Y", "Search", "L3", "Caps", "B", "Close"};
     draw_hint_bar(c, f, pairs, 6, 524.0f);
 }
 
@@ -1226,8 +1203,6 @@ inline void draw_queue_card(ui::Canvas& c, const Font& f, const QueueRowVM& r, f
             c.fill_round_rect_row(thumb, radiusControl, int(thumb.y) + yy,
                                   grad3(kNoCoverTop, kNoCoverTop, kNoCoverBot, float(yy) / (thumb.h - 1)), 255);
     }
-    // mockup: every row carries the dark status ring (26px, stroke 4) at its thumb
-    c.stroke_circle(564, y + 52, 14, 4, kRingDark, Align::Center);
     // the busy row stacks name/status/progress from the top; a 2-row card centres them
     const float top = r.busy ? 16.0f : 24.0f;
     // item D4: a long game name is ellipsized to the row (the progress bar and
@@ -1429,22 +1404,9 @@ inline void draw_game(ui::Canvas& c, const Font& f, const GameVM& g, bool draw_h
     // (fixtures), grey (item 12) when no_cover.
     if (g.has_hero && g.hero.px && g.hero.w > 0 && g.hero.h > 0) {
         c.draw_image(g.hero, rect(0, 0, 1920, 520), ui::Fit::Cover);
-    } else if (g.no_cover) {
+    } else {
         for (int y = 0; y < 520; ++y)
             c.fill_rect(0, float(y), 1920, 1, grad3(kNoCoverTop, kNoCoverTop, kNoCoverBot, float(y) / 519.0f));
-    } else {
-        // mockup wash: 3-stop gradient over the hero, motif shapes at partial
-        // opacity (ring 0.35, disc 0.22, block 0.10), veil + fade come last
-        for (int y = 0; y < 520; ++y) {
-            const float v = float(y) / 520.0f;
-            for (int x = 0; x < 1920; ++x) {
-                const float u = float(x) / 1920.0f;
-                c.fill_rect(float(x), float(y), 1, 1, grad3(kHeroTop, kHeroMid, kHeroBot, (u + v) * 0.5f));
-            }
-        }
-        c.stroke_circle(1180, 250, 210, 26, kHeroBot, Align::Center, 89);
-        c.fill_circle(1180, 250, 120, kHeroBot, 56);  // mockup hero-disc: #0A1018 at 0.22
-        c.fill_rect_alpha(240.0f, 40.0f, 520.0f, 440.0f, kHeroBot, 26);    // block at 0.10
     }
     // veil + fade into the page (unchanged layer model)
     c.fill_rect_alpha(0, 0, 1920, 520, ui::theme::page, 158);
@@ -1480,6 +1442,10 @@ inline void draw_game(ui::Canvas& c, const Font& f, const GameVM& g, bool draw_h
     if (g.progress_pct > 0) c.fill_round_rect(rect(96, 840, 456 * g.progress_pct, 8), 4, ui::theme::accent);
     if (g.achievement && *g.achievement) {
         c.fill_round_rect(rect(96, 872, 64, 64), radiusControl, ui::theme::iconTile);
+        const bool ach_locked = g.achievement_sub && std::strcmp(g.achievement_sub, "Locked") == 0;
+        const uint32_t badge_col = ach_locked ? ui::theme::textMuted : ui::theme::accentSoft;
+        c.stroke_circle(128.0f, 904.0f, 16.0f, 2.5f, badge_col, Align::Center);
+        ui::glyphs::star(c, rect(119.0f, 895.0f, 18.0f, 18.0f), badge_col);
         text(c, f, Face::Regular, 22, 176, 878, g.achievement, ui::theme::text);
         text(c, f, Face::Regular, 19, 176, 907, g.achievement_sub, ui::theme::textDim);
     }
@@ -1487,8 +1453,9 @@ inline void draw_game(ui::Canvas& c, const Font& f, const GameVM& g, bool draw_h
     // card 2: install
     text(c, f, Face::Semibold, 26, 732, 592, "Install", ui::theme::text);
     text(c, f, Face::Regular, 24, 732, 664, "Status", ui::theme::text2);
-    text(c, f, Face::Regular, 24, 932 + 256.0f - f.measure(Face::Regular, 24, g.install_status, std::strlen(g.install_status)),
-         664, g.install_status, g.install_ok ? ui::theme::accentSoft : ui::theme::textDim);
+    const std::string status_str = f.ellipsize(Face::Regular, 24, g.install_status ? g.install_status : "", 256.0f);
+    text_r(c, f, Face::Regular, 24, 932.0f + 256.0f, 664, status_str.c_str(),
+           g.install_ok ? ui::theme::accentSoft : ui::theme::textDim);
     c.fill_rect(732, 708, 456, 1, ui::theme::controlDark);
     draw_kv(c, f, 732, 932, 724, "Game size", g.game_size);
     c.fill_rect(732, 768, 456, 1, ui::theme::controlDark);
@@ -1514,10 +1481,6 @@ inline void draw_game(ui::Canvas& c, const Font& f, const GameVM& g, bool draw_h
     // a flat grey slab over the hero read as a broken image, not a placeholder.
     if (g.has_art && g.art.px && g.art.w > 0 && g.art.h > 0) {
         c.draw_image(g.art, rect(1632, 72, 224, 336), ui::Fit::Cover, radiusTile);
-    } else if (!g.no_cover) {
-        const Rect box = rect(1632, 72, 224, 336);
-        for (int yy = 0; yy < 336; ++yy)
-            c.fill_round_rect_row(box, radiusTile, 72 + yy, grad3(g.art_top, g.art_mid, g.art_bottom, yy / 335.0f), 255);
     }
 
     // ui::theme::hint bar: the A ui::theme::hint follows the primary state

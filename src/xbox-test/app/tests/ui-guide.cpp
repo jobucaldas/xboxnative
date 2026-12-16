@@ -499,6 +499,81 @@ int main(int argc, char** argv) {
     }
 
     check(rendered == 4, "rendered all 4 states");
+
+    // ---- regression checks: achievement ellipsize, toast ellipsize, sliders, locked icon corners ----
+    {
+        // Long achievement title + description never overlap meta or clip past card edge
+        fill_game();
+        std::vector<ui_guide::AchievementView> long_achs(1);
+        long_achs[0] = {
+            "Extremely Long Achievement Name That Must Ellipsize Before Date",
+            "An extraordinarily verbose achievement description that should ellipsize cleanly before the edge",
+            true, false, "Nov 9, 2026", nullptr, 0, 0, 0, 0, ui_guide::Mark::Badge
+        };
+        ui_guide::Model m;
+        m.tab = 1; m.achSel = 0; m.achTop = 0;
+        m.achievements = &long_achs;
+        draw_guide(c, font, m);
+        const float meta_w = font.measure(ui::Face::Regular, 18, "Nov 9, 2026");
+        const int meta_left = int(ui_guide::kCardX + ui_guide::kAchRight - meta_w);
+        bool title_overlap = false;
+        for (int y = int(ui_guide::kCardY + 216 + 10); y < int(ui_guide::kCardY + 216 + 40) && !title_overlap; ++y)
+            for (int x = meta_left - 14; x < meta_left - 2; ++x)
+                if (px[size_t(y) * W + x] == ui::theme::text) { title_overlap = true; break; }
+        check(!title_overlap, "draw_achievements ellipsizes title with >=16px gap before meta");
+        bool desc_overflow = false;
+        for (int y = int(ui_guide::kCardY + 216 + 40); y < int(ui_guide::kCardY + 216 + 72) && !desc_overflow; ++y)
+            for (int x = int(ui_guide::kCardX + ui_guide::kAchRight + 2); x < int(ui_guide::kCardX + ui_guide::kCardW - 2); ++x)
+                if (px[size_t(y) * W + x] == ui::theme::textDim) { desc_overflow = true; break; }
+        check(!desc_overflow, "draw_achievements ellipsizes description before card right edge");
+
+        // Long toast title ellipsizes cleanly inside the toast pill
+        fill_game();
+        ui_guide::Toast lt{"Very Long Achievement Toast Name That Should Ellipsize", nullptr, 0, 0, 0};
+        draw_toast(c, font, lt);
+        bool toast_overflow = false;
+        for (int y = int(ui_guide::kToastY + 44); y < int(ui_guide::kToastY + 76) && !toast_overflow; ++y)
+            for (int x = int(ui_guide::kToastX + ui_guide::kToastW - 20); x < int(ui_guide::kToastX + ui_guide::kToastW); ++x)
+                if (px[size_t(y) * W + x] == ui::theme::textDim) { toast_overflow = true; break; }
+        check(!toast_overflow, "draw_toast ellipsizes long title inside the pill");
+
+        // icons::sliders knobs sit centered directly on the 3 horizontal lines
+        const int S = 28;
+        std::vector<uint32_t> sbuf(size_t(S) * S, 0xFF1F1F1Fu);
+        ui::Canvas sc(sbuf.data(), S, S, S);
+        ui_guide::icons::sliders(sc, ui::rect(0, 0, 28, 28), 0xFFFFFFFFu, 2.5f);
+        const float s = 28.0f / 26.66663f;
+        const float oy = (28.0f - 16.6666f * s) * 0.5f;
+        const float kx[3] = {8.3f, 18.3f, 6.3f};
+        bool knobs_centered = true;
+        for (int i = 0; i < 3; ++i) {
+            const float cy = oy + float(i) * 8.3333f * s;
+            const int ix = int(kx[i] * s + 0.5f);
+            const int iy = int(cy + 0.5f);
+            // Center of knob is card-filled (hollow), top and bottom of knob have bright stroke
+            const bool hollow = sbuf[size_t(iy) * S + ix] == 0xFF1F1F1Fu;
+            const bool top_ring = (sbuf[size_t(int(std::floor(cy - 4.0f))) * S + ix] & 0xFFu) > 120u;
+            const bool bot_ring = (sbuf[size_t(int(std::floor(cy + 4.0f))) * S + ix] & 0xFFu) > 120u;
+            // Line at x=1 is centered on the exact same cy
+            const bool line_on_cy = (sbuf[size_t(iy) * S + 1] & 0xFFu) > 180u;
+            if (!hollow || !top_ring || !bot_ring || !line_on_cy) knobs_centered = false;
+        }
+        check(knobs_centered, "icons::sliders knobs are centered on their horizontal lines");
+
+        // Locked achievement icon dim preserves rounded corners (does not darken corner background)
+        const int A = 80;
+        std::vector<uint32_t> abuf(size_t(A) * A, ui::theme::panel);
+        ui::Canvas ac(abuf.data(), A, A, A);
+        std::vector<uint32_t> white_icon(size_t(64) * 64, 0xFFFFFFFFu);
+        ui_guide::AchievementView av{"Locked", "Desc", false, false, "", white_icon.data(), 64, 64};
+        ui_guide::draw_ach_icon(ac, font, ui::rect(8, 8, 56, 56), av);
+        const uint32_t corner_tl = abuf[size_t(8) * A + 8];
+        const uint32_t center_px = abuf[size_t(36) * A + 36];
+        check(corner_tl == ui::theme::panel, "draw_ach_icon locked dim preserves rounded corner outside shape");
+        check((center_px & 0xFFu) >= 100u && (center_px & 0xFFu) <= 130u,
+              "draw_ach_icon locked dim darkens icon interior cleanly");
+    }
+
     std::printf("renders: %d in %s\n", rendered, out.c_str());
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "OK", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
