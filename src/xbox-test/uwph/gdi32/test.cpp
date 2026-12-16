@@ -1,7 +1,33 @@
 #include "route.h"
+#include <climits>
 #include <cstdio>
+#include <cstddef>
 #include <initializer_list>
+#include <type_traits>
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
+static_assert(gdi32_core::kTransparent == TRANSPARENT && gdi32_core::kOpaque == OPAQUE, "BkMode constants");
+static_assert(gdi32_core::kClrInvalid == CLR_INVALID && gdi32_core::kGdiError == GDI_ERROR, "GDI error constants");
+static_assert(gdi32_core::kTaLeft == TA_LEFT && gdi32_core::kPsSolid == PS_SOLID &&
+              gdi32_core::kPsNull == PS_NULL && gdi32_core::kPsInsideFrame == PS_INSIDEFRAME, "Pen/TextAlign constants");
+static_assert(sizeof(gdi32_core::LogPen) == sizeof(LOGPEN) &&
+              offsetof(gdi32_core::LogPen, lopnStyle) == offsetof(LOGPEN, lopnStyle) &&
+              offsetof(gdi32_core::LogPen, lopnWidth) == offsetof(LOGPEN, lopnWidth) &&
+              offsetof(gdi32_core::LogPen, lopnColor) == offsetof(LOGPEN, lopnColor), "LOGPEN layout");
+static_assert(std::is_same<decltype(&gdi32_core::set_bk_mode), decltype(&::SetBkMode)>::value, "SetBkMode");
+static_assert(std::is_same<decltype(&gdi32_core::get_bk_mode), decltype(&::GetBkMode)>::value, "GetBkMode");
+static_assert(std::is_same<decltype(&gdi32_core::set_bk_color), decltype(&::SetBkColor)>::value, "SetBkColor");
+static_assert(std::is_same<decltype(&gdi32_core::get_bk_color), decltype(&::GetBkColor)>::value, "GetBkColor");
+static_assert(std::is_same<decltype(&gdi32_core::set_text_color), decltype(&::SetTextColor)>::value, "SetTextColor");
+static_assert(std::is_same<decltype(&gdi32_core::get_text_color), decltype(&::GetTextColor)>::value, "GetTextColor");
+static_assert(std::is_same<decltype(&gdi32_core::set_text_align), decltype(&::SetTextAlign)>::value, "SetTextAlign");
+static_assert(std::is_same<decltype(&gdi32_core::get_text_align), decltype(&::GetTextAlign)>::value, "GetTextAlign");
+static_assert(std::is_same<decltype(&gdi32_core::create_pen), decltype(&::CreatePen)>::value, "CreatePen");
+static_assert(std::is_same<decltype(&gdi32_core::rectangle), decltype(&::Rectangle)>::value, "Rectangle");
+static_assert(std::is_same<decltype(&gdi32_core::polyline), decltype(&::Polyline)>::value, "Polyline");
+static_assert(std::is_same<decltype(&gdi32_core::create_round_rect_rgn), decltype(&::CreateRoundRectRgn)>::value, "CreateRoundRectRgn");
+static_assert(std::is_same<decltype(&gdi32_core::pt_in_region), decltype(&::PtInRegion)>::value, "PtInRegion");
+static_assert(std::is_same<decltype(&gdi32_core::text_out_w), decltype(&::TextOutW)>::value, "TextOutW");
+static_assert(std::is_same<decltype(&gdi32_core::create_font_indirect_a), decltype(&::CreateFontIndirectA)>::value, "CreateFontIndirectA");
 namespace {
 // Stands in for a mapped OpenGL implementation's exports (Mesa's opengl32.dll under Play).
 int WINAPI fake_choose(HDC, const PIXELFORMATDESCRIPTOR*) { return 7; }
@@ -17,13 +43,16 @@ uintptr_t fake_lookup(const char* name) {
     if (!strcmp(name, "wglSwapBuffers")) return reinterpret_cast<uintptr_t>(&fake_swap);
     return 0;
 }
+template <class Fn> Fn fn_cast(FARPROC p) {
+    return reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(p));
+}
 }
 int main() {
     using Function = int (WINAPI*)(HGDIOBJ, int, void*);
     auto call = reinterpret_cast<Function>(gdi32_core::resolve("GDI32.DLL", "GetObjectA"));
     HMODULE oracle = LoadLibraryW(L"gdi32.dll");
     CHECK(call && oracle);
-    auto reference = reinterpret_cast<Function>(GetProcAddress(oracle, "GetObjectA"));
+    auto reference = fn_cast<Function>(GetProcAddress(oracle, "GetObjectA"));
     CHECK(reference);
     unsigned cases = 0;
     for (UINT_PTR value : {UINT_PTR(0), UINT_PTR(1), UINT_PTR(-1), UINT_PTR(0x123456789ULL)})
@@ -47,7 +76,7 @@ int main() {
     CHECK(!gdi32_core::resolve("user32.dll", "GetObjectA"));
     CHECK(!gdi32_core::resolve("gdi32.dll", "getobjecta"));
     CHECK(!gdi32_core::resolve("gdi32.dll", "#1"));
-    CHECK(!gdi32_core::resolve("gdi32.dll", "CreatePen"));
+    CHECK(!gdi32_core::resolve("gdi32.dll", "CreatePalette"));
     {   // Mesa's software winsys imports StretchDIBits: it resolves and fails cleanly (no GDI surface).
         auto stretch = reinterpret_cast<int (WINAPI*)(HDC,int,int,int,int,int,int,int,int,const void*,const void*,UINT,DWORD)>(
             gdi32_core::resolve("gdi32.dll", "StretchDIBits"));
@@ -110,16 +139,20 @@ int main() {
     CHECK(descriptor.nSize == sizeof(descriptor) && descriptor.nVersion == 1);
     CHECK(!gdi32_core::resolve("user32.dll", "SetPixelFormat"));
     CHECK(!gdi32_core::resolve("gdi32.dll", "swapbuffers"));
-    {   // Stock objects are stable, survive DeleteObject, and pens/palettes are not provided.
+    {   // Stock objects are stable, survive DeleteObject; palettes are not provided.
         auto stock = reinterpret_cast<HGDIOBJ (WINAPI*)(int)>(gdi32_core::resolve("gdi32.dll", "GetStockObject"));
         CHECK(stock);
         HGDIOBJ white = stock(WHITE_BRUSH);
         CHECK(white && stock(WHITE_BRUSH) == white && stock(BLACK_BRUSH) && stock(BLACK_BRUSH) != white);
         CHECK(stock(SYSTEM_FONT) && stock(DEFAULT_GUI_FONT) && stock(NULL_BRUSH));
+        CHECK(stock(WHITE_PEN) && stock(BLACK_PEN) && stock(NULL_PEN) && stock(DC_PEN));
+        CHECK(stock(BLACK_PEN) == stock(BLACK_PEN) && stock(WHITE_PEN) != stock(BLACK_PEN));
         CHECK(gdi32_core::delete_object(white) && stock(WHITE_BRUSH) == white);
-        CHECK(!stock(BLACK_PEN) && !stock(DEFAULT_PALETTE) && !stock(-1) && !stock(20));
-        auto dc = gdi32_core::create_compatible_dc(nullptr);   // a new DC holds WHITE_BRUSH and SYSTEM_FONT
+        CHECK(gdi32_core::delete_object(stock(BLACK_PEN)) && stock(BLACK_PEN));
+        CHECK(!stock(DEFAULT_PALETTE) && !stock(-1) && !stock(20));
+        auto dc = gdi32_core::create_compatible_dc(nullptr);   // a new DC holds WHITE_BRUSH, BLACK_PEN, SYSTEM_FONT
         CHECK(dc && gdi32_core::select_object(dc, stock(BLACK_BRUSH)) == white);
+        CHECK(gdi32_core::select_object(dc, stock(WHITE_PEN)) == stock(BLACK_PEN));
         CHECK(gdi32_core::select_object(dc, stock(DEFAULT_GUI_FONT)) == stock(SYSTEM_FONT) && gdi32_core::delete_dc(dc));
     }
     {
@@ -178,6 +211,289 @@ int main() {
         gdi32_core::gl_lookup.store(nullptr);
         CHECK(choose(dc, &request) == 0 && !swap(dc));
         std::puts("GDI32 OFFDEVICE PASS pixel format/SwapBuffers forward to a mapped OpenGL module and fail cleanly without one");
+    }
+    {   // Stateful DC text/background/pen attributes + Wine differential.
+        auto set_bk_mode = reinterpret_cast<decltype(&::SetBkMode)>(gdi32_core::resolve("gdi32.dll", "SetBkMode"));
+        auto get_bk_mode = reinterpret_cast<decltype(&::GetBkMode)>(gdi32_core::resolve("gdi32.dll", "GetBkMode"));
+        auto set_bk_color = reinterpret_cast<decltype(&::SetBkColor)>(gdi32_core::resolve("gdi32.dll", "SetBkColor"));
+        auto get_bk_color = reinterpret_cast<decltype(&::GetBkColor)>(gdi32_core::resolve("gdi32.dll", "GetBkColor"));
+        auto set_text_color = reinterpret_cast<decltype(&::SetTextColor)>(gdi32_core::resolve("gdi32.dll", "SetTextColor"));
+        auto get_text_color = reinterpret_cast<decltype(&::GetTextColor)>(gdi32_core::resolve("gdi32.dll", "GetTextColor"));
+        auto set_text_align = reinterpret_cast<decltype(&::SetTextAlign)>(gdi32_core::resolve("gdi32.dll", "SetTextAlign"));
+        auto get_text_align = reinterpret_cast<decltype(&::GetTextAlign)>(gdi32_core::resolve("gdi32.dll", "GetTextAlign"));
+        CHECK(set_bk_mode && get_bk_mode && set_bk_color && get_bk_color &&
+              set_text_color && get_text_color && set_text_align && get_text_align);
+
+        auto w_create_dc = fn_cast<decltype(&::CreateCompatibleDC)>(GetProcAddress(oracle, "CreateCompatibleDC"));
+        auto w_delete_dc = fn_cast<decltype(&::DeleteDC)>(GetProcAddress(oracle, "DeleteDC"));
+        auto w_set_bk_mode = fn_cast<decltype(&::SetBkMode)>(GetProcAddress(oracle, "SetBkMode"));
+        auto w_get_bk_mode = fn_cast<decltype(&::GetBkMode)>(GetProcAddress(oracle, "GetBkMode"));
+        auto w_set_bk_color = fn_cast<decltype(&::SetBkColor)>(GetProcAddress(oracle, "SetBkColor"));
+        auto w_get_bk_color = fn_cast<decltype(&::GetBkColor)>(GetProcAddress(oracle, "GetBkColor"));
+        auto w_set_text_color = fn_cast<decltype(&::SetTextColor)>(GetProcAddress(oracle, "SetTextColor"));
+        auto w_get_text_color = fn_cast<decltype(&::GetTextColor)>(GetProcAddress(oracle, "GetTextColor"));
+        auto w_set_text_align = fn_cast<decltype(&::SetTextAlign)>(GetProcAddress(oracle, "SetTextAlign"));
+        auto w_get_text_align = fn_cast<decltype(&::GetTextAlign)>(GetProcAddress(oracle, "GetTextAlign"));
+        CHECK(w_create_dc && w_delete_dc && w_set_bk_mode && w_get_bk_mode &&
+              w_set_bk_color && w_get_bk_color && w_set_text_color && w_get_text_color &&
+              w_set_text_align && w_get_text_align);
+
+        HDC dc = gdi32_core::create_compatible_dc(nullptr);
+        HDC disp = gdi32_core::create_dc_w(L"DISPLAY", nullptr, nullptr, nullptr);
+        HDC wdc = w_create_dc(nullptr);
+        CHECK(dc && disp && wdc);
+
+        CHECK(get_bk_mode(dc) == w_get_bk_mode(wdc) && get_bk_mode(dc) == OPAQUE);
+        CHECK(get_bk_color(dc) == w_get_bk_color(wdc) && get_bk_color(dc) == RGB(255, 255, 255));
+        CHECK(get_text_color(dc) == w_get_text_color(wdc) && get_text_color(dc) == RGB(0, 0, 0));
+        CHECK(get_text_align(dc) == w_get_text_align(wdc) && get_text_align(dc) == TA_LEFT);
+        CHECK(get_bk_mode(disp) == OPAQUE && get_bk_color(disp) == RGB(255, 255, 255) &&
+              get_text_color(disp) == RGB(0, 0, 0) && get_text_align(disp) == TA_LEFT);
+
+        CHECK(set_bk_mode(dc, TRANSPARENT) == w_set_bk_mode(wdc, TRANSPARENT));
+        CHECK(get_bk_mode(dc) == w_get_bk_mode(wdc) && get_bk_mode(dc) == TRANSPARENT);
+        SetLastError(0); CHECK(set_bk_mode(dc, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER && get_bk_mode(dc) == TRANSPARENT);
+        SetLastError(0); CHECK(!set_bk_mode(dc, 99) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        CHECK(set_bk_color(dc, RGB(12, 34, 56)) == w_set_bk_color(wdc, RGB(12, 34, 56)));
+        CHECK(get_bk_color(dc) == w_get_bk_color(wdc) && get_bk_color(dc) == RGB(12, 34, 56));
+        CHECK(set_text_color(dc, RGB(98, 76, 54)) == w_set_text_color(wdc, RGB(98, 76, 54)));
+        CHECK(get_text_color(dc) == w_get_text_color(wdc) && get_text_color(dc) == RGB(98, 76, 54));
+        CHECK(set_text_align(dc, TA_CENTER | TA_BASELINE) == w_set_text_align(wdc, TA_CENTER | TA_BASELINE));
+        CHECK(get_text_align(dc) == w_get_text_align(wdc) && get_text_align(dc) == (TA_CENTER | TA_BASELINE));
+
+        SetLastError(0); CHECK(get_bk_mode(nullptr) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(set_bk_mode(nullptr, TRANSPARENT) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(get_bk_color(nullptr) == CLR_INVALID && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(set_bk_color(nullptr, 0) == CLR_INVALID && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(get_text_color(nullptr) == CLR_INVALID && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(set_text_color(nullptr, 0) == CLR_INVALID && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(get_text_align(nullptr) == GDI_ERROR && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(set_text_align(nullptr, TA_LEFT) == GDI_ERROR && GetLastError() == ERROR_INVALID_HANDLE);
+        CHECK(get_bk_mode(nullptr) == w_get_bk_mode(nullptr) && get_bk_color(nullptr) == w_get_bk_color(nullptr));
+        // Wine GetTextColor(NULL)/GetTextAlign(NULL) return 0 while SetTextColor/SetTextAlign return CLR_INVALID/GDI_ERROR
+        CHECK(set_text_color(nullptr, 0) == w_set_text_color(nullptr, 0) &&
+              set_text_align(nullptr, TA_LEFT) == w_set_text_align(nullptr, TA_LEFT));
+
+        CHECK(gdi32_core::delete_dc(dc) && gdi32_core::delete_dc(disp) && w_delete_dc(wdc));
+    }
+    {   // CreatePen + LOGPEN GetObject + SelectObject + Wine differential.
+        auto create_pen = reinterpret_cast<decltype(&::CreatePen)>(gdi32_core::resolve("gdi32.dll", "CreatePen"));
+        auto w_create_pen = fn_cast<decltype(&::CreatePen)>(GetProcAddress(oracle, "CreatePen"));
+        auto w_get_obj_a = fn_cast<int (WINAPI*)(HGDIOBJ, int, void*)>(GetProcAddress(oracle, "GetObjectA"));
+        auto w_del_obj = fn_cast<decltype(&::DeleteObject)>(GetProcAddress(oracle, "DeleteObject"));
+        CHECK(create_pen && w_create_pen && w_get_obj_a && w_del_obj);
+
+        struct { int style, width; COLORREF color; } pen_cases[] = {
+            {PS_SOLID, 1, RGB(10, 20, 30)},
+            {PS_DASH, -3, RGB(40, 50, 60)},
+            {PS_DOT, 2, RGB(70, 80, 90)},
+        };
+        for (auto tc : pen_cases) {
+            HPEN ours = create_pen(tc.style, tc.width, tc.color);
+            HPEN theirs = w_create_pen(tc.style, tc.width, tc.color);
+            CHECK(ours && theirs);
+            LOGPEN lp_ours{}, lp_theirs{};
+            CHECK(gdi32_core::get_object_a(ours, 0, nullptr) == sizeof(LOGPEN));
+            CHECK(gdi32_core::get_object_a(ours, sizeof(LOGPEN) - 1, &lp_ours) == 0);
+            CHECK(gdi32_core::get_object_a(ours, sizeof(LOGPEN), &lp_ours) == sizeof(LOGPEN));
+            CHECK(w_get_obj_a(theirs, sizeof(LOGPEN), &lp_theirs) == sizeof(LOGPEN));
+            CHECK(lp_ours.lopnStyle == lp_theirs.lopnStyle &&
+                  lp_ours.lopnWidth.x == lp_theirs.lopnWidth.x &&
+                  lp_ours.lopnColor == lp_theirs.lopnColor);
+            CHECK(gdi32_core::delete_object(ours) && w_del_obj(theirs));
+        }
+        {
+            HPEN null_pen = create_pen(PS_NULL, 5, RGB(70, 80, 90));
+            HPEN w_null_pen = w_create_pen(PS_NULL, 5, RGB(70, 80, 90));
+            HPEN fallback_pen = create_pen(99, 2, RGB(11, 22, 33));
+            HPEN w_fallback_pen = w_create_pen(99, 2, RGB(11, 22, 33));
+            CHECK(null_pen && w_null_pen && fallback_pen && w_fallback_pen);
+            LOGPEN lp_null{}, lp_w_null{}, lp_fallback{}, lp_w_fallback{};
+            CHECK(gdi32_core::get_object_a(null_pen, sizeof(LOGPEN), &lp_null) == sizeof(LOGPEN));
+            CHECK(w_get_obj_a(w_null_pen, sizeof(LOGPEN), &lp_w_null) == sizeof(LOGPEN));
+            CHECK(lp_null.lopnStyle == lp_w_null.lopnStyle && lp_null.lopnStyle == PS_NULL &&
+                  lp_null.lopnWidth.x == 0 && lp_null.lopnColor == 0);
+            CHECK(gdi32_core::get_object_a(fallback_pen, sizeof(LOGPEN), &lp_fallback) == sizeof(LOGPEN));
+            CHECK(w_get_obj_a(w_fallback_pen, sizeof(LOGPEN), &lp_w_fallback) == sizeof(LOGPEN));
+            CHECK(lp_fallback.lopnStyle == lp_w_fallback.lopnStyle && lp_fallback.lopnStyle == PS_SOLID &&
+                  lp_fallback.lopnWidth.x == lp_w_fallback.lopnWidth.x &&
+                  lp_fallback.lopnColor == lp_w_fallback.lopnColor);
+            CHECK(gdi32_core::delete_object(null_pen) && w_del_obj(w_null_pen) &&
+                  gdi32_core::delete_object(fallback_pen) && w_del_obj(w_fallback_pen));
+        }
+        {   // Non-stock HPEN cannot be deleted while selected into a DC
+            HDC pen_dc = gdi32_core::create_compatible_dc(nullptr);
+            HPEN held = create_pen(PS_SOLID, 1, RGB(1, 2, 3));
+            HPEN next = create_pen(PS_SOLID, 1, RGB(4, 5, 6));
+            CHECK(pen_dc && held && next);
+            CHECK(gdi32_core::select_object(pen_dc, held) == gdi32_core::get_stock_object(BLACK_PEN));
+            CHECK(!gdi32_core::delete_object(held));
+            CHECK(gdi32_core::select_object(pen_dc, next) == held);
+            CHECK(gdi32_core::delete_object(held));
+            CHECK(!gdi32_core::delete_object(next));
+            CHECK(gdi32_core::delete_dc(pen_dc));
+            CHECK(gdi32_core::delete_object(next));
+        }
+    }
+    {   // CreateRoundRectRgn + PtInRegion Wine differential + CombineRgn integration.
+        auto create_rr = reinterpret_cast<decltype(&::CreateRoundRectRgn)>(gdi32_core::resolve("gdi32.dll", "CreateRoundRectRgn"));
+        auto pt_in = reinterpret_cast<decltype(&::PtInRegion)>(gdi32_core::resolve("gdi32.dll", "PtInRegion"));
+        auto w_create_rr = fn_cast<decltype(&::CreateRoundRectRgn)>(GetProcAddress(oracle, "CreateRoundRectRgn"));
+        auto w_pt_in = fn_cast<decltype(&::PtInRegion)>(GetProcAddress(oracle, "PtInRegion"));
+        auto w_del_obj = fn_cast<decltype(&::DeleteObject)>(GetProcAddress(oracle, "DeleteObject"));
+        CHECK(create_rr && pt_in && w_create_rr && w_pt_in && w_del_obj);
+
+        struct { int l, t, r, b, w, h; } rgn_cases[] = {
+            {0, 0, 10, 10, 0, 0},
+            {0, 0, 20, 20, 6, 6},
+            {0, 0, 20, 20, 4, 10},
+            {0, 0, 20, 20, 10, 4},
+            {24, 18, 0, 0, 8, 8},
+            {0, 0, 1, 1, 2, 2},
+            {2, 3, 22, 17, 6, 8},
+            {0, 0, 20, 20, 20, 20},
+        };
+        for (auto tc : rgn_cases) {
+            HRGN ours = create_rr(tc.l, tc.t, tc.r, tc.b, tc.w, tc.h);
+            HRGN theirs = w_create_rr(tc.l, tc.t, tc.r, tc.b, tc.w, tc.h);
+            CHECK(ours && theirs);
+            const int x0 = (tc.l < tc.r ? tc.l : tc.r) - 1;
+            const int x1 = (tc.l < tc.r ? tc.r : tc.l) + 1;
+            const int y0 = (tc.t < tc.b ? tc.t : tc.b) - 1;
+            const int y1 = (tc.t < tc.b ? tc.b : tc.t) + 1;
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x)
+                    CHECK(pt_in(ours, x, y) == w_pt_in(theirs, x, y));
+            CHECK(gdi32_core::delete_object(ours) && w_del_obj(theirs));
+        }
+        // Empty input rectangle produces an empty region without Wine's (-1,-1,0,0) underflow,
+        // and narrow ellipse width (w=2, h=10) avoids Wine's uninitialized top/bottom scanline rows.
+        HRGN empty_rgn = create_rr(0, 0, 0, 0, 4, 4);
+        CHECK(empty_rgn && !pt_in(empty_rgn, -1, -1) && !pt_in(empty_rgn, 0, 0));
+        CHECK(gdi32_core::combine_rgn(empty_rgn, empty_rgn, nullptr, RGN_COPY) == NULLREGION);
+        CHECK(gdi32_core::delete_object(empty_rgn));
+        HRGN narrow_rgn = create_rr(0, 0, 20, 20, 2, 10);
+        CHECK(narrow_rgn && pt_in(narrow_rgn, 10, 10) && pt_in(narrow_rgn, 10, 0) &&
+              pt_in(narrow_rgn, 10, 18) && pt_in(narrow_rgn, 0, 9) && pt_in(narrow_rgn, 18, 9));
+        CHECK(!pt_in(narrow_rgn, 0, 0) && !pt_in(narrow_rgn, 18, 0) &&
+              !pt_in(narrow_rgn, 0, 18) && !pt_in(narrow_rgn, 18, 18) &&
+              !pt_in(narrow_rgn, 19, 10) && !pt_in(narrow_rgn, 10, 19));
+        HRGN rect_rgn = gdi32_core::create_rect_rgn(5, 5, 15, 15);
+        CHECK(gdi32_core::combine_rgn(rect_rgn, narrow_rgn, rect_rgn, RGN_AND) != ERROR);
+        CHECK(pt_in(rect_rgn, 10, 10) && !pt_in(rect_rgn, 2, 10));
+        // INT_MIN and extreme bounds never overflow or allocate huge scanline tables
+        HRGN int_min_ell = create_rr(0, 0, 20, 20, INT_MIN, 10);
+        HRGN huge_rgn = create_rr(0, 0, 100000000, 100000000, INT_MIN, INT_MIN);
+        CHECK(int_min_ell && huge_rgn);
+        CHECK(pt_in(int_min_ell, 10, 10) && pt_in(huge_rgn, 50000000, 50000000) && !pt_in(huge_rgn, 99999999, 99999999));
+        CHECK(!pt_in(nullptr, 0, 0) && !pt_in(reinterpret_cast<HRGN>(gdi32_core::get_stock_object(WHITE_BRUSH)), 0, 0));
+        CHECK(gdi32_core::delete_object(narrow_rgn) && gdi32_core::delete_object(rect_rgn) &&
+              gdi32_core::delete_object(int_min_ell) && gdi32_core::delete_object(huge_rgn));
+    }
+    {   // Rectangle, Polyline, TextOutW on MemoryDC vs DisplayDC / window DC / invalid args.
+        auto rect_fn = reinterpret_cast<decltype(&::Rectangle)>(gdi32_core::resolve("gdi32.dll", "Rectangle"));
+        auto poly_fn = reinterpret_cast<decltype(&::Polyline)>(gdi32_core::resolve("gdi32.dll", "Polyline"));
+        auto text_fn = reinterpret_cast<decltype(&::TextOutW)>(gdi32_core::resolve("gdi32.dll", "TextOutW"));
+        auto create_pen = reinterpret_cast<decltype(&::CreatePen)>(gdi32_core::resolve("gdi32.dll", "CreatePen"));
+        CHECK(rect_fn && poly_fn && text_fn && create_pen);
+
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = 8; info.bmiHeader.biHeight = -8;
+        info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bm = gdi32_core::create_dib_section(nullptr, &info, 0, &bits, nullptr, 0);
+        HDC dc = gdi32_core::create_compatible_dc(nullptr);
+        HDC disp = gdi32_core::create_dc_w(L"DISPLAY", nullptr, nullptr, nullptr);
+        CHECK(bm && bits && dc && disp && gdi32_core::select_object(dc, bm));
+        DWORD* px = static_cast<DWORD*>(bits);
+
+        HPEN red_pen = create_pen(PS_SOLID, 1, RGB(0xaa, 0x00, 0x00));
+        HBRUSH blue_brush = gdi32_core::create_solid_brush(RGB(0x00, 0x00, 0xbb));
+        CHECK(red_pen && blue_brush);
+        gdi32_core::select_object(dc, red_pen);
+        gdi32_core::select_object(dc, blue_brush);
+        CHECK(rect_fn(dc, 1, 1, 5, 5));
+        // Border is red (0x00aa0000), interior is blue (0x000000bb), outside untouched (0)
+        CHECK(px[1 * 8 + 1] == 0x00aa0000u && px[4 * 8 + 4] == 0x00aa0000u);
+        CHECK(px[2 * 8 + 2] == 0x000000bbu && px[3 * 8 + 3] == 0x000000bbu);
+        CHECK(px[0] == 0u && px[5 * 8 + 5] == 0u);
+        // NULL_PEN + NULL_BRUSH is a no-op; empty rect is a no-op
+        gdi32_core::select_object(dc, gdi32_core::get_stock_object(NULL_PEN));
+        gdi32_core::select_object(dc, gdi32_core::get_stock_object(NULL_BRUSH));
+        CHECK(rect_fn(dc, 0, 0, 8, 8) && px[0] == 0u);
+        CHECK(rect_fn(dc, 2, 2, 2, 4));
+
+        // Polyline draws segments with selected pen and clips safely
+        HPEN green_pen = create_pen(PS_SOLID, 1, RGB(0x00, 0xcc, 0x00));
+        gdi32_core::select_object(dc, green_pen);
+        POINT pts[] = {{-4, 0}, {12, 0}, {7, 7}};
+        CHECK(poly_fn(dc, pts, 2));
+        CHECK(px[0] == 0x0000cc00u && px[7] == 0x0000cc00u);
+        SetLastError(0); CHECK(!poly_fn(dc, pts, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!poly_fn(dc, nullptr, 2) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        // TextOutW validates memory DCs honestly and refuses window/display DCs
+        CHECK(text_fn(dc, 0, 0, L"Hi", 2));
+        CHECK(text_fn(dc, 0, 0, nullptr, 0));
+        SetLastError(0); CHECK(!text_fn(dc, 0, 0, L"Hi", -1) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!text_fn(dc, 0, 0, nullptr, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+
+        HDC win_dc = reinterpret_cast<HDC>(UINT_PTR(0x1234));
+        for (HDC bad_surface : {disp, win_dc}) {
+            SetLastError(0); CHECK(!rect_fn(bad_surface, 0, 0, 2, 2) && GetLastError() == ERROR_NOT_SUPPORTED);
+            SetLastError(0); CHECK(!poly_fn(bad_surface, pts, 2) && GetLastError() == ERROR_NOT_SUPPORTED);
+            SetLastError(0); CHECK(!text_fn(bad_surface, 0, 0, L"x", 1) && GetLastError() == ERROR_NOT_SUPPORTED);
+        }
+        SetLastError(0); CHECK(!rect_fn(nullptr, 0, 0, 2, 2) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(!poly_fn(nullptr, pts, 2) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(!text_fn(nullptr, 0, 0, L"x", 1) && GetLastError() == ERROR_INVALID_HANDLE);
+
+        CHECK(gdi32_core::delete_dc(dc) && gdi32_core::delete_dc(disp));
+        CHECK(gdi32_core::delete_object(bm) && gdi32_core::delete_object(red_pen) &&
+              gdi32_core::delete_object(green_pen) && gdi32_core::delete_object(blue_brush));
+    }
+    {   // CreateFontIndirectA converts CP_ACP LOGFONTA -> LOGFONTW, matching Wine GetObjectW/A.
+        auto create_a = reinterpret_cast<decltype(&::CreateFontIndirectA)>(gdi32_core::resolve("gdi32.dll", "CreateFontIndirectA"));
+        auto w_create_a = fn_cast<decltype(&::CreateFontIndirectA)>(GetProcAddress(oracle, "CreateFontIndirectA"));
+        auto w_get_obj_w = fn_cast<int (WINAPI*)(HGDIOBJ, int, void*)>(GetProcAddress(oracle, "GetObjectW"));
+        auto w_del_obj = fn_cast<decltype(&::DeleteObject)>(GetProcAddress(oracle, "DeleteObject"));
+        CHECK(create_a && w_create_a && w_get_obj_w && w_del_obj);
+
+        SetLastError(0); CHECK(!create_a(nullptr) && GetLastError() == ERROR_INVALID_PARAMETER);
+        LOGFONTA req{};
+        req.lfHeight = -18; req.lfWeight = 700; req.lfItalic = 1; req.lfCharSet = ANSI_CHARSET;
+        memcpy(req.lfFaceName, "Tahoma", 7);
+        HFONT ours = create_a(&req);
+        HFONT theirs = w_create_a(&req);
+        CHECK(ours && theirs);
+        LOGFONTW got_ours{}, got_theirs{};
+        CHECK(gdi32_core::get_object_w(ours, sizeof(LOGFONTW), &got_ours) == sizeof(LOGFONTW));
+        CHECK(w_get_obj_w(theirs, sizeof(LOGFONTW), &got_theirs) == sizeof(LOGFONTW));
+        CHECK(got_ours.lfHeight == got_theirs.lfHeight && got_ours.lfWeight == got_theirs.lfWeight &&
+              got_ours.lfItalic == got_theirs.lfItalic && !wcscmp(got_ours.lfFaceName, got_theirs.lfFaceName));
+        LOGFONTA max_face{};
+        memset(max_face.lfFaceName, 'A', LF_FACESIZE);
+        HFONT bounded = create_a(&max_face);
+        HFONT w_bounded = w_create_a(&max_face);
+        CHECK(bounded && w_bounded);
+        LOGFONTW got_bounded{}, got_w_bounded{};
+        CHECK(gdi32_core::get_object_w(bounded, sizeof(LOGFONTW), &got_bounded) == sizeof(LOGFONTW));
+        CHECK(w_get_obj_w(w_bounded, sizeof(LOGFONTW), &got_w_bounded) == sizeof(LOGFONTW));
+        CHECK(wcsnlen(got_bounded.lfFaceName, LF_FACESIZE) == size_t(LF_FACESIZE - 1));
+        CHECK(got_bounded.lfFaceName[0] == L'A' && got_bounded.lfFaceName[LF_FACESIZE - 2] == L'A');
+        CHECK(!wcscmp(got_bounded.lfFaceName, got_w_bounded.lfFaceName));
+        LOGFONTW wide_max{};
+        for (size_t i = 0; i < LF_FACESIZE; ++i) wide_max.lfFaceName[i] = L'B';
+        HFONT w_capped = gdi32_core::create_font_indirect_w(&wide_max);
+        CHECK(w_capped);
+        LOGFONTA got_ansi{};
+        CHECK(gdi32_core::get_object_a(w_capped, sizeof(LOGFONTA), &got_ansi) == sizeof(LOGFONTA));
+        CHECK(strnlen(got_ansi.lfFaceName, LF_FACESIZE) == size_t(LF_FACESIZE - 1));
+        CHECK(got_ansi.lfFaceName[0] == 'B' && got_ansi.lfFaceName[LF_FACESIZE - 2] == 'B');
+        CHECK(gdi32_core::delete_object(ours) && gdi32_core::delete_object(bounded) &&
+              gdi32_core::delete_object(w_capped) && w_del_obj(theirs) && w_del_obj(w_bounded));
     }
     FreeLibrary(oracle);
     std::puts("GDI32 OFFDEVICE PASS null-driver pixel format/presentation failures, descriptor guards, last error");

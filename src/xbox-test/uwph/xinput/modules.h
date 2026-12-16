@@ -6,7 +6,7 @@ namespace xinput_core {
 // Loader-owned module identities for the built-in WGI implementation. These
 // are never passed to the OS loader and are distinct from guest PE addresses.
 struct Module { const char* name; std::atomic<unsigned> references{0}; };
-inline Module modules[]={{"xinput1_4.dll"},{"xinput1_3.dll"},{"xinput9_1_0.dll"}};
+inline Module modules[]={{"xinput1_4.dll"},{"xinput1_3.dll"},{"xinput9_1_0.dll"},{"xinputuap.dll"}};
 inline Module* module(HMODULE handle) {
     for(auto& value:modules)if(handle==reinterpret_cast<HMODULE>(&value))return &value;
     return nullptr;

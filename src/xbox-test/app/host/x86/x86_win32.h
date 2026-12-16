@@ -2326,7 +2326,7 @@ inline void register_win32(Registry& r, Host& h) {
 }
 inline void register_xinput(Registry& r, Host& h) {
     constexpr uint32_t error_bad_arguments = 160;
-    const char* dlls[] = {"xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll"};
+    const char* dlls[] = {"xinput1_3.dll", "xinput1_4.dll", "xinput9_1_0.dll", "xinputuap.dll"};
     auto call = [&h](Host::XInputCall& request) {
         if (h.xinput_call) h.xinput_call(request);
     };
@@ -2342,9 +2342,9 @@ inline void register_xinput(Registry& r, Host& h) {
             };
         };
         r.add(dll, "XInputGetState", Conv::Stdcall, 2, state(Host::XInputCall::Kind::GetState));
-        r.add_ordinal(dll, 2, "XInputGetState");
+        if (strcmp(dll, "xinputuap.dll")) r.add_ordinal(dll, 2, "XInputGetState");
         r.add(dll, "XInputGetStateEx", Conv::Stdcall, 2, state(Host::XInputCall::Kind::GetStateEx));
-        if (dll != std::string("xinput9_1_0.dll")) r.add_ordinal(dll, 100, "XInputGetStateEx");
+        if (strcmp(dll, "xinput9_1_0.dll") && strcmp(dll, "xinputuap.dll")) r.add_ordinal(dll, 100, "XInputGetStateEx");
         r.add(dll, "XInputSetState", Conv::Stdcall, 2, [call](Cpu& c) -> uint32_t {
             if (!c.arg(1)) return error_bad_arguments;
             Host::XInputCall request{}; request.kind = Host::XInputCall::Kind::SetState; request.index = c.arg(0);
@@ -2364,7 +2364,7 @@ inline void register_xinput(Registry& r, Host& h) {
             if (!request.result && request.output.size() == 32) c.mem.write_bytes(c.arg(3), request.output.data(), 32);
             return request.result;
         });
-        if (dll != std::string("xinput9_1_0.dll")) r.add_ordinal(dll, 108, "XInputGetCapabilitiesEx");
+        if (strcmp(dll, "xinput9_1_0.dll") && strcmp(dll, "xinputuap.dll")) r.add_ordinal(dll, 108, "XInputGetCapabilitiesEx");
         r.add(dll, "XInputEnable", Conv::Stdcall, 1, [call](Cpu& c) -> uint32_t {
             Host::XInputCall request{}; request.kind = Host::XInputCall::Kind::Enable; request.flags = c.arg(0);
             call(request); return request.result;
@@ -2383,7 +2383,7 @@ inline void register_xinput(Registry& r, Host& h) {
             if (!request.result && request.output.size() == 8) c.mem.write_bytes(c.arg(2), request.output.data(), 8);
             return request.result;
         });
-        if (dll != std::string("xinput9_1_0.dll")) {
+        if (strcmp(dll, "xinput9_1_0.dll") && strcmp(dll, "xinputuap.dll")) {
             r.add_ordinal(dll, 3, "XInputSetState"); r.add_ordinal(dll, 4, "XInputGetCapabilities"); r.add_ordinal(dll, 5, "XInputEnable");
             r.add_ordinal(dll, 7, "XInputGetBatteryInformation"); r.add_ordinal(dll, 8, "XInputGetKeystroke");
         }

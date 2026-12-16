@@ -55,6 +55,11 @@
       "class": "system",
       "reason": "Resolve the native WinRT API-set contract for UWP runtime services; console export compatibility remains to be checked."
     },
+    "api-ms-win-mm-time-l1-1-0.dll": {
+      "class": "system",
+      "reason": "Native Windows multimedia timer API-set (timeBeginPeriod, timeEndPeriod, timeGetDevCaps, timeGetTime); routed through audio_routes (src/xbox-test/audio/routes.h) to native winmm.dll when the API-set is absent on UWP.",
+      "runtime_provider": "src/xbox-test/audio/routes.h"
+    },
     "avrt.dll": {
       "class": "wine-pe",
       "reason": "Built from pinned Wine 10 source with the tracked read-only PE section patch; strict mapper initialization and focused behavior gate; full runtime export coverage remains unverified."
@@ -210,7 +215,7 @@
     },
     "shlwapi.dll": {
       "class": "system",
-      "reason": "The existing pe_tail route returns the exact System32 PathCanonicalizeW and SHDeleteKeyW exports; both paths and registry deletion behavior are tested off-device."
+      "reason": "The pe_tail route returns the exact System32 exports (PathCanonicalizeW, SHDeleteKeyW, PathFileExistsW/A, and wide path manipulation helpers); path and registry deletion behavior are tested off-device."
     },
     "ucrtbase.dll": {
       "class": "system",
@@ -278,6 +283,10 @@
     "ws2_32.dll": {
       "class": "system",
       "reason": "Native Winsock passthrough per the import-routing policy table; console TCP works, while AF_UNIX remains unavailable."
+    },
+    "xinputuap.dll": {
+      "class": "uwph",
+      "reason": "Windows 10 UAP XInput alias; resolved via xinput_core (src/xbox-test/uwph/xinput/route.h) to Play's WGI emulation rather than the host inbox DLL."
     }
   }
 }

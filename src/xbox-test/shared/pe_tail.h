@@ -41,6 +41,14 @@ static const Symbol symbols[]={
     // Path queries take no window handles (Unity's UnityPlayer imports PathFileExistsW).
     {"shlwapi.dll","PathFileExistsW"},
     {"shlwapi.dll","PathFileExistsA"},
+    // Pure string path manipulation (Control, Death Stranding DC)
+    {"shlwapi.dll","PathAppendW"},
+    {"shlwapi.dll","PathFindExtensionW"},
+    {"shlwapi.dll","PathFindFileNameW"},
+    {"shlwapi.dll","PathGetCharTypeW"},
+    {"shlwapi.dll","PathRemoveExtensionW"},
+    {"shlwapi.dll","PathRenameExtensionW"},
+    {"shlwapi.dll","PathRemoveFileSpecW"},
     // String comparisons/searches (no window handles). Haven's InControl native
     // input plugin imports StrCmpW; without it the plugin and pad input fail.
     {"shlwapi.dll","StrCmpW"},

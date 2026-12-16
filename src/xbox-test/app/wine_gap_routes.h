@@ -5,6 +5,7 @@
 {"api-ms-win-core-winrt-l1-1-0.dll", "system"},
 {"api-ms-win-core-winrt-robuffer-l1-1-0.dll", "system"},
 {"api-ms-win-core-winrt-string-l1-1-0.dll", "system"},
+{"api-ms-win-mm-time-l1-1-0.dll", "system"},
 {"avrt.dll", "wine-pe"},
 {"baselib.dll", "uwph"},
 {"bcrypt.dll", "system"},
@@ -54,3 +55,4 @@
 {"wininet.dll", "system"},
 {"winmm.dll", "stub"},
 {"ws2_32.dll", "system"},
+{"xinputuap.dll", "uwph"},

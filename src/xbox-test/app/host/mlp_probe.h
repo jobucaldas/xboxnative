@@ -25,6 +25,7 @@
 #include "../../audio/probe.h"
 #include "../../audio/routes.h"
 #include "../../uwph/kernel32/desktop_policy.h"
+#include "../../uwph/shell32/sh_dir.h"
 namespace mlp {
 struct Route { const char* dll; const char* kind; };
 static const Route routes[] = {
@@ -204,6 +205,11 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
             if(it->second) address=(uintptr_t)GetProcAddress(it->second,name);
         }
         log(("K32T APISET "+key+"!"+symbol+" found="+std::to_string(!!address)).c_str());
+    }
+    if(!address && name && key=="shell32.dll") {
+        if(!strcmp(name,"SHCreateDirectoryExW")) address=reinterpret_cast<uintptr_t>(&shell_dir::createDirectoryExW);
+        else if(!strcmp(name,"SHCreateDirectoryExA")) address=reinterpret_cast<uintptr_t>(&shell_dir::createDirectoryExA);
+        if(address) outcome=gap_summary::Outcome::routed;
     }
     if(!address&&name&&key!="kernel32.dll"&&strcmp(kind,"wine-pe")) {
         address=pe_tail::resolve(key.c_str(),name);

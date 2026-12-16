@@ -167,9 +167,10 @@ inline const char* ordinal_name(const char* dll,WORD ordinal) {
 }
 // Every name under which a guest can reach the XInput API. Play serves all of
 // them from the emulation: the console's own XInput never sees the pads.
+// xinputuap.dll is Windows 10's UAP XInput alias (named exports, same ABI as xinput1_4)
 inline bool handles(const char* dll) {
     return dll && (!_stricmp(dll,"xinput1_4.dll") || !_stricmp(dll,"xinput1_3.dll") ||
-        !_stricmp(dll,"xinput9_1_0.dll"));
+        !_stricmp(dll,"xinput9_1_0.dll") || !_stricmp(dll,"xinputuap.dll"));
 }
 inline uintptr_t resolve(const char* dll,const char* name,WORD ordinal=0) {
     if(!name)name=ordinal_name(dll,ordinal);
