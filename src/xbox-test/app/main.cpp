@@ -22,10 +22,14 @@ extern "C" unsigned ZSTD_isError(size_t code);
 #include "launch_button.h"
 #include "detail_input.h"
 #include "playtime.h"
+#include "app_helpers.h"
 #include "host/d3d12_diag.h"   // set_trace_requested: the LocalState\d3d12trace.txt probe
 #include "host/d3d12_sm_cap.h"
 #include "../uwph/display/gamepad.h"
 #include "../uwph/xinput/gpad.h"
+
+using app_helpers::clip;
+using app_helpers::jwt_sub;
 
 using namespace winrt;
 using namespace winrt::Windows::ApplicationModel::Core;
@@ -116,17 +120,6 @@ static void text8(int x, int y, const std::string& s, int sc, uint32_t c) {
             for (int b = 0; b < 8; b++) if (row & (1 << b)) fill(x + (int)k * 8 * sc + b * sc, y + r * sc, sc, sc, c); }
     }
 }
-// Item D4: truncation for the UI font cuts at a UTF-8 character boundary and
-// marks the cut with U+2026 (Selawik has the glyph), never mid-glyph and
-// never with a bare "." that reads as part of the name.
-static std::string clip(const std::string& s, size_t n) {
-    if (s.size() <= n) return s;
-    size_t cut = n >= 3 ? n - 3 : 0;   // room for the 3-byte ellipsis
-    while (cut > 0 && ((unsigned char)s[cut] & 0xC0) == 0x80) --cut;
-    return s.substr(0, cut) + "\xE2\x80\xA6";
-}
-// Same for the bitmap fallback font, which has ASCII glyphs only.
-static std::string clip8(const std::string& s, size_t n) { return s.size() <= n ? s : s.substr(0, n - 2) + ".."; }
 
 // ---------------------------------------------------------------- HTTP (Windows.Web.Http, default TLS validation)
 struct Resp { int status = 0; int eresult = -1; std::string body; std::string err; };
@@ -211,26 +204,9 @@ static store::HttpResp http_store(const store::HttpReq& req) {
     logf("http store %s %s -> HTTP %d bytes=%zu%s%s", req.method.c_str(), req.url.substr(0, req.url.find_first_of("?#")).c_str(), r.status, r.body.size(), r.error.empty() ? "" : " err=", r.error.c_str());
     return r;
 }
-static std::string urlenc(const std::string& s) {
-    static const char* hx = "0123456789ABCDEF"; std::string o;
-    for (unsigned char c : s) { if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c; else { o += '%'; o += hx[c >> 4]; o += hx[c & 15]; } }
-    return o;
-}
-static std::string b64(const std::string& in) {
-    static const char* t = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"; std::string o; size_t i = 0;
-    for (; i + 2 < in.size(); i += 3) { uint32_t v = ((uint8_t)in[i] << 16) | ((uint8_t)in[i + 1] << 8) | (uint8_t)in[i + 2]; o += t[v >> 18]; o += t[(v >> 12) & 63]; o += t[(v >> 6) & 63]; o += t[v & 63]; }
-    if (i + 1 == in.size()) { uint32_t v = (uint8_t)in[i] << 16; o += t[v >> 18]; o += t[(v >> 12) & 63]; o += "=="; }
-    else if (i + 2 == in.size()) { uint32_t v = ((uint8_t)in[i] << 16) | ((uint8_t)in[i + 1] << 8); o += t[v >> 18]; o += t[(v >> 12) & 63]; o += t[(v >> 6) & 63]; o += '='; }
-    return o;
-}
-static std::string unb64url(const std::string& s) {
-    std::string o; uint32_t acc = 0; int bits = 0;
-    for (char c : s) { int v = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : (c == '+' || c == '-') ? 62 : (c == '/' || c == '_') ? 63 : -1;
-        if (v < 0) continue; acc = (acc << 6) | v; bits += 6; if (bits >= 8) { bits -= 8; o += (char)((acc >> bits) & 255); } }
-    return o;
-}
 
 #include "steam_wire.h"
+#include "steam_cm_frame.h"
 #include "steam_presence.h"   // ClientPersonaState / persona_request_body for the sidebar's profile row
 #include "xbox_gamertag.h"    // the console's Xbox gamertag: XSTS claims, profile response, validation
 
@@ -238,7 +214,7 @@ static std::string unb64url(const std::string& s) {
 static const std::string API = "https://api.steampowered.com/";
 static Resp steam_call(const char* iface, const char* method, const std::string& req) {
     std::string url = API + iface + "/" + method + "/v1/";
-    return http(true, url, "input_protobuf_encoded=" + urlenc(b64(req)), method);
+    return http(true, url, "input_protobuf_encoded=" + store::url_encode(store::base64_encode(req)), method);
 }
 struct QrSession { uint64_t clientId = 0; std::string requestId, url; float interval = 5; };
 static bool begin_qr(QrSession& q) {
@@ -264,12 +240,6 @@ static PollRes poll_qr(QrSession& q, std::string& refresh, std::string& access) 
     if (rt && !rt->s.empty()) { refresh = rt->s; if (at) access = at->s; return POLL_OK; }
     return (ri && ri->u) ? POLL_SCANNED : POLL_WAIT;
 }
-static std::string jwt_sub(const std::string& jwt) {
-    size_t a = jwt.find('.'); if (a == std::string::npos) return {}; size_t b = jwt.find('.', a + 1); if (b == std::string::npos) return {};
-    std::string p = unb64url(jwt.substr(a + 1, b - a - 1)); size_t k = p.find("\"sub\""); if (k == std::string::npos) return {};
-    size_t q1 = p.find('"', k + 5), q2 = q1 == std::string::npos ? q1 : p.find('"', q1 + 1); if (q2 == std::string::npos) return {};
-    return p.substr(q1 + 1, q2 - q1 - 1);
-}
 static bool g_genTransient = false;   // last gen_access failure was network/server (not an invalid token)
 static bool gen_access(const std::string& refresh, std::string& access) {
     std::string sid = jwt_sub(refresh); if (sid.empty()) return false;
@@ -282,14 +252,8 @@ static bool gen_access(const std::string& refresh, std::string& access) {
 }
 
 // ---------------------------------------------------------------- Steam CM (websocket) client: connect + ClientLogon only
-// Wire format matches steam-user's CM websocket transport (wss://<cm>:443/cmsocket/, binary frames; no
-// ChannelEncrypt handshake since TLS already secures the channel). Each frame = [u32le rawEMsg][u32le
-// protoHeaderLen][protoHeaderBytes][bodyBytes], rawEMsg = EMsg | 0x80000000. Reuses pb_* from above.
+// Frame codecs/flattening live in steam_cm_frame.h; zlib decompression stays here
 namespace Sock = winrt::Windows::Networking::Sockets;
-enum { EMSG_Multi = 1, EMSG_ClientLogon = 5514, EMSG_ClientLogOnResponse = 751 };
-static const uint32_t PB_PROTOMASK = 0x80000000u;
-static void put_u32le(std::string& o, uint32_t v) { for (int i = 0; i < 4; i++) o += (char)((v >> (8 * i)) & 0xFF); }
-static uint32_t get_u32le(const std::string& s, size_t off) { uint32_t v = 0; for (int i = 0; i < 4; i++) v |= (uint32_t)(uint8_t)s[off + i] << (8 * i); return v; }
 
 struct CmServer { std::string host; };
 static bool fetch_cm_list(std::vector<CmServer>& out) {
@@ -314,18 +278,6 @@ static bool fetch_cm_list(std::vector<CmServer>& out) {
 // cm_build_header/cm_build_client_logon were removed: steamdl.h's CmSession
 // builds its own logon/header frames now (send_raw / cm_logon).
 
-static std::string cm_build_frame(uint32_t emsg, const std::string& header, const std::string& body) {
-    std::string f; put_u32le(f, emsg | PB_PROTOMASK); put_u32le(f, (uint32_t)header.size()); f += header; f += body; return f;
-}
-struct CmHeader { uint32_t emsg = 0; bool isProto = false; std::string headerBytes, bodyBytes; };
-static bool cm_parse_frame(const std::string& f, CmHeader& h) {
-    if (f.size() < 8) return false;
-    uint32_t raw = get_u32le(f, 0); h.isProto = (raw & PB_PROTOMASK) != 0; h.emsg = raw & ~PB_PROTOMASK;
-    if (!h.isProto) return false;   // phase 1 only speaks protobuf-framed messages (true for all CM websocket traffic)
-    uint32_t hlen = get_u32le(f, 4); if (f.size() < (size_t)8 + hlen) return false;
-    h.headerBytes = f.substr(8, hlen); h.bodyBytes = f.substr(8 + hlen); return true;
-}
-
 static bool gunzip(const std::string& in, std::string& out, size_t hint) {   // gzip or zlib-wrapped (auto-detect), Steam Multi payloads are gzip
     z_stream z{}; if (inflateInit2(&z, 16 + 15) != Z_OK) return false;
     out.clear(); out.resize(hint ? hint : in.size() * 4 + 1024);
@@ -339,13 +291,12 @@ static bool gunzip(const std::string& in, std::string& out, size_t hint) {   // 
     }
     inflateEnd(&z); out.resize(have); return true;
 }
-static void cm_flatten(const std::string& frame, std::vector<std::string>& out, int depth = 0) {   // expands EMsg Multi (1) recursively into individual frames
-    CmHeader h; if (!cm_parse_frame(frame, h)) { out.push_back(frame); return; }
-    if (h.emsg != EMSG_Multi || depth > 4) { out.push_back(frame); return; }
-    auto f = pb_parse(h.bodyBytes); auto sz = pb_get(f, 1), body = pb_get(f, 2); if (!body) return;
-    std::string raw;
-    if (sz && sz->u) { if (!gunzip(body->s, raw, (size_t)sz->u)) { logf("cm: Multi gunzip failed"); return; } } else raw = body->s;
-    size_t i = 0; while (i + 4 <= raw.size()) { uint32_t n = get_u32le(raw, i); i += 4; if (i + n > raw.size()) break; cm_flatten(raw.substr(i, n), out, depth + 1); i += n; }
+static void cm_flatten(const std::string& frame, std::vector<std::string>& out) {   // expands EMsg Multi (1) recursively via steam_cm_frame.h
+    ::cm_flatten(frame, out, [](const std::string& in, std::string& raw, size_t hint) {
+        if (gunzip(in, raw, hint)) return true;
+        logf("cm: Multi gunzip failed");
+        return false;
+    });
 }
 
 struct CmConn {
@@ -607,8 +558,9 @@ static bool wic_decode_buf(const std::string& jpg, std::vector<uint32_t>& pix, i
     HRESULT hr;
     if (FAILED(hr = fac->CreateStream(st.put())) || FAILED(hr = st->InitializeFromMemory((BYTE*)jpg.data(), (DWORD)jpg.size())) ||
         FAILED(hr = fac->CreateDecoderFromStream(st.get(), nullptr, WICDecodeMetadataCacheOnDemand, dec.put())) || FAILED(hr = dec->GetFrame(0, fr.put()))) { hrOut = hr; return false; }
-    UINT sw = 0, sh = 0; fr->GetSize(&sw, &sh); if (!sw || !sh) { hrOut = E_FAIL; return false; }
-    double s = std::min((double)maxW / sw, (double)maxH / sh); UINT tw = std::max(1, (int)(sw * s)), th = std::max(1, (int)(sh * s));
+    UINT sw = 0, sh = 0; fr->GetSize(&sw, &sh);
+    uint32_t tw = 0, th = 0;
+    if (!app_helpers::fit_dimensions(sw, sh, maxW, maxH, tw, th)) { hrOut = E_FAIL; return false; }
     if (FAILED(hr = fac->CreateFormatConverter(cv.put())) || FAILED(hr = cv->Initialize(fr.get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom)) ||
         FAILED(hr = fac->CreateBitmapScaler(sc.put())) || FAILED(hr = sc->Initialize(cv.get(), tw, th, WICBitmapInterpolationModeFant))) { hrOut = hr; return false; }
     pix.assign((size_t)tw * th, 0);
@@ -787,13 +739,12 @@ static std::atomic<int> g_sortMode{ui_nav::kSortAlphabetical};   // item 25: the
 // item 25: mode order 0 Alphabetical, 1 Most played, 2 Recently played —
 // the same indexes the sort popup shows (ui_nav::kSortAlphabetical...).
 static const char* SORT_NAMES[] = {"Alphabetical", "Most played", "Recently played"};
-static std::string lower(std::string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
 static void sort_games(int mode) {   // caller holds g_gm
     logf("grid list resort/reload mode=%d count=%zu (position unchanged)", mode, g_games.size());
     std::stable_sort(g_games.begin(), g_games.end(), [mode](const std::shared_ptr<Game>& a, const std::shared_ptr<Game>& b) {
         if (mode == ui_nav::kSortMostPlayed) return a->playtime > b->playtime;
         if (mode == ui_nav::kSortRecentlyPlayed) return a->lastPlayed > b->lastPlayed;
-        return lower(a->name) < lower(b->name); });
+        return store::ascii_lower(a->name) < store::ascii_lower(b->name); });
 }
 // Multi-store: g_games holds every store's games side by side. A store's fetch
 // replaces only that store's entries (a Steam reload must not wipe the Epic
@@ -864,7 +815,7 @@ static void set_status(const std::string& s) { std::lock_guard<std::mutex> l(g_s
 
 static bool fetch_library(const std::string& access, const std::string& steamid) {
     set_status("Loading your games...");
-    std::string url = API + "IPlayerService/GetOwnedGames/v1/?access_token=" + urlenc(access) + "&steamid=" + steamid + "&include_appinfo=true&include_played_free_games=true&format=json";
+    std::string url = API + "IPlayerService/GetOwnedGames/v1/?access_token=" + store::url_encode(access) + "&steamid=" + steamid + "&include_appinfo=true&include_played_free_games=true&format=json";
     Resp r = http(false, url, "", "GetOwnedGames");
     if (r.status != 200) return false;
     try {
@@ -1604,14 +1555,11 @@ static void run_mkdirs() {
     int made = 0, existed = 0, rejected = 0, failed = 0; size_t pos = 0;
     while (pos <= all.size()) {
         size_t e = all.find('\n', pos); if (e == std::string::npos) e = all.size();
-        std::string line = all.substr(pos, e - pos); pos = e + 1;
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
-        size_t st = 0; while (st < line.size() && (line[st] == ' ' || line[st] == '\t')) st++; line = line.substr(st);
-        if (line.empty()) continue;
-        for (auto& c : line) if (c == '/') c = '\\';
-        bool bad = line.size() > 240 || line[0] == '\\' || line.find(':') != std::string::npos || line.find("..") != std::string::npos;
-        for (unsigned char c : line) if (c < 32 || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') bad = true;
-        if (bad) { rejected++; logf("mkdirs: rejected a path"); continue; }
+        std::string raw = all.substr(pos, e - pos); pos = e + 1;
+        std::string line;
+        const auto st = app_helpers::sanitize_rel_path(raw, line);
+        if (st == app_helpers::RelPathStatus::empty) continue;
+        if (st == app_helpers::RelPathStatus::rejected) { rejected++; logf("mkdirs: rejected a path"); continue; }
         std::wstring w(line.begin(), line.end()), cur = g_dir; size_t p = 0; bool ok = true, any = false;
         while (p < w.size()) {
             size_t q = w.find(L'\\', p); if (q == std::wstring::npos) q = w.size();
@@ -1726,7 +1674,14 @@ static void net_thread() {
 }
 
 // ---------------------------------------------------------------- gamepad
-struct Pad { GamepadButtons prev = GamepadButtons::None; double heldSince = 0, lastRep = 0; GamepadButtons held = GamepadButtons::None; bool stickEdge[4] = {}; };
+#include "ui_pad_repeat.h"
+static_assert(sizeof(GamepadButtons) == sizeof(uint32_t), "GamepadButtons must fit in uint32_t");
+static constexpr ui_pad::NavMasks kPadNavMasks{
+    static_cast<uint32_t>(GamepadButtons::DPadUp),
+    static_cast<uint32_t>(GamepadButtons::DPadDown),
+    static_cast<uint32_t>(GamepadButtons::DPadLeft),
+    static_cast<uint32_t>(GamepadButtons::DPadRight),
+};
 static bool has(GamepadButtons b, GamepadButtons m) { return (b & m) != GamepadButtons::None; }
 
 struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
@@ -1765,7 +1720,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     winrt::com_ptr<IDCompositionTarget> m_deadTarget;
     winrt::com_ptr<IDCompositionVisual> m_deadVisual;
     bool m_deadSurfaceUp = false;
-    Pad m_pad; int m_prevPads = -1; uint64_t m_frame = 0;
+    ui_pad::Repeat m_pad; int m_prevPads = -1; uint64_t m_frame = 0;
     int m_sel = 0, m_top = 0; double m_scroll = 0, m_scrollT = 0; bool m_btnFocus = true, m_confirmLogout = false;
     bool m_logoutYes = false;   // item 14: logout sheet focus, false = Cancel (never defaults to the destructive button)
     store::StoreKind m_logoutStore = store::StoreKind::Steam;   // multi-store: which account the logout sheet is for
@@ -1991,14 +1946,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             tab.swap(only);
         }
         if (!m_search.query.empty()) {
-            std::string q;
-            q.reserve(m_search.query.size());
-            for (char c : m_search.query) q += (char)std::tolower((unsigned char)c);
+            const std::string q = store::ascii_lower(m_search.query);
             std::vector<std::shared_ptr<Game>> out;
             for (auto& g : tab) {
-                std::string lower = g->name;
-                for (char& c : lower) c = (char)std::tolower((unsigned char)c);
-                if (lower.find(q) != std::string::npos) out.push_back(g);
+                if (store::ascii_lower(g->name).find(q) != std::string::npos) out.push_back(g);
             }
             tab.swap(out);
         }
@@ -2425,7 +2376,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
               recs.emplace_back(id, ii.dir, ii.root, ii.bytes, name);
           } }
         auto rows = ui_nav::storage_game_rows(drive_root, recs);
-        std::stable_sort(rows.begin(), rows.end(), [](const ui_nav::StorageGameRow& a, const ui_nav::StorageGameRow& b) { return lower(a.name) < lower(b.name); });
+        std::stable_sort(rows.begin(), rows.end(), [](const ui_nav::StorageGameRow& a, const ui_nav::StorageGameRow& b) { return store::ascii_lower(a.name) < store::ascii_lower(b.name); });
         return rows;
     }
     // A on 'Yes, delete' in the storage screen's sheet: the same uninstall as
@@ -3711,7 +3662,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // (their code, a countdown only where the code expires, the LAN hint).
         const store::StoreKind flow = g_loginStore.load();
         const bool other = flow != store::StoreKind::Steam;
-        static std::string status_buf, code_buf, hint_buf, title_buf; static char timer[64];
+        static std::string status_buf, code_buf, hint_buf, title_buf, timer_buf;
         {   // fill the view-model from the shared login state
             std::lock_guard<std::mutex> l(g_sm);
             if (other) { status_buf = g_storeStatus; code_buf = g_storeUserCode; hint_buf = g_storeAltHint; }
@@ -3719,20 +3670,14 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         }
         if (other) {
             const double expiry = g_storeExpiry.load(std::memory_order_relaxed);
-            if (expiry > 0) {
-                double left = expiry - now_s();
-                if (left < 0) left = 0;
-                snprintf(timer, sizeof timer, "The code refreshes in %d:%02d", (int)left / 60, (int)left % 60);
-            } else snprintf(timer, sizeof timer, "Waiting for your phone");
+            timer_buf = expiry > 0 ? app_helpers::format_refresh_countdown(expiry - now_s()) : "Waiting for your phone";
         } else {
-            double left = 270 - (now_s() - g_qrStart.load(std::memory_order_relaxed));
-            if (left < 0) left = 0;
-            snprintf(timer, sizeof timer, "The code refreshes in %d:%02d", (int)left / 60, (int)left % 60);
+            timer_buf = app_helpers::format_refresh_countdown(270 - (now_s() - g_qrStart.load(std::memory_order_relaxed)));
         }
         ui::Canvas c(g_fb.data(), W, H, W);
         ui_launcher::SignVM s;
         s.status = status_buf.c_str();
-        s.timer = timer;
+        s.timer = timer_buf.c_str();
         s.persona = "Not signed in";
         s.qr = g_qrRuns;
         s.qr_count = g_qrRunCount;
@@ -4263,15 +4208,9 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
 
     // ---- input
     void input(double t, const GamepadReading& rd, bool connected, const char* source = "controller") {
-        GamepadButtons b = connected ? rd.Buttons : GamepadButtons::None;
-        GamepadButtons dir = GamepadButtons::None;
-        if (connected) { if (rd.LeftThumbstickX > 0.6) dir |= GamepadButtons::DPadRight; if (rd.LeftThumbstickX < -0.6) dir |= GamepadButtons::DPadLeft; if (rd.LeftThumbstickY > 0.6) dir |= GamepadButtons::DPadUp; if (rd.LeftThumbstickY < -0.6) dir |= GamepadButtons::DPadDown; }
-        b |= dir;
-        GamepadButtons nav = b & (GamepadButtons::DPadUp | GamepadButtons::DPadDown | GamepadButtons::DPadLeft | GamepadButtons::DPadRight);
-        GamepadButtons edge = b & ~m_pad.prev;
-        if (nav != m_pad.held) { m_pad.held = nav; m_pad.heldSince = t; m_pad.lastRep = t; }
-        else if (nav != GamepadButtons::None && t - m_pad.heldSince > 0.4 && t - m_pad.lastRep > 0.12) { edge |= nav; m_pad.lastRep = t; }
-        m_pad.prev = b;
+        const GamepadButtons edge = static_cast<GamepadButtons>(m_pad.step(
+            t, static_cast<uint32_t>(rd.Buttons), rd.LeftThumbstickX, rd.LeftThumbstickY,
+            connected, kPadNavMasks));
         if (edge == GamepadButtons::None) return;
         for (auto m : {GamepadButtons::A, GamepadButtons::B, GamepadButtons::X, GamepadButtons::Y, GamepadButtons::DPadUp, GamepadButtons::DPadDown, GamepadButtons::DPadLeft, GamepadButtons::DPadRight})
             if (has(edge, m)) logf("button event mask=0x%x screen=%d", (unsigned)m, (int)g_screen);
