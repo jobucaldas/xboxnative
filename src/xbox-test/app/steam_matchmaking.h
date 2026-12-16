@@ -61,8 +61,10 @@
 namespace steam_matchmaking {
 
 // Callback ids (isteammatchmaking.h k_iSteamMatchmakingCallbacks = 500;
+// isteamfriends.h k_iSteamFriendsCallbacks = 300;
 // steam_api_common.h / isteamutils.h for 703).
-enum : int { CallbackLobbyEnter = 504, CallbackLobbyDataUpdate = 505, CallbackLobbyChatUpdate = 506,
+enum : int { CallbackGameLobbyJoinRequested = 333, CallbackLobbyInvite = 503,
+             CallbackLobbyEnter = 504, CallbackLobbyDataUpdate = 505, CallbackLobbyChatUpdate = 506,
              CallbackLobbyChatMsg = 507, CallbackLobbyGameCreated = 509, CallbackLobbyMatchList = 510,
              CallbackLobbyCreated = 513, CallbackAPICallCompleted = 703 };
 // EChatMemberStateChange / EChatEntryType, as LobbyChatUpdate_t and LobbyChatMsg_t carry them.
@@ -130,6 +132,17 @@ struct LobbyGameCreated_t {
     uint32_t m_unIP;
     uint16_t m_usPort;
 };
+struct LobbyInvite_t {
+    enum { k_iCallback = 503 };
+    uint64_t m_ulSteamIDUser;
+    uint64_t m_ulSteamIDLobby;
+    uint64_t m_ulGameID;
+};
+struct GameLobbyJoinRequested_t {
+    enum { k_iCallback = 333 };
+    uint64_t m_steamIDLobby;
+    uint64_t m_steamIDFriend;
+};
 #pragma pack(pop)
 
 static_assert(sizeof(CallbackMsg_t) == 24 && offsetof(CallbackMsg_t, m_hSteamUser) == 0 &&
@@ -161,6 +174,13 @@ static_assert(sizeof(LobbyGameCreated_t) == 24 && offsetof(LobbyGameCreated_t, m
               offsetof(LobbyGameCreated_t, m_ulSteamIDGameServer) == 8 && offsetof(LobbyGameCreated_t, m_unIP) == 16 &&
               offsetof(LobbyGameCreated_t, m_usPort) == 20 && LobbyGameCreated_t::k_iCallback == 509,
               "LobbyGameCreated_t layout");
+static_assert(sizeof(LobbyInvite_t) == 24 && offsetof(LobbyInvite_t, m_ulSteamIDUser) == 0 &&
+              offsetof(LobbyInvite_t, m_ulSteamIDLobby) == 8 && offsetof(LobbyInvite_t, m_ulGameID) == 16 &&
+              LobbyInvite_t::k_iCallback == 503, "LobbyInvite_t layout");
+static_assert(sizeof(GameLobbyJoinRequested_t) == 16 &&
+              offsetof(GameLobbyJoinRequested_t, m_steamIDLobby) == 0 &&
+              offsetof(GameLobbyJoinRequested_t, m_steamIDFriend) == 8 &&
+              GameLobbyJoinRequested_t::k_iCallback == 333, "GameLobbyJoinRequested_t layout");
 
 // A launcher SteamAPICall_t is this bit plus a small counter. The bit only makes
 // launcher handles recognisable in logs; the provider's random handles may have
@@ -819,6 +839,16 @@ public:
         });
         return true;
     }
+    // Delivers GameLobbyJoinRequested_t when the player accepts an invite or
+    // clicks "Join Game" on a friend while the game pumps ManualDispatch.
+    bool accept_invite(uint64_t lobby, uint64_t friend_id) {
+        if (!lobby || s_->closed.load()) return false;
+        auto req = zeroed<GameLobbyJoinRequested_t>();
+        req.m_steamIDLobby = lobby;
+        req.m_steamIDFriend = friend_id;
+        s_->queue->broadcast(CallbackGameLobbyJoinRequested, &req, sizeof req);
+        return true;
+    }
     // Copies what fits; returns the bytes copied, 0 for an unknown entry.
     int chat_entry(uint64_t lobby, int chat_id, uint64_t* user, void* data, int size, int32_t* type) const {
         std::lock_guard<std::mutex> lock(s_->m);
@@ -837,11 +867,12 @@ public:
     // Runs on the CM reader thread, so it only takes short locks and queues.
     // Returns whether `emsg` is a lobby push this layer takes.
     static bool is_push(uint32_t emsg) {
-        return emsg == steam_lobbies::LobbyData || emsg == steam_lobbies::LobbyChatMsg ||
-               emsg == steam_lobbies::LobbyGameServerSet || emsg == steam_lobbies::UserJoinedLobby ||
-               emsg == steam_lobbies::UserLeftLobby;
+        return emsg == steam_lobbies::ClientChatInvite || emsg == steam_lobbies::LobbyData ||
+               emsg == steam_lobbies::LobbyChatMsg || emsg == steam_lobbies::LobbyGameServerSet ||
+               emsg == steam_lobbies::UserJoinedLobby || emsg == steam_lobbies::UserLeftLobby ||
+               emsg == steam_lobbies::InviteToLobby;
     }
-    bool on_push(uint32_t emsg, const std::string& body) {
+    bool on_push(uint32_t emsg, const std::string& body, uint64_t header_sender = 0) {
         auto s = s_;
         if (!is_push(emsg)) return false;
         if (s->closed.load()) return true;
@@ -903,6 +934,17 @@ public:
             made.m_ulSteamIDLobby = server.lobby; made.m_ulSteamIDGameServer = server.steamid;
             made.m_unIP = server.ipv4; made.m_usPort = uint16_t(server.port);
             s->queue->broadcast(CallbackLobbyGameCreated, &made, sizeof made);
+            return true;
+        }
+        case steam_lobbies::ClientChatInvite: {
+            auto inv = steam_lobbies::parse_chat_invite(body);
+            if (inv.chatroom_type != steam_lobbies::ChatRoomTypeLobby) return true;
+            deliver_invite(*s, inv);
+            return true;
+        }
+        case steam_lobbies::InviteToLobby: {
+            auto inv = steam_lobbies::parse_invite(body, header_sender);
+            deliver_invite(*s, inv);
             return true;
         }
         }
@@ -977,6 +1019,16 @@ private:
         auto update = zeroed<LobbyDataUpdate_t>();
         update.m_ulSteamIDLobby = lobby; update.m_ulSteamIDMember = member; update.m_bSuccess = 1;
         s.queue->broadcast(CallbackLobbyDataUpdate, &update, sizeof update);
+    }
+    static void deliver_invite(State& s, const steam_lobbies::Invite& inv) {
+        if (!inv.steam_id_lobby) return;
+        if (s.cfg.appid && inv.app_id && inv.app_id != s.cfg.appid) return;
+        if (s.cfg.self_id && inv.steam_id_user_invited && inv.steam_id_user_invited != s.cfg.self_id) return;
+        auto note = zeroed<LobbyInvite_t>();
+        note.m_ulSteamIDUser = inv.steam_id_sender;
+        note.m_ulSteamIDLobby = inv.steam_id_lobby;
+        note.m_ulGameID = inv.game_id ? inv.game_id : uint64_t((inv.app_id ? inv.app_id : s.cfg.appid) & 0xFFFFFFu);
+        s.queue->broadcast(CallbackLobbyInvite, &note, sizeof note);
     }
     // One CMsgClientMMSSetLobbyData on the executor; a member id makes it that member's data.
     void send_data(uint64_t lobby, uint64_t member, const std::string& blob, std::optional<int> max = std::nullopt,
@@ -1209,8 +1261,12 @@ public:
 
     // A CM push (on the CM reader thread). Only an active tap takes it: a game
     // that is not reading launcher callbacks must not have them queue up.
-    bool on_push(uint32_t emsg, const std::string& body) {
-        if (auto s = active()) return s->matchmaking().on_push(emsg, body);
+    bool on_push(uint32_t emsg, const std::string& body, uint64_t header_sender = 0) {
+        if (auto s = active()) return s->matchmaking().on_push(emsg, body, header_sender);
+        return false;
+    }
+    bool accept_invite(uint64_t lobby, uint64_t friend_id) {
+        if (auto s = active()) return s->matchmaking().accept_invite(lobby, friend_id);
         return false;
     }
 

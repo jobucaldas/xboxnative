@@ -330,6 +330,38 @@ int main() {
         pb_s(modern_body, 6, ip_address(0x0a000002u)); pb_u(modern_body, 4, 27016);
         auto modern = parse_server_set(modern_body);
         assert(modern.lobby == lobby_id && modern.ipv4 == 0x0a000002u && modern.port == 27016);
+
+        // Outgoing InviteToLobby (6621) wire fields plus optional header sender
+        std::string inv_body = invite_body(3405340, lobby_id, 0x11000010000000aull);
+        auto inv = parse_invite(inv_body, 0x110000100000001ull);
+        assert(inv.app_id == 3405340 && inv.steam_id_lobby == lobby_id &&
+               inv.steam_id_user_invited == 0x11000010000000aull &&
+               inv.steam_id_sender == 0x110000100000001ull);
+
+        // Without header sender and with truncated/garbage bodies
+        auto inv_no_sender = parse_invite(invite_body(3405340, lobby_id, 0x11000010000000bull));
+        assert(inv_no_sender.app_id == 3405340 && inv_no_sender.steam_id_lobby == lobby_id &&
+               inv_no_sender.steam_id_user_invited == 0x11000010000000bull &&
+               inv_no_sender.steam_id_sender == 0);
+        auto inv_bad = parse_invite(std::string("\xff\xff\xff", 3));
+        assert(inv_bad.app_id == 0 && inv_bad.steam_id_lobby == 0 &&
+               inv_bad.steam_id_user_invited == 0 && inv_bad.steam_id_sender == 0);
+
+        // Incoming CMsgClientChatInvite (800): invited, chat/lobby, patron/sender, type, game_id
+        std::string chat_inv;
+        pb_fixed64(chat_inv, 1, 0x11000010000000aull);
+        pb_fixed64(chat_inv, 2, lobby_id);
+        pb_fixed64(chat_inv, 3, 0x110000100000001ull);
+        pb_u(chat_inv, 4, ChatRoomTypeLobby);
+        pb_fixed64(chat_inv, 7, 3405340ull);
+        auto cinv = parse_chat_invite(chat_inv);
+        assert(cinv.steam_id_user_invited == 0x11000010000000aull &&
+               cinv.steam_id_lobby == lobby_id &&
+               cinv.steam_id_sender == 0x110000100000001ull &&
+               cinv.chatroom_type == ChatRoomTypeLobby &&
+               cinv.game_id == 3405340ull && cinv.app_id == 3405340u);
+        auto cinv_bad = parse_chat_invite(std::string("\xff\xff\xff", 3));
+        assert(cinv_bad.steam_id_lobby == 0 && cinv_bad.steam_id_sender == 0 && cinv_bad.chatroom_type == 0);
     }
 
     // ---- the bridge policy
