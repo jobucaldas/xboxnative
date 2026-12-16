@@ -255,10 +255,239 @@ static unsigned touch() {
  SetLastError(0xdead); CHECK(!devices(nullptr, nullptr)); CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
  return n + 2;
 }
+
+static int WINAPI parity_box_presenter(LPCWSTR text, LPCWSTR caption, UINT type) {
+ return (text && !wcscmp(text, L"first") && caption && !wcscmp(caption, L"ParityCap") && type == MB_OKCANCEL) ? IDOK : IDCANCEL;
+}
+
+static unsigned owned_routes() {
+ unsigned n = 0;
+
+ // IntersectRect differential checks
+ {
+  auto gIntersect = api<decltype(&IntersectRect)>("IntersectRect");
+  const RECT cases[][2] = {
+   {{10, 20, 100, 80}, {50, 40, 150, 120}},
+   {{10, 20, 100, 80}, {100, 20, 200, 80}},
+   {{10, 20, 100, 80}, {0, 0, 5, 5}},
+   {{10, 20, 10, 80}, {0, 0, 100, 100}},
+  };
+  for (const auto& c : cases) {
+   RECT ga{}, ha{};
+   CHECK(gIntersect(&ga, &c[0], &c[1]) == IntersectRect(&ha, &c[0], &c[1]));
+   CHECK(!memcmp(&ga, &ha, sizeof ga));
+   ++n;
+  }
+  RECT ga = cases[0][0], ha = cases[0][0];
+  CHECK(gIntersect(&ga, &ga, &cases[0][1]) == IntersectRect(&ha, &ha, &cases[0][1]));
+  CHECK(!memcmp(&ga, &ha, sizeof ga));
+  ++n;
+ }
+
+ // DisableProcessWindowsGhosting: guest preserves LastError cleanly
+ {
+  auto gGhost = api<void (WINAPI*)()>("DisableProcessWindowsGhosting");
+  SetLastError(0xdead);
+  gGhost();
+  CHECK(GetLastError() == 0xdead);
+  ++n;
+ }
+
+ // RegisterClipboardFormatA + GetClipboardFormatNameW differential checks
+ {
+  auto gRegA = api<decltype(&RegisterClipboardFormatA)>("RegisterClipboardFormatA");
+  auto gRegW = api<decltype(&RegisterClipboardFormatW)>("RegisterClipboardFormatW");
+  auto gNameW = api<decltype(&GetClipboardFormatNameW)>("GetClipboardFormatNameW");
+  UINT g1 = gRegA("U32cParityClipFmt"), h1 = RegisterClipboardFormatA("U32cParityClipFmt");
+  UINT g2 = gRegA("u32cparityclipfmt"), h2 = RegisterClipboardFormatA("u32cparityclipfmt");
+  CHECK(g1 >= 0xc000 && g1 == g2 && g1 == gRegW(L"U32CPARITYCLIPFMT"));
+  CHECK(h1 >= 0xc000 && h1 == h2 && h1 == RegisterClipboardFormatW(L"U32CPARITYCLIPFMT"));
+  WCHAR gn[32]{}, hn[32]{};
+  CHECK(gNameW(g1, gn, 32) == GetClipboardFormatNameW(h1, hn, 32) && !wcscmp(gn, hn));
+  SetLastError(0xdead);
+  BOOL gEmpty = gRegA("") == 0 && GetLastError() == ERROR_INVALID_NAME;
+  SetLastError(0xdead);
+  BOOL hEmpty = RegisterClipboardFormatA("") == 0 && GetLastError() == ERROR_INVALID_NAME;
+  CHECK(gEmpty && hEmpty);
+  n += 3;
+ }
+
+ // ToAscii / ToAsciiEx against US layout expectations + break-scan no-clobber parity
+ {
+  auto gToAscii = api<decltype(&ToAscii)>("ToAscii");
+  auto gToAsciiEx = api<decltype(&ToAsciiEx)>("ToAsciiEx");
+  auto gLayout = api<decltype(&GetKeyboardLayout)>("GetKeyboardLayout");
+  BYTE ks[256]{}; WORD gOut = 0, hOut = 0;
+  CHECK(gToAscii('A', 0x1e, ks, &gOut, 0) == 1 && LOBYTE(gOut) == 'a');
+  ks[VK_SHIFT] = 0x80; gOut = 0;
+  CHECK(gToAscii('A', 0x1e, ks, &gOut, 0) == 1 && LOBYTE(gOut) == 'A');
+  gOut = 0x5a5a; hOut = 0x5a5a;
+  CHECK(gToAscii('A', 0x801e, ks, &gOut, 0) == ToAscii('A', 0x801e, ks, &hOut, 0) && gOut == 0x5a5a && hOut == 0x5a5a);
+  CHECK(gToAsciiEx(VK_F1, 0x3b, ks, &gOut, 0, gLayout(0)) == 0);
+  n += 2;
+ }
+
+ // GetKeyNameTextA fixed US-layout names + truncation
+ {
+  auto gKeyName = api<decltype(&GetKeyNameTextA)>("GetKeyNameTextA");
+  char kn[32]{};
+  CHECK(gKeyName(0x1eL << 16, kn, sizeof kn) == 1 && !strcmp(kn, "A"));
+  CHECK(gKeyName(0x1cL << 16, kn, sizeof kn) == 5 && !strcmp(kn, "Enter"));
+  CHECK(gKeyName((0x1cL << 16) | (1L << 24), kn, sizeof kn) == 9 && !strcmp(kn, "Num Enter"));
+  CHECK(gKeyName((0x1cL << 16) | (1L << 24), kn, 4) == 3 && !strcmp(kn, "Num"));
+  CHECK(gKeyName(0x36L << 16, kn, sizeof kn) == 11 && !strcmp(kn, "Right Shift"));
+  CHECK(gKeyName((0x36L << 16) | (1L << 25), kn, sizeof kn) == 5 && !strcmp(kn, "Shift"));
+  CHECK(gKeyName(0x7fL << 16, kn, sizeof kn) == 0);
+  n += 2;
+ }
+
+ // LoadStringA differential checks on parity_strings.rc
+ {
+  auto gLoadA = api<decltype(&LoadStringA)>("LoadStringA");
+  HINSTANCE self = GetModuleHandleW(nullptr);
+  for (UINT id : {1u, 2u, 17u, 31u, 4000u}) for (int max : {64, 4}) {
+   char a[64], b[64]; memset(a, 'x', sizeof a); memset(b, 'x', sizeof b);
+   int ra = gLoadA(self, id, a, max), rb = LoadStringA(self, id, b, max);
+   CHECK(ra == rb && !memcmp(a, b, sizeof a));
+   ++n;
+  }
+ }
+
+ // ChangeDisplaySettingsW / ChangeDisplaySettingsExW invalid mode/device parity
+ {
+  auto gCds = api<decltype(&ChangeDisplaySettingsW)>("ChangeDisplaySettingsW");
+  auto gCdsEx = api<decltype(&ChangeDisplaySettingsExW)>("ChangeDisplaySettingsExW");
+  DEVMODEW dm{};
+  CHECK(gCds(&dm, CDS_TEST) == ChangeDisplaySettingsW(&dm, CDS_TEST));
+  dm.dmSize = sizeof dm;
+  dm.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL | DM_DISPLAYFREQUENCY;
+  dm.dmPelsWidth = 1; dm.dmPelsHeight = 1; dm.dmBitsPerPel = 1; dm.dmDisplayFrequency = 1;
+  CHECK(gCds(&dm, CDS_TEST) == ChangeDisplaySettingsW(&dm, CDS_TEST));
+  CHECK(gCdsEx(L"\\\\.\\NO_SUCH_DISPLAY_99", nullptr, nullptr, 0, nullptr) ==
+        ChangeDisplaySettingsExW(L"\\\\.\\NO_SUCH_DISPLAY_99", nullptr, nullptr, 0, nullptr));
+  n += 3;
+ }
+
+ // Window object APIs: GetWindowRect, GetWindowInfo, GetClassNameA, SetWindowTextA,
+ // GetWindowTextLengthA, FindWindowW, FindWindowExA, GetCapture, WindowFromPoint,
+ // SetWindowPlacement, GetSystemMenu, GetLastActivePopup
+ {
+  auto gReg = api<decltype(&RegisterClassW)>("RegisterClassW");
+  auto gUnreg = api<decltype(&UnregisterClassW)>("UnregisterClassW");
+  auto gCreate = api<decltype(&CreateWindowExW)>("CreateWindowExW");
+  auto gDestroy = api<decltype(&DestroyWindow)>("DestroyWindow");
+  auto gDef = api<decltype(&DefWindowProcW)>("DefWindowProcW");
+  auto gDesk = api<decltype(&GetDesktopWindow)>("GetDesktopWindow");
+  auto gRect = api<decltype(&GetWindowRect)>("GetWindowRect");
+  auto gInfo = api<decltype(&GetWindowInfo)>("GetWindowInfo");
+  auto gClassA = api<decltype(&GetClassNameA)>("GetClassNameA");
+  auto gSetTextA = api<decltype(&SetWindowTextA)>("SetWindowTextA");
+  auto gTextLenA = api<decltype(&GetWindowTextLengthA)>("GetWindowTextLengthA");
+  auto gFindW = api<decltype(&FindWindowW)>("FindWindowW");
+  auto gFindExA = api<decltype(&FindWindowExA)>("FindWindowExA");
+  auto gGetCap = api<decltype(&GetCapture)>("GetCapture");
+  auto gPtWin = api<decltype(&WindowFromPoint)>("WindowFromPoint");
+  auto gGetPlace = api<decltype(&GetWindowPlacement)>("GetWindowPlacement");
+  auto gSetPlace = api<decltype(&SetWindowPlacement)>("SetWindowPlacement");
+  auto gSysMenu = api<decltype(&GetSystemMenu)>("GetSystemMenu");
+  auto gEnableMenu = api<decltype(&EnableMenuItem)>("EnableMenuItem");
+  auto gPopup = api<decltype(&GetLastActivePopup)>("GetLastActivePopup");
+
+  WNDCLASSW gwc{}; gwc.lpfnWndProc = gDef; gwc.lpszClassName = L"ParityOwnedCls";
+  WNDCLASSW hwc{}; hwc.lpfnWndProc = DefWindowProcW; hwc.lpszClassName = L"ParityOwnedCls";
+  CHECK(gReg(&gwc) != 0 && RegisterClassW(&hwc) != 0);
+  HWND gw = gCreate(0, L"ParityOwnedCls", L"Init", WS_OVERLAPPEDWINDOW, 10, 20, 300, 200, 0, 0, 0, 0);
+  HWND hw = CreateWindowExW(0, L"ParityOwnedCls", L"Init", WS_OVERLAPPEDWINDOW, 10, 20, 300, 200, 0, 0, 0, 0);
+  CHECK(gw && hw);
+
+  RECT gr{}, hr{};
+  CHECK(gRect(gw, &gr) && GetWindowRect(hw, &hr));
+  CHECK((gr.right - gr.left) == (hr.right - hr.left) && (gr.bottom - gr.top) == (hr.bottom - hr.top));
+
+  WINDOWINFO gwi{}, hwi{}; gwi.cbSize = sizeof gwi; hwi.cbSize = sizeof hwi;
+  CHECK(gInfo(gw, &gwi) && GetWindowInfo(hw, &hwi));
+  CHECK(gwi.cbSize == hwi.cbSize && gwi.dwStyle == hwi.dwStyle && gwi.dwExStyle == hwi.dwExStyle &&
+        gwi.wCreatorVersion == hwi.wCreatorVersion);
+  WINDOWINFO gdwi{}, hdwi{}; gdwi.cbSize = sizeof gdwi; hdwi.cbSize = sizeof hdwi;
+  CHECK(gInfo(gDesk(), &gdwi) && GetWindowInfo(GetDesktopWindow(), &hdwi));
+  CHECK(gdwi.atomWindowType == hdwi.atomWindowType);
+
+  char gcn[32]{}, hcn[32]{};
+  CHECK(gClassA(gw, gcn, sizeof gcn) == GetClassNameA(hw, hcn, sizeof hcn) && !strcmp(gcn, hcn));
+  CHECK(gClassA(gw, gcn, 5) == GetClassNameA(hw, hcn, 5) && !strcmp(gcn, hcn));
+  CHECK(gClassA(gDesk(), gcn, sizeof gcn) == GetClassNameA(GetDesktopWindow(), hcn, sizeof hcn) && !strcmp(gcn, hcn));
+
+  CHECK(gSetTextA(gw, "Ansi Parity") == SetWindowTextA(hw, "Ansi Parity"));
+  CHECK(gTextLenA(gw) == GetWindowTextLengthA(hw));
+  CHECK(gFindW(L"parityownedcls", L"ansi parity") == gw && FindWindowW(L"parityownedcls", L"ansi parity") == hw);
+
+  HWND gc = gCreate(0, L"ParityOwnedCls", L"Child", WS_CHILD, 5, 5, 40, 20, gw, (HMENU)7, 0, 0);
+  HWND hc = CreateWindowExW(0, L"ParityOwnedCls", L"Child", WS_CHILD, 5, 5, 40, 20, hw, (HMENU)7, 0, 0);
+  CHECK(gc && hc);
+  CHECK(gFindW(L"ParityOwnedCls", L"Child") == 0 && FindWindowW(L"ParityOwnedCls", L"Child") == 0);
+  CHECK(gFindExA(gw, 0, "parityownedcls", "child") == gc && FindWindowExA(hw, 0, "parityownedcls", "child") == hc);
+  CHECK(gFindExA(gw, 0, "", "child") == 0 && FindWindowExA(hw, 0, "", "child") == 0);
+
+  CHECK(gGetCap() == GetCapture() && gGetCap() == nullptr);
+  CHECK(gPtWin(POINT{-10000, -10000}) == WindowFromPoint(POINT{-10000, -10000}));
+
+  WINDOWPLACEMENT badWp{};
+  SetLastError(0xdead);
+  BOOL gBadWp = !gSetPlace(gw, &badWp) && GetLastError() == ERROR_INVALID_PARAMETER;
+  SetLastError(0xdead);
+  BOOL hBadWp = !SetWindowPlacement(hw, &badWp) && GetLastError() == ERROR_INVALID_PARAMETER;
+  CHECK(gBadWp && hBadWp);
+  WINDOWPLACEMENT gwp{}, hwp{}; gwp.length = sizeof gwp; hwp.length = sizeof hwp;
+  CHECK(gGetPlace(gw, &gwp) && GetWindowPlacement(hw, &hwp));
+  CHECK((gwp.rcNormalPosition.right - gwp.rcNormalPosition.left) == (hwp.rcNormalPosition.right - hwp.rcNormalPosition.left));
+
+  HMENU gSys = gSysMenu(gw, FALSE), hSys = GetSystemMenu(hw, FALSE);
+  CHECK(gSys && hSys && gSysMenu(gw, FALSE) == gSys && GetSystemMenu(hw, FALSE) == hSys);
+  CHECK(gEnableMenu(gSys, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED) == EnableMenuItem(hSys, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED));
+  CHECK(gEnableMenu(gSys, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED) == EnableMenuItem(hSys, SC_CLOSE, MF_BYCOMMAND | MF_ENABLED));
+  CHECK(gSysMenu(gw, TRUE) == nullptr && GetSystemMenu(hw, TRUE) == nullptr);
+
+  CHECK(gPopup(gw) == gw && GetLastActivePopup(hw) == hw);
+  CHECK(gPopup(gDesk()) == gDesk() && GetLastActivePopup(GetDesktopWindow()) == GetDesktopWindow());
+  SetLastError(0xdead);
+  BOOL gNullPop = gPopup(nullptr) == nullptr && GetLastError() == ERROR_INVALID_WINDOW_HANDLE;
+  SetLastError(0xdead);
+  BOOL hNullPop = GetLastActivePopup(nullptr) == nullptr && GetLastError() == ERROR_INVALID_WINDOW_HANDLE;
+  CHECK(gNullPop && hNullPop);
+
+  CHECK(gDestroy(gc) && DestroyWindow(hc));
+  CHECK(gDestroy(gw) && DestroyWindow(hw));
+  CHECK(gUnreg(L"ParityOwnedCls", 0) && UnregisterClassW(L"ParityOwnedCls", 0));
+  n += 12;
+ }
+
+ // MessageBoxIndirectA and MessageBoxTimeoutA on guest uwph-u32c.dll (host Wine would block headless GUI)
+ {
+  auto gSetBox = api<void (WINAPI*)(int (WINAPI*)(LPCWSTR, LPCWSTR, UINT))>("uwph_u32c_set_message_box");
+  auto gBoxIndA = api<decltype(&MessageBoxIndirectA)>("MessageBoxIndirectA");
+  auto gBoxToA = api<int (WINAPI*)(HWND, LPCSTR, LPCSTR, UINT, WORD, DWORD)>("MessageBoxTimeoutA");
+  MSGBOXPARAMSA mbp{};
+  SetLastError(0xdead);
+  CHECK(gBoxIndA(&mbp) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+  mbp.cbSize = sizeof mbp;
+  mbp.hInstance = GetModuleHandleW(nullptr);
+  mbp.lpszText = MAKEINTRESOURCEA(1);
+  mbp.lpszCaption = "ParityCap";
+  mbp.dwStyle = MB_OKCANCEL;
+  gSetBox(parity_box_presenter);
+  CHECK(gBoxIndA(&mbp) == IDOK);
+  CHECK(gBoxToA(nullptr, "first", "ParityCap", MB_OKCANCEL, 0, 50) == IDOK);
+  gSetBox(nullptr);
+  n += 3;
+ }
+
+ return n;
+}
+
 int main() {
  module = LoadLibraryW(L"uwph-u32c.dll"); CHECK(module);
  unsigned geometry = metrics(), object = objects(), parameter = parameters(), keys = keyboard(), strings = resources();
- unsigned awareness = dpi(), touches = touch();
- printf("PASS: Wine parity: %u metrics/geometry, %u object queries, %u parameters, %u keyboard checks, %u string/keyboard-type checks, %u DPI awareness checks, %u touch checks (off-device)\n",
-        geometry, object, parameter, keys, strings, awareness, touches);
+ unsigned awareness = dpi(), touches = touch(), owned = owned_routes();
+ printf("PASS: Wine parity: %u metrics/geometry, %u object queries, %u parameters, %u keyboard checks, %u string/keyboard-type checks, %u DPI awareness checks, %u touch checks, %u owned-route checks (off-device)\n",
+        geometry, object, parameter, keys, strings, awareness, touches, owned);
 }

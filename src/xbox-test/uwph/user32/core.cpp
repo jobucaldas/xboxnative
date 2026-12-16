@@ -10,12 +10,16 @@
 #include <mutex>
 #include <atomic>
 #include <algorithm>
+#include <cstddef>
 #include <type_traits>
 #include "keymap.h"
 #include "corewindow_feed.h"
 #include "../hid/pad_device.h"
 #include "raw_input.h"
 #include "../gameinput/totals.h"
+#include "menu_state.h"
+#include "resource_strings.h"
+#include "window_placement.h"
 // The APP family this DLL compiles under (build.sh --uwp) hides several
 // desktop-only SDK declarations this record module still needs to export
 // (they are plain data layouts/constants, not calls to restricted entry
@@ -38,10 +42,11 @@
 #define ENUM_CURRENT_SETTINGS ((DWORD)-1)
 #define ENUM_REGISTRY_SETTINGS ((DWORD)-2)
 #endif
-struct WindowPlacement2 { UINT length,flags,showCmd; POINT ptMinPosition,ptMaxPosition; RECT rcNormalPosition; };
 struct RawInputDevice2 { unsigned short usUsagePage,usUsage; DWORD dwFlags; HWND hwndTarget; };
 struct RawInputDeviceList2 { HANDLE hDevice; DWORD dwType; };
 struct RawInputHeader2 { DWORD dwType,dwSize; HANDLE hDevice; UINT_PTR wParam; };
+using WindowPlacement2 = u32c_placement::WindowPlacement;
+using WindowInfo2 = u32c_placement::WindowInfo;
 static_assert(sizeof(WindowPlacement2)==44,"WINDOWPLACEMENT layout");
 static_assert(sizeof(RawInputDevice2)==16,"RAWINPUTDEVICE layout");
 static_assert(sizeof(RawInputDeviceList2)==16,"RAWINPUTDEVICELIST layout");
@@ -52,10 +57,13 @@ struct ClassW {UINT style;Proc proc;int clsExtra,wndExtra;HINSTANCE instance;HIC
 struct Create {void* param;HINSTANCE instance;HMENU menu;HWND parent;int cy,cx,y,x;LONG style;LPCWSTR title,name;DWORD ex;};
 static_assert(sizeof(ClassEx)==80 && sizeof(Create)==80,"Win64 ABI");
 struct Class {ClassEx info;std::wstring name,menu;ATOM atom;std::vector<BYTE> extra;bool ansi=false;}; // ansi: registered through RegisterClass(Ex)A
-struct Window {Class* cls;Proc proc;DWORD thread;bool alive=true,destroying=false,messageOnly=false;LONG_PTR user=0,id=0;HINSTANCE instance;HWND parent;LONG style,ex;int x,y,cx,cy;bool needSize=false;std::wstring title;std::vector<BYTE> extra;std::map<std::wstring,HANDLE> props;};
+struct Window {Class* cls;Proc proc;DWORD thread;bool alive=true,destroying=false,messageOnly=false;LONG_PTR user=0,id=0;HINSTANCE instance;HWND parent;LONG style,ex;int x,y,cx,cy;bool needSize=false;u32c_placement::PlacementState placement;HWND lastActivePopup=nullptr;std::wstring title;std::vector<BYTE> extra;std::map<std::wstring,HANDLE> props;};
 static Window* desktop;
+static LONG desktopWidth=1920,desktopHeight=1080;
 static HWND focusWindow,activeWindow,foregroundWindow,captureWindow;
 static u32c_raw_input::State rawInput;
+static u32c_menu::State menuState;
+static std::atomic<bool> ghostingDisabled{false};
 static int rawKeyboardToken,rawMouseToken;
 static void activateFirst(HWND h,Window* w);
 static std::recursive_mutex mutex;
@@ -66,7 +74,8 @@ static std::map<ATOM,Atom> atoms;
 static unsigned nextAtom=0xc000;
 static bool integer(const void* p){return ULONG_PTR(p)<=0xffff;}
 static std::wstring fold(std::wstring s){for(auto& c:s)if(c>=L'A'&&c<=L'Z')c+=32;return s;}
-static Window* window(HWND h){for(auto& w:windows)if((HWND)w.get()==h&&w->alive)return w.get();SetLastError(ERROR_INVALID_WINDOW_HANDLE);return nullptr;}
+static Window* liveWindow(HWND h){for(auto& w:windows)if((HWND)w.get()==h&&w->alive)return w.get();return nullptr;}
+static Window* window(HWND h){if(auto w=liveWindow(h))return w;SetLastError(ERROR_INVALID_WINDOW_HANDLE);return nullptr;}
 // Wine win32u find_class: a NULL instance matches any class (SDL2 registers
 // with GetModuleHandle(NULL) and creates with NULL), a global class (CS_GLOBALCLASS)
 // matches every instance, and other instances compare at 64 KiB granularity.
@@ -74,6 +83,20 @@ static bool sameInstance(HINSTANCE registered,HINSTANCE requested){auto a=ULONG_
 static Class* klass(LPCWSTR name,HINSTANCE instance){for(auto& c:classes)if((integer(name)?c->atom==LOWORD(ULONG_PTR(name)):fold(c->name)==fold(name))&&(!instance||(c->info.style&0x4000)||sameInstance(c->info.instance,instance)))return c.get();return nullptr;}
 static std::wstring key(LPCWSTR p){if(!integer(p))return L"s:"+fold(p);auto a=atoms.find(LOWORD(ULONG_PTR(p)));if(a!=atoms.end())return L"s:"+fold(a->second.name);return L"a:"+std::to_wstring(ULONG_PTR(p));}
 static std::wstring wide(LPCSTR p){if(integer(p))return {};int n=MultiByteToWideChar(CP_ACP,0,p,-1,nullptr,0);std::wstring s(n? n:1,0);if(n)MultiByteToWideChar(CP_ACP,0,p,-1,&s[0],n);s.resize(n?n-1:0);return s;}
+static std::string narrow(const std::wstring& s){if(s.empty())return {};int n=WideCharToMultiByte(CP_ACP,0,s.data(),int(s.size()),nullptr,0,nullptr,nullptr);if(n<=0)return {};std::string out(size_t(n),'\0');WideCharToMultiByte(CP_ACP,0,s.data(),int(s.size()),&out[0],n,nullptr,nullptr);return out;}
+static void clearPopupRefs(HWND h){for(auto& item:windows)if(item->lastActivePopup==h)item->lastActivePopup=nullptr;}
+static void noteWindowActivated(HWND h,Window* w){
+ if(!w||!w->alive||w==desktop||w->messageOnly||(w->style&WS_CHILD))return;
+ w->lastActivePopup=h;
+ HWND cur=w->parent;
+ for(unsigned depth=0;cur&&depth<64;++depth){
+  Window* owner=liveWindow(cur);
+  if(!owner||owner==desktop)break;
+  owner->lastActivePopup=h;
+  if(owner->style&WS_CHILD)break;
+  cur=owner->parent;
+ }
+}
 extern "C" ATOM WINAPI c_GlobalAddAtomW(LPCWSTR);
 extern "C" ATOM WINAPI c_GlobalDeleteAtom(ATOM);
 extern "C" ATOM WINAPI c_RegisterClassExW(const ClassEx* p){std::lock_guard<std::recursive_mutex> l(mutex);if(!p||p->size!=sizeof(*p)||!p->proc||integer(p->name)||!p->name[0]||p->clsExtra<0||p->wndExtra<0||p->clsExtra>4096||p->wndExtra>4096){SetLastError(ERROR_INVALID_PARAMETER);return 0;}if(klass(p->name,p->instance)){SetLastError(ERROR_CLASS_ALREADY_EXISTS);return 0;}if(classes.size()>=0x4000){SetLastError(ERROR_NOT_ENOUGH_MEMORY);return 0;}auto c=std::make_unique<Class>();c->info=*p;c->name=p->name;c->atom=c_GlobalAddAtomW(p->name);if(!c->atom)return 0;if(!integer(p->menu)){c->menu=p->menu;c->info.menu=c->menu.c_str();}c->extra.resize(p->clsExtra);ATOM a=c->atom;classes.push_back(std::move(c));return a;}
@@ -82,9 +105,9 @@ extern "C" BOOL WINAPI c_UnregisterClassW(LPCWSTR n,HINSTANCE i){std::lock_guard
 extern "C" BOOL WINAPI c_GetClassInfoExW(HINSTANCE i,LPCWSTR n,ClassEx* p){std::lock_guard<std::recursive_mutex> l(mutex);auto c=klass(n,i);if(!c||!p){SetLastError(ERROR_CLASS_DOES_NOT_EXIST);return FALSE;}*p=c->info;p->name=c->name.c_str();return TRUE;}
 extern "C" BOOL WINAPI c_DestroyWindow(HWND);
 extern "C" LRESULT WINAPI c_DefWindowProcW(HWND h,UINT m,WPARAM w,LPARAM p){std::lock_guard<std::recursive_mutex> l(mutex);auto v=window(h);if(!v)return 0;switch(m){case WM_NCCREATE:return TRUE;case u32c_raw_input::wm_input:rawInput.retire(std::uintptr_t(p));return 0;case WM_CLOSE:c_DestroyWindow(h);return 0;case WM_SETTEXT:v->title=p?(LPCWSTR)p:L"";return TRUE;case WM_GETTEXTLENGTH:return v->title.size();case WM_GETTEXT:if(!p||!w)return 0;{size_t n=std::min(size_t(w-1),v->title.size());memcpy((void*)p,v->title.data(),n*2);((WCHAR*)p)[n]=0;return n;}default:return 0;}}
-static void sendInitialSizeMove(HWND h,Window* w);static bool isFrameless(const Window* w);
-extern "C" HWND WINAPI c_CreateWindowExW(DWORD ex,LPCWSTR n,LPCWSTR title,DWORD style,int x,int y,int cx,int cy,HWND parent,HMENU menu,HINSTANCE i,void* param){std::lock_guard<std::recursive_mutex> l(mutex);auto c=klass(n,i);if(!c){SetLastError(ERROR_CANNOT_FIND_WND_CLASS);return nullptr;}bool messageOnly=parent==HWND_MESSAGE;if(messageOnly)parent=nullptr;if(parent&&!window(parent))return nullptr;if(windows.size()>=4096){SetLastError(ERROR_NOT_ENOUGH_MEMORY);return nullptr;}auto v=std::make_unique<Window>();v->cls=c;v->proc=c->info.proc;v->thread=GetCurrentThreadId();v->instance=i;v->parent=parent;v->messageOnly=messageOnly;v->id=(LONG_PTR)menu;v->style=style;v->ex=ex;v->x=x==CW_USEDEFAULT?0:x;v->y=y==CW_USEDEFAULT?0:y;v->cx=cx==CW_USEDEFAULT?640:std::max(0,cx);v->cy=cy==CW_USEDEFAULT?480:std::max(0,cy);v->title=title?title:L"";v->extra.resize(c->info.wndExtra);auto p=v.get();HWND h=(HWND)p;windows.push_back(std::move(v));Create cs{param,i,menu,parent,cy,cx,y,x,(LONG)style,title,n,ex};if(!p->proc(h,WM_NCCREATE,0,(LPARAM)&cs)){if(p->alive)p->proc(h,WM_NCDESTROY,0,0);p->alive=false;p->props.clear();return nullptr;}if(!p->alive)return nullptr;if(p->proc(h,WM_CREATE,0,(LPARAM)&cs)==-1){c_DestroyWindow(h);return nullptr;}if(p->alive){p->needSize=true;if((p->style&WS_VISIBLE)||isFrameless(p))sendInitialSizeMove(h,p);if(p->alive)activateFirst(h,p);}return p->alive?h:nullptr;}
-extern "C" BOOL WINAPI c_DestroyWindow(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w||w->destroying||w==desktop)return FALSE;if(w->thread!=GetCurrentThreadId()){SetLastError(ERROR_ACCESS_DENIED);return FALSE;}w->destroying=true;w->proc(h,WM_DESTROY,0,0);std::vector<HWND> children;for(auto& child:windows)if(child->alive&&child->parent==h&&(child->style&WS_CHILD))children.push_back((HWND)child.get());for(auto child:children)c_DestroyWindow(child);w->proc(h,WM_NCDESTROY,0,0);bool wasForeground=foregroundWindow==h;if(focusWindow==h)focusWindow=nullptr;if(activeWindow==h)activeWindow=nullptr;if(wasForeground){foregroundWindow=nullptr;activeWindow=nullptr;focusWindow=nullptr;}w->alive=false;w->props.clear();rawInput.on_destroy_window(reinterpret_cast<std::uintptr_t>(h));if(wasForeground)for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}return TRUE;}
+static void sendInitialSizeMove(HWND h,Window* w);static bool isFrameless(const Window* w);static LONG clientWidth(const Window* w);static LONG clientHeight(const Window* w);
+extern "C" HWND WINAPI c_CreateWindowExW(DWORD ex,LPCWSTR n,LPCWSTR title,DWORD style,int x,int y,int cx,int cy,HWND parent,HMENU menu,HINSTANCE i,void* param){std::lock_guard<std::recursive_mutex> l(mutex);auto c=klass(n,i);if(!c){SetLastError(ERROR_CANNOT_FIND_WND_CLASS);return nullptr;}bool messageOnly=parent==HWND_MESSAGE;if(messageOnly)parent=nullptr;if(parent&&!window(parent))return nullptr;if(windows.size()>=4096){SetLastError(ERROR_NOT_ENOUGH_MEMORY);return nullptr;}auto v=std::make_unique<Window>();v->cls=c;v->proc=c->info.proc;v->thread=GetCurrentThreadId();v->instance=i;v->parent=parent;v->messageOnly=messageOnly;v->id=(LONG_PTR)menu;v->style=style;v->ex=ex;v->x=x==CW_USEDEFAULT?0:x;v->y=y==CW_USEDEFAULT?0:y;v->cx=cx==CW_USEDEFAULT?640:std::max(0,cx);v->cy=cy==CW_USEDEFAULT?480:std::max(0,cy);v->placement.init(v->x,v->y,v->cx,v->cy,DWORD(v->style));v->title=title?title:L"";v->extra.resize(c->info.wndExtra);auto p=v.get();HWND h=(HWND)p;windows.push_back(std::move(v));Create cs{param,i,menu,parent,cy,cx,y,x,(LONG)style,title,n,ex};if(!p->proc(h,WM_NCCREATE,0,(LPARAM)&cs)){if(p->alive)p->proc(h,WM_NCDESTROY,0,0);p->alive=false;p->props.clear();return nullptr;}if(!p->alive)return nullptr;if(p->proc(h,WM_CREATE,0,(LPARAM)&cs)==-1){c_DestroyWindow(h);return nullptr;}if(p->alive){p->needSize=true;if((p->style&WS_VISIBLE)||isFrameless(p))sendInitialSizeMove(h,p);if(p->alive){if(p->style&WS_VISIBLE)noteWindowActivated(h,p);activateFirst(h,p);}}return p->alive?h:nullptr;}
+extern "C" BOOL WINAPI c_DestroyWindow(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w||w->destroying||w==desktop)return FALSE;if(w->thread!=GetCurrentThreadId()){SetLastError(ERROR_ACCESS_DENIED);return FALSE;}w->destroying=true;w->proc(h,WM_DESTROY,0,0);std::vector<HWND> children;for(auto& child:windows)if(child->alive&&child->parent==h&&(child->style&WS_CHILD))children.push_back((HWND)child.get());for(auto child:children)c_DestroyWindow(child);w->proc(h,WM_NCDESTROY,0,0);bool wasForeground=foregroundWindow==h;if(focusWindow==h)focusWindow=nullptr;if(activeWindow==h)activeWindow=nullptr;if(captureWindow==h)captureWindow=nullptr;if(wasForeground){foregroundWindow=nullptr;activeWindow=nullptr;focusWindow=nullptr;}w->alive=false;w->props.clear();clearPopupRefs(h);menuState.on_destroy_window(reinterpret_cast<std::uintptr_t>(h));rawInput.on_destroy_window(reinterpret_cast<std::uintptr_t>(h));if(wasForeground)for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}return TRUE;}
 static LONG_PTR value(Window* w,int index,size_t size,bool set,LONG_PTR v){LONG_PTR old=0;if(size==sizeof(LONG)&&(index==GWLP_WNDPROC||index==GWLP_HINSTANCE||index==GWLP_HWNDPARENT)){SetLastError(ERROR_INVALID_INDEX);return 0;}if(index>=0){if(size_t(index)>w->extra.size()||size>w->extra.size()-index){SetLastError(ERROR_INVALID_INDEX);return 0;}memcpy(&old,w->extra.data()+index,size);if(set)memcpy(w->extra.data()+index,&v,size);return old;}switch(index){case GWLP_USERDATA:old=w->user;if(set)w->user=v;break;case GWLP_WNDPROC:old=(LONG_PTR)w->proc;if(set)w->proc=(Proc)v;break;case GWLP_HINSTANCE:old=(LONG_PTR)w->instance;if(set)w->instance=(HINSTANCE)v;break;case GWLP_ID:old=w->id;if(set)w->id=v;break;case GWLP_HWNDPARENT:old=(LONG_PTR)w->parent;if(set){if(v&&!window((HWND)v))return 0;w->parent=(HWND)v;}break;case GWL_STYLE:old=w->style;if(set)w->style=(LONG)v;break;case GWL_EXSTYLE:old=w->ex;if(set)w->ex=(LONG)v;break;default:SetLastError(ERROR_INVALID_INDEX);}return old;}
 extern "C" LONG_PTR WINAPI c_GetWindowLongPtrW(HWND h,int n){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return w?value(w,n,sizeof(LONG_PTR),false,0):0;}
 extern "C" LONG_PTR WINAPI c_SetWindowLongPtrW(HWND h,int n,LONG_PTR v){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);return w?value(w,n,sizeof(LONG_PTR),true,v):0;}
@@ -94,7 +117,55 @@ extern "C" BOOL WINAPI c_IsWindow(HWND h){std::lock_guard<std::recursive_mutex> 
 extern "C" HWND WINAPI c_GetParent(HWND h){return (HWND)c_GetWindowLongPtrW(h,GWLP_HWNDPARENT);}
 extern "C" BOOL WINAPI c_IsIconic(HWND h){return (c_GetWindowLongW(h,GWL_STYLE)&WS_MINIMIZE)!=0;}
 extern "C" BOOL WINAPI c_IsWindowVisible(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);for(unsigned depth=0;h&&depth<4096;++depth){auto w=window(h);if(!w||!(w->style&WS_VISIBLE))return FALSE;if(!(w->style&WS_CHILD))return TRUE;h=w->parent;}return FALSE;}
-extern "C" BOOL WINAPI c_ShowWindow(HWND h,int cmd){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return FALSE;BOOL old=(w->style&WS_VISIBLE)!=0;if(cmd==SW_HIDE)w->style&=~WS_VISIBLE;else w->style|=WS_VISIBLE;if(cmd==SW_MINIMIZE||cmd==SW_SHOWMINIMIZED)w->style|=WS_MINIMIZE;if(cmd==SW_RESTORE)w->style&=~(WS_MINIMIZE|WS_MAXIMIZE);if(cmd!=SW_HIDE&&w->needSize&&w->alive)sendInitialSizeMove(h,w);if(cmd==SW_HIDE&&foregroundWindow==h){foregroundWindow=activeWindow=focusWindow=nullptr;for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}}if(cmd!=SW_HIDE&&cmd!=SW_MINIMIZE&&cmd!=SW_SHOWMINIMIZED&&cmd!=SW_SHOWNOACTIVATE&&cmd!=SW_SHOWMINNOACTIVE&&cmd!=SW_SHOWNA)activateFirst(h,w);return old;}
+extern "C" BOOL WINAPI c_ShowWindow(HWND h,int cmd){
+ std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return FALSE;
+ BOOL old=(w->style&WS_VISIBLE)!=0;
+ if(cmd==SW_HIDE){w->style&=~WS_VISIBLE;clearPopupRefs(h);}
+ else if(cmd==SW_MINIMIZE||cmd==SW_SHOWMINIMIZED||cmd==SW_SHOWMINNOACTIVE||cmd==u32c_placement::sw_forceminimize){
+  w->placement.note_rect(w->x,w->y,w->cx,w->cy,DWORD(w->style));
+  if(w->style&WS_MAXIMIZE)w->placement.flags|=u32c_placement::wpf_restoretomaximized;
+  else w->placement.flags&=~u32c_placement::wpf_restoretomaximized;
+  w->style=(w->style&~WS_MAXIMIZE)|WS_MINIMIZE|WS_VISIBLE;
+ } else if(cmd==SW_SHOWMAXIMIZED){
+  const int oldX=w->x,oldY=w->y,oldCx=w->cx,oldCy=w->cy;
+  w->placement.note_rect(w->x,w->y,w->cx,w->cy,DWORD(w->style));
+  w->placement.flags&=~u32c_placement::wpf_restoretomaximized;
+  w->style=(w->style&~WS_MINIMIZE)|WS_MAXIMIZE|WS_VISIBLE;
+  w->x=0;w->y=0;w->cx=desktopWidth;w->cy=desktopHeight;
+  if(!w->needSize&&w->alive){
+   if(w->x!=oldX||w->y!=oldY)w->proc(h,WM_MOVE,0,MAKELPARAM(w->x,w->y));
+   if((w->cx!=oldCx||w->cy!=oldCy)&&w->alive)w->proc(h,WM_SIZE,SIZE_MAXIMIZED,MAKELPARAM(clientWidth(w),clientHeight(w)));
+  }
+ } else if(cmd==SW_RESTORE||cmd==SW_SHOWNORMAL){
+  if(cmd==SW_SHOWNORMAL)w->placement.flags&=~u32c_placement::wpf_restoretomaximized;
+  if(w->style&(WS_MINIMIZE|WS_MAXIMIZE)){
+   const int oldX=w->x,oldY=w->y,oldCx=w->cx,oldCy=w->cy;
+   if((w->style&WS_MINIMIZE)&&(w->placement.flags&u32c_placement::wpf_restoretomaximized)){
+    w->style=(w->style&~WS_MINIMIZE)|WS_MAXIMIZE|WS_VISIBLE;
+    w->x=0;w->y=0;w->cx=desktopWidth;w->cy=desktopHeight;
+   } else {
+    w->style=(w->style&~(WS_MINIMIZE|WS_MAXIMIZE))|WS_VISIBLE;
+    w->x=w->placement.normalRect.left;w->y=w->placement.normalRect.top;
+    w->cx=std::max<LONG>(0,w->placement.normalRect.right-w->placement.normalRect.left);
+    w->cy=std::max<LONG>(0,w->placement.normalRect.bottom-w->placement.normalRect.top);
+   }
+   if(!w->needSize&&w->alive){
+    if(w->x!=oldX||w->y!=oldY)w->proc(h,WM_MOVE,0,MAKELPARAM(w->x,w->y));
+    if((w->cx!=oldCx||w->cy!=oldCy)&&w->alive){
+     WPARAM kind=(w->style&WS_MAXIMIZE)?SIZE_MAXIMIZED:SIZE_RESTORED;
+     w->proc(h,WM_SIZE,kind,MAKELPARAM(clientWidth(w),clientHeight(w)));
+    }
+   }
+  } else w->style|=WS_VISIBLE;
+ } else w->style|=WS_VISIBLE;
+ if(cmd!=SW_HIDE&&w->needSize&&w->alive)sendInitialSizeMove(h,w);
+ if(cmd==SW_HIDE&&foregroundWindow==h){foregroundWindow=activeWindow=focusWindow=nullptr;for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}}
+ if(cmd!=SW_HIDE&&cmd!=SW_MINIMIZE&&cmd!=SW_SHOWMINIMIZED&&cmd!=SW_SHOWNOACTIVATE&&cmd!=SW_SHOWMINNOACTIVE&&cmd!=SW_SHOWNA&&cmd!=u32c_placement::sw_forceminimize){
+  noteWindowActivated(h,w);
+  activateFirst(h,w);
+ }
+ return old;
+}
 // The nonclient frame a window's style implies, exactly what AdjustWindowRectEx
 // adds (a top-level window with an HMENU id has a menu bar): the client area is
 // the window rect minus it, as on Windows. Games size their window as
@@ -123,8 +194,9 @@ static void sendInitialSizeMove(HWND h,Window* w){
 // foreground window (Slime Rancher), and nothing else here ever activates one.
 static void activateFirst(HWND h,Window* w){
  if(!w->alive||w==desktop||w->messageOnly||(w->style&(WS_CHILD|WS_MINIMIZE))||!(w->style&WS_VISIBLE)||(w->ex&(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW)))return;
- if(foregroundWindow&&window(foregroundWindow))return;
+ if(foregroundWindow&&liveWindow(foregroundWindow))return;
  foregroundWindow=activeWindow=focusWindow=h;
+ noteWindowActivated(h,w);
  w->proc(h,WM_ACTIVATEAPP,TRUE,GetCurrentThreadId());
  if(w->alive)w->proc(h,WM_ACTIVATE,WA_ACTIVE,0);
  if(w->alive)w->proc(h,WM_SETFOCUS,0,0);
@@ -205,12 +277,11 @@ extern "C" BOOL WINAPI c_IsDialogMessageA(HWND,LPMSG){return FALSE;}
 extern "C" BOOL WINAPI c_CheckDlgButton(HWND h,int id,UINT check){HWND item=c_GetDlgItem(h,id);if(!item)return FALSE;c_SendMessageW(item,BM_SETCHECK,check,0);return TRUE;}
 extern "C" UINT WINAPI c_IsDlgButtonChecked(HWND h,int id){HWND item=c_GetDlgItem(h,id);return item?(UINT)c_SendMessageW(item,BM_GETCHECK,0,0):0;}
 extern "C" BOOL WINAPI c_SetDlgItemTextW(HWND h,int id,LPCWSTR s){return c_SetWindowTextW(c_GetDlgItem(h,id),s);}
-extern "C" BOOL WINAPI c_MoveWindow(HWND h,int x,int y,int cx,int cy,BOOL){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return FALSE;w->x=x;w->y=y;w->cx=std::max(0,cx);w->cy=std::max(0,cy);w->proc(h,WM_MOVE,0,MAKELPARAM(x,y));if(w->alive)w->proc(h,WM_SIZE,SIZE_RESTORED,MAKELPARAM(clientWidth(w),clientHeight(w)));return TRUE;}
+extern "C" BOOL WINAPI c_MoveWindow(HWND h,int x,int y,int cx,int cy,BOOL){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return FALSE;w->x=x;w->y=y;w->cx=std::max(0,cx);w->cy=std::max(0,cy);w->placement.note_rect(w->x,w->y,w->cx,w->cy,DWORD(w->style));w->proc(h,WM_MOVE,0,MAKELPARAM(x,y));if(w->alive)w->proc(h,WM_SIZE,SIZE_RESTORED,MAKELPARAM(clientWidth(w),clientHeight(w)));return TRUE;}
 extern "C" BOOL WINAPI c_InflateRect(RECT* r,int x,int y){if(!r)return FALSE;r->left-=x;r->top-=y;r->right+=x;r->bottom+=y;return TRUE;}
 extern "C" BOOL WINAPI c_UnionRect(RECT* d,const RECT* a,const RECT* b){if(!d||!a||!b)return FALSE;RECT x=*a,y=*b;if(c_IsRectEmpty(&x)){*d=c_IsRectEmpty(&y)?RECT{}:y;}else if(c_IsRectEmpty(&y))*d=x;else *d={std::min(x.left,y.left),std::min(x.top,y.top),std::max(x.right,y.right),std::max(x.bottom,y.bottom)};return !c_IsRectEmpty(d);}
 // One virtual desktop/monitor record. Dimensions are supplied by the launcher;
 // these APIs describe records only and never create or query a native window.
-static LONG desktopWidth=1920,desktopHeight=1080;
 
 static int monitorToken;
 struct MonitorInfo {DWORD size;RECT monitor,work;DWORD flags;};
@@ -244,8 +315,9 @@ extern "C" HWND WINAPI c_GetFocus(){std::lock_guard<std::recursive_mutex> l(mute
 extern "C" HWND WINAPI c_SetFocus(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);HWND old=c_GetFocus();if(!h){focusWindow=nullptr;return old;}auto w=window(h);if(!w)return nullptr;if(w->thread!=GetCurrentThreadId()){SetLastError(ERROR_ACCESS_DENIED);return nullptr;}focusWindow=h;return old;}
 extern "C" HWND WINAPI c_GetActiveWindow(){std::lock_guard<std::recursive_mutex> l(mutex);return activeWindow&&window(activeWindow)?activeWindow:nullptr;}
 extern "C" HWND WINAPI c_GetForegroundWindow(){std::lock_guard<std::recursive_mutex> l(mutex);return foregroundWindow&&window(foregroundWindow)?foregroundWindow:nullptr;}
-extern "C" BOOL WINAPI c_SetForegroundWindow(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return FALSE;foregroundWindow=h;activeWindow=h;return TRUE;}
-extern "C" HWND WINAPI c_SetCapture(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return nullptr;HWND old=captureWindow;captureWindow=h;return old;}
+extern "C" BOOL WINAPI c_SetForegroundWindow(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return FALSE;foregroundWindow=h;activeWindow=h;noteWindowActivated(h,w);return TRUE;}
+extern "C" HWND WINAPI c_GetCapture(){std::lock_guard<std::recursive_mutex> l(mutex);return captureWindow&&liveWindow(captureWindow)?captureWindow:nullptr;}
+extern "C" HWND WINAPI c_SetCapture(HWND h){std::lock_guard<std::recursive_mutex> l(mutex);auto w=window(h);if(!w)return nullptr;HWND old=liveWindow(captureWindow)?captureWindow:nullptr;captureWindow=h;return old;}
 extern "C" BOOL WINAPI c_ReleaseCapture(){std::lock_guard<std::recursive_mutex> l(mutex);captureWindow=nullptr;return TRUE;}
 static void clampToClip(POINT& p){if(hasClip){if(p.x<clipRectV.left)p.x=clipRectV.left;if(p.x>=clipRectV.right)p.x=clipRectV.right-1;if(p.y<clipRectV.top)p.y=clipRectV.top;if(p.y>=clipRectV.bottom)p.y=clipRectV.bottom-1;}}
 extern "C" BOOL WINAPI c_ClipCursor(const RECT* r){std::lock_guard<std::recursive_mutex> l(mutex);if(r){if(r->left>r->right||r->top>r->bottom){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}clipRectV=*r;hasClip=true;clampToClip(cursorPosRef());}else hasClip=false;return TRUE;}
@@ -298,9 +370,51 @@ extern "C" BOOL WINAPI c_GetWindowPlacement(HWND h,WindowPlacement2* wp){
  std::lock_guard<std::recursive_mutex> l(mutex);
  auto w=window(h);if(!w)return FALSE;
  if(!wp||wp->length!=sizeof(WindowPlacement2)){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
- wp->flags=0;wp->showCmd=(w->style&WS_MINIMIZE)?SW_SHOWMINIMIZED:(w->style&WS_MAXIMIZE)?SW_SHOWMAXIMIZED:(w->style&WS_VISIBLE)?SW_SHOWNORMAL:SW_HIDE;
- wp->ptMinPosition={0,0};wp->ptMaxPosition={-1,-1};
- c_GetWindowRect(h,&wp->rcNormalPosition);
+ w->placement.fill(*wp,DWORD(w->style));
+ return TRUE;
+}
+extern "C" BOOL WINAPI c_SetWindowPlacement(HWND h,const WindowPlacement2* wp){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ auto w=window(h);if(!w)return FALSE;
+ if(!wp||wp->length!=sizeof(WindowPlacement2)){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+ const int oldX=w->x,oldY=w->y,oldCx=w->cx,oldCy=w->cy;
+ std::uint32_t style=static_cast<std::uint32_t>(w->style);
+ w->placement.apply(*wp,desktopWidth,desktopHeight,w->x,w->y,w->cx,w->cy,style);
+ w->style=static_cast<LONG>(style);
+ if((w->style&WS_VISIBLE)&&w->needSize&&w->alive)sendInitialSizeMove(h,w);
+ else {
+  if((w->x!=oldX||w->y!=oldY)&&w->alive)w->proc(h,WM_MOVE,0,MAKELPARAM(w->x,w->y));
+  if((w->cx!=oldCx||w->cy!=oldCy)&&w->alive){
+   WPARAM kind=(w->style&WS_MINIMIZE)?SIZE_MINIMIZED:(w->style&WS_MAXIMIZE)?SIZE_MAXIMIZED:SIZE_RESTORED;
+   w->proc(h,WM_SIZE,kind,MAKELPARAM(clientWidth(w),clientHeight(w)));
+  }
+ }
+ if(wp->showCmd==SW_HIDE){
+  clearPopupRefs(h);
+  if(foregroundWindow==h){foregroundWindow=activeWindow=focusWindow=nullptr;for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}}
+ } else if(wp->showCmd!=SW_MINIMIZE&&wp->showCmd!=SW_SHOWMINIMIZED&&wp->showCmd!=SW_SHOWNOACTIVATE&&wp->showCmd!=SW_SHOWMINNOACTIVE&&wp->showCmd!=SW_SHOWNA&&wp->showCmd!=u32c_placement::sw_forceminimize&&w->alive){
+  noteWindowActivated(h,w);
+  activateFirst(h,w);
+ }
+ return TRUE;
+}
+extern "C" BOOL WINAPI c_GetWindowInfo(HWND h,WindowInfo2* pwi){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ auto w=window(h);if(!w)return FALSE;
+ if(!pwi){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+ LONG wx=0,wy=0,cx=0,cy=0;
+ if(!origin(h,wx,wy,false)||!origin(h,cx,cy,true))return FALSE;
+ RECT f=frame(w);
+ pwi->cbSize=sizeof(WindowInfo2);
+ pwi->rcWindow={wx,wy,wx+w->cx,wy+w->cy};
+ pwi->rcClient={cx,cy,cx+clientWidth(w),cy+clientHeight(w)};
+ pwi->dwStyle=DWORD(w->style);
+ pwi->dwExStyle=DWORD(w->ex);
+ pwi->dwWindowStatus=(activeWindow==h)?1u:0u;
+ pwi->cxWindowBorders=UINT(f.left);
+ pwi->cyWindowBorders=UINT(f.bottom);
+ pwi->atomWindowType=w->cls?w->cls->atom:ATOM(0x8001);
+ pwi->wCreatorVersion=0x0400;
  return TRUE;
 }
 extern "C" BOOL WINAPI c_RegisterRawInputDevices(const RawInputDevice2* devices,UINT count,UINT size){
@@ -437,48 +551,29 @@ extern "C" HKL WINAPI c_GetKeyboardLayout(DWORD){return (HKL)(ULONG_PTR)0x040904
 extern "C" int WINAPI c_GetKeyboardType(int type){return type==0?4:type==2?12:0;}
 // String tables come straight from the module's resource directory, so this
 // serves images Play mapped itself as well as system modules.
-static const IMAGE_RESOURCE_DIRECTORY_ENTRY* resourceEntry(const BYTE* base,size_t size,DWORD rva,WORD id,bool any){
- if(rva>size||size-rva<sizeof(IMAGE_RESOURCE_DIRECTORY))return nullptr;
- auto dir=(const IMAGE_RESOURCE_DIRECTORY*)(base+rva);
- size_t n=size_t(dir->NumberOfNamedEntries)+dir->NumberOfIdEntries;
- if((size-rva-sizeof *dir)/sizeof(IMAGE_RESOURCE_DIRECTORY_ENTRY)<n)return nullptr;
- auto e=(const IMAGE_RESOURCE_DIRECTORY_ENTRY*)(dir+1);
- for(size_t i=0;i<n;++i)if(!e[i].NameIsString&&(any||e[i].Id==id))return &e[i];
- return nullptr;
-}
-static bool stringResource(HINSTANCE h,UINT id,const WCHAR*& text,size_t& length){
- auto base=(const BYTE*)(h?h:GetModuleHandleW(nullptr));if(!base)return false;
- auto dos=(const IMAGE_DOS_HEADER*)base;if(dos->e_magic!=IMAGE_DOS_SIGNATURE||dos->e_lfanew<=0||dos->e_lfanew>0x10000)return false;
- auto nt=(const IMAGE_NT_HEADERS64*)(base+dos->e_lfanew);
- if(nt->Signature!=IMAGE_NT_SIGNATURE||nt->OptionalHeader.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC)return false;
- const size_t size=nt->OptionalHeader.SizeOfImage;
- auto d=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_RESOURCE];
- if(!d.VirtualAddress||d.VirtualAddress>=size)return false;
- const DWORD root=d.VirtualAddress;
- auto type=resourceEntry(base,size,root,6/*RT_STRING*/,false);if(!type||!type->DataIsDirectory)return false;
- auto block=resourceEntry(base,size,root+type->OffsetToDirectory,WORD((id>>4)+1),false);if(!block||!block->DataIsDirectory)return false;
- const DWORD languages=root+block->OffsetToDirectory;
- auto language=resourceEntry(base,size,languages,0,false);              // neutral
- if(!language)language=resourceEntry(base,size,languages,0x409,false);  // en-US
- if(!language)language=resourceEntry(base,size,languages,0,true);
- if(!language||language->DataIsDirectory)return false;
- const size_t at=size_t(root)+language->OffsetToData;
- if(at>size||size-at<sizeof(IMAGE_RESOURCE_DATA_ENTRY))return false;
- auto data=(const IMAGE_RESOURCE_DATA_ENTRY*)(base+at);
- if(data->OffsetToData>size||size-data->OffsetToData<data->Size)return false;
- auto p=(const WCHAR*)(base+data->OffsetToData),end=p+data->Size/sizeof(WCHAR);
- for(UINT i=0;i<(id&15);++i){if(p>=end||size_t(end-p-1)<*p)return false;p+=1+*p;}
- if(p>=end||size_t(end-p-1)<*p)return false;
- text=p+1;length=*p;return true;
+static bool stringResource(HINSTANCE h,UINT id,u32c_resources::StringView& out){
+ auto base=(const std::uint8_t*)(h?h:GetModuleHandleW(nullptr));
+ return u32c_resources::find_string(base,LOWORD(id),out);
 }
 // As Wine: a missing or empty string yields "" (and 0).
 extern "C" int WINAPI c_LoadStringW(HINSTANCE h,UINT id,LPWSTR buffer,int max){
  if(!buffer||max<0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
- const WCHAR* text=nullptr;size_t length=0;
- if(!stringResource(h,LOWORD(id),text,length)){if(max>0)buffer[0]=0;SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);return 0;}
- if(!max){*(const WCHAR**)buffer=text;return int(length);}   // read-only pointer into the string table
- if(!length){buffer[0]=0;return 0;}
- const size_t n=std::min(length,size_t(max-1));memcpy(buffer,text,n*sizeof(WCHAR));buffer[n]=0;return int(n);
+ u32c_resources::StringView sv{};
+ if(!stringResource(h,id,sv)){if(max>0)buffer[0]=0;SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);return 0;}
+ const WCHAR* text=reinterpret_cast<const WCHAR*>(sv.bytes);
+ if(!max){*(const WCHAR**)buffer=text;return int(sv.length);}   // read-only pointer into the string table
+ if(!sv.length){buffer[0]=0;return 0;}
+ const size_t n=std::min(sv.length,size_t(max-1));memcpy(buffer,text,n*sizeof(WCHAR));buffer[n]=0;return int(n);
+}
+extern "C" int WINAPI c_LoadStringA(HINSTANCE h,UINT id,LPSTR buffer,int max){
+ if(!buffer||max<=0){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
+ u32c_resources::StringView sv{};
+ if(!stringResource(h,id,sv)){buffer[0]=0;SetLastError(ERROR_RESOURCE_NAME_NOT_FOUND);return 0;}
+ if(!sv.length||max==1){buffer[0]=0;return 0;}
+ std::wstring text(sv.length,L'\0');
+ memcpy(&text[0],sv.bytes,sv.length*sizeof(WCHAR));
+ std::string ansi=narrow(text);
+ const size_t n=std::min(ansi.size(),size_t(max-1));memcpy(buffer,ansi.data(),n);buffer[n]=0;return int(n);
 }
 extern "C" BOOL WINAPI c_GetKeyboardLayoutNameW(LPWSTR name){if(!name)return FALSE;wcscpy(name,L"00000409");return TRUE;}
 #include "map_char.h"
@@ -515,6 +610,19 @@ extern "C" int WINAPI c_ToUnicode(UINT vk,UINT,const BYTE* state,LPWSTR buf,int 
  ch=u32c_unicode::punctuation_case(u32c_unicode::letter_case(ch,state),state);
  buf[0]=(WCHAR)(unsigned char)ch;if(bufSize>1)buf[1]=0;return 1;
 }
+extern "C" int WINAPI c_ToAscii(UINT vk,UINT scan,const BYTE* state,LPWORD out,UINT flags){
+ if(!out||(scan&0x8000))return 0;
+ WCHAR wbuf[2]{};
+ int n=c_ToUnicode(vk,scan,state,wbuf,2,flags);
+ if(n<=0)return n;
+ char abuf[4]{};
+ int bytes=WideCharToMultiByte(CP_ACP,0,wbuf,n,abuf,int(sizeof(abuf)),nullptr,nullptr);
+ if(bytes<=0)return 0;
+ if(bytes==1){*out=WORD(BYTE(abuf[0]));return 1;}
+ *out=WORD(BYTE(abuf[0]))|(WORD(BYTE(abuf[1]))<<8);
+ return 2;
+}
+extern "C" int WINAPI c_ToAsciiEx(UINT vk,UINT scan,const BYTE* state,LPWORD out,UINT flags,HKL){return c_ToAscii(vk,scan,state,out,flags);}
 
 // ---- batch 2: clipboard, timers/tracking bookkeeping, dialog/message helpers,
 // simple metrics and non-pump window geometry. No GDI/paint backend exists, so
@@ -638,9 +746,10 @@ extern "C" BOOL WINAPI c_SetWindowPos(HWND h,HWND,int x,int y,int cx,int cy,UINT
  LONG nx=(flags&SWP_NOMOVE)?w->x:x, ny=(flags&SWP_NOMOVE)?w->y:y;
  LONG ncx=(flags&SWP_NOSIZE)?w->cx:std::max(0,cx), ncy=(flags&SWP_NOSIZE)?w->cy:std::max(0,cy);
  bool moved=nx!=w->x||ny!=w->y, sized=ncx!=w->cx||ncy!=w->cy;
- w->x=nx;w->y=ny;w->cx=ncx;w->cy=ncy;
+  w->x=nx;w->y=ny;w->cx=ncx;w->cy=ncy;
+ w->placement.note_rect(w->x,w->y,w->cx,w->cy,DWORD(w->style));
  if(flags&SWP_SHOWWINDOW)w->style|=WS_VISIBLE;
- if(flags&SWP_HIDEWINDOW)w->style&=~WS_VISIBLE;
+ if(flags&SWP_HIDEWINDOW){w->style&=~WS_VISIBLE;clearPopupRefs(h);}
  // No z-order tracking (insertAfter ignored), same limitation as EnumWindows.
  // The first show of a never-sized window gets one initial size/move pair;
  // don't also send the geometry-change pair in the same call.
@@ -649,7 +758,7 @@ extern "C" BOOL WINAPI c_SetWindowPos(HWND h,HWND,int x,int y,int cx,int cy,UINT
  if(!initial&&sized&&w->alive)w->proc(h,WM_SIZE,SIZE_RESTORED,MAKELPARAM(clientWidth(w),clientHeight(w)));
  if(initial&&w->alive)sendInitialSizeMove(h,w);
  if(flags&SWP_HIDEWINDOW&&foregroundWindow==h){foregroundWindow=activeWindow=focusWindow=nullptr;for(auto& candidate:windows)if(candidate->alive){activateFirst((HWND)candidate.get(),candidate.get());if(foregroundWindow)break;}}
- if((flags&SWP_SHOWWINDOW)&&!(flags&SWP_NOACTIVATE)&&w->alive)activateFirst(h,w);
+ if((flags&SWP_SHOWWINDOW)&&!(flags&SWP_NOACTIVATE)&&w->alive){noteWindowActivated(h,w);activateFirst(h,w);}
  return TRUE;
 }
 extern "C" BOOL WINAPI c_ValidateRect(HWND h,const RECT*){std::lock_guard<std::recursive_mutex> l(mutex);return window(h)!=nullptr;} // no invalid-region tracking: nothing to validate, trivially honest.
@@ -903,6 +1012,18 @@ extern "C" BOOL WINAPI uwph_u32c_raw_mouse(HWND target,LONG dx,LONG dy,USHORT bu
 #if WINAPI_FAMILY_PARTITION(WINAPI_PARTITION_DESKTOP)
 static_assert(std::is_same<decltype(&c_IsWindowEnabled),decltype(&IsWindowEnabled)>::value,"IsWindowEnabled signature");
 static_assert(std::is_same<decltype(&c_GetWindowTextA),decltype(&GetWindowTextA)>::value,"GetWindowTextA signature");
+static_assert(sizeof(WindowInfo2)==sizeof(WINDOWINFO)&&
+ offsetof(WindowInfo2,rcWindow)==offsetof(WINDOWINFO,rcWindow)&&
+ offsetof(WindowInfo2,rcClient)==offsetof(WINDOWINFO,rcClient)&&
+ offsetof(WindowInfo2,dwStyle)==offsetof(WINDOWINFO,dwStyle)&&
+ offsetof(WindowInfo2,dwWindowStatus)==offsetof(WINDOWINFO,dwWindowStatus)&&
+ offsetof(WindowInfo2,atomWindowType)==offsetof(WINDOWINFO,atomWindowType),"WINDOWINFO layout");
+static_assert(sizeof(WindowPlacement2)==sizeof(WINDOWPLACEMENT)&&
+ offsetof(WindowPlacement2,showCmd)==offsetof(WINDOWPLACEMENT,showCmd)&&
+ offsetof(WindowPlacement2,rcNormalPosition)==offsetof(WINDOWPLACEMENT,rcNormalPosition),"WINDOWPLACEMENT layout");
+static_assert(std::is_same<decltype(&c_GetCapture),decltype(&GetCapture)>::value,"GetCapture signature");
+static_assert(std::is_same<decltype(&c_LoadStringA),decltype(&LoadStringA)>::value,"LoadStringA signature");
+static_assert(std::is_same<decltype(&c_ToAscii),decltype(&ToAscii)>::value,"ToAscii signature");
 #endif
 #include "window_tree.h"
 } // namespace u32c
