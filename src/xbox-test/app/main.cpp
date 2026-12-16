@@ -2888,7 +2888,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         vSize = app_models::detail_size_text(
             m_dInst.installed, m_dInst.bytes, down, g_dl.done, g_dl.total,
             si != nullptr, st, si && si->want_depot,
-            si ? (int)si->depot : 0, si ? si->depot_bytes : 0,
+            si ? si->depot.load() : 0, si ? si->depot_bytes.load() : uint64_t(0),
             installing ? si->download_size : std::string());
         vLoc = app_models::detail_location(m_dInst.installed, m_dInst.root, m_roots);
         vUpdated = "Not tracked";   // no install-timestamp marker exists yet
