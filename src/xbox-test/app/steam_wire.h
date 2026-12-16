@@ -41,6 +41,12 @@ struct Vdf {
     std::string str(std::initializer_list<const char*> p, const std::string& d = "") const { const Vdf* c = at(p); return c && !c->obj ? c->val : d; }
 };
 inline bool vdf_tok(const std::string& s, size_t& i, std::string& tok, int& kind) {   // kind: 0 string, 1 '{', 2 '}'
+    if (i == 0 && s.size() >= 3 &&
+        static_cast<unsigned char>(s[0]) == 0xEF &&
+        static_cast<unsigned char>(s[1]) == 0xBB &&
+        static_cast<unsigned char>(s[2]) == 0xBF) {
+        i = 3;
+    }
     for (;;) {
         while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == 0)) i++;
         if (i + 1 < s.size() && s[i] == '/' && s[i + 1] == '/') { while (i < s.size() && s[i] != '\n') i++; continue; }

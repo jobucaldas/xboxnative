@@ -10,6 +10,7 @@ talking to the console. `./xn --help` lists everything.
 | `./xn check` | Runs the offline steps of `.github/workflows/ci.yml`: shell syntax, Python compile, unit tests, C++ tests, secret/binary guards. | `bash git python3 node c++` |
 | `./xn build` | Builds the launcher package, `src/xbox-test/app/out/xbtest.msix`, signed with a throwaway local test certificate. | the launcher build toolchain (see [README](../README.md#build)) |
 | `./xn local` | `check`, then `build`: everything that needs no console. | both of the above |
+| `./xn ui` | Runs the launcher UI natively on PC via SDL3 or renders headless screenshots | `bash c++` and SDL3 (or SDL2) |
 | `./xn console` | Builds, bumps the version, signs, installs on the console, launches, runs the launcher self-test, collects logs, prints PASS or FAIL. | the build toolchain, a console, `.env` |
 
 ## Check (no console)
@@ -56,6 +57,18 @@ The Mesa and FNA native builds need a UCRT-flavoured MinGW toolchain; if the def
 `PLAY_LAYOUT_ONLY=1` stops after populating `src/xbox-test/app/out/layout`; the default build still performs its normal
 certificate and MSIX packaging steps. The runtime script resolves `libgcc.a` from the installed MinGW GCC before
 trying its fallback layouts.
+
+## PC UI runner
+
+```sh
+./xn ui                                               # interactive SDL3 window with demo catalog
+./xn ui --steam-local                                 # read-only local Steam apps (no account data)
+./xn ui --headless --script "down,right,a,g,b" --out-dir out/ui-shots
+```
+
+`ui` builds `src/xbox-test/app/tools/ui-pc.cpp` against `out/ui-assets` and SDL3 (falling back to SDL2). Local Steam
+loading reads `steamapps/libraryfolders.vdf`, `appmanifest_*.acf` app names and sizes, and cover file paths under
+`appcache/librarycache` without reading account files or SteamIDs.
 
 ## Console
 
