@@ -16,6 +16,7 @@ static_assert(std::is_same<decltype(&::PathGetCharTypeW), UINT (WINAPI*)(WCHAR)>
 static_assert(std::is_same<decltype(&::PathRemoveExtensionW), void (WINAPI*)(LPWSTR)>::value, "PathRemoveExtensionW");
 static_assert(std::is_same<decltype(&::PathRenameExtensionW), BOOL (WINAPI*)(LPWSTR, LPCWSTR)>::value, "PathRenameExtensionW");
 static_assert(std::is_same<decltype(&::PathRemoveFileSpecW), BOOL (WINAPI*)(LPWSTR)>::value, "PathRemoveFileSpecW");
+static_assert(std::is_same<decltype(&::PathRemoveFileSpecA), BOOL (WINAPI*)(LPSTR)>::value, "PathRemoveFileSpecA");
 
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL %d: %s error=%lu\n", __LINE__, #x, static_cast<unsigned long>(GetLastError())); return 1; } } while (0)
 int main() {
@@ -92,6 +93,23 @@ int main() {
     CHECK(remove_spec(trail_dir) && !wcscmp(trail_dir, L"C:\\game\\assets"));
     CHECK(remove_spec(trail_dir) && !wcscmp(trail_dir, L"C:\\game"));
     CHECK(!wcscmp(find_ext(L"C:\\foo.bar\\baz"), L""));
+    // PathRemoveFileSpecA: the exact System32 export, same results as the wide form.
+    auto remove_spec_a = reinterpret_cast<BOOL (WINAPI*)(LPSTR)>(pe_tail::resolve("shlwapi.dll", "PathRemoveFileSpecA"));
+    CHECK(remove_spec_a && reinterpret_cast<uintptr_t>(remove_spec_a) == reinterpret_cast<uintptr_t>(GetProcAddress(module, "PathRemoveFileSpecA")));
+    struct { const char* input; BOOL result; const char* expected; } spec_cases[] = {
+        {"C:\\game\\assets\\data.bin", TRUE, "C:\\game\\assets"},
+        {"C:\\game\\assets\\", TRUE, "C:\\game\\assets"},
+        {"C:\\game", TRUE, "C:\\"},
+        {"C:\\", FALSE, "C:\\"},
+        {"\\foo", TRUE, "\\"},
+        {"data.bin", TRUE, ""},
+        {"", FALSE, ""},
+    };
+    for (const auto& item : spec_cases) {
+        char spec[MAX_PATH]{};
+        std::strcpy(spec, item.input);
+        CHECK(remove_spec_a(spec) == item.result && !std::strcmp(spec, item.expected));
+    }
     wchar_t over_buf[MAX_PATH]{};
     over_buf[0] = L'C'; over_buf[1] = L':'; over_buf[2] = L'\\';
     for (size_t i = 3; i < MAX_PATH - 7; ++i) over_buf[i] = L'a';

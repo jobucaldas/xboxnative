@@ -25,6 +25,17 @@ inline constexpr struct { const char* dll; const char* symbol; } allowed[] = {
         {"dbghelp.dll", "SymGetModuleBase64"},
         {"dbghelp.dll", "SymFunctionTableAccess64"},
         {"dbghelp.dll", "StackWalk64"},
+        // Crash reporters and symbolizers in owned x64 games: the real export,
+        // so the OS answers for the symbols it can actually read (no PDB, no
+        // line) and for the loader's own module list.
+        {"dbghelp.dll", "EnumerateLoadedModules64"},
+        {"dbghelp.dll", "MiniDumpWriteDump"},
+        {"dbghelp.dll", "SymGetLineFromAddr64"},
+        {"dbghelp.dll", "SymRefreshModuleList"},
+        {"dbghelp.dll", "SymGetModuleInfo64"},
+        {"dbghelp.dll", "SymGetModuleInfoW64"},
+        {"dbghelp.dll", "SymGetOptions"},
+        {"dbghelp.dll", "SymInitializeW"},
         // Version queries (Unity, Rewired): the real OS version.
         {"ntdll.dll", "RtlGetVersion"},
         {"ntdll.dll", "RtlVerifyVersionInfo"},
@@ -52,6 +63,11 @@ inline constexpr struct { const char* dll; const char* symbol; } allowed[] = {
         {"wininet.dll", "HttpOpenRequestA"},
         {"wininet.dll", "HttpSendRequestA"},
         {"wininet.dll", "HttpQueryInfoA"},
+        // Reports the real connection state; it takes no handle and opens none.
+        {"wininet.dll", "InternetGetConnectedState"},
+        // Handle-free: power information (the OS enforces its own access rules) and punycode.
+        {"powrprof.dll", "CallNtPowerInformation"},
+        {"normaliz.dll", "IdnToAscii"},
     };
 // ntdll's C runtime subset (string, memory, number formatting and sorting:
 // _vsnprintf, strlen, _ui64toa, qsort, ...). These names are lowercase, or one
@@ -80,6 +96,8 @@ inline uintptr_t resolve(const char* dll, const char* name) {
     static Library libraries[] = {
         {"dbghelp.dll", L"dbghelp.dll", nullptr},
         {"wininet.dll", L"wininet.dll", nullptr},
+        {"powrprof.dll", L"powrprof.dll", nullptr},
+        {"normaliz.dll", L"normaliz.dll", nullptr},
         {"ntdll.dll", L"ntdll.dll", nullptr},
     };
     static std::mutex mutex;

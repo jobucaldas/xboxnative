@@ -22,6 +22,12 @@ compositor. It returns `E_NOTIMPL` for the same reason the setter does — Wine
 not export the name at all (Fields of Mistria calls it). `DwmGetColorizationColor`
 stays on the native route since no HWND reaches it.
 
+`DwmGetCompositionTimingInfo` reports compositor refresh and present statistics,
+which this backend does not have. A null info pointer returns `E_INVALIDARG`, a
+wrong `cbSize` returns `0x88980090` (Wine 10's value), a non-null invalid HWND
+returns `E_HANDLE`, and a valid call returns `E_NOTIMPL` with the output
+untouched. Wine 10 answers `S_OK` with a made-up 75 Hz rate; that is not copied.
+
 Run `WINEPREFIX=<prefix> bash xbox-test/uwph/dwmapi/test.sh`. Invalid HWND get
 calls compare typed ABI/results/untouched output against Wine 10. Remaining
 checks use host callbacks representing guest records: negative screen origins,

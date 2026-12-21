@@ -165,6 +165,15 @@ inline BOOLEAN get_attributes(HANDLE handle, Attributes* attributes) {
     return TRUE;
 }
 
+// HidD_GetFeature / HidD_SetFeature: the pad declares FeatureReportByteLength 0,
+// so no report id can be read or written. The HID class driver fails such a
+// request with STATUS_INVALID_PARAMETER (ERROR_INVALID_PARAMETER); nothing is
+// copied and no feature report is claimed to exist.
+inline BOOLEAN feature_report(HANDLE handle, void*, ULONG) {
+    SetLastError(owned(handle) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
+    return FALSE;
+}
+
 inline bool preparsed_ok(const void* preparsed) { return preparsed == &registry().preparsed; }
 
 inline ULONG get_caps(const void* preparsed, pad_device::Caps* caps) {
