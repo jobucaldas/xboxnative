@@ -49,6 +49,8 @@ static const Symbol symbols[]={
     {"shlwapi.dll","PathRemoveExtensionW"},
     {"shlwapi.dll","PathRenameExtensionW"},
     {"shlwapi.dll","PathRemoveFileSpecW"},
+    // ANSI sibling: pure string trimming, no handles (x64 owned-game import).
+    {"shlwapi.dll","PathRemoveFileSpecA"},
     // String comparisons/searches (no window handles). Haven's InControl native
     // input plugin imports StrCmpW; without it the plugin and pad input fail.
     {"shlwapi.dll","StrCmpW"},

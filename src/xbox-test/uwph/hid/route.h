@@ -32,6 +32,7 @@ template <class Fn> inline Fn donor(Fn& cache, const char* name) {
 using GetPreparsed = BOOLEAN (WINAPI*)(HANDLE, void**);
 using FreePreparsed = BOOLEAN (WINAPI*)(void*);
 using GetString = BOOLEAN (WINAPI*)(HANDLE, void*, ULONG);
+using FeatureFn = BOOLEAN (WINAPI*)(HANDLE, void*, ULONG);
 using GetAttributesFn = BOOLEAN (WINAPI*)(HANDLE, pad_hid::Attributes*);
 using GetCapsFn = ULONG (WINAPI*)(const void*, pad_device::Caps*);
 using GetButtonCapsFn = ULONG (WINAPI*)(int, pad_device::ButtonCaps*, unsigned short*, const void*);
@@ -47,6 +48,8 @@ inline FreePreparsed donor_free_preparsed = nullptr;
 inline GetString donor_get_product = nullptr;
 inline GetString donor_get_manufacturer = nullptr;
 inline GetString donor_get_serial = nullptr;
+inline FeatureFn donor_get_feature = nullptr;
+inline FeatureFn donor_set_feature = nullptr;
 inline GetAttributesFn donor_get_attributes = nullptr;
 inline GetCapsFn donor_get_caps = nullptr;
 inline GetButtonCapsFn donor_get_button_caps = nullptr;
@@ -91,6 +94,20 @@ inline BOOLEAN WINAPI get_serial_number_string(HANDLE device, void* buffer, ULON
     auto fn = donor(donor_get_serial, "HidD_GetSerialNumberString");
     if (!fn) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
     return fn(device, buffer, length);
+}
+// Feature reports: the pad has none (pad_hid::feature_report); any other handle
+// goes to the donor, which sends the request to its own device.
+inline BOOLEAN WINAPI get_feature(HANDLE device, void* report, ULONG length) {
+    if (pad_hid::owned(device)) return pad_hid::feature_report(device, report, length);
+    auto fn = donor(donor_get_feature, "HidD_GetFeature");
+    if (!fn) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    return fn(device, report, length);
+}
+inline BOOLEAN WINAPI set_feature(HANDLE device, void* report, ULONG length) {
+    if (pad_hid::owned(device)) return pad_hid::feature_report(device, report, length);
+    auto fn = donor(donor_set_feature, "HidD_SetFeature");
+    if (!fn) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+    return fn(device, report, length);
 }
 inline BOOLEAN WINAPI get_attributes(HANDLE device, pad_hid::Attributes* attributes) {
     if (!pad_hid::owned(device)) {
@@ -178,6 +195,8 @@ inline uintptr_t resolve(const char* dll, const char* name) {
     if (!strcmp(name, "HidD_GetProductString")) return reinterpret_cast<uintptr_t>(&get_product_string);
     if (!strcmp(name, "HidD_GetManufacturerString")) return reinterpret_cast<uintptr_t>(&get_manufacturer_string);
     if (!strcmp(name, "HidD_GetSerialNumberString")) return reinterpret_cast<uintptr_t>(&get_serial_number_string);
+    if (!strcmp(name, "HidD_GetFeature")) return reinterpret_cast<uintptr_t>(&get_feature);
+    if (!strcmp(name, "HidD_SetFeature")) return reinterpret_cast<uintptr_t>(&set_feature);
     if (!strcmp(name, "HidD_GetAttributes")) return reinterpret_cast<uintptr_t>(&get_attributes);
     if (!strcmp(name, "HidP_GetCaps")) return reinterpret_cast<uintptr_t>(&get_caps);
     if (!strcmp(name, "HidP_GetButtonCaps")) return reinterpret_cast<uintptr_t>(&get_button_caps);

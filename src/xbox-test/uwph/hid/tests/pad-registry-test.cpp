@@ -104,6 +104,22 @@ int main() {
               pad_device::hidp_status_invalid_preparsed_data,
           "a foreign token never reaches the donor");
 
+    // Feature reports: the pad has none, so both directions fail honestly and
+    // leave the caller's buffer alone; a foreign handle with no donor is invalid.
+    char feature[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    check(!hid_core::get_feature(second, feature, sizeof(feature)) && fake_last_error == ERROR_INVALID_PARAMETER,
+          "a pad has no feature report to read");
+    check(!hid_core::set_feature(second, feature, sizeof(feature)) && fake_last_error == ERROR_INVALID_PARAMETER,
+          "a pad has no feature report to write");
+    check(feature[0] == 1 && feature[7] == 8, "the feature buffer is untouched");
+    check(!hid_core::get_feature(reinterpret_cast<HANDLE>(0x1234), feature, sizeof(feature)) &&
+              fake_last_error == ERROR_INVALID_HANDLE, "a foreign handle without a donor is invalid");
+    check(!hid_core::set_feature(reinterpret_cast<HANDLE>(0x1234), feature, sizeof(feature)) &&
+              fake_last_error == ERROR_INVALID_HANDLE, "a foreign set without a donor is invalid");
+    check(hid_core::resolve("hid.dll", "HidD_GetFeature") == reinterpret_cast<uintptr_t>(&hid_core::get_feature) &&
+              hid_core::resolve("HID.DLL", "HidD_SetFeature") == reinterpret_cast<uintptr_t>(&hid_core::set_feature),
+          "both feature exports resolve to the pad route");
+
     wchar_t product[64]{};
     check(get_product_string(second, product, sizeof(product)), "the product string is answered");
     check(std::wcsstr(product, L"Xbox 360") != nullptr, "the product string names the pad");

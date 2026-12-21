@@ -172,6 +172,10 @@
       "class": "uwph",
       "reason": "uwph import boundary: console-verified kernelbase/app API-set exports; FromApp W^X memory overrides, clean CreateProcessW failure and named adapters for APIs absent from the app partition."
     },
+    "normaliz.dll": {
+      "class": "system",
+      "reason": "Route through the sysx_native System32 allowlist (IdnToAscii only); the export takes no handles. normaliz.dll may be absent on Xbox UWP: a missing module/export returns zero and fails closed without a placeholder. Off-device behavior tests do not prove console availability; console verification remains pending."
+    },
     "ntdll.dll": {
       "class": "uwph",
       "reason": "Indirect Wine builtin boundary; resolve through the uwph/Wine loader, never the native desktop DLL."
@@ -187,6 +191,10 @@
     "opengl32.dll": {
       "class": "stub",
       "reason": "Named x64 ABI failure/empty adapters in entry-stubs.dll for the three-image probe; runtime tolerance remains unverified."
+    },
+    "powrprof.dll": {
+      "class": "system",
+      "reason": "Route through the sysx_native System32 allowlist (CallNtPowerInformation only); the OS enforces its own access rules. powrprof.dll may be absent on Xbox UWP: a missing module/export returns zero and fails closed without a placeholder. Off-device behavior tests do not prove console availability; console verification remains pending."
     },
     "psapi.dll": {
       "class": "wine-pe",

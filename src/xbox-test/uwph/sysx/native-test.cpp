@@ -21,6 +21,7 @@ static FARPROC hide_one_export(HMODULE module, LPCSTR name) {
 }
 #endif
 PVOID CALLBACK no_function_entry(HANDLE, DWORD64, ULONG64) { return nullptr; }
+static BOOL CALLBACK count_module(PCSTR, DWORD64, ULONG, PVOID context) { ++*static_cast<unsigned*>(context); return TRUE; }
 int main(int argc, char** argv) {
     sysx_native::discover(discovery_log);
     CHECK(discovered == std::size(sysx_native::allowed) && unavailable == 0);
@@ -88,8 +89,88 @@ int main(int argc, char** argv) {
     DWORD previous = options(SYMOPT_UNDNAME);
     CHECK(options(previous) == SYMOPT_UNDNAME);
     CHECK(module_base(process, reinterpret_cast<DWORD64>(&sysx_exported_symbol)) == base);
+    // Crash-reporter exports: the exact OS functions, on the live session above.
+    using EnumModules = BOOL (WINAPI*)(HANDLE, PENUMLOADED_MODULES_CALLBACK64, PVOID);
+    using GetModuleInfoW = BOOL (WINAPI*)(HANDLE, DWORD64, PIMAGEHLP_MODULEW64);
+    using GetOptions = DWORD (WINAPI*)();
+    using MiniDump = BOOL (WINAPI*)(HANDLE, DWORD, HANDLE, int, void*, void*, void*);
+    using InitW = BOOL (WINAPI*)(HANDLE, PCWSTR, BOOL);
+    for (const char* name : {"EnumerateLoadedModules64", "MiniDumpWriteDump", "SymGetLineFromAddr64", "SymRefreshModuleList",
+                             "SymGetModuleInfo64", "SymGetModuleInfoW64", "SymGetOptions", "SymInitializeW"})
+        CHECK(reinterpret_cast<FARPROC>(sysx_native::resolve("dbghelp.dll", name)) == GetProcAddress(dbg, name));
+    auto get_options = api<GetOptions>("dbghelp.dll", "SymGetOptions");
+    auto module_info = api<decltype(&SymGetModuleInfo64)>("dbghelp.dll", "SymGetModuleInfo64");
+    auto module_info_w = api<GetModuleInfoW>("dbghelp.dll", "SymGetModuleInfoW64");
+    auto line_from = api<decltype(&SymGetLineFromAddr64)>("dbghelp.dll", "SymGetLineFromAddr64");
+    auto refresh = api<BOOL (WINAPI*)(HANDLE)>("dbghelp.dll", "SymRefreshModuleList");
+    auto enumerate = api<EnumModules>("dbghelp.dll", "EnumerateLoadedModules64");
+    auto mini_dump = api<MiniDump>("dbghelp.dll", "MiniDumpWriteDump");
+    auto init_w = api<InitW>("dbghelp.dll", "SymInitializeW");
+    CHECK(get_options && module_info && module_info_w && line_from && refresh && enumerate && mini_dump && init_w);
+    options(SYMOPT_UNDNAME);
+    CHECK(get_options() == SYMOPT_UNDNAME);
+    IMAGEHLP_MODULE64 info{};
+    info.SizeOfStruct = sizeof(info);
+    CHECK(module_info(process, base, &info) && info.BaseOfImage == base);
+    IMAGEHLP_MODULEW64 info_w{};
+    info_w.SizeOfStruct = sizeof(info_w);
+    CHECK(module_info_w(process, base, &info_w) && info_w.BaseOfImage == base);
+    // The test image carries no line table, so no line is claimed.
+    IMAGEHLP_LINE64 line{};
+    line.SizeOfStruct = sizeof(line);
+    DWORD line_displacement = 0;
+    CHECK(!line_from(process, reinterpret_cast<DWORD64>(&sysx_exported_symbol), &line_displacement, &line));
+    CHECK(refresh(process));
+    unsigned listed = 0;   // the loader's own list; how many modules it holds depends on the host
+    CHECK(enumerate(process, count_module, &listed));
+    // A real dump of this process: success must leave a non-empty file.
+    char dump_path[MAX_PATH];
+    CHECK(GetTempPathA(MAX_PATH, dump_path) && strlen(dump_path) < MAX_PATH - 32);
+    strcat(dump_path, "sysx-native-test.dmp");
+    HANDLE dump_file = CreateFileA(dump_path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(dump_file != INVALID_HANDLE_VALUE);
+    BOOL dumped = mini_dump(process, GetCurrentProcessId(), dump_file, 0, nullptr, nullptr, nullptr);
+    DWORD dump_size = GetFileSize(dump_file, nullptr);
+    CloseHandle(dump_file);
+    DeleteFileA(dump_path);
+    CHECK(dumped && dump_size > 0 && dump_size != INVALID_FILE_SIZE);
     auto cleanup = api<decltype(&SymCleanup)>("dbghelp.dll", "SymCleanup");
     CHECK(cleanup && cleanup(process));
+    // The wide initializer starts a session the same way SymInitialize does.
+    CHECK(init_w(process, nullptr, FALSE) && cleanup(process));
+
+    // Handle-free system queries.
+    CHECK(reinterpret_cast<FARPROC>(sysx_native::resolve("wininet.dll", "InternetGetConnectedState")) ==
+          GetProcAddress(GetModuleHandleW(L"wininet.dll"), "InternetGetConnectedState"));
+    auto connected = api<BOOL (WINAPI*)(LPDWORD, DWORD)>("wininet.dll", "InternetGetConnectedState");
+    CHECK(connected);
+    DWORD connection_flags = 0;
+    (void)connected(&connection_flags, 0);   // the state depends on the host; the call must be callable
+    struct ProcessorPower { ULONG number, max_mhz, current_mhz, mhz_limit, max_idle_state, current_idle_state; };
+    HMODULE power = GetModuleHandleW(L"powrprof.dll");
+    CHECK(power && reinterpret_cast<FARPROC>(sysx_native::resolve("powrprof.dll", "CallNtPowerInformation")) ==
+          GetProcAddress(power, "CallNtPowerInformation"));
+    auto power_info = api<LONG (WINAPI*)(int, PVOID, ULONG, PVOID, ULONG)>("powrprof.dll", "CallNtPowerInformation");
+    CHECK(power_info);
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    CHECK(system.dwNumberOfProcessors > 0 && system.dwNumberOfProcessors <= 256);
+    std::vector<ProcessorPower> processors(system.dwNumberOfProcessors);
+    const int processor_information = 11;
+    CHECK(power_info(processor_information, nullptr, 0, processors.data(),
+                     static_cast<ULONG>(processors.size() * sizeof(ProcessorPower))) == 0);
+    CHECK(processors[0].number == 0);
+    CHECK(power_info(processor_information, nullptr, 0, processors.data(), 1) == static_cast<LONG>(0xC0000023));  // STATUS_BUFFER_TOO_SMALL
+    HMODULE normaliz = GetModuleHandleW(L"normaliz.dll");
+    CHECK(normaliz && reinterpret_cast<FARPROC>(sysx_native::resolve("normaliz.dll", "IdnToAscii")) ==
+          GetProcAddress(normaliz, "IdnToAscii"));
+    auto idn = api<int (WINAPI*)(DWORD, LPCWSTR, int, LPWSTR, int)>("normaliz.dll", "IdnToAscii");
+    CHECK(idn);
+    const WCHAR unicode_host[] = {L'b', 0x00fc, L'c', L'h', L'e', L'r', L'.', L'e', L'x', L'a', L'm', L'p', L'l', L'e', 0};
+    const char ascii_host[] = "xn--bcher-kva.example";
+    WCHAR converted[64]{};
+    CHECK(idn(0, unicode_host, -1, converted, 64) == int(sizeof(ascii_host)));
+    for (size_t i = 0; i < sizeof(ascii_host); ++i) CHECK(converted[i] == static_cast<WCHAR>(ascii_host[i]));
 
     auto crack = api<decltype(&InternetCrackUrlA)>("wininet.dll", "InternetCrackUrlA");
     auto open = api<decltype(&InternetOpenA)>("wininet.dll", "InternetOpenA");

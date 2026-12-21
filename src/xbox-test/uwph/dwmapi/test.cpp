@@ -1,6 +1,7 @@
 #include "route.h"
 #include <dwmapi.h>
 static_assert(dwmapi_core::extended_frame_bounds == DWMWA_EXTENDED_FRAME_BOUNDS);
+static_assert(dwmapi_core::timing_info_size == sizeof(DWM_TIMING_INFO));
 #include <cstdio>
 #include <array>
 #define CHECK(x) do { if (!(x)) { printf("FAIL %d: %s\n", __LINE__, #x); return 1; } } while (0)
@@ -45,6 +46,19 @@ int main(int argc, char** argv) {
         // the console's dwmapi.dll does not export the name at all.
         auto flush = reinterpret_cast<HRESULT (WINAPI*)(void)>(dwmapi_core::resolve("dwmapi.dll", "DwmFlush"));
         CHECK(flush && flush() == E_NOTIMPL);
+        // DwmGetCompositionTimingInfo: no compositor statistics exist, so a valid
+        // call refuses instead of inventing a refresh rate (Wine reports one).
+        // Since Windows 8.1, any non-null HWND returns E_INVALIDARG.
+        auto timing = reinterpret_cast<decltype(&DwmGetCompositionTimingInfo)>(dwmapi_core::resolve("dwmapi.dll", "DwmGetCompositionTimingInfo"));
+        CHECK(timing && !dwmapi_core::native_safe("DwmGetCompositionTimingInfo"));
+        DWM_TIMING_INFO info{}; info.cbSize = sizeof(info);
+        std::array<unsigned char, sizeof(info)> before; memcpy(before.data(), &info, sizeof(info));
+        CHECK(timing(record, nullptr) == E_INVALIDARG && timing(nullptr, nullptr) == E_INVALIDARG);
+        DWM_TIMING_INFO wrong{}; wrong.cbSize = sizeof(info) - 1;
+        CHECK(timing(record, &wrong) == static_cast<HRESULT>(0x88980090) && timing(nullptr, &wrong) == static_cast<HRESULT>(0x88980090));
+        CHECK(timing(record, &info) == E_INVALIDARG && timing(reinterpret_cast<HWND>(0x9999), &info) == E_INVALIDARG);
+        CHECK(timing(nullptr, &info) == E_NOTIMPL);
+        CHECK(!memcmp(before.data(), &info, sizeof(info)));
         CHECK(!dwmapi_core::native_safe("DwmExtendFrameIntoClientArea") && !dwmapi_core::resolve("dwmapi.dll", "DwmExtendFrameIntoClientArea"));
     }
     HMODULE library = LoadLibraryW(L"dwmapi.dll"); CHECK(library);
@@ -52,6 +66,15 @@ int main(int argc, char** argv) {
     // does not copy it, so the two answers differ on a host that has the export.
     if (auto wine_flush = reinterpret_cast<HRESULT (WINAPI*)(void)>(GetProcAddress(library, "DwmFlush")))
         CHECK(wine_flush() == S_OK && reinterpret_cast<HRESULT (WINAPI*)(void)>(dwmapi_core::resolve("dwmapi.dll", "DwmFlush"))() == E_NOTIMPL);
+    // Wine shares the null/cbSize argument errors but ignores hwnd and answers S_OK with invented timing.
+    if (auto wine_timing = reinterpret_cast<decltype(&DwmGetCompositionTimingInfo)>(GetProcAddress(library, "DwmGetCompositionTimingInfo"))) {
+        DWM_TIMING_INFO info{}; info.cbSize = sizeof(info);
+        auto ours = reinterpret_cast<decltype(&DwmGetCompositionTimingInfo)>(dwmapi_core::resolve("dwmapi.dll", "DwmGetCompositionTimingInfo"));
+        CHECK(wine_timing(nullptr, nullptr) == ours(nullptr, nullptr));
+        DWM_TIMING_INFO wrong{}; wrong.cbSize = 4;
+        CHECK(wine_timing(nullptr, &wrong) == ours(nullptr, &wrong));
+        CHECK(wine_timing(nullptr, &info) == S_OK && ours(nullptr, &info) == E_NOTIMPL);
+    }
     auto oracle = reinterpret_cast<decltype(&DwmGetWindowAttribute)>(GetProcAddress(library, "DwmGetWindowAttribute"));
     CHECK(oracle);
     for (HWND bad : {HWND(nullptr), reinterpret_cast<HWND>(0x9999)}) {

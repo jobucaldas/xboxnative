@@ -67,6 +67,22 @@ inline HRESULT WINAPI enable_blur_behind(HWND window, const void* blur) {
 // not exist. Wine 10's unconditional S_OK is the same stub as its setter, not a
 // behavior to copy; the console's dwmapi.dll does not export the name at all.
 inline HRESULT WINAPI flush() { return E_NOTIMPL; }
+// DwmGetCompositionTimingInfo reports the compositor's refresh rate, vblank
+// counters and present statistics. This backend has no compositor and no
+// per-window frame statistics, so any numbers would be invented. Null info
+// returns E_INVALIDARG and wrong cbSize returns 0x88980090
+// (MILERR_MISMATCHED_SIZE). Since Windows 8.1, any non-null HWND returns
+// E_INVALIDARG. A null HWND with valid cbSize refuses with E_NOTIMPL and
+// leaves info untouched. Wine ignores hwnd and returns S_OK with invented
+// timing; that stub is not copied.
+inline constexpr HRESULT invalid_timing_size = static_cast<HRESULT>(0x88980090);
+inline constexpr DWORD timing_info_size = 292;  // sizeof(DWM_TIMING_INFO), packed ABI (test.cpp asserts it)
+inline HRESULT WINAPI get_composition_timing_info(HWND window, void* info) {
+    if (!info) return E_INVALIDARG;
+    if (*static_cast<const ULONG*>(info) != timing_info_size) return invalid_timing_size;
+    if (window) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
 // Window-free DWM queries that keep the real system export (no HWND reaches it).
 inline bool native_safe(const char* name) {
     return name && !strcmp(name, "DwmGetColorizationColor");
@@ -82,6 +98,7 @@ inline uintptr_t resolve(const char* dll, const char* name, IsWindow valid = nul
     if (!strcmp(name, "DwmIsCompositionEnabled")) return reinterpret_cast<uintptr_t>(&is_composition_enabled);
     if (!strcmp(name, "DwmEnableBlurBehindWindow")) return reinterpret_cast<uintptr_t>(&enable_blur_behind);
     if (!strcmp(name, "DwmFlush")) return reinterpret_cast<uintptr_t>(&flush);
+    if (!strcmp(name, "DwmGetCompositionTimingInfo")) return reinterpret_cast<uintptr_t>(&get_composition_timing_info);
     return 0;
 }
 }
