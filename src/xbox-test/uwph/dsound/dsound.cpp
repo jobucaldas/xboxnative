@@ -539,4 +539,13 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundCreate8(LPCGUID id,LP
 extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundEnumerateA(LPDSENUMCALLBACKA cb,LPVOID ctx){return enumerate_a(cb,ctx);}
 extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundEnumerateW(LPDSENUMCALLBACKW cb,LPVOID ctx){return enumerate_w(cb,ctx);}
 extern "C" __declspec(dllexport) HRESULT WINAPI GetDeviceID(LPCGUID source,LPGUID destination){if(!source||!destination)return DSERR_INVALIDPARAM;if(IsEqualGUID(*source,default_playback_id)){*destination=default_playback_id;return S_OK;}return DSERR_NODRIVER;}
-extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundCaptureEnumerateW(LPDSENUMCALLBACKW,LPVOID){return DSERR_NODRIVER;}
+extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundCaptureEnumerateA(LPDSENUMCALLBACKA cb,LPVOID){if(!cb)return DSERR_INVALIDPARAM;return DSERR_NODRIVER;}
+extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundCaptureEnumerateW(LPDSENUMCALLBACKW cb,LPVOID){if(!cb)return DSERR_INVALIDPARAM;return DSERR_NODRIVER;}
+// No capture driver: the out pointer is cleared, aggregation is refused, and the answer stays DSERR_NODRIVER.
+static HRESULT no_capture(void **out,IUnknown *outer){if(!out)return E_POINTER;*out=nullptr;if(outer)return DSERR_NOAGGREGATION;return DSERR_NODRIVER;}
+extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundCaptureCreate(LPCGUID,LPDIRECTSOUNDCAPTURE *out,LPUNKNOWN outer){return no_capture(reinterpret_cast<void**>(out),outer);}
+extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundCaptureCreate8(LPCGUID,LPDIRECTSOUNDCAPTURE8 *out,LPUNKNOWN outer){return no_capture(reinterpret_cast<void**>(out),outer);}
+extern "C" __declspec(dllexport) HRESULT WINAPI DirectSoundFullDuplexCreate(LPCGUID,LPCGUID,LPCDSCBUFFERDESC,LPCDSBUFFERDESC,HWND,DWORD,LPDIRECTSOUNDFULLDUPLEX *fd,LPDIRECTSOUNDCAPTUREBUFFER8 *capture,LPDIRECTSOUNDBUFFER8 *render,LPUNKNOWN outer){
+    if(capture)*capture=nullptr;if(render)*render=nullptr;
+    if(!fd)return E_POINTER;*fd=nullptr;if(outer)return DSERR_NOAGGREGATION;return DSERR_NODRIVER;
+}

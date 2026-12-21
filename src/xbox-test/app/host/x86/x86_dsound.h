@@ -6,6 +6,44 @@
 #include <memory>
 #include <vector>
 #include "x86_d3d9.h"
+namespace x86 {
+inline constexpr uint32_t DS_E_POINTER=0x80004003u;
+inline constexpr uint32_t DS_E_INVALIDARG=0x80070057u;
+inline constexpr uint32_t DSERR_NODRIVER_X86=0x88780078u;
+inline constexpr uint32_t DSERR_NOAGGREGATION_X86=0x80040110u;
+// dsound.dll ordinals as the real DLL numbers them (4/5 are DllCanUnloadNow/DllGetClassObject, not routed here).
+inline void dsound_register_ordinals(Registry& r) {
+    static constexpr struct {uint16_t ordinal;const char* name;} table[]={
+        {1,"DirectSoundCreate"},{2,"DirectSoundEnumerateA"},{3,"DirectSoundEnumerateW"},{6,"DirectSoundCaptureCreate"},
+        {7,"DirectSoundCaptureEnumerateA"},{8,"DirectSoundCaptureEnumerateW"},{9,"GetDeviceID"},
+        {10,"DirectSoundFullDuplexCreate"},{11,"DirectSoundCreate8"},{12,"DirectSoundCaptureCreate8"}};
+    for(const auto& entry:table)r.add_ordinal("dsound.dll",entry.ordinal,entry.name);
+}
+// No capture driver on this route: capture and full-duplex creation clear every out pointer they were given, refuse
+// aggregation, and answer DSERR_NODRIVER; enumeration validates the callback and reports no capture devices.
+inline uint32_t dsound_no_capture_create(Cpu& c) {
+    if(!c.arg(1))return DS_E_POINTER;
+    c.mem.w32(c.arg(1),0);
+    if(c.arg(2))return DSERR_NOAGGREGATION_X86;
+    return DSERR_NODRIVER_X86;
+}
+inline uint32_t dsound_no_full_duplex(Cpu& c) {
+    if(c.arg(7))c.mem.w32(c.arg(7),0);
+    if(c.arg(8))c.mem.w32(c.arg(8),0);
+    if(!c.arg(6))return DS_E_POINTER;
+    c.mem.w32(c.arg(6),0);
+    if(c.arg(9))return DSERR_NOAGGREGATION_X86;
+    return DSERR_NODRIVER_X86;
+}
+inline uint32_t dsound_no_capture_enumerate(Cpu& c) {return c.arg(0)?DSERR_NODRIVER_X86:DS_E_INVALIDARG;}
+inline void dsound_register_capture(Registry& r) {
+    r.add("dsound.dll","DirectSoundCaptureCreate",Conv::Stdcall,3,dsound_no_capture_create);
+    r.add("dsound.dll","DirectSoundCaptureCreate8",Conv::Stdcall,3,dsound_no_capture_create);
+    r.add("dsound.dll","DirectSoundCaptureEnumerateA",Conv::Stdcall,2,dsound_no_capture_enumerate);
+    r.add("dsound.dll","DirectSoundCaptureEnumerateW",Conv::Stdcall,2,dsound_no_capture_enumerate);
+    r.add("dsound.dll","DirectSoundFullDuplexCreate",Conv::Stdcall,10,dsound_no_full_duplex);
+}
+}
 #if defined(_WIN32)
 #include <windows.h>
 #pragma push_macro("WINAPI_FAMILY")
@@ -26,9 +64,7 @@ inline constexpr GUID buffer{0x279AFA85,0x4981,0x11CE,{0xA5,0x21,0x00,0x20,0xAF,
 inline constexpr GUID buffer8{0x6825A449,0x7524,0x4D82,{0x92,0x0F,0x50,0xE3,0x6A,0xB3,0xAB,0x1E}};
 inline constexpr GUID notify{0xB0210783,0x89CD,0x11D0,{0xAF,0x08,0x00,0xA0,0xC9,0x25,0xCD,0x16}};
 }
-inline constexpr uint32_t DS_E_POINTER=0x80004003u;
 inline constexpr uint32_t DS_E_NOINTERFACE=0x80004002u;
-inline constexpr uint32_t DSERR_NODRIVER_X86=0x88780078u;
 inline constexpr uint32_t DSERR_ALREADYINITIALIZED_X86=0x88780082u;
 inline constexpr uint32_t DSERR_UNINITIALIZED_X86=0x887800AAu;
 
@@ -249,11 +285,8 @@ inline void register_dsound(Registry& r,Host& h) {
     register_waveout(r,h);
     auto create=[&h](Cpu& c,bool)->uint32_t {if(!c.arg(1))return E_POINTER;c.mem.w32(c.arg(1),0);if(c.arg(2))return DSERR_NOAGGREGATION;GUID id{},*idp=nullptr;if(c.arg(0)){auto bytes=c.mem.read_bytes(c.arg(0),sizeof(id));memcpy(&id,bytes.data(),sizeof(id));idp=&id;}if(!h.dsound_factory)return DSERR_NODRIVER_X86;uintptr_t result=0;uint32_t hr=uint32_t(h.dsound_factory(idp,&result));if(FAILED(HRESULT(hr))||!result){if(result)reinterpret_cast<IUnknown*>(result)->Release();return FAILED(HRESULT(hr))?hr:DSERR_NODRIVER_X86;}c.mem.w32(c.arg(1),dsound_wrap_device(h.com,c,h,reinterpret_cast<IDirectSound8*>(result)));return hr;};
     r.add("dsound.dll","DirectSoundCreate",Conv::Stdcall,3,[create](Cpu& c){return create(c,false);});
-    r.add("dsound.dll","#1",Conv::Stdcall,3,[create](Cpu& c){return create(c,false);});
     r.add("dsound.dll","DirectSoundCreate8",Conv::Stdcall,3,[create](Cpu& c){return create(c,true);});
-    r.add("dsound.dll","#11",Conv::Stdcall,3,[create](Cpu& c){return create(c,true);});
     auto get_device_id=[](Cpu& c)->uint32_t {if(!c.arg(0)||!c.arg(1))return E_POINTER;GUID source{},destination={0xDEF00000,0x9C6D,0x47ED,{0xAA,0xF1,0x4D,0xDA,0x8F,0x2B,0x5C,0x03}};auto bytes=c.mem.read_bytes(c.arg(0),sizeof(source));memcpy(&source,bytes.data(),sizeof(source));if(!IsEqualGUID(source,destination))return DSERR_NODRIVER_X86;c.mem.write_bytes(c.arg(1),&destination,sizeof(destination));return S_OK;};
-    r.add("dsound.dll","#7",Conv::Stdcall,2,get_device_id);
     r.add("dsound.dll","GetDeviceID",Conv::Stdcall,2,get_device_id);
     auto enumerate=[&h](Cpu& c,bool wide)->uint32_t {
         const uint32_t callback=c.arg(0),context=c.arg(1);if(!callback)return E_INVALIDARG;
@@ -270,16 +303,25 @@ inline void register_dsound(Registry& r,Host& h) {
         c.call(callback,{guid,desc,module,context});return S_OK;
     };
     r.add("dsound.dll","DirectSoundEnumerateA",Conv::Stdcall,2,[enumerate](Cpu& c){return enumerate(c,false);});
-    r.add("dsound.dll","#2",Conv::Stdcall,2,[enumerate](Cpu& c){return enumerate(c,false);});
     r.add("dsound.dll","DirectSoundEnumerateW",Conv::Stdcall,2,[enumerate](Cpu& c){return enumerate(c,true);});
-    r.add("dsound.dll","#3",Conv::Stdcall,2,[enumerate](Cpu& c){return enumerate(c,true);});
-    r.add("dsound.dll","DirectSoundCaptureEnumerateW",Conv::Stdcall,2,[](Cpu&){return DSERR_NODRIVER_X86;});
+    dsound_register_capture(r);
+    dsound_register_ordinals(r);
 }
 }
 #else
 namespace x86 {
 inline void register_dsound(Registry& r,Host&) {
     auto no_driver=[](Cpu&)->uint32_t{return 6u;};
+    // Off Windows there is no host DirectSound: every dsound.dll export answers DSERR_NODRIVER honestly.
+    auto no_create=[](Cpu& c)->uint32_t{return dsound_no_capture_create(c);};
+    auto no_enumerate=[](Cpu& c)->uint32_t{return dsound_no_capture_enumerate(c);};
+    r.add("dsound.dll","DirectSoundCreate",Conv::Stdcall,3,no_create);
+    r.add("dsound.dll","DirectSoundCreate8",Conv::Stdcall,3,no_create);
+    r.add("dsound.dll","DirectSoundEnumerateA",Conv::Stdcall,2,no_enumerate);
+    r.add("dsound.dll","DirectSoundEnumerateW",Conv::Stdcall,2,no_enumerate);
+    r.add("dsound.dll","GetDeviceID",Conv::Stdcall,2,[](Cpu& c)->uint32_t{return c.arg(0)&&c.arg(1)?DSERR_NODRIVER_X86:DS_E_POINTER;});
+    dsound_register_capture(r);
+    dsound_register_ordinals(r);
     r.add("winmm.dll","waveOutGetNumDevs",Conv::Stdcall,0,[](Cpu&)->uint32_t{return 0;});
     r.add("winmm.dll","waveOutOpen",Conv::Stdcall,6,no_driver);
     r.add("winmm.dll","waveOutClose",Conv::Stdcall,1,no_driver);
