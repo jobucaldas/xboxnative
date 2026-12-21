@@ -7,7 +7,8 @@
 
 // No IME/input contexts exist in this backend. Do not pass guest HWND/HIMC
 // values to host IMM32. These are the no-context paths in Wine 10 imm.c;
-// signatures follow imm32.spec. Context creation remains unsupported.
+// signatures follow imm32.spec. Context creation is unsupported: ImmCreateContext
+// resolves but always fails, so no HIMC ever exists.
 namespace imm32_core {
 using IsWindow = BOOL (WINAPI*)(HWND);
 inline std::atomic<IsWindow> window_validator{nullptr};
@@ -80,14 +81,26 @@ inline BOOL WINAPI get_composition_font(HIMC context, void*) {
     reject_foreign_context(context);
     return FALSE;
 }
-inline BOOL WINAPI set_composition_window(HIMC context, const void*) {
-    reject_foreign_context(context);
+// Wine reports ERROR_INVALID_HANDLE for a null HIMC here too (no context to set).
+inline BOOL WINAPI set_composition_window(HIMC, const void*) {
+    SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
 }
-inline BOOL WINAPI set_candidate_window(HIMC context, const void*) {
-    reject_foreign_context(context);
+inline BOOL WINAPI set_candidate_window(HIMC, const void*) {
+    SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
 }
+// Context creation is unsupported: no IME is faked and no HIMC is ever issued,
+// so there is nothing to destroy. Wine creates a context for any process; this
+// backend deliberately does not. Null and foreign handles fail like Wine's.
+inline HIMC WINAPI create_context() { SetLastError(ERROR_NOT_SUPPORTED); return nullptr; }
+inline BOOL WINAPI destroy_context(HIMC) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
+// No keyboard layout here is an IME: no description and no IME properties
+// (Windows returns zero for a non-IME HKL). Wine reports its built-in IME's
+// values, deliberately unlike this backend. Buffers and last error are untouched.
+inline UINT WINAPI get_description_a(HKL, LPSTR, UINT) { return 0; }
+inline UINT WINAPI get_description_w(HKL, LPWSTR, UINT) { return 0; }
+inline DWORD WINAPI get_property(HKL, DWORD) { return 0; }
 // Without contexts or IME keyboard layouts (Wine's results for a null HIMC
 // and a non-IME HKL): no default IME window, no open/conversion state to
 // read or set, and no IME file. Keys are never converted (VK_PROCESSKEY
@@ -154,6 +167,11 @@ inline uintptr_t resolve(const char* dll, const char* name, IsWindow validator =
     if (!strcmp(name, "ImmLockIMCC")) return reinterpret_cast<uintptr_t>(&lock_component);
     if (!strcmp(name, "ImmUnlockIMCC")) return reinterpret_cast<uintptr_t>(&unlock_component);
     if (!strcmp(name, "ImmDisableTextFrameService")) return reinterpret_cast<uintptr_t>(&disable_text_frame_service);
+    if (!strcmp(name, "ImmCreateContext")) return reinterpret_cast<uintptr_t>(&create_context);
+    if (!strcmp(name, "ImmDestroyContext")) return reinterpret_cast<uintptr_t>(&destroy_context);
+    if (!strcmp(name, "ImmGetDescriptionA")) return reinterpret_cast<uintptr_t>(&get_description_a);
+    if (!strcmp(name, "ImmGetDescriptionW")) return reinterpret_cast<uintptr_t>(&get_description_w);
+    if (!strcmp(name, "ImmGetProperty")) return reinterpret_cast<uintptr_t>(&get_property);
     return 0;
 }
 }

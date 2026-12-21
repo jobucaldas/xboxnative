@@ -495,6 +495,115 @@ int main() {
         CHECK(gdi32_core::delete_object(ours) && gdi32_core::delete_object(bounded) &&
               gdi32_core::delete_object(w_capped) && w_del_obj(theirs) && w_del_obj(w_bounded));
     }
+    {   // ExtEscape and glyph queries: no driver or rasterizer, so every valid call
+        // fails cleanly and no output is written. Wine is compared on return values
+        // only; last error is this backend's own contract (it varies by Wine version).
+        static_assert(gdi32_core::kGgoGlyphIndex == GGO_GLYPH_INDEX && gdi32_core::kGgoUnhinted == GGO_UNHINTED, "GGO flags");
+        auto esc = reinterpret_cast<decltype(&::ExtEscape)>(gdi32_core::resolve("gdi32.dll", "ExtEscape"));
+        auto gi = reinterpret_cast<decltype(&::GetGlyphIndicesW)>(gdi32_core::resolve("gdi32.dll", "GetGlyphIndicesW"));
+        auto goa = reinterpret_cast<decltype(&::GetGlyphOutlineA)>(gdi32_core::resolve("gdi32.dll", "GetGlyphOutlineA"));
+        auto gow = reinterpret_cast<decltype(&::GetGlyphOutlineW)>(gdi32_core::resolve("gdi32.dll", "GetGlyphOutlineW"));
+        auto w_esc = fn_cast<decltype(&::ExtEscape)>(GetProcAddress(oracle, "ExtEscape"));
+        auto w_gi = fn_cast<decltype(&::GetGlyphIndicesW)>(GetProcAddress(oracle, "GetGlyphIndicesW"));
+        auto w_goa = fn_cast<decltype(&::GetGlyphOutlineA)>(GetProcAddress(oracle, "GetGlyphOutlineA"));
+        auto w_gow = fn_cast<decltype(&::GetGlyphOutlineW)>(GetProcAddress(oracle, "GetGlyphOutlineW"));
+        auto w_create_dc = fn_cast<decltype(&::CreateCompatibleDC)>(GetProcAddress(oracle, "CreateCompatibleDC"));
+        auto w_delete_dc = fn_cast<decltype(&::DeleteDC)>(GetProcAddress(oracle, "DeleteDC"));
+        CHECK(esc && gi && goa && gow && w_esc && w_gi && w_goa && w_gow && w_create_dc && w_delete_dc);
+        CHECK(!gdi32_core::resolve("gdi32.dll", "extescape") && !gdi32_core::resolve("gdi32.dll", "GetGlyphOutline"));
+
+        HDC mem = gdi32_core::create_compatible_dc(nullptr);
+        HDC disp = gdi32_core::create_dc_w(L"DISPLAY", nullptr, nullptr, nullptr);
+        HDC window = reinterpret_cast<HDC>(UINT_PTR(0x1234));   // an unknown handle may be a user32 window DC
+        HDC wdc = w_create_dc(nullptr);
+        HGDIOBJ brush = gdi32_core::create_solid_brush(RGB(1, 2, 3));   // registry object, not a DC
+        CHECK(mem && disp && wdc && brush);
+        GLYPHMETRICS gm;
+        MAT2 mat{};
+        mat.eM11.value = 1; mat.eM22.value = 1;
+        WCHAR text[] = {L'A', L'B', L'C', 0};   // plain WCHAR array, no wide literals
+        WORD idx[3];
+        char buf[64];
+        int query = GETTECHNOLOGY;
+        auto reset = [&] { memset(&gm, 0xa5, sizeof gm); memset(idx, 0xa5, sizeof idx); memset(buf, 0xa5, sizeof buf); };
+        auto clean = [&]() -> bool {
+            for (size_t i = 0; i < sizeof gm; ++i) if (reinterpret_cast<unsigned char*>(&gm)[i] != 0xa5) return false;
+            for (WORD w : idx) if (w != 0xa5a5) return false;
+            for (char c : buf) if (static_cast<unsigned char>(c) != 0xa5) return false;
+            return true;
+        };
+        const LPCSTR in = reinterpret_cast<LPCSTR>(&query);
+
+        for (HDC bad : {HDC(nullptr), reinterpret_cast<HDC>(brush)}) {   // not a DC
+            reset();
+            SetLastError(0xdead);
+            CHECK(esc(bad, QUERYESCSUPPORT, sizeof query, in, 0, nullptr) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+            SetLastError(0xdead);
+            CHECK(gi(bad, text, 3, idx, 0) == GDI_ERROR && GetLastError() == 0xdead);
+            SetLastError(0xdead);
+            CHECK(gow(bad, L'A', GGO_METRICS, &gm, 0, nullptr, &mat) == GDI_ERROR && GetLastError() == 0xdead);
+            SetLastError(0xdead);   // only the A call, without GGO_GLYPH_INDEX, reports the handle
+            CHECK(goa(bad, 'A', GGO_METRICS, &gm, 0, nullptr, &mat) == GDI_ERROR && GetLastError() == ERROR_INVALID_HANDLE);
+            SetLastError(0xdead);
+            CHECK(goa(bad, 'A', GGO_METRICS | GGO_GLYPH_INDEX, &gm, 0, nullptr, &mat) == GDI_ERROR && GetLastError() == 0xdead);
+            CHECK(clean());
+        }
+        reset();   // Wine agrees on a null DC
+        CHECK(w_esc(nullptr, QUERYESCSUPPORT, sizeof query, in, 0, nullptr) == 0);
+        CHECK(w_gi(nullptr, text, 3, idx, 0) == GDI_ERROR);
+        CHECK(w_gow(nullptr, L'A', GGO_METRICS, &gm, 0, nullptr, &mat) == GDI_ERROR);
+        CHECK(w_goa(nullptr, 'A', GGO_METRICS, &gm, 0, nullptr, &mat) == GDI_ERROR);
+        CHECK(clean());
+
+        for (HDC dc : {mem, disp, window}) {
+            reset();
+            for (int code : {0x7777, int(GETTECHNOLOGY), int(NEXTBAND), int(SETABORTPROC), int(QUERYESCSUPPORT)}) {
+                SetLastError(0xdead);   // unsupported escape: 0, last error untouched, output untouched
+                CHECK(esc(dc, code, sizeof query, in, 16, buf) == 0 && GetLastError() == 0xdead);
+            }
+            SetLastError(0xdead);
+            CHECK(esc(dc, QUERYESCSUPPORT, 0, nullptr, 0, nullptr) == 0 && GetLastError() == 0xdead);
+            SetLastError(0xdead);
+            CHECK(gi(dc, text, 0, idx, 0) == 0 && GetLastError() == 0xdead);
+            SetLastError(0xdead);
+            CHECK(gi(dc, text, -1, idx, 0) == GDI_ERROR && GetLastError() == 0xdead);
+            SetLastError(0xdead);
+            CHECK(gi(dc, nullptr, 3, idx, 0) == GDI_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0xdead);
+            CHECK(gi(dc, text, 3, nullptr, 0) == GDI_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+            for (DWORD flags : {DWORD(0), DWORD(GGI_MARK_NONEXISTING_GLYPHS), DWORD(0xffffffff)}) {
+                SetLastError(0xdead);   // no font: indices cannot be produced
+                CHECK(gi(dc, text, 3, idx, flags) == GDI_ERROR && GetLastError() == ERROR_NOT_SUPPORTED);
+            }
+            for (UINT format = 0; format <= 6; ++format)
+            for (UINT flags : {UINT(0), UINT(GGO_GLYPH_INDEX), UINT(GGO_UNHINTED), UINT(GGO_GLYPH_INDEX | GGO_UNHINTED)}) {
+                SetLastError(0xdead);
+                CHECK(gow(dc, L'A', format | flags, &gm, 64, buf, &mat) == GDI_ERROR && GetLastError() == ERROR_NOT_SUPPORTED);
+                SetLastError(0xdead);
+                CHECK(goa(dc, 'A', format | flags, &gm, 0, nullptr, &mat) == GDI_ERROR && GetLastError() == ERROR_NOT_SUPPORTED);
+            }
+            for (UINT format : {UINT(7), UINT(0xff), UINT(0x10000)}) {   // unknown formats, both calls
+                SetLastError(0xdead);
+                CHECK(gow(dc, L'A', format, &gm, 0, nullptr, &mat) == GDI_ERROR && GetLastError() == 0xdead);
+                SetLastError(0xdead);
+                CHECK(goa(dc, 'A', format, &gm, 0, nullptr, &mat) == GDI_ERROR && GetLastError() == 0xdead);
+            }
+            SetLastError(0xdead);
+            CHECK(gow(dc, L'A', GGO_METRICS, &gm, 0, nullptr, nullptr) == GDI_ERROR && GetLastError() == 0xdead);
+            SetLastError(0xdead);
+            CHECK(gow(dc, L'A', GGO_METRICS, nullptr, 0, nullptr, &mat) == GDI_ERROR && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(clean());
+        }
+        reset();   // Wine agrees on a real memory DC for the cases it defines without a font
+        for (int code : {0x7777, int(GETTECHNOLOGY), int(QUERYESCSUPPORT)})
+            CHECK(w_esc(wdc, code, sizeof query, in, 0, nullptr) == 0);
+        CHECK(w_gow(wdc, L'A', GGO_METRICS, &gm, 0, nullptr, nullptr) == GDI_ERROR);
+        CHECK(w_gow(wdc, L'A', 0xff, &gm, 0, nullptr, &mat) == GDI_ERROR);
+        CHECK(w_gow(wdc, L'A', 0x10000, &gm, 0, nullptr, &mat) == GDI_ERROR);
+        CHECK(clean());
+        CHECK(gdi32_core::delete_dc(mem) && gdi32_core::delete_dc(disp) && w_delete_dc(wdc) && gdi32_core::delete_object(brush));
+        std::puts("GDI32 OFFDEVICE PASS ExtEscape and glyph queries: DC and argument validation, unsupported escapes, no faked glyph data, Wine return values");
+    }
     FreeLibrary(oracle);
     std::puts("GDI32 OFFDEVICE PASS null-driver pixel format/presentation failures, descriptor guards, last error");
     std::printf("GDI32 OFFDEVICE PASS %u invalid-object cases, Wine differential, output guards, last error, resolver isolation\n", cases);

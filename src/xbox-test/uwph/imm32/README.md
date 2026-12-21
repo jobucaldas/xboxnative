@@ -28,9 +28,26 @@ fail with `ERROR_INVALID_WINDOW_HANDLE`. Null `ImmAssociateContextEx` returns
 FALSE preserving last error, matching Wine's immediate return. Child detach
 succeeds because every guest child also has no context.
 
-Context creation remains unresolved. A future input-context
-backend must replace these routes together; it cannot keep these functions
-while enabling context creation elsewhere.
+`ImmCreateContext` resolves but always fails with `ERROR_NOT_SUPPORTED` and
+returns no HIMC, so a title that probes for IME support gets an honest "no IME"
+answer instead of a missing import. This closes the imm32 gaps listed for the
+x64 owned games Cyberpunk 2077, Death Stranding Director's Cut and Destroy All
+Humans!. Wine would create a context; this backend
+deliberately does not. A future input-context backend must replace these routes
+together; it cannot keep these functions while enabling context creation
+elsewhere.
+
+The no-IME exports follow the same rule. `ImmDestroyContext` fails with
+`ERROR_INVALID_HANDLE` for null and foreign handles, as Wine does, since no
+HIMC is ever issued. `ImmGetDescriptionA/W` and `ImmGetIMEFileNameA/W` return
+zero and leave the buffer and last error alone. `ImmGetProperty` returns zero
+for every index: no layout here is an IME. Wine reports its built-in IME's
+values instead, so this is a deliberate difference, like `ImmIsIME`.
+`ImmGetDefaultIMEWnd`, `ImmGetOpenStatus`, `ImmSetOpenStatus` and `ImmIsIME`
+keep their no-IME results. `ImmSetCompositionWindow` and `ImmSetCandidateWindow`
+fail with `ERROR_INVALID_HANDLE` for a null HIMC as well as a foreign one,
+matching Wine. `ImmGetContext` and `ImmReleaseContext` already cover the window
+context calls these titles make.
 
 The lock family follows the same split. `ImmLockIMC` has no context to return
 (NULL) and `ImmUnlockIMC` has nothing to unlock (FALSE), which is Wine's
@@ -53,3 +70,12 @@ Association tests add null-HWND Wine differentials and a guest-record validator
 regression for detach, children, unsupported defaults, invalid handles and flags.
 Lock tests add the null/foreign context differentials plus a real movable global
 block (each side gets its own, since the lock count is per block).
+The no-IME tests compare destroy, the two window setters, and the description
+and file name calls against Wine (Wine 11.23 locally) for null and foreign
+handles and null and English layouts. On Wine 9.0/10.0/11.0 before window
+creation (`default_imc == 0`), `ImmDestroyContext(nullptr)` returns `FALSE`
+early without changing last error, so the test compares only the return value
+for null and asserts `ERROR_INVALID_HANDLE` against this backend's contract,
+while comparing both return value and last error for a foreign non-null handle.
+Creation and `ImmGetProperty` are asserted against this backend's own contract
+because Wine's built-in IME differs.

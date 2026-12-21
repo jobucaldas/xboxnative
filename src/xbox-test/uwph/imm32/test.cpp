@@ -8,6 +8,10 @@ BOOL WINAPI ImmUnlockIMC(HIMC);
 LPVOID WINAPI ImmLockIMCC(HIMCC);
 BOOL WINAPI ImmUnlockIMCC(HIMCC);
 }
+template <typename Fn>
+Fn proc_cast(FARPROC proc) {
+    return reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(proc));
+}
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 int main() {
     HMODULE reference = LoadLibraryW(L"imm32.dll");
@@ -18,7 +22,7 @@ int main() {
     CHECK(!imm32_core::resolve("imm32.dll", nullptr));
     CHECK(!imm32_core::resolve("user32.dll", names[0]));
     CHECK(imm32_core::resolve("imm32.dll", "ImmAssociateContext"));
-    CHECK(!imm32_core::resolve("imm32.dll", "ImmCreateContext"));
+    CHECK(!imm32_core::resolve("imm32.dll", "ImmEscapeW"));
     CHECK(!imm32_core::resolve("imm32.dll", "immgetcontext"));
     // Run the same typed ABI calls against our resolver and Wine's export.
     // Null and foreign contexts cover the supported backend state without assuming that
@@ -68,9 +72,9 @@ int main() {
         imm32_core::resolve("imm32.dll", "ImmAssociateContext"));
     auto associate_ex = reinterpret_cast<decltype(&ImmAssociateContextEx)>(
         imm32_core::resolve("imm32.dll", "ImmAssociateContextEx"));
-    auto oracle_associate = reinterpret_cast<decltype(&ImmAssociateContext)>(
+    auto oracle_associate = proc_cast<decltype(&ImmAssociateContext)>(
         GetProcAddress(reference, "ImmAssociateContext"));
-    auto oracle_ex = reinterpret_cast<decltype(&ImmAssociateContextEx)>(
+    auto oracle_ex = proc_cast<decltype(&ImmAssociateContextEx)>(
         GetProcAddress(reference, "ImmAssociateContextEx"));
     CHECK(associate && associate_ex && oracle_associate && oracle_ex);
     SetLastError(0xdead);
@@ -120,7 +124,7 @@ int main() {
     // ANSI composition string: the same no-context result as Wine, buffer untouched.
     {
         auto ansi = reinterpret_cast<decltype(&ImmGetCompositionStringA)>(imm32_core::resolve("imm32.dll", "ImmGetCompositionStringA"));
-        auto oracle = reinterpret_cast<decltype(&ImmGetCompositionStringA)>(GetProcAddress(reference, "ImmGetCompositionStringA"));
+        auto oracle = proc_cast<decltype(&ImmGetCompositionStringA)>(GetProcAddress(reference, "ImmGetCompositionStringA"));
         CHECK(ansi && oracle);
         char mine[16], wine[16]; std::memset(mine, 0xa5, sizeof mine); std::memset(wine, 0xa5, sizeof wine);
         SetLastError(0xdead); LONG r1 = ansi(nullptr, GCS_COMPSTR, mine, sizeof mine); DWORD e1 = GetLastError();
@@ -129,7 +133,7 @@ int main() {
     }
     {
         auto mine = reinterpret_cast<decltype(&ImmSimulateHotKey)>(imm32_core::resolve("imm32.dll", "ImmSimulateHotKey"));
-        auto wine = reinterpret_cast<decltype(&ImmSimulateHotKey)>(GetProcAddress(reference, "ImmSimulateHotKey"));
+        auto wine = proc_cast<decltype(&ImmSimulateHotKey)>(GetProcAddress(reference, "ImmSimulateHotKey"));
         CHECK(mine && wine);
         SetLastError(0xdead); BOOL r1 = mine(nullptr, IME_CHOTKEY_IME_NONIME_TOGGLE); DWORD e1 = GetLastError();
         SetLastError(0xdead); BOOL r2 = wine(nullptr, IME_CHOTKEY_IME_NONIME_TOGGLE); DWORD e2 = GetLastError();
@@ -146,11 +150,11 @@ int main() {
         auto mine_lockcc = reinterpret_cast<decltype(&ImmLockIMCC)>(imm32_core::resolve("imm32.dll", "ImmLockIMCC"));
         auto mine_unlockcc = reinterpret_cast<decltype(&ImmUnlockIMCC)>(imm32_core::resolve("imm32.dll", "ImmUnlockIMCC"));
         auto mine_disable = reinterpret_cast<decltype(&ImmDisableTextFrameService)>(imm32_core::resolve("imm32.dll", "ImmDisableTextFrameService"));
-        auto wine_lock = reinterpret_cast<decltype(&ImmLockIMC)>(GetProcAddress(reference, "ImmLockIMC"));
-        auto wine_unlock = reinterpret_cast<decltype(&ImmUnlockIMC)>(GetProcAddress(reference, "ImmUnlockIMC"));
-        auto wine_lockcc = reinterpret_cast<decltype(&ImmLockIMCC)>(GetProcAddress(reference, "ImmLockIMCC"));
-        auto wine_unlockcc = reinterpret_cast<decltype(&ImmUnlockIMCC)>(GetProcAddress(reference, "ImmUnlockIMCC"));
-        auto wine_disable = reinterpret_cast<decltype(&ImmDisableTextFrameService)>(GetProcAddress(reference, "ImmDisableTextFrameService"));
+        auto wine_lock = proc_cast<decltype(&ImmLockIMC)>(GetProcAddress(reference, "ImmLockIMC"));
+        auto wine_unlock = proc_cast<decltype(&ImmUnlockIMC)>(GetProcAddress(reference, "ImmUnlockIMC"));
+        auto wine_lockcc = proc_cast<decltype(&ImmLockIMCC)>(GetProcAddress(reference, "ImmLockIMCC"));
+        auto wine_unlockcc = proc_cast<decltype(&ImmUnlockIMCC)>(GetProcAddress(reference, "ImmUnlockIMCC"));
+        auto wine_disable = proc_cast<decltype(&ImmDisableTextFrameService)>(GetProcAddress(reference, "ImmDisableTextFrameService"));
         CHECK(mine_lock && mine_unlock && mine_lockcc && mine_unlockcc && mine_disable);
         CHECK(wine_lock && wine_unlock && wine_lockcc && wine_unlockcc && wine_disable);
         // Null and foreign contexts: no backend context is ever manufactured.
@@ -219,6 +223,82 @@ int main() {
         SetLastError(0xdead);
         CHECK(!reinterpret_cast<decltype(&ImmIsIME)>(imm32_core::resolve("imm32.dll", "ImmIsIME"))(english) && GetLastError() == 0xdead);
     }
+    // Context create/destroy, IME description and properties, and the composition
+    // and candidate window setters. No IME is faked: creation fails and issues no
+    // HIMC, so destroy and the setters only ever see null or foreign handles.
+    {
+        auto create = reinterpret_cast<HIMC (WINAPI*)()>(imm32_core::resolve("imm32.dll", "ImmCreateContext"));
+        auto destroy = reinterpret_cast<BOOL (WINAPI*)(HIMC)>(imm32_core::resolve("imm32.dll", "ImmDestroyContext"));
+        auto wine_destroy = proc_cast<BOOL (WINAPI*)(HIMC)>(GetProcAddress(reference, "ImmDestroyContext"));
+        CHECK(create && destroy && wine_destroy);
+        // Wine would create a context here; this backend deliberately does not.
+        SetLastError(0xdead);
+        CHECK(create() == nullptr && GetLastError() == ERROR_NOT_SUPPORTED);
+        COMPOSITIONFORM composition{};
+        CANDIDATEFORM candidate{};
+        for (HIMC context : {HIMC(nullptr), reinterpret_cast<HIMC>(0x5678)}) {
+            SetLastError(0xdead); BOOL r1 = destroy(context); DWORD e1 = GetLastError();
+            SetLastError(0xdead); BOOL r2 = wine_destroy(context); DWORD e2 = GetLastError();
+            if (r1 != r2 || (context && e1 != e2)) std::printf("ImmDestroyContext mine=%d/%lu Wine=%d/%lu\n", r1, e1, r2, e2);
+            CHECK(!r1 && r1 == r2 && e1 == ERROR_INVALID_HANDLE);
+            if (context) CHECK(e1 == e2);
+            auto mine_comp = reinterpret_cast<decltype(&ImmSetCompositionWindow)>(imm32_core::resolve("imm32.dll", "ImmSetCompositionWindow"));
+            auto wine_comp = proc_cast<decltype(&ImmSetCompositionWindow)>(GetProcAddress(reference, "ImmSetCompositionWindow"));
+            auto mine_cand = reinterpret_cast<decltype(&ImmSetCandidateWindow)>(imm32_core::resolve("imm32.dll", "ImmSetCandidateWindow"));
+            auto wine_cand = proc_cast<decltype(&ImmSetCandidateWindow)>(GetProcAddress(reference, "ImmSetCandidateWindow"));
+            CHECK(mine_comp && wine_comp && mine_cand && wine_cand);
+            SetLastError(0xdead); r1 = mine_comp(context, &composition); e1 = GetLastError();
+            SetLastError(0xdead); r2 = wine_comp(context, &composition); e2 = GetLastError();
+            if (r1 != r2 || e1 != e2) std::printf("ImmSetCompositionWindow mine=%d/%lu Wine=%d/%lu\n", r1, e1, r2, e2);
+            CHECK(!r1 && r1 == r2 && e1 == e2);
+            SetLastError(0xdead); r1 = mine_cand(context, &candidate); e1 = GetLastError();
+            SetLastError(0xdead); r2 = wine_cand(context, &candidate); e2 = GetLastError();
+            if (r1 != r2 || e1 != e2) std::printf("ImmSetCandidateWindow mine=%d/%lu Wine=%d/%lu\n", r1, e1, r2, e2);
+            CHECK(!r1 && r1 == r2 && e1 == e2);
+        }
+        // No IME exists, so no description and no file name: Wine's result for a
+        // non-IME layout, with the buffer and last error untouched. Properties are
+        // zero here, deliberately unlike Wine's built-in IME values.
+        auto mine_desc_a = reinterpret_cast<decltype(&ImmGetDescriptionA)>(imm32_core::resolve("imm32.dll", "ImmGetDescriptionA"));
+        auto mine_desc_w = reinterpret_cast<decltype(&ImmGetDescriptionW)>(imm32_core::resolve("imm32.dll", "ImmGetDescriptionW"));
+        auto mine_file_a = reinterpret_cast<decltype(&ImmGetIMEFileNameA)>(imm32_core::resolve("imm32.dll", "ImmGetIMEFileNameA"));
+        auto mine_file_w = reinterpret_cast<decltype(&ImmGetIMEFileNameW)>(imm32_core::resolve("imm32.dll", "ImmGetIMEFileNameW"));
+        auto wine_desc_a = proc_cast<decltype(&ImmGetDescriptionA)>(GetProcAddress(reference, "ImmGetDescriptionA"));
+        auto wine_desc_w = proc_cast<decltype(&ImmGetDescriptionW)>(GetProcAddress(reference, "ImmGetDescriptionW"));
+        auto wine_file_a = proc_cast<decltype(&ImmGetIMEFileNameA)>(GetProcAddress(reference, "ImmGetIMEFileNameA"));
+        auto wine_file_w = proc_cast<decltype(&ImmGetIMEFileNameW)>(GetProcAddress(reference, "ImmGetIMEFileNameW"));
+        auto mine_property = reinterpret_cast<decltype(&ImmGetProperty)>(imm32_core::resolve("imm32.dll", "ImmGetProperty"));
+        CHECK(mine_desc_a && mine_desc_w && mine_file_a && mine_file_w && wine_desc_a && wine_desc_w && wine_file_a && wine_file_w && mine_property);
+        for (HKL layout : {HKL(nullptr), reinterpret_cast<HKL>(static_cast<uintptr_t>(0x04090409))}) {
+            for (bool query_length : {true, false}) {
+                char mine_a[16], wine_a[16];
+                WCHAR mine_w[16], wine_w[16];
+                std::memset(mine_a, 0xa5, sizeof mine_a); std::memset(wine_a, 0xa5, sizeof wine_a);
+                std::memset(mine_w, 0xa5, sizeof mine_w); std::memset(wine_w, 0xa5, sizeof wine_w);
+                const UINT size = query_length ? 0 : 16;
+                SetLastError(0xdead); UINT r1 = mine_desc_a(layout, query_length ? nullptr : mine_a, size); DWORD e1 = GetLastError();
+                SetLastError(0xdead); UINT r2 = wine_desc_a(layout, query_length ? nullptr : wine_a, size); DWORD e2 = GetLastError();
+                CHECK(r1 == 0 && r1 == r2 && e1 == 0xdead && e1 == e2);
+                SetLastError(0xdead); r1 = mine_desc_w(layout, query_length ? nullptr : mine_w, size); e1 = GetLastError();
+                SetLastError(0xdead); r2 = wine_desc_w(layout, query_length ? nullptr : wine_w, size); e2 = GetLastError();
+                CHECK(r1 == 0 && r1 == r2 && e1 == 0xdead && e1 == e2);
+                SetLastError(0xdead); r1 = mine_file_a(layout, query_length ? nullptr : mine_a, size); e1 = GetLastError();
+                SetLastError(0xdead); r2 = wine_file_a(layout, query_length ? nullptr : wine_a, size); e2 = GetLastError();
+                CHECK(r1 == 0 && r1 == r2 && e1 == 0xdead && e1 == e2);
+                SetLastError(0xdead); r1 = mine_file_w(layout, query_length ? nullptr : mine_w, size); e1 = GetLastError();
+                SetLastError(0xdead); r2 = wine_file_w(layout, query_length ? nullptr : wine_w, size); e2 = GetLastError();
+                CHECK(r1 == 0 && r1 == r2 && e1 == 0xdead && e1 == e2);
+                CHECK(!std::memcmp(mine_a, wine_a, sizeof mine_a) && !std::memcmp(mine_w, wine_w, sizeof mine_w));
+                for (char value : mine_a) CHECK(static_cast<unsigned char>(value) == 0xa5);
+                for (WCHAR value : mine_w) CHECK(value == 0xa5a5);
+            }
+            for (DWORD index : {DWORD(IGP_PROPERTY), DWORD(IGP_CONVERSION), DWORD(IGP_SENTENCE), DWORD(IGP_UI),
+                                DWORD(IGP_SETCOMPSTR), DWORD(IGP_SELECT), DWORD(0xffff)}) {
+                SetLastError(0xdead);
+                CHECK(mine_property(layout, index) == 0 && GetLastError() == 0xdead);
+            }
+        }
+    }
     FreeLibrary(reference);
-    std::puts("IMM32 OFFDEVICE PASS eight exports, association regression, typed ABI, Wine null/foreign-context differential, context/component locks, errors, untouched outputs, resolver");
+    std::puts("IMM32 OFFDEVICE PASS association regression, typed ABI, Wine null/foreign-context differential, context/component locks, no-IME create/destroy/description/property/window routes, errors, untouched outputs, resolver");
 }
