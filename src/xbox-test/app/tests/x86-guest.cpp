@@ -172,7 +172,7 @@ static bool verify_xinput_routes() {
         auto it=reg.map.find({dll,Registry::key_sym(name)});
         return it!=reg.map.end()&&it->second.argc==argc?&it->second:nullptr;
     };
-    for(const char* dll:{"xinput1_3.dll","xinput1_4.dll","xinput9_1_0.dll"}) {
+    for(const char* dll:{"xinput1_3.dll","xinput1_4.dll","xinput9_1_0.dll","xinputuap.dll"}) {
         if(!route(dll,"XInputGetState",2)||!route(dll,"XInputSetState",2)||!route(dll,"XInputGetCapabilities",3)||
            !route(dll,"XInputEnable",1)||!route(dll,"XInputGetBatteryInformation",3)||!route(dll,"XInputGetKeystroke",3))return false;
     }
@@ -200,6 +200,13 @@ static bool verify_xinput_routes() {
     mem.write_bytes(0x15000,"XInputGetState",15);
     uint32_t named=guest.get_proc_address(module,0x15000,table);
     if(!named||!table.at(named)||table.at(named)->name!="XInputGetState")return false;
+    uint32_t uap_mod=guest.load_guest_dll(nullptr,"xinputuap.dll",table);
+    if(!uap_mod)return false;
+    for(uint16_t ord:{uint16_t(2),uint16_t(3),uint16_t(4),uint16_t(5),uint16_t(7),uint16_t(8),uint16_t(100),uint16_t(108)}) {
+        if(guest.get_proc_address(uap_mod,ord,table)!=0||reg.ordinals.find({"xinputuap.dll",ord})!=reg.ordinals.end())return false;
+    }
+    uint32_t uap_named=guest.get_proc_address(uap_mod,0x15000,table);
+    if(!uap_named||!table.at(uap_named)||table.at(uap_named)->name!="XInputGetState")return false;
     std::fprintf(stderr,"X86-XINPUT PASS: 32-bit routes, fake connected/empty slots, LoadLibrary, GetProcAddress ordinals 100/108\n");
     return true;
 }

@@ -4,7 +4,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-x86_64-w64-mingw32-g++ -std=c++17 -O2 -static path-test.cpp -ladvapi32 -o "$work/path-test.exe"
+x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Werror -static path-test.cpp -ladvapi32 -o "$work/path-test.exe"
 result=0
 WINEDEBUG=-all timeout -k 5s 30s wine "$work/path-test.exe" > "$work/wine.log" 2>&1 || result=$?
 cat "$work/wine.log"
