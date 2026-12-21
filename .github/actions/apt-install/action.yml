@@ -132,11 +132,19 @@ runs:
         export DEBIAN_FRONTEND=noninteractive
         # The mirror list is pruned to live URIs above, so one retry with a
         # short timeout is enough to fail over instead of trickling.
-        sudo apt-get update \
+        # Only refresh the Ubuntu sources: flaky preinstalled third-party runner
+        # repos (e.g. packages.microsoft.com answering HTTP 403) must not fail
+        # Ubuntu package installs.
+        update_scope=()
+        if [ -f "$sources_file" ]; then
+            update_scope=(-o Dir::Etc::sourcelist="$sources_file" -o Dir::Etc::sourceparts="-")
+        fi
+        sudo apt-get update "${update_scope[@]}" \
+            -o APT::Get::List-Cleanup=0 \
             -o Acquire::https::Timeout=20 \
             -o Acquire::http::Timeout=20 \
             -o Acquire::Retries=1
-        sudo apt-get install -y \
+        sudo apt-get install -y "${update_scope[@]}" \
             -o Dir::Cache::archives="$archive_cache" \
             -o Acquire::https::Timeout=20 \
             -o Acquire::http::Timeout=20 \

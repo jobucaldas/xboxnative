@@ -10,12 +10,29 @@ root="$(cd "$(dirname "$0")/../../.." && pwd)"
 read -r url sha < <(awk '$1=="mesa-src"{print $2, $3}' "$root/deps.pin")
 [[ -n ${url:-} && ${sha:-} =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL deps.pin has no mesa-src pin"; exit 1; }
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
-tar_file="$root/third_party/mesa-d3d12-build/$(basename "$url")"
-if [[ ! -f $tar_file ]]; then
-  tar_file="$tmp/$(basename "$url")"
-  curl -fsSL --proto '=https' -o "$tar_file" "$url"
+base="$(basename "$url")"
+local_tar="$root/third_party/mesa-d3d12-build/$base"
+cache_dir="${MESA_TARBALL_CACHE_DIR:-${RUNNER_TEMP:+$RUNNER_TEMP/mesa-tarball}}"
+cached_tar="${cache_dir:+$cache_dir/$base}"
+downloaded=0
+if [[ -f $local_tar ]]; then
+  tar_file="$local_tar"
+elif [[ -n $cached_tar && -f $cached_tar ]] && echo "$sha  $cached_tar" | sha256sum -c - >/dev/null 2>&1; then
+  tar_file="$cached_tar"
+else
+  tar_file="$tmp/$base"
+  curl -fsSL --proto '=https' --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 300 --retry 3 --retry-delay 5 --retry-all-errors -o "$tar_file" "$url"
+  downloaded=1
 fi
 echo "$sha  $tar_file" | sha256sum -c - >/dev/null || { echo "FAIL SHA-256 mismatch for $tar_file"; exit 1; }
+if [[ $downloaded -eq 1 && -n $cached_tar ]]; then
+  if mkdir -p "$cache_dir" 2>/dev/null; then
+    cache_tmp="$cache_dir/.$base.tmp.$$"
+    if ! { cp "$tar_file" "$cache_tmp" && mv -f "$cache_tmp" "$cached_tar"; }; then
+      rm -f "$cache_tmp"
+    fi
+  fi
+fi
 top=$(basename "$url" .tar.xz)
 patches=("$root"/patches/mesa-src/*.patch)
 # Paths each patch edits (the `+++` side), minus the a/ b/ prefix; files a patch creates are not in the tarball.
