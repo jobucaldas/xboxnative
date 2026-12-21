@@ -9,6 +9,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
 read -r url sha < <(awk '$1=="mesa-src"{print $2, $3}' "$root/deps.pin")
 [[ -n ${url:-} && ${sha:-} =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL deps.pin has no mesa-src pin"; exit 1; }
+read -r mirror_url mirror_sha < <(awk '$1=="mesa-src-mirror"{print $2, $3}' "$root/deps.pin") || true
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 base="$(basename "$url")"
 local_tar="$root/third_party/mesa-d3d12-build/$base"
@@ -21,7 +22,15 @@ elif [[ -n $cached_tar && -f $cached_tar ]] && echo "$sha  $cached_tar" | sha256
   tar_file="$cached_tar"
 else
   tar_file="$tmp/$base"
-  curl -fsSL --proto '=https' --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 300 --retry 3 --retry-delay 5 --retry-all-errors -o "$tar_file" "$url"
+  curl_flags=(--proto '=https' --connect-timeout 15 --speed-limit 1024 --speed-time 30 --max-time 300 --retry 2 --retry-delay 5 --retry-all-errors)
+  if ! curl -fsSL "${curl_flags[@]}" -o "$tar_file" "$url"; then
+    if [[ -n ${mirror_url:-} && ${mirror_sha:-} == "$sha" ]]; then
+      rm -f "$tar_file"
+      curl -fsSL "${curl_flags[@]}" -o "$tar_file" "$mirror_url"
+    else
+      exit 1
+    fi
+  fi
   downloaded=1
 fi
 echo "$sha  $tar_file" | sha256sum -c - >/dev/null || { echo "FAIL SHA-256 mismatch for $tar_file"; exit 1; }

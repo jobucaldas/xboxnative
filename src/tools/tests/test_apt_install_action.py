@@ -59,6 +59,17 @@ class AptInstallActionTest(unittest.TestCase):
             self.assertIn(flag, text)
         self.assertIn("patch --batch --fuzz=0", text)
 
+    def test_deps_pin_mesa_mirror_matches_primary_sha(self) -> None:
+        pins = {}
+        for line in (ROOT / "deps.pin").read_text(encoding="utf-8").splitlines():
+            parts = line.split()
+            if len(parts) >= 3 and parts[0] in ("mesa-src", "mesa-src-mirror"):
+                pins[parts[0]] = (parts[1], parts[2])
+        self.assertIn("mesa-src", pins)
+        self.assertIn("mesa-src-mirror", pins)
+        self.assertTrue(pins["mesa-src-mirror"][0].startswith("https://"))
+        self.assertEqual(pins["mesa-src-mirror"][1], pins["mesa-src"][1])
+
     def test_mesa_tarball_cache_miss_hit_corrupt_and_bad_sha(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -95,14 +106,19 @@ class AptInstallActionTest(unittest.TestCase):
             _make_exec(
                 bin_dir / "curl",
                 f"""#!/usr/bin/env bash
-out=""
+out=""; url=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o) out="$2"; shift 2 ;;
-    *) shift ;;
+    --connect-timeout|--speed-limit|--speed-time|--max-time|--retry|--retry-delay|--proto) shift 2 ;;
+    -*) shift ;;
+    *) url="$1"; shift ;;
   esac
 done
-echo "call" >> "{log_file}"
+echo "$url" >> "{log_file}"
+if [[ "${{STUB_FAIL_PRIMARY:-0}}" == "1" && "$url" == https://example.invalid/* ]]; then
+  exit 28
+fi
 cp "$STUB_TARBALL_SRC" "$out"
 """,
             )
@@ -182,6 +198,36 @@ cp "$STUB_TARBALL_SRC" "$out"
             self.assertIn("MESA PATCHES PASS", r7.stdout)
             self.assertFalse(log_file.exists())
             self.assertFalse(runner_cache_tar.exists())
+
+            # Mirror fallback when primary URL fails and mirror SHA-256 matches primary
+            (local_dir / tar_name).unlink()
+            (repo / "deps.pin").write_text(
+                f"mesa-src https://example.invalid/{tar_name} {sha}\n"
+                f"mesa-src-mirror https://mirror.invalid/{tar_name} {sha}\n",
+                encoding="utf-8",
+            )
+            env_mirror = env.copy()
+            env_mirror["STUB_FAIL_PRIMARY"] = "1"
+            r8 = subprocess.run(["bash", str(script)], env=env_mirror, capture_output=True, text=True)
+            self.assertEqual(r8.returncode, 0, r8.stdout + r8.stderr)
+            self.assertIn("MESA PATCHES PASS", r8.stdout)
+            calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(calls, [f"https://example.invalid/{tar_name}", f"https://mirror.invalid/{tar_name}"])
+            self.assertEqual(hashlib.sha256(cached_tar.read_bytes()).hexdigest(), sha)
+
+            # Mirror with mismatched SHA-256 is never called when primary fails
+            shutil.rmtree(cache_dir)
+            log_file.unlink()
+            (repo / "deps.pin").write_text(
+                f"mesa-src https://example.invalid/{tar_name} {sha}\n"
+                f"mesa-src-mirror https://mirror.invalid/{tar_name} {'0' * 64}\n",
+                encoding="utf-8",
+            )
+            r9 = subprocess.run(["bash", str(script)], env=env_mirror, capture_output=True, text=True)
+            self.assertNotEqual(r9.returncode, 0)
+            calls = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(calls, [f"https://example.invalid/{tar_name}"])
+            self.assertFalse(cached_tar.exists())
 
 
 if __name__ == "__main__":
