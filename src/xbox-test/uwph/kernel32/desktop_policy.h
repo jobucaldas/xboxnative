@@ -9,9 +9,13 @@
 //  - shell32 shell UI: nothing can be dropped onto a guest window, and there is
 //    no folder picker or notification area, so these report "none" (Wine's
 //    answers for an invalid drop handle / cancelled dialog / no tray).
+//  - shell32 item ID lists: the only list issued is a special folder's path
+//    (SHGetSpecialFolderLocation); SHGetPathFromIDList reads it back and refuses
+//    every other list. SHGetMalloc is the allocator those lists are freed with.
 #include <windows.h>
 #include <appmodel.h>
 #include <cstring>
+#include "../shell32/special_folder.h"
 namespace desktop_policy {
 inline LONG WINAPI thread_initialization(HANDLE,AppPolicyThreadInitializationType* out) {
     if(!out)return ERROR_INVALID_PARAMETER;
@@ -42,7 +46,6 @@ inline UINT WINAPI drag_query_file_w(HANDLE,UINT,LPWSTR out,UINT size) {
     SetLastError(ERROR_INVALID_HANDLE);return 0;   // no HDROP is ever issued
 }
 inline void* WINAPI browse_for_folder_w(void*) {return nullptr;}   // as if cancelled
-inline BOOL WINAPI path_from_id_list_w(const void*,LPWSTR out) {if(out)out[0]=0;return FALSE;}
 inline BOOL WINAPI notify_icon_w(DWORD,void*) {SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline uintptr_t resolve(const char* dll,const char* name) {
     if(!dll||!name)return 0;
@@ -59,9 +62,8 @@ inline uintptr_t resolve(const char* dll,const char* name) {
         if(!strcmp(name,"DragFinish"))return (uintptr_t)&drag_finish;
         if(!strcmp(name,"DragQueryFileW"))return (uintptr_t)&drag_query_file_w;
         if(!strcmp(name,"SHBrowseForFolderW"))return (uintptr_t)&browse_for_folder_w;
-        if(!strcmp(name,"SHGetPathFromIDListW"))return (uintptr_t)&path_from_id_list_w;
         if(!strcmp(name,"Shell_NotifyIconW"))return (uintptr_t)&notify_icon_w;
-        return 0;
+        return shell_folder::resolvePidl(name);
     }
     if(!_stricmp(dll,"ktmw32.dll")) {
         if(!strcmp(name,"CreateTransaction"))return (uintptr_t)&create_transaction;
