@@ -298,6 +298,12 @@ jobs:
           fi
       - name: IMM32 no-IME contract and Wine differential
         run: bash src/xbox-test/uwph/imm32/test.sh
+      - name: USP10 ScriptItemize/ScriptShape/ScriptFreeCache contract
+        run: bash src/xbox-test/uwph/usp10/test.sh
+      - name: COMCTL32 guest window subclassing and Wine differential
+        run: bash src/xbox-test/uwph/comctl32/test.sh
+      - name: Shell32 SHGetMalloc and PIDL round-trip Wine regression
+        run: bash src/xbox-test/uwph/shell32/pidl-test.sh
       - name: Owned x86 Steam provider gate and PE32 import resolution
         run: bash src/xbox-test/app/tests/x86-steam-provider.sh
       - name: "Audio ABI contract: XAudio2 and WASAPI SDK signatures"
