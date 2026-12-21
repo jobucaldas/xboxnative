@@ -69,20 +69,18 @@ inline HRESULT WINAPI enable_blur_behind(HWND window, const void* blur) {
 inline HRESULT WINAPI flush() { return E_NOTIMPL; }
 // DwmGetCompositionTimingInfo reports the compositor's refresh rate, vblank
 // counters and present statistics. This backend has no compositor and no
-// per-window frame statistics, so any numbers would be invented. Arguments are
-// validated like Wine 10 (null info: E_INVALIDARG; wrong cbSize: its 0x88980090,
-// probed with wineg++), then a record HWND is checked and the call refuses. A
-// null HWND (system-wide timing) is accepted by the signature and refuses too.
-// Wine 10 returns S_OK with a made-up 75 Hz rate; that stub is not copied.
+// per-window frame statistics, so any numbers would be invented. Null info
+// returns E_INVALIDARG and wrong cbSize returns 0x88980090
+// (MILERR_MISMATCHED_SIZE). Since Windows 8.1, any non-null HWND returns
+// E_INVALIDARG. A null HWND with valid cbSize refuses with E_NOTIMPL and
+// leaves info untouched. Wine ignores hwnd and returns S_OK with invented
+// timing; that stub is not copied.
 inline constexpr HRESULT invalid_timing_size = static_cast<HRESULT>(0x88980090);
 inline constexpr DWORD timing_info_size = 292;  // sizeof(DWM_TIMING_INFO), packed ABI (test.cpp asserts it)
 inline HRESULT WINAPI get_composition_timing_info(HWND window, void* info) {
     if (!info) return E_INVALIDARG;
     if (*static_cast<const ULONG*>(info) != timing_info_size) return invalid_timing_size;
-    if (window) {
-        HRESULT result = validate(window);
-        if (FAILED(result)) return result;
-    }
+    if (window) return E_INVALIDARG;
     return E_NOTIMPL;
 }
 // Window-free DWM queries that keep the real system export (no HWND reaches it).

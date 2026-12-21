@@ -10,6 +10,7 @@ if [[ -f ../../app/out/layout/uwph-u32c.dll ]]; then
 else
     records=$(realpath ../user32/out/layout/uwph-u32c.dll)
 fi
+[[ -f "$records" ]] || { echo "FAIL: uwph-u32c.dll not found ($records)" >&2; exit 1; }
 result=0
 WINEDEBUG=-all timeout -k 5s 30s wine "$work/dwmapi-test.exe" "$(WINEDEBUG=-all timeout 10s winepath -w "$records")" > "$work/wine.log" 2>&1 || result=$?
 cat "$work/wine.log"

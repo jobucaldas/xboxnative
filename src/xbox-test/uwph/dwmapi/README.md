@@ -24,9 +24,10 @@ stays on the native route since no HWND reaches it.
 
 `DwmGetCompositionTimingInfo` reports compositor refresh and present statistics,
 which this backend does not have. A null info pointer returns `E_INVALIDARG`, a
-wrong `cbSize` returns `0x88980090` (Wine 10's value), a non-null invalid HWND
-returns `E_HANDLE`, and a valid call returns `E_NOTIMPL` with the output
-untouched. Wine 10 answers `S_OK` with a made-up 75 Hz rate; that is not copied.
+wrong `cbSize` returns `0x88980090` (`MILERR_MISMATCHED_SIZE`), any non-null
+HWND returns `E_INVALIDARG` (Windows 8.1+ semantics), and a null HWND with valid
+`cbSize` returns `E_NOTIMPL` with the output untouched. Wine ignores `hwnd` and
+answers `S_OK` with invented timing; that stub is not copied.
 
 Run `WINEPREFIX=<prefix> bash xbox-test/uwph/dwmapi/test.sh`. Invalid HWND get
 calls compare typed ABI/results/untouched output against Wine 10. Remaining

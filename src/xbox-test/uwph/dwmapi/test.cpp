@@ -47,7 +47,8 @@ int main(int argc, char** argv) {
         auto flush = reinterpret_cast<HRESULT (WINAPI*)(void)>(dwmapi_core::resolve("dwmapi.dll", "DwmFlush"));
         CHECK(flush && flush() == E_NOTIMPL);
         // DwmGetCompositionTimingInfo: no compositor statistics exist, so a valid
-        // call refuses instead of inventing a refresh rate (Wine 10 reports 75 Hz).
+        // call refuses instead of inventing a refresh rate (Wine reports one).
+        // Since Windows 8.1, any non-null HWND returns E_INVALIDARG.
         auto timing = reinterpret_cast<decltype(&DwmGetCompositionTimingInfo)>(dwmapi_core::resolve("dwmapi.dll", "DwmGetCompositionTimingInfo"));
         CHECK(timing && !dwmapi_core::native_safe("DwmGetCompositionTimingInfo"));
         DWM_TIMING_INFO info{}; info.cbSize = sizeof(info);
@@ -55,8 +56,8 @@ int main(int argc, char** argv) {
         CHECK(timing(record, nullptr) == E_INVALIDARG && timing(nullptr, nullptr) == E_INVALIDARG);
         DWM_TIMING_INFO wrong{}; wrong.cbSize = sizeof(info) - 1;
         CHECK(timing(record, &wrong) == static_cast<HRESULT>(0x88980090) && timing(nullptr, &wrong) == static_cast<HRESULT>(0x88980090));
-        CHECK(timing(record, &info) == E_NOTIMPL && timing(nullptr, &info) == E_NOTIMPL);
-        CHECK(timing(reinterpret_cast<HWND>(0x9999), &info) == E_HANDLE);
+        CHECK(timing(record, &info) == E_INVALIDARG && timing(reinterpret_cast<HWND>(0x9999), &info) == E_INVALIDARG);
+        CHECK(timing(nullptr, &info) == E_NOTIMPL);
         CHECK(!memcmp(before.data(), &info, sizeof(info)));
         CHECK(!dwmapi_core::native_safe("DwmExtendFrameIntoClientArea") && !dwmapi_core::resolve("dwmapi.dll", "DwmExtendFrameIntoClientArea"));
     }
@@ -65,7 +66,7 @@ int main(int argc, char** argv) {
     // does not copy it, so the two answers differ on a host that has the export.
     if (auto wine_flush = reinterpret_cast<HRESULT (WINAPI*)(void)>(GetProcAddress(library, "DwmFlush")))
         CHECK(wine_flush() == S_OK && reinterpret_cast<HRESULT (WINAPI*)(void)>(dwmapi_core::resolve("dwmapi.dll", "DwmFlush"))() == E_NOTIMPL);
-    // Wine 10 shares the argument errors but answers S_OK with invented timing.
+    // Wine shares the null/cbSize argument errors but ignores hwnd and answers S_OK with invented timing.
     if (auto wine_timing = reinterpret_cast<decltype(&DwmGetCompositionTimingInfo)>(GetProcAddress(library, "DwmGetCompositionTimingInfo"))) {
         DWM_TIMING_INFO info{}; info.cbSize = sizeof(info);
         auto ours = reinterpret_cast<decltype(&DwmGetCompositionTimingInfo)>(dwmapi_core::resolve("dwmapi.dll", "DwmGetCompositionTimingInfo"));
