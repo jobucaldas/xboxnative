@@ -482,7 +482,7 @@ inline BOOL WINAPI get_text_extent_point_32w(HDC,LPCWSTR,int,SIZE*){SetLastError
 // A DC is a registry DC or an unknown non-null handle (a user32 window DC this
 // registry cannot classify); null and other registry objects are not DCs.
 // GLYPHMETRICS and MAT2 are taken as void* (hidden by the UWP SDK).
-inline bool is_dc_handle(HDC dc){auto o=any(dc);return dc&&(!o||o->kind==Kind::MemoryDc||o->kind==Kind::DisplayDc);}
+inline bool is_dc_handle(HDC dc){if(!dc)return false;auto o=any(dc);return !o||o->kind==Kind::MemoryDc||o->kind==Kind::DisplayDc;}
 // Wine win32u: a DC without an escape driver returns 0 and leaves last error
 // alone, QUERYESCSUPPORT included (0 means unsupported). Outputs are untouched.
 inline int WINAPI ext_escape(HDC dc,int,int,LPCSTR,int,LPSTR){
@@ -505,8 +505,9 @@ inline DWORD WINAPI get_glyph_indices_w(HDC dc,LPCWSTR text,int count,LPWORD out
 // GLYPHMETRICS; this rejects it. No outline or bitmap is ever written.
 inline DWORD glyph_outline(HDC dc,UINT format,void* metrics,const void* mat,bool ansi){
     std::lock_guard<std::recursive_mutex> l(objectsM);
+    if(!mat)return kGdiError;
     if(!is_dc_handle(dc)){if(ansi&&!(format&kGgoGlyphIndex))SetLastError(ERROR_INVALID_HANDLE);return kGdiError;}
-    if(!mat||(format&~(kGgoGlyphIndex|kGgoUnhinted))>6)return kGdiError;
+    if((format&~(kGgoGlyphIndex|kGgoUnhinted))>6)return kGdiError;
     if(!metrics){SetLastError(ERROR_INVALID_PARAMETER);return kGdiError;}
     SetLastError(ERROR_NOT_SUPPORTED);return kGdiError;
 }

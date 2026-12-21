@@ -235,8 +235,9 @@ int main() {
         for (HIMC context : {HIMC(nullptr), reinterpret_cast<HIMC>(0x5678)}) {
             SetLastError(0xdead); BOOL r1 = destroy(context); DWORD e1 = GetLastError();
             SetLastError(0xdead); BOOL r2 = wine_destroy(context); DWORD e2 = GetLastError();
-            if (r1 != r2 || e1 != e2) std::printf("ImmDestroyContext mine=%d/%lu Wine=%d/%lu\n", r1, e1, r2, e2);
-            CHECK(!r1 && r1 == r2 && e1 == e2 && e1 == ERROR_INVALID_HANDLE);
+            if (r1 != r2 || (context && e1 != e2)) std::printf("ImmDestroyContext mine=%d/%lu Wine=%d/%lu\n", r1, e1, r2, e2);
+            CHECK(!r1 && r1 == r2 && e1 == ERROR_INVALID_HANDLE);
+            if (context) CHECK(e1 == e2);
             auto mine_comp = reinterpret_cast<decltype(&ImmSetCompositionWindow)>(imm32_core::resolve("imm32.dll", "ImmSetCompositionWindow"));
             auto wine_comp = reinterpret_cast<decltype(&ImmSetCompositionWindow)>(GetProcAddress(reference, "ImmSetCompositionWindow"));
             auto mine_cand = reinterpret_cast<decltype(&ImmSetCandidateWindow)>(imm32_core::resolve("imm32.dll", "ImmSetCandidateWindow"));
@@ -285,6 +286,7 @@ int main() {
                 CHECK(r1 == 0 && r1 == r2 && e1 == 0xdead && e1 == e2);
                 CHECK(!std::memcmp(mine_a, wine_a, sizeof mine_a) && !std::memcmp(mine_w, wine_w, sizeof mine_w));
                 for (char value : mine_a) CHECK(static_cast<unsigned char>(value) == 0xa5);
+                for (WCHAR value : mine_w) CHECK(value == 0xa5a5);
             }
             for (DWORD index : {DWORD(IGP_PROPERTY), DWORD(IGP_CONVERSION), DWORD(IGP_SENTENCE), DWORD(IGP_UI),
                                 DWORD(IGP_SETCOMPSTR), DWORD(IGP_SELECT), DWORD(0xffff)}) {
@@ -294,5 +296,5 @@ int main() {
         }
     }
     FreeLibrary(reference);
-    std::puts("IMM32 OFFDEVICE PASS eight exports, association regression, typed ABI, Wine null/foreign-context differential, context/component locks, no-IME create/destroy/description/property/window routes, errors, untouched outputs, resolver");
+    std::puts("IMM32 OFFDEVICE PASS association regression, typed ABI, Wine null/foreign-context differential, context/component locks, no-IME create/destroy/description/property/window routes, errors, untouched outputs, resolver");
 }

@@ -72,5 +72,10 @@ Lock tests add the null/foreign context differentials plus a real movable global
 block (each side gets its own, since the lock count is per block).
 The no-IME tests compare destroy, the two window setters, and the description
 and file name calls against Wine (Wine 11.23 locally) for null and foreign
-handles and null and English layouts. Creation and `ImmGetProperty` are asserted
-against this backend's own contract because Wine's built-in IME differs.
+handles and null and English layouts. On Wine 9.0/10.0/11.0 before window
+creation (`default_imc == 0`), `ImmDestroyContext(nullptr)` returns `FALSE`
+early without changing last error, so the test compares only the return value
+for null and asserts `ERROR_INVALID_HANDLE` against this backend's contract,
+while comparing both return value and last error for a foreign non-null handle.
+Creation and `ImmGetProperty` are asserted against this backend's own contract
+because Wine's built-in IME differs.
