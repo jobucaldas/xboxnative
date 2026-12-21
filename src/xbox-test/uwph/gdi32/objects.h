@@ -24,6 +24,7 @@ namespace gdi32_core {
 constexpr int kTransparent = 1, kOpaque = 2;
 constexpr COLORREF kClrInvalid = 0xFFFFFFFFu;
 constexpr UINT kGdiError = 0xFFFFFFFFu;
+constexpr UINT kGgoGlyphIndex = 0x80, kGgoUnhinted = 0x100;
 constexpr UINT kTaLeft = 0;
 constexpr int kPsSolid = 0, kPsNull = 5, kPsInsideFrame = 6;
 
@@ -475,6 +476,42 @@ inline HGDIOBJ WINAPI get_stock_object(int index) {
 inline BOOL WINAPI get_text_metrics_w(HDC,void*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline BOOL WINAPI get_text_extent_point_32a(HDC,LPCSTR,int,SIZE*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline BOOL WINAPI get_text_extent_point_32w(HDC,LPCWSTR,int,SIZE*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}   // no font rasterizer, as the A call
+
+// ---- Escapes and glyph queries. There is no printer or font driver, so no
+// escape is supported and no glyph data can be produced; nothing is faked.
+// A DC is a registry DC or an unknown non-null handle (a user32 window DC this
+// registry cannot classify); null and other registry objects are not DCs.
+// GLYPHMETRICS and MAT2 are taken as void* (hidden by the UWP SDK).
+inline bool is_dc_handle(HDC dc){auto o=any(dc);return dc&&(!o||o->kind==Kind::MemoryDc||o->kind==Kind::DisplayDc);}
+// Wine win32u: a DC without an escape driver returns 0 and leaves last error
+// alone, QUERYESCSUPPORT included (0 means unsupported). Outputs are untouched.
+inline int WINAPI ext_escape(HDC dc,int,int,LPCSTR,int,LPSTR){
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    if(!is_dc_handle(dc))SetLastError(ERROR_INVALID_HANDLE);
+    return 0;
+}
+// Wine: an invalid DC or negative count is GDI_ERROR with last error untouched,
+// and count 0 converts nothing. Wine dereferences null buffers, this does not.
+inline DWORD WINAPI get_glyph_indices_w(HDC dc,LPCWSTR text,int count,LPWORD out,DWORD){
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    if(!is_dc_handle(dc)||count<0)return kGdiError;
+    if(count==0)return 0;
+    if(!text||!out){SetLastError(ERROR_INVALID_PARAMETER);return kGdiError;}
+    SetLastError(ERROR_NOT_SUPPORTED);return kGdiError;
+}
+// Wine: an invalid DC, a null MAT2 or an unknown format is GDI_ERROR with last
+// error untouched; only the A call, without GGO_GLYPH_INDEX, reports an invalid
+// DC as ERROR_INVALID_HANDLE (its charset lookup). Wine tolerates a null
+// GLYPHMETRICS; this rejects it. No outline or bitmap is ever written.
+inline DWORD glyph_outline(HDC dc,UINT format,void* metrics,const void* mat,bool ansi){
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    if(!is_dc_handle(dc)){if(ansi&&!(format&kGgoGlyphIndex))SetLastError(ERROR_INVALID_HANDLE);return kGdiError;}
+    if(!mat||(format&~(kGgoGlyphIndex|kGgoUnhinted))>6)return kGdiError;
+    if(!metrics){SetLastError(ERROR_INVALID_PARAMETER);return kGdiError;}
+    SetLastError(ERROR_NOT_SUPPORTED);return kGdiError;
+}
+inline DWORD WINAPI get_glyph_outline_a(HDC dc,UINT,UINT format,void* metrics,DWORD,void*,const void* mat){return glyph_outline(dc,format,metrics,mat,true);}
+inline DWORD WINAPI get_glyph_outline_w(HDC dc,UINT,UINT format,void* metrics,DWORD,void*,const void* mat){return glyph_outline(dc,format,metrics,mat,false);}
 
 // ---- Regions as lists of disjoint rectangles: COPY, AND, OR and DIFF are
 // exact on rectangle sets (as SetWindowRgn callers build them); XOR is refused.
