@@ -297,3 +297,29 @@ EXPORTS
  IsDlgButtonChecked=c_IsDlgButtonChecked
  uwph_u32c_raw_key
  uwph_u32c_raw_mouse
+ DisableProcessWindowsGhosting=c_DisableProcessWindowsGhosting
+ GetWindowInfo=c_GetWindowInfo
+ GetKeyNameTextA=c_GetKeyNameTextA
+ RegisterClipboardFormatA=c_RegisterClipboardFormatA
+ GetClipboardFormatNameW=c_GetClipboardFormatNameW
+ SetWindowTextA=c_SetWindowTextA
+ FindWindowW=c_FindWindowW
+ FindWindowA=c_FindWindowA
+ FindWindowExA=c_FindWindowExA
+ FindWindowExW=c_FindWindowExW
+ GetClassNameA=c_GetClassNameA
+ GetClassNameW=c_GetClassNameW
+ GetWindowTextLengthA=c_GetWindowTextLengthA
+ GetCapture=c_GetCapture
+ WindowFromPoint=c_WindowFromPoint
+ SetWindowPlacement=c_SetWindowPlacement
+ GetSystemMenu=c_GetSystemMenu
+ ChangeDisplaySettingsW=c_ChangeDisplaySettingsW
+ ToAscii=c_ToAscii
+ ToAsciiEx=c_ToAsciiEx
+ MessageBoxIndirectA=c_MessageBoxIndirectA
+ MessageBoxIndirectW=c_MessageBoxIndirectW
+ MessageBoxTimeoutA=c_MessageBoxTimeoutA
+ MessageBoxTimeoutW=c_MessageBoxTimeoutW
+ GetLastActivePopup=c_GetLastActivePopup
+ LoadStringA=c_LoadStringA

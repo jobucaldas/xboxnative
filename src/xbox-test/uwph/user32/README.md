@@ -100,8 +100,10 @@ rendering exists in this module. LoadCursorA/LoadIconA/W/LoadImageA/W resolve
 only standard shared system cursor/icon IDs (hInstance==NULL, integer
 resource ID, mirroring Wine's LoadCursorA/LoadIconA/W -> LoadImage call
 chain); loading a module's own resource (hInstance!=NULL), LR_LOADFROMFILE,
-or IMAGE_BITMAP honestly fail (no PE resource-section parser, file/codec
-backend, or GDI bitmap backend here) rather than fabricate a handle.
+or IMAGE_BITMAP honestly fail (no bitmap/icon resource-section loader, file/codec
+backend, or GDI bitmap backend here) rather than fabricate a handle;
+LoadStringA/W and MessageBoxIndirectA/W read RT_STRING string tables through
+`resource_strings.h`.
 DestroyIcon/DestroyCursor share one handle table (same as Wine): shared
 system handles no-op TRUE, this module's own CreateIconFromResourceEx
 handles are actually freed. GetIconInfo never claims real hbmMask/hbmColor
@@ -152,3 +154,17 @@ driver; `SHGetSpecialFolderPathW` (`uwph/shell32`) answers folder CSIDLs through
 same system `SHGetKnownFolderPath` the guest's known-folder route uses, then through
 the fallback chain `cloud_roots` uses (`uwph/shell32/folder_chain.h`). Both are
 routed from `audio/routes.h` and `app/host/play_runtime.h`, not from this DLL.
+
+Additional x64 compatibility routes in `core.def` and pure state helpers
+(`menu_state.h`, `resource_strings.h`, `window_placement.h`) cover window
+queries and placement (`GetWindowInfo`, `SetWindowPlacement`, `FindWindowA/W`,
+`FindWindowExA/W`, `GetClassNameA/W`, `WindowFromPoint`, `GetLastActivePopup`,
+`GetCapture`, `SetWindowTextA`, `GetWindowTextLengthA`, `GetSystemMenu`),
+keyboard and clipboard helpers (`GetKeyNameTextA`, `ToAscii`, `ToAsciiEx`,
+`RegisterClipboardFormatA`, `GetClipboardFormatNameW`), display/ghosting
+controls (`ChangeDisplaySettingsW`, `DisableProcessWindowsGhosting`), PE
+string-table lookup (`LoadStringA`, using `resource_strings.h`), and
+message-box wrappers (`MessageBoxIndirectA/W`, `MessageBoxTimeoutA/W` routing
+through `uwph_u32c_set_message_box` when registered). Run
+`tests/run-owned-routes-test.sh` on host C++ to test menu state, resource
+parsing, and placement/rect logic without Windows headers.
