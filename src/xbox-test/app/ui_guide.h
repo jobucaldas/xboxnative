@@ -581,7 +581,7 @@ inline void draw_guide_at(Canvas& c, const Font& f, const Model& m, float ox, fl
     if (dimmed) {   // backdrop: the already-dimmed game frame, card-relative
         for (int y = 0; y < int(kCardH); ++y)
             std::copy_n(dimmed + size_t(y) * int(kCardW), int(kCardW),
-                        c.data() + size_t(int(oy) + y) * c.width() + int(ox));
+                        c.data() + size_t(int(oy) + y) * c.stride() + int(ox));
     } else {
         c.fill_rect(card.x, card.y, card.w, card.h, page);
     }
@@ -589,7 +589,7 @@ inline void draw_guide_at(Canvas& c, const Font& f, const Model& m, float ox, fl
     // clip everything below to the card
     ui::Canvas::Clip saved = c.clip();
     c.set_clip(card);
-    Canvas cardC(c.data() + size_t(int(oy)) * c.width() + int(ox), int(kCardW), int(kCardH), c.width());
+    Canvas cardC(c.data() + size_t(int(oy)) * c.stride() + int(ox), int(kCardW), int(kCardH), c.stride());
     draw_tabs(cardC, f, m);
     if (m.tab == 0) draw_home(cardC, f, m);
     else if (m.tab == 1) draw_achievements(cardC, f, m);

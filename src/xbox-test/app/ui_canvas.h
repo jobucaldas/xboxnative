@@ -56,6 +56,7 @@ public:
 
     int width() const { return w_; }
     int height() const { return h_; }
+    int stride() const { return stride_; }
     uint32_t* data() { return px_; }
     const uint32_t* data() const { return px_; }
 

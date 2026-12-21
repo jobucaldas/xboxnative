@@ -3,11 +3,15 @@
 // Exercises all launcher screens, overlays, scripted navigation, synthetic
 // VDF/ACF parsing (never touching real Steam paths), pixel diversity, and PNG output
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <limits>
 #include <set>
@@ -81,6 +85,107 @@ bool region_uniform(const std::vector<uint32_t>& fb, int x0, int y0, int x1, int
         }
     }
     return true;
+}
+
+// ---- layout / rendering invariant helpers (section 11) ----
+
+constexpr int kW = pc_ui::kWidth;
+constexpr int kH = pc_ui::kHeight;
+
+uint32_t px_at(const std::vector<uint32_t>& fb, int x, int y) { return fb[size_t(y) * size_t(kW) + size_t(x)]; }
+
+int chan_spread(uint32_t p) {
+    const int r = int((p >> 16) & 0xFF), g = int((p >> 8) & 0xFF), b = int(p & 0xFF);
+    return std::max({r, g, b}) - std::min({r, g, b});
+}
+
+double rel_lum(uint32_t p) {
+    auto lin = [](int v) {
+        const double s = v / 255.0;
+        return s <= 0.03928 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * lin(int((p >> 16) & 0xFF)) + 0.7152 * lin(int((p >> 8) & 0xFF)) + 0.0722 * lin(int(p & 0xFF));
+}
+
+double contrast(uint32_t a, uint32_t b) {
+    const double la = rel_lum(a), lb = rel_lum(b);
+    return (std::max(la, lb) + 0.05) / (std::min(la, lb) + 0.05);
+}
+
+// Rows [y0,y1) x columns [x0,x1) all equal to the page colour.
+bool region_is_page(const std::vector<uint32_t>& fb, int x0, int y0, int x1, int y1) {
+    for (int y = y0; y < y1; ++y)
+        for (int x = x0; x < x1; ++x)
+            if (px_at(fb, x, y) != ui::theme::page) return false;
+    return true;
+}
+
+struct Bbox { int x0 = 1 << 30, y0 = 1 << 30, x1 = -1, y1 = -1; };
+
+Bbox content_bbox(const std::vector<uint32_t>& fb, int w, int h) {
+    Bbox b;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (fb[size_t(y) * size_t(w) + size_t(x)] != ui::theme::page) {
+                b.x0 = std::min(b.x0, x); b.x1 = std::max(b.x1, x);
+                b.y0 = std::min(b.y0, y); b.y1 = std::max(b.y1, y);
+            }
+    return b;
+}
+
+// Box-average down / nearest up, the two ways a host presents the fixed 1920x1080 canvas.
+std::vector<uint32_t> present_at(const std::vector<uint32_t>& src, int w, int h) {
+    std::vector<uint32_t> out(size_t(w) * size_t(h));
+    if (w >= kW) {
+        const int k = w / kW;
+        for (int y = 0; y < h; ++y)
+            for (int x = 0; x < w; ++x) out[size_t(y) * size_t(w) + size_t(x)] = px_at(src, x / k, y / k);
+        return out;
+    }
+    const int num = kW, den = w;  // 1920/1280 = 3/2
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const int sx0 = x * num / den, sx1 = std::max(sx0 + 1, (x + 1) * num / den);
+            const int sy0 = y * num / den, sy1 = std::max(sy0 + 1, (y + 1) * num / den);
+            int r = 0, g = 0, b = 0, n = 0;
+            for (int sy = sy0; sy < sy1 && sy < kH; ++sy)
+                for (int sx = sx0; sx < sx1 && sx < kW; ++sx) {
+                    const uint32_t p = px_at(src, sx, sy);
+                    r += int((p >> 16) & 0xFF); g += int((p >> 8) & 0xFF); b += int(p & 0xFF); ++n;
+                }
+            out[size_t(y) * size_t(w) + size_t(x)] =
+                0xFF000000u | (uint32_t(r / n) << 16) | (uint32_t(g / n) << 8) | uint32_t(b / n);
+        }
+    }
+    return out;
+}
+
+// Render into a buffer with padding columns and trailing rows filled with a canary; any draw
+// that lands outside the 1920x1080 view (negative size, bad clip, overflow) disturbs it.
+bool render_guarded(pc_ui::Session& s, std::vector<uint32_t>& fb) {
+    constexpr int pad = 64, extra = 8;
+    constexpr uint32_t canary = 0xDEADBEEFu;
+    const int stride = kW + pad;
+    std::vector<uint32_t> buf(size_t(stride) * size_t(kH + extra), canary);
+    if (!s.render(buf.data(), kW, kH, stride)) return false;
+    bool guard_ok = true;
+    for (int y = 0; y < kH + extra && guard_ok; ++y) {
+        for (int x = (y < kH ? kW : 0); x < stride; ++x) {
+            if (buf[size_t(y) * size_t(stride) + size_t(x)] != canary) { guard_ok = false; break; }
+        }
+    }
+    fb.assign(size_t(kW) * size_t(kH), 0);
+    for (int y = 0; y < kH; ++y)
+        std::copy(buf.begin() + size_t(y) * size_t(stride), buf.begin() + size_t(y) * size_t(stride) + size_t(kW),
+                  fb.begin() + size_t(y) * size_t(kW));
+    return guard_ok;
+}
+
+bool sidebar_to(pc_ui::Session& s, int target) {
+    if (!s.dispatch("b")) return false;
+    for (int i = 0; i < 16 && s.sidebar_index() != target; ++i)
+        if (!s.dispatch(s.sidebar_index() < target ? "down" : "up")) return false;
+    return s.sidebar_index() == target;
 }
 
 }  // namespace
@@ -444,6 +549,277 @@ int main(int argc, char** argv) {
         }
         std::vector<uint32_t> sfb;
         check(steam_sess.render(sfb) && has_non_page_pixels(sfb), "synthetic Steam library renders cleanly");
+    }
+
+    // 11. Layout and rendering invariants across screens and presented viewports
+    {
+        using Case = std::pair<const char*, std::function<bool(pc_ui::Session&)>>;
+        const std::vector<Case> cases = {
+            {"library grid", [](pc_ui::Session&) { return true; }},
+            {"sidebar", [](pc_ui::Session& q) { return q.dispatch("b") && q.focus() == ui_nav::Focus::sidebar; }},
+            {"sort popup", [](pc_ui::Session& q) { return q.dispatch("up") && q.dispatch("a") && q.sort_open(); }},
+            {"filters panel", [](pc_ui::Session& q) {
+                 return q.dispatch("up") && q.dispatch("right") && q.dispatch("a") && q.filters_open(); }},
+            {"search", [](pc_ui::Session& q) {
+                 return sidebar_to(q, ui_nav::kSidebarSearch) && q.dispatch("a") && q.dispatch("text:ha") &&
+                        q.search_open(); }},
+            {"accounts", [](pc_ui::Session& q) {
+                 return sidebar_to(q, ui_nav::kSidebarProfile) && q.dispatch("a") && q.accounts_open(); }},
+            {"signin qr", [](pc_ui::Session& q) {
+                 for (int i = 0; i < 5; ++i) if (!q.dispatch("rb")) return false;
+                 return q.dispatch("a") && q.screen() == pc_ui::Screen::SignIn; }},
+            {"detail", [](pc_ui::Session& q) { return q.dispatch("a") && q.screen() == pc_ui::Screen::Detail; }},
+            {"queue", [](pc_ui::Session& q) {
+                 return sidebar_to(q, ui_nav::kSidebarQueue) && q.dispatch("a") && q.screen() == pc_ui::Screen::Queue; }},
+            {"storage", [](pc_ui::Session& q) {
+                 return sidebar_to(q, ui_nav::kSidebarStorage) && q.dispatch("a") &&
+                        q.screen() == pc_ui::Screen::Storage; }},
+            {"settings", [](pc_ui::Session& q) {
+                 return q.dispatch("guide") && q.dispatch("right") && q.dispatch("right") && q.guide_tab() == 2; }},
+        };
+        struct Vp { int w, h; };
+        const Vp viewports[] = {{1280, 720}, {1920, 1080}, {3840, 2160}};
+
+        for (const auto& cs : cases) {
+            pc_ui::Session s1;
+            s1.load_fonts(assets);
+            const bool reached = cs.second(s1);
+            check(reached, (std::string("reach screen: ") + cs.first).c_str());
+            std::vector<uint32_t> f1;
+            const bool guard_ok = render_guarded(s1, f1);
+            check(guard_ok, (std::string("no draw outside the canvas (canary intact): ") + cs.first).c_str());
+            check(has_non_page_pixels(f1), (std::string("non-blank frame: ") + cs.first).c_str());
+
+            // identical session + inputs render identically
+            pc_ui::Session s2;
+            s2.load_fonts(assets);
+            cs.second(s2);
+            std::vector<uint32_t> f2;
+            s2.render(f2);
+            check(hash_frame(f1) == hash_frame(f2), (std::string("deterministic render: ") + cs.first).c_str());
+
+            const Bbox b1 = content_bbox(f1, kW, kH);
+            check(b1.x1 >= b1.x0 && b1.x0 >= 0 && b1.x1 < kW && b1.y0 >= 0 && b1.y1 < kH,
+                  (std::string("content bbox inside canvas: ") + cs.first).c_str());
+            for (const Vp& vp : viewports) {
+                const auto scaled = present_at(f1, vp.w, vp.h);
+                const Bbox b = content_bbox(scaled, vp.w, vp.h);
+                const double k = double(vp.w) / double(kW);
+                const double tol = 2.0 * std::max(1.0, k);
+                const bool ok = vp.w * 9 == vp.h * 16 && b.x1 >= b.x0 &&
+                                std::fabs(b.x0 - b1.x0 * k) <= tol && std::fabs(b.x1 - (b1.x1 + 1) * k) <= tol + k &&
+                                std::fabs(b.y0 - b1.y0 * k) <= tol && std::fabs(b.y1 - (b1.y1 + 1) * k) <= tol + k;
+                check(ok, (std::string("16:9 presentation keeps content bounds at ") + std::to_string(vp.w) + "x" +
+                           std::to_string(vp.h) + ": " + cs.first).c_str());
+            }
+        }
+
+        // Cover fallback: plain greyscale vertical gradient, no colourful placeholder motif.
+        {
+            pc_ui::Session s;
+            s.load_fonts(assets);
+            std::vector<uint32_t> fb;
+            s.render(fb);
+            int tiles_checked = 0;
+            bool grey = true, rows_flat = true, gradient_down = true;
+            for (int i = 0; i < int(s.visible_games().size()); ++i) {
+                const ui::Rect g = ui_launcher::grid_tile(i, s.grid_top());
+                if (g.y < ui_launcher::kGridClipTop || g.y + g.h > ui_launcher::kGridClipY) continue;
+                ++tiles_checked;
+                const int x0 = int(g.x) + 16, x1 = int(g.x + g.w) - 16;
+                // above the label scrim (55% of height) and below the badge row
+                const int y0 = int(g.y) + 50, y1 = int(g.y + g.h * 0.5f);
+                int prev_l = 255;
+                for (int y = y0; y < y1; ++y) {
+                    const uint32_t first = px_at(fb, x0, y);
+                    for (int x = x0; x < x1; ++x) {
+                        const uint32_t p = px_at(fb, x, y);
+                        if (chan_spread(p) > 2) grey = false;
+                        if (p != first) rows_flat = false;
+                    }
+                    const int l = int(first & 0xFF);
+                    if (l > prev_l) gradient_down = false;
+                    prev_l = l;
+                }
+            }
+            check(tiles_checked >= 5, "fallback tiles sampled in the visible grid");
+            check(grey, "fallback tile pixels are neutral grey (no saturated colour)");
+            check(rows_flat, "fallback tile rows are uniform across x (no circle/motif placeholder)");
+            check(gradient_down, "fallback tile gradient only darkens downward");
+        }
+
+        // Grid geometry: tiles positive-sized, non-overlapping, gutters stay empty (no text overflow),
+        // selection always inside the scroll window, deterministic return from every excursion.
+        {
+            pc_ui::Session s;
+            s.load_fonts(assets);
+            bool tiles_ok = true;
+            for (int top = 0; top < 4; ++top) {
+                for (int i = 0; i < 20; ++i) {
+                    const ui::Rect a = ui_launcher::grid_tile(i, top);
+                    if (a.w <= 0 || a.h <= 0 || a.x < 0 || a.x + a.w > kW) tiles_ok = false;
+                    for (int j = i + 1; j < 20; ++j) {
+                        const ui::Rect b = ui_launcher::grid_tile(j, top);
+                        if (a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) tiles_ok = false;
+                    }
+                }
+            }
+            check(tiles_ok, "grid tile rects are positive, on-canvas and never overlap");
+
+            const int n = int(s.visible_games().size());
+            bool gutters_clean = true, sel_visible = true, bounds_ok = true;
+            std::vector<uint32_t> fb;
+            for (int step = 0; step < n + 4; ++step) {
+                s.render(fb);
+                const ui::Rect sel = ui_launcher::grid_tile(s.grid_sel(), s.grid_top());
+                if (sel.y < ui_launcher::kGridClipTop || sel.y + sel.h > ui_launcher::kGridClipY) sel_visible = false;
+                if (s.grid_sel() < 0 || s.grid_sel() >= n || s.grid_top() < 0) bounds_ok = false;
+                for (int i = 0; i < n; ++i) {
+                    const ui::Rect g = ui_launcher::grid_tile(i, s.grid_top());
+                    if (g.y < ui_launcher::kGridClipTop || g.y + g.h > ui_launcher::kGridClipY) continue;
+                    if (i % ui_launcher::kGridCols == ui_launcher::kGridCols - 1) continue;
+                    const int gx0 = int(g.x + g.w) + 12, gx1 = int(g.x + ui_launcher::kTilePitchX) - 12;
+                    if (!region_is_page(fb, gx0, int(g.y) + 8, gx1, int(g.y + g.h) - 8)) gutters_clean = false;
+                }
+                s.dispatch(step % 2 ? "right" : "down");
+            }
+            check(gutters_clean, "inter-tile gutters stay empty (labels/rings never spill out of tiles)");
+            check(sel_visible, "selected tile stays fully inside the grid clip window while scrolling");
+            check(bounds_ok, "grid_sel/grid_top stay in bounds while walking the grid");
+            for (int i = 0; i < n + 8; ++i) s.dispatch("down");
+            const int bottom = s.grid_sel();
+            check(bottom >= 0 && bottom < n, "spamming down never leaves the grid");
+            for (int i = 0; i < n + 8; ++i) s.dispatch("up");
+            check(s.header_focus() >= 0 || s.grid_sel() == 0, "spamming up ends on header or first tile");
+            check(s.grid_top() == 0, "scroll offset returns to top after walking back up");
+        }
+
+        // Sidebar and content column never bleed into each other.
+        {
+            pc_ui::Session s;
+            s.load_fonts(assets);
+            std::vector<uint32_t> fb;
+            s.dispatch("b");
+            s.render(fb);
+            check(region_is_page(fb, int(ui_launcher::kSidebarX + ui_launcher::kSidebarW) + 12, 240,
+                                 int(ui_launcher::kGridX) - 12, int(ui_launcher::kGridClipY)),
+                  "gutter between sidebar and content is empty with sidebar focused");
+            check(region_is_page(fb, 0, 0, int(ui_launcher::kSidebarX), kH),
+                  "left margin outside sidebar is empty");
+        }
+
+        // Focus contrast: the focused tile gets a ring that is legible against the page; unfocused has none.
+        {
+            check(contrast(ui::theme::text, ui::theme::page) >= 7.0, "primary text contrast on page >= 7:1");
+            check(contrast(ui::theme::text2, ui::theme::page) >= 7.0, "secondary text contrast on page >= 7:1");
+            check(contrast(ui::theme::textDim, ui::theme::page) >= 4.5, "dim text contrast on page >= 4.5:1");
+            check(contrast(ui::theme::text2, ui::theme::control) >= 4.5, "text on control pill >= 4.5:1");
+            check(contrast(ui::theme::onAccent, ui::theme::accent) >= 4.5, "label on accent button >= 4.5:1");
+            pc_ui::Session s;
+            s.load_fonts(assets);
+            std::vector<uint32_t> focused, unfocused;
+            s.render(focused);
+            s.dispatch("b");
+            s.render(unfocused);
+            const ui::Rect g = ui_launcher::grid_tile(0, 0);
+            double best_focus = 0.0, best_unfocus = 0.0;
+            const int ry = int(g.y + g.h * 0.5f);
+            for (int x = int(g.x) - 12; x < int(g.x) - 1; ++x) {
+                best_focus = std::max(best_focus, contrast(px_at(focused, x, ry), ui::theme::page));
+                best_unfocus = std::max(best_unfocus, contrast(px_at(unfocused, x, ry), ui::theme::page));
+            }
+            check(best_focus >= 3.0, "focused tile ring has >= 3:1 contrast against the page");
+            check(best_unfocus < 1.05, "unfocused tile has no ring");
+        }
+
+        // Detail page: primary and icon controls stay separated and inside their lane.
+        {
+            pc_ui::Session s;
+            s.load_fonts(assets);
+            std::vector<uint32_t> fb;
+            check(s.dispatch("a") && s.screen() == pc_ui::Screen::Detail, "detail opens for control layout");
+            s.render(fb);
+            // primary 64..320, icons start at 336: the 16px gap holds neither fill
+            check(px_at(fb, 200, 420) != px_at(fb, 328, 420), "primary fill ends before the icon column");
+            check(px_at(fb, 376, 424) != px_at(fb, 328, 424), "first icon button sits inside its own lane");
+            check(chan_spread(px_at(fb, 328, 424)) <= 2, "gap between primary and icon buttons is neutral");
+        }
+
+        // Navigation round-trips are consistent and deterministic.
+        {
+            auto trip = [&](pc_ui::Session& s) {
+                std::vector<std::string> log;
+                auto rec = [&](const char* k) {
+                    s.dispatch(k);
+                    log.push_back(std::to_string(int(s.screen())) + ":" + std::to_string(int(s.focus())) + ":" +
+                                  std::to_string(s.grid_sel()) + ":" + std::to_string(s.grid_top()) + ":" +
+                                  std::to_string(s.sidebar_index()) + ":" + std::to_string(s.header_focus()));
+                };
+                for (const char* k : {"right", "down", "left", "up", "down", "left", "right", "up", "right", "down",
+                                      "a", "b", "left", "right", "up", "down", "b", "b", "down", "up"})
+                    rec(k);
+                return log;
+            };
+            pc_ui::Session a, b;
+            a.load_fonts(assets);
+            b.load_fonts(assets);
+            check(trip(a) == trip(b), "scripted navigation round-trip is deterministic across sessions");
+
+            pc_ui::Session s;
+            s.load_fonts(assets);
+            s.dispatch("right"); s.dispatch("down");
+            const int sel0 = s.grid_sel(), top0 = s.grid_top();
+            check(s.dispatch("left") && s.dispatch("left") && s.focus() == ui_nav::Focus::sidebar,
+                  "grid left edge reaches the sidebar");
+            check(s.dispatch("right") && s.focus() == ui_nav::Focus::grid && s.grid_sel() >= 0,
+                  "right from sidebar returns to grid");
+            s.dispatch("up");
+            if (s.header_focus() >= 0) check(s.dispatch("down") && s.focus() == ui_nav::Focus::grid,
+                                            "down from header returns to grid");
+            check(s.dispatch("a") && s.screen() == pc_ui::Screen::Detail, "grid to detail");
+            const int detail_game = s.grid_sel();
+            check(s.dispatch("b") && s.screen() == pc_ui::Screen::Library && s.grid_sel() == detail_game,
+                  "detail back keeps the grid selection");
+            (void)sel0; (void)top0;
+
+            // Queue / storage / settings focus and scroll bounds
+            check(sidebar_to(s, ui_nav::kSidebarQueue) && s.dispatch("a") && s.screen() == pc_ui::Screen::Queue,
+                  "open queue for bounds walk");
+            bool qb = true;
+            for (int i = 0; i < 20; ++i) { s.dispatch(i < 10 ? "down" : "up"); if (s.queue_sel() < 0 || s.queue_sel() > int(s.queue_count()) + 1) qb = false; }
+            check(qb, "queue selection stays within rows");
+            check(s.dispatch("b") && s.screen() == pc_ui::Screen::Library, "queue back to library");
+            check(sidebar_to(s, ui_nav::kSidebarStorage) && s.dispatch("a") && s.screen() == pc_ui::Screen::Storage,
+                  "open storage for bounds walk");
+            bool sb = true;
+            for (int i = 0; i < 20; ++i) { s.dispatch(i < 10 ? "down" : "up"); if (s.storage_drive_sel() < 0 || s.storage_drive_sel() >= int(s.drives().size())) sb = false; }
+            check(sb, "storage drive selection stays within drives");
+            check(s.dispatch("b") && s.screen() == pc_ui::Screen::Library, "storage back to library");
+            check(s.dispatch("guide") && s.dispatch("right") && s.dispatch("right") && s.guide_tab() == 2, "open settings tab");
+            bool gb = true;
+            for (int i = 0; i < 24; ++i) { s.dispatch(i < 12 ? "down" : "up"); if (s.guide_sel() < 0 || s.guide_tab() != 2) gb = false; }
+            check(gb, "settings row selection stays on the settings tab");
+            check(s.dispatch("guide") && !s.guide_open(), "settings closes");
+        }
+
+        // Sort transitions keep selection valid and the frame in bounds.
+        {
+            pc_ui::Session s;
+            s.load_fonts(assets);
+            std::vector<uint32_t> fb;
+            bool ok = true;
+            for (int mode = 0; mode < ui_launcher::kSortOptionCount; ++mode) {
+                ok = ok && s.dispatch("up") && s.dispatch("a") && s.sort_open();
+                const int cur = s.sort_mode();
+                for (int d = 0; d < (mode - cur + ui_launcher::kSortOptionCount) % ui_launcher::kSortOptionCount; ++d)
+                    s.dispatch("down");
+                ok = ok && s.dispatch("a") && !s.sort_open() && s.sort_mode() == mode;
+                ok = ok && render_guarded(s, fb) && has_non_page_pixels(fb);
+                ok = ok && s.grid_sel() >= 0 && s.grid_sel() < int(s.visible_games().size());
+                s.dispatch("down");
+            }
+            check(ok, "every sort mode applies, renders in bounds and keeps a valid selection");
+        }
     }
 
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "OK", g_failures, g_failures == 1 ? "" : "s");

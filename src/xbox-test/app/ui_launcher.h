@@ -847,9 +847,11 @@ inline uint32_t grad3(uint32_t top, uint32_t mid, uint32_t bot, float k) {
     const uint32_t a = k < 0.5f ? top : mid;
     const uint32_t b = k < 0.5f ? mid : bot;
     const float u = k < 0.5f ? k * 2 : (k - 0.5f) * 2;
-    const unsigned r = unsigned(((a >> 16) & 0xFF) * (1 - u) + ((b >> 16) & 0xFF) * u);
-    const unsigned g = unsigned(((a >> 8) & 0xFF) * (1 - u) + ((b >> 8) & 0xFF) * u);
-    const unsigned bl = unsigned((a & 0xFF) * (1 - u) + (b & 0xFF) * u);
+    // round, not truncate: float error on equal stops (0x3A * (1-u) + 0x3A * u = 57.999..) would
+    // otherwise dip one level and show as a stray darker row inside a flat region
+    const unsigned r = unsigned(((a >> 16) & 0xFF) * (1 - u) + ((b >> 16) & 0xFF) * u + 0.5f);
+    const unsigned g = unsigned(((a >> 8) & 0xFF) * (1 - u) + ((b >> 8) & 0xFF) * u + 0.5f);
+    const unsigned bl = unsigned((a & 0xFF) * (1 - u) + (b & 0xFF) * u + 0.5f);
     return ui::theme::argb(255, r, g, bl);
 }
 
