@@ -23,6 +23,29 @@ inline BOOL WINAPI set_device_gamma_ramp(HDC dc, void* ramp) {
     SetLastError(!dc || !ramp ? ERROR_INVALID_PARAMETER : ERROR_NOT_SUPPORTED);
     return FALSE;
 }
+// WDDM kernel thunks: each takes one pointer to its D3DKMT_* argument block and
+// returns an NTSTATUS. There is no WDDM adapter, device or kernel-mode driver,
+// so no handle is ever created and nothing is forwarded to the host: a null
+// block is STATUS_INVALID_PARAMETER, any other is STATUS_NOT_SUPPORTED. The
+// block and last error are left untouched (NTSTATUS APIs do not set it).
+constexpr LONG kStatusInvalidParameter = static_cast<LONG>(0xC000000Du);
+constexpr LONG kStatusNotSupported = static_cast<LONG>(0xC00000BBu);
+inline LONG WINAPI d3dkmt_unsupported(void* params) {
+    return params ? kStatusNotSupported : kStatusInvalidParameter;
+}
+inline constexpr const char* kD3dkmtNames[] = {
+    "D3DKMTCreateAllocation2", "D3DKMTCreateContext", "D3DKMTCreateDevice",
+    "D3DKMTCreateSynchronizationObject", "D3DKMTCreateSynchronizationObject2",
+    "D3DKMTDestroyAllocation", "D3DKMTDestroyContext", "D3DKMTDestroyDevice",
+    "D3DKMTDestroyKeyedMutex", "D3DKMTDestroySynchronizationObject", "D3DKMTEscape",
+    "D3DKMTGetDeviceState", "D3DKMTGetMultisampleMethodList", "D3DKMTLock",
+    "D3DKMTOpenResource", "D3DKMTPresent", "D3DKMTQueryAdapterInfo",
+    "D3DKMTQueryAllocationResidency", "D3DKMTQueryResourceInfo", "D3DKMTRender",
+    "D3DKMTSetAllocationPriority", "D3DKMTSetContextSchedulingPriority",
+    "D3DKMTSetDisplayPrivateDriverFormat", "D3DKMTSetQueuedLimit",
+    "D3DKMTSignalSynchronizationObject", "D3DKMTSignalSynchronizationObject2",
+    "D3DKMTUnlock", "D3DKMTWaitForSynchronizationObject", "D3DKMTWaitForSynchronizationObject2",
+};
 using DeviceCaps = int (WINAPI*)(HDC, int);
 using Metrics = int (WINAPI*)(int);
 // GetDeviceCaps: this registry's display and memory DCs (CreateDCW "DISPLAY",
@@ -67,6 +90,7 @@ inline uintptr_t resolve(const char* dll, const char* name, DeviceCaps device_ca
         {"GetDIBits", reinterpret_cast<uintptr_t>(&get_dibits)},
         {"CreateCompatibleDC", reinterpret_cast<uintptr_t>(&create_compatible_dc)},
         {"CreateDCW", reinterpret_cast<uintptr_t>(&create_dc_w)},
+        {"CreateDCA", reinterpret_cast<uintptr_t>(&create_dc_a)},
         {"DeleteDC", reinterpret_cast<uintptr_t>(&delete_dc)},
         {"SelectObject", reinterpret_cast<uintptr_t>(&select_object)},
         {"DeleteObject", reinterpret_cast<uintptr_t>(&delete_object)},
@@ -79,6 +103,8 @@ inline uintptr_t resolve(const char* dll, const char* name, DeviceCaps device_ca
         {"SetTextAlign", reinterpret_cast<uintptr_t>(&set_text_align)},
         {"GetTextAlign", reinterpret_cast<uintptr_t>(&get_text_align)},
         {"SetPixel", reinterpret_cast<uintptr_t>(&set_pixel)},
+        {"GetPixel", reinterpret_cast<uintptr_t>(&get_pixel)},
+        {"SetStretchBltMode", reinterpret_cast<uintptr_t>(&set_stretch_blt_mode)},
         {"BitBlt", reinterpret_cast<uintptr_t>(&bit_blt)},
         {"StretchBlt", reinterpret_cast<uintptr_t>(&stretch_blt)},
         {"Rectangle", reinterpret_cast<uintptr_t>(&rectangle)},
@@ -108,6 +134,7 @@ inline uintptr_t resolve(const char* dll, const char* name, DeviceCaps device_ca
         {"SetDeviceGammaRamp", reinterpret_cast<uintptr_t>(&set_device_gamma_ramp)},
     };
     for (auto& api : objectApis) if (!strcmp(name, api.name)) return api.address;
+    for (auto known : kD3dkmtNames) if (!strcmp(name, known)) return reinterpret_cast<uintptr_t>(&d3dkmt_unsupported);
     return 0;
 }
 }
