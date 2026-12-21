@@ -24,6 +24,7 @@ extern "C" unsigned ZSTD_isError(size_t code);
 #include "playtime.h"
 #include "app_helpers.h"
 #include "app_models.h"
+#include "queue_view.h"
 #include "host/d3d12_diag.h"   // set_trace_requested: the LocalState\d3d12trace.txt probe
 #include "host/d3d12_sm_cap.h"
 #include "../uwph/display/gamepad.h"
@@ -3656,17 +3657,15 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // progress, speed) and how many jobs wait behind it; idle when none is
         // running. The strings are owned statics, like the queue screen's rows.
         {
-            static std::string dlName, dlStatus;
-            dlName.clear(); dlStatus.clear();
-            int state = g_dl.state.load();
-            if (state == 1) {
-                { std::lock_guard<std::mutex> l(g_dl.m); dlName = g_dl.name; }
-                dlName = app_models::display_title(g_dl.appid.load(), dlName);
-                sb.dl_pct = app_models::download_progress(g_dl.done.load(), g_dl.total.load());
-                dlStatus = app_models::format_mb_per_sec(g_dl.speed.load());
-            }
-            sb.dl_name = dlName.c_str();
-            sb.dl_status = dlStatus.c_str();
+            static queue_view::SidebarDownload dl;
+            std::string rawName;
+            const int state = g_dl.state.load();
+            if (state == 1) { std::lock_guard<std::mutex> l(g_dl.m); rawName = g_dl.name; }
+            dl = queue_view::build_sidebar_download(state, g_dl.appid.load(), rawName,
+                                                    g_dl.done.load(), g_dl.total.load(), g_dl.speed.load());
+            if (state == 1) sb.dl_pct = dl.pct;
+            sb.dl_name = dl.name.c_str();
+            sb.dl_status = dl.status.c_str();
         }
         // item 14 mapping: 0 profile, 1 search, 2 all, 3 installed, 4 queue, 5 storage.
         // On the library screen the active row follows the view; the queue and
@@ -3931,37 +3930,26 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         ui_launcher::SidebarVM sb = sidebar_vm(); sb.active = ui_nav::kSidebarQueue;
         // row model under the same locks the queue state uses
         static std::vector<ui_launcher::QueueRowVM> rows;
-        static std::vector<std::string> rowNames, rowStatus;
+        static std::vector<queue_view::QueueRow> rowModels;
         static std::vector<ui::Image> rowArts;   // item D21: pixel memory the rows point into
-        rows.clear(); rowNames.clear(); rowStatus.clear(); rowArts.clear();
-        std::deque<uint32_t> dq; uint32_t dlApp = 0; int dlState = 0; double dlPct = 0; std::string dlName, dlMsg;
-        { std::lock_guard<std::mutex> l(g_dqm); dq = g_dq; }
-        rowNames.reserve(1 + dq.size()); rowStatus.reserve(1 + dq.size());
-        rowArts.reserve(1 + dq.size()); rows.reserve(1 + dq.size());
-        dlApp = g_dl.appid.load(); dlState = g_dl.state.load();
-        dlPct = g_dl.total ? (double)g_dl.done / (double)g_dl.total : 0;
+        rows.clear(); rowModels.clear(); rowArts.clear();
+        std::vector<uint32_t> dq; std::string dlName, dlMsg;
+        { std::lock_guard<std::mutex> l(g_dqm); dq.assign(g_dq.begin(), g_dq.end()); }
+        const uint32_t dlApp = g_dl.appid.load(); const int dlState = g_dl.state.load();
+        const double dlPct = queue_view::download_fraction(g_dl.done.load(), g_dl.total.load());
         { std::lock_guard<std::mutex> l(g_dl.m); dlName = g_dl.name; dlMsg = g_dl.msg; }
-        if (dlState == 1 || (dlState != 0 && dlApp)) {
-            rowNames.push_back(app_models::display_title(dlApp, dlName));
-            rowStatus.push_back(app_models::format_queue_active_status(
-                dlState, dlPct, g_dl.speed,
-                dlState == 1 ? "" : ui_nav::dl_status_text(dlState, 0, dlMsg.c_str())));
+        rowModels = queue_view::build_queue_rows(
+            dlApp, dlState, dlPct, g_dl.speed.load(), dlName,
+            dlState == 1 ? std::string() : std::string(ui_nav::dl_status_text(dlState, 0, dlMsg.c_str())),
+            dq, [this](uint32_t id) { return game_name(id); });
+        rowArts.reserve(rowModels.size()); rows.reserve(rowModels.size());
+        for (const auto& m : rowModels) {
             ui_launcher::QueueRowVM r;
-            r.name = rowNames.back().c_str();
-            r.status = rowStatus.back().c_str();
-            r.pct = dlState == 1 ? float(dlPct) : 0.0f;
-            r.busy = dlState == 1;
-            rowArts.push_back(queue_cover(dlApp));   // item D21: the tall library art
-            r.cover = rowArts.back();
-            rows.push_back(r);
-        }
-        for (uint32_t id : dq) {
-            rowNames.push_back(app_models::display_title(id, game_name(id)));
-            rowStatus.push_back("Queued");
-            ui_launcher::QueueRowVM r;
-            r.name = rowNames.back().c_str();
-            r.status = "Queued";
-            rowArts.push_back(queue_cover(id));
+            r.name = m.name.c_str();
+            r.status = m.status.c_str();
+            r.pct = m.pct;
+            r.busy = m.busy;
+            rowArts.push_back(queue_cover(m.appid));   // item D21: the tall library art
             r.cover = rowArts.back();
             rows.push_back(r);
         }
@@ -4017,23 +4005,18 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         st.drive_title = driveTitle.c_str();
 
         static std::vector<ui_launcher::StorageGameVM> gameRows;
-        static std::vector<std::string> gameNames, gameSizes;
-        gameRows.clear(); gameNames.clear(); gameSizes.clear();
+        static std::vector<queue_view::StorageGameRow> gameModels;
+        gameRows.clear(); gameModels.clear();
         if (m_stOpen) {
             // row 0 is the "Use for new installs" action row (empty size string
             // switches draw_storage's accent styling on); the games follow.
-            gameNames.push_back("Use for new installs");
-            gameSizes.push_back(std::string());
-            auto rows = storage_game_list();
-            for (size_t i = 0; i < rows.size(); ++i) {
-                gameNames.push_back(rows[i].name);
-                gameSizes.push_back(storage_roots::size_text(rows[i].bytes));
-            }
-            for (size_t i = 0; i < gameNames.size(); ++i) {
+            gameModels = queue_view::build_storage_game_rows(
+                storage_game_list(), m_focus == ui_nav::Focus::grid, m_stGameSel);   // focused: 0 = the action row
+            for (const auto& gmModel : gameModels) {
                 ui_launcher::StorageGameVM gm;
-                gm.name = gameNames[i].c_str();
-                gm.size = gameSizes[i].c_str();
-                gm.focused = m_focus == ui_nav::Focus::grid && m_stGameSel == (int)i;   // 0 = the action row
+                gm.name = gmModel.name.c_str();
+                gm.size = gmModel.size.c_str();
+                gm.focused = gmModel.focused;
                 gameRows.push_back(gm);
             }
             st.games = gameRows.data();
