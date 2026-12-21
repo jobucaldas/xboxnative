@@ -285,6 +285,8 @@ jobs:
             echo 'FAIL: Wine reported an unhandled fault despite exit 0' >&2
             exit 1
           fi
+      - name: IMM32 no-IME contract and Wine differential
+        run: bash src/xbox-test/uwph/imm32/test.sh
       - name: Owned x86 Steam provider gate and PE32 import resolution
         run: bash src/xbox-test/app/tests/x86-steam-provider.sh
       - name: "Audio ABI contract: XAudio2 and WASAPI SDK signatures"
