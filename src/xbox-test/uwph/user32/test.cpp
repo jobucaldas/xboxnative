@@ -154,9 +154,11 @@ static __attribute__((noinline)) void test_owned_window_routes(HMODULE u32cMod){
   check(FindWindowW(L"",L"Owned Restored")==0);
   check(FindWindowW(L"U32cOwnedChild",L"Child A")==0); // top-level only
   check(FindWindowExA(owner,0,"u32cownedchild","child a")==c1);
-  check(FindWindowExW(owner,c1,L"U32cOwnedChild",L"Child B")==c2);
-  check(FindWindowExA(owner,c1,"U32cOwnedChild",0)==c2);
-  check(FindWindowExA(owner,c2,"U32cOwnedChild",0)==dis);
+  check(FindWindowExA(owner,0,"U32cOwnedChild",0)==dis);
+  check(FindWindowExW(owner,dis,L"U32cOwnedChild",L"Child B")==c2);
+  check(FindWindowExA(owner,dis,"U32cOwnedChild",0)==c2);
+  check(FindWindowExA(owner,c2,"U32cOwnedChild",0)==c1);
+  check(FindWindowExA(owner,c1,"U32cOwnedChild",0)==0);
   check(FindWindowExA(HWND_MESSAGE,0,"U32cOwnedChild","MsgOnly")==msg);
 
   // Point inside c1 in screen coords hits c1; point inside disabled hits owner; offscreen hits null
