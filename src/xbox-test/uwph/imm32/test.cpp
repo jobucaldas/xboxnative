@@ -8,6 +8,10 @@ BOOL WINAPI ImmUnlockIMC(HIMC);
 LPVOID WINAPI ImmLockIMCC(HIMCC);
 BOOL WINAPI ImmUnlockIMCC(HIMCC);
 }
+template <typename Fn>
+Fn proc_cast(FARPROC proc) {
+    return reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(proc));
+}
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 int main() {
     HMODULE reference = LoadLibraryW(L"imm32.dll");
@@ -68,9 +72,9 @@ int main() {
         imm32_core::resolve("imm32.dll", "ImmAssociateContext"));
     auto associate_ex = reinterpret_cast<decltype(&ImmAssociateContextEx)>(
         imm32_core::resolve("imm32.dll", "ImmAssociateContextEx"));
-    auto oracle_associate = reinterpret_cast<decltype(&ImmAssociateContext)>(
+    auto oracle_associate = proc_cast<decltype(&ImmAssociateContext)>(
         GetProcAddress(reference, "ImmAssociateContext"));
-    auto oracle_ex = reinterpret_cast<decltype(&ImmAssociateContextEx)>(
+    auto oracle_ex = proc_cast<decltype(&ImmAssociateContextEx)>(
         GetProcAddress(reference, "ImmAssociateContextEx"));
     CHECK(associate && associate_ex && oracle_associate && oracle_ex);
     SetLastError(0xdead);
@@ -120,7 +124,7 @@ int main() {
     // ANSI composition string: the same no-context result as Wine, buffer untouched.
     {
         auto ansi = reinterpret_cast<decltype(&ImmGetCompositionStringA)>(imm32_core::resolve("imm32.dll", "ImmGetCompositionStringA"));
-        auto oracle = reinterpret_cast<decltype(&ImmGetCompositionStringA)>(GetProcAddress(reference, "ImmGetCompositionStringA"));
+        auto oracle = proc_cast<decltype(&ImmGetCompositionStringA)>(GetProcAddress(reference, "ImmGetCompositionStringA"));
         CHECK(ansi && oracle);
         char mine[16], wine[16]; std::memset(mine, 0xa5, sizeof mine); std::memset(wine, 0xa5, sizeof wine);
         SetLastError(0xdead); LONG r1 = ansi(nullptr, GCS_COMPSTR, mine, sizeof mine); DWORD e1 = GetLastError();
@@ -129,7 +133,7 @@ int main() {
     }
     {
         auto mine = reinterpret_cast<decltype(&ImmSimulateHotKey)>(imm32_core::resolve("imm32.dll", "ImmSimulateHotKey"));
-        auto wine = reinterpret_cast<decltype(&ImmSimulateHotKey)>(GetProcAddress(reference, "ImmSimulateHotKey"));
+        auto wine = proc_cast<decltype(&ImmSimulateHotKey)>(GetProcAddress(reference, "ImmSimulateHotKey"));
         CHECK(mine && wine);
         SetLastError(0xdead); BOOL r1 = mine(nullptr, IME_CHOTKEY_IME_NONIME_TOGGLE); DWORD e1 = GetLastError();
         SetLastError(0xdead); BOOL r2 = wine(nullptr, IME_CHOTKEY_IME_NONIME_TOGGLE); DWORD e2 = GetLastError();
@@ -146,11 +150,11 @@ int main() {
         auto mine_lockcc = reinterpret_cast<decltype(&ImmLockIMCC)>(imm32_core::resolve("imm32.dll", "ImmLockIMCC"));
         auto mine_unlockcc = reinterpret_cast<decltype(&ImmUnlockIMCC)>(imm32_core::resolve("imm32.dll", "ImmUnlockIMCC"));
         auto mine_disable = reinterpret_cast<decltype(&ImmDisableTextFrameService)>(imm32_core::resolve("imm32.dll", "ImmDisableTextFrameService"));
-        auto wine_lock = reinterpret_cast<decltype(&ImmLockIMC)>(GetProcAddress(reference, "ImmLockIMC"));
-        auto wine_unlock = reinterpret_cast<decltype(&ImmUnlockIMC)>(GetProcAddress(reference, "ImmUnlockIMC"));
-        auto wine_lockcc = reinterpret_cast<decltype(&ImmLockIMCC)>(GetProcAddress(reference, "ImmLockIMCC"));
-        auto wine_unlockcc = reinterpret_cast<decltype(&ImmUnlockIMCC)>(GetProcAddress(reference, "ImmUnlockIMCC"));
-        auto wine_disable = reinterpret_cast<decltype(&ImmDisableTextFrameService)>(GetProcAddress(reference, "ImmDisableTextFrameService"));
+        auto wine_lock = proc_cast<decltype(&ImmLockIMC)>(GetProcAddress(reference, "ImmLockIMC"));
+        auto wine_unlock = proc_cast<decltype(&ImmUnlockIMC)>(GetProcAddress(reference, "ImmUnlockIMC"));
+        auto wine_lockcc = proc_cast<decltype(&ImmLockIMCC)>(GetProcAddress(reference, "ImmLockIMCC"));
+        auto wine_unlockcc = proc_cast<decltype(&ImmUnlockIMCC)>(GetProcAddress(reference, "ImmUnlockIMCC"));
+        auto wine_disable = proc_cast<decltype(&ImmDisableTextFrameService)>(GetProcAddress(reference, "ImmDisableTextFrameService"));
         CHECK(mine_lock && mine_unlock && mine_lockcc && mine_unlockcc && mine_disable);
         CHECK(wine_lock && wine_unlock && wine_lockcc && wine_unlockcc && wine_disable);
         // Null and foreign contexts: no backend context is ever manufactured.
@@ -225,7 +229,7 @@ int main() {
     {
         auto create = reinterpret_cast<HIMC (WINAPI*)()>(imm32_core::resolve("imm32.dll", "ImmCreateContext"));
         auto destroy = reinterpret_cast<BOOL (WINAPI*)(HIMC)>(imm32_core::resolve("imm32.dll", "ImmDestroyContext"));
-        auto wine_destroy = reinterpret_cast<BOOL (WINAPI*)(HIMC)>(GetProcAddress(reference, "ImmDestroyContext"));
+        auto wine_destroy = proc_cast<BOOL (WINAPI*)(HIMC)>(GetProcAddress(reference, "ImmDestroyContext"));
         CHECK(create && destroy && wine_destroy);
         // Wine would create a context here; this backend deliberately does not.
         SetLastError(0xdead);
@@ -239,9 +243,9 @@ int main() {
             CHECK(!r1 && r1 == r2 && e1 == ERROR_INVALID_HANDLE);
             if (context) CHECK(e1 == e2);
             auto mine_comp = reinterpret_cast<decltype(&ImmSetCompositionWindow)>(imm32_core::resolve("imm32.dll", "ImmSetCompositionWindow"));
-            auto wine_comp = reinterpret_cast<decltype(&ImmSetCompositionWindow)>(GetProcAddress(reference, "ImmSetCompositionWindow"));
+            auto wine_comp = proc_cast<decltype(&ImmSetCompositionWindow)>(GetProcAddress(reference, "ImmSetCompositionWindow"));
             auto mine_cand = reinterpret_cast<decltype(&ImmSetCandidateWindow)>(imm32_core::resolve("imm32.dll", "ImmSetCandidateWindow"));
-            auto wine_cand = reinterpret_cast<decltype(&ImmSetCandidateWindow)>(GetProcAddress(reference, "ImmSetCandidateWindow"));
+            auto wine_cand = proc_cast<decltype(&ImmSetCandidateWindow)>(GetProcAddress(reference, "ImmSetCandidateWindow"));
             CHECK(mine_comp && wine_comp && mine_cand && wine_cand);
             SetLastError(0xdead); r1 = mine_comp(context, &composition); e1 = GetLastError();
             SetLastError(0xdead); r2 = wine_comp(context, &composition); e2 = GetLastError();
@@ -259,10 +263,10 @@ int main() {
         auto mine_desc_w = reinterpret_cast<decltype(&ImmGetDescriptionW)>(imm32_core::resolve("imm32.dll", "ImmGetDescriptionW"));
         auto mine_file_a = reinterpret_cast<decltype(&ImmGetIMEFileNameA)>(imm32_core::resolve("imm32.dll", "ImmGetIMEFileNameA"));
         auto mine_file_w = reinterpret_cast<decltype(&ImmGetIMEFileNameW)>(imm32_core::resolve("imm32.dll", "ImmGetIMEFileNameW"));
-        auto wine_desc_a = reinterpret_cast<decltype(&ImmGetDescriptionA)>(GetProcAddress(reference, "ImmGetDescriptionA"));
-        auto wine_desc_w = reinterpret_cast<decltype(&ImmGetDescriptionW)>(GetProcAddress(reference, "ImmGetDescriptionW"));
-        auto wine_file_a = reinterpret_cast<decltype(&ImmGetIMEFileNameA)>(GetProcAddress(reference, "ImmGetIMEFileNameA"));
-        auto wine_file_w = reinterpret_cast<decltype(&ImmGetIMEFileNameW)>(GetProcAddress(reference, "ImmGetIMEFileNameW"));
+        auto wine_desc_a = proc_cast<decltype(&ImmGetDescriptionA)>(GetProcAddress(reference, "ImmGetDescriptionA"));
+        auto wine_desc_w = proc_cast<decltype(&ImmGetDescriptionW)>(GetProcAddress(reference, "ImmGetDescriptionW"));
+        auto wine_file_a = proc_cast<decltype(&ImmGetIMEFileNameA)>(GetProcAddress(reference, "ImmGetIMEFileNameA"));
+        auto wine_file_w = proc_cast<decltype(&ImmGetIMEFileNameW)>(GetProcAddress(reference, "ImmGetIMEFileNameW"));
         auto mine_property = reinterpret_cast<decltype(&ImmGetProperty)>(imm32_core::resolve("imm32.dll", "ImmGetProperty"));
         CHECK(mine_desc_a && mine_desc_w && mine_file_a && mine_file_w && wine_desc_a && wine_desc_w && wine_file_a && wine_file_w && mine_property);
         for (HKL layout : {HKL(nullptr), reinterpret_cast<HKL>(static_cast<uintptr_t>(0x04090409))}) {
