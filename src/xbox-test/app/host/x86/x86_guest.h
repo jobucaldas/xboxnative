@@ -4215,13 +4215,13 @@ inline void Guest::register_all() {
     // terminates; SysStringLen reads the byte-length prefix. Ordinals #4 and #7 are oleaut32.dll's.
     reg.add("oleaut32.dll","SysAllocStringLen",Conv::Stdcall,2,[this](Cpu& c)->uint32_t {
         const uint64_t bytes=uint64_t(c.arg(1))*2;if(bytes>0x7ffffff0u)return 0;
-        const uint32_t base=heap.alloc(uint32_t(bytes+6));mem.w32(base,uint32_t(bytes));
+        const uint32_t base=heap.alloc(uint32_t(bytes+6));if(!base)return 0;mem.w32(base,uint32_t(bytes));
         std::vector<uint8_t> text=c.arg(0)&&bytes?mem.read_bytes(c.arg(0),uint32_t(bytes)):std::vector<uint8_t>(size_t(bytes),0);
         if(bytes)mem.write_bytes(base+4,text.data(),uint32_t(bytes));
         mem.w(base+4+uint32_t(bytes),0,2);return base+4;
     });
     reg.add_ordinal("oleaut32.dll",4,"SysAllocStringLen");
-    reg.add("oleaut32.dll","SysStringLen",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { return c.arg(0)?mem.r32(c.arg(0)-4)/2:0; });
+    reg.add("oleaut32.dll","SysStringLen",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { return c.arg(0)>=4?mem.r32(c.arg(0)-4)/2:0; });
     reg.add_ordinal("oleaut32.dll",7,"SysStringLen");
     reg.add("kernel32.dll", "DeleteFileA", Conv::Stdcall, 1, [this,guard_file,narrow_path](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0;}Host::FileCall q{Host::FileCall::Kind::AttributesA};q.operation=Host::FileCall::Operation::DeleteA;q.path_a=str(c.arg(0));
@@ -4802,17 +4802,17 @@ inline void Guest::register_all() {
             uint32_t dst=c.arg(0);if(!dst||!c.arg(1))return 0;
             std::u16string base,leaf;if(wide){base=wstr(dst);leaf=wstr(c.arg(1));}else{for(unsigned char ch:str(dst))base.push_back(ch);for(unsigned char ch:str(c.arg(1)))leaf.push_back(ch);}
             if(!(leaf.size()>1&&leaf[0]==u'\\'&&leaf[1]==u'\\'))leaf.erase(0,std::min(leaf.size(),leaf.find_first_not_of(u'\\')));
-            const bool absolute=(!leaf.empty()&&(leaf[0]==u'\\'||leaf[0]==u'/'))||(leaf.size()>1&&leaf[1]==u':');
-            if(absolute)base=leaf;else{if(!base.empty()&&!leaf.empty()&&base.back()!=u'\\'&&base.back()!=u'/')base.push_back(u'\\');base+=leaf;}
-            if(base.size()>=260){if(wide)mem.w(dst,0,2);else mem.w8(dst,0);return 0;}
+            const bool absolute=(!leaf.empty()&&leaf[0]==u'\\')||(leaf.size()>1&&leaf[1]==u':');
+            if(absolute)base=leaf;else{if(!base.empty()&&!leaf.empty()&&base.back()!=u'\\')base.push_back(u'\\');base+=leaf;}
             const size_t npos=std::u16string::npos;size_t root=0;
             if(base.size()>1&&base[1]==u':')root=base.size()>2&&base[2]==u'\\'?3:2;
             else if(base.size()>1&&base[0]==u'\\'&&base[1]==u'\\'){size_t share=base.find(u'\\',2);share=share==npos?npos:base.find(u'\\',share+1);root=share==npos?base.size():share+1;}
             else if(!base.empty()&&base[0]==u'\\')root=1;
             std::vector<std::u16string> parts;
-            for(size_t i=root;i<base.size();){size_t end=std::min(base.find(u'\\',i),base.size());std::u16string part=base.substr(i,end-i);if(part==u".."){if(!parts.empty())parts.pop_back();}else if(part!=u".")parts.push_back(part);i=end+1;}
+            for(size_t i=root;i<base.size();){size_t end=std::min(base.find(u'\\',i),base.size());std::u16string part=base.substr(i,end-i);if(part==u".."){if(!parts.empty())parts.pop_back();}else if(!part.empty()&&part!=u".")parts.push_back(part);i=end+1;}
             std::u16string out=base.substr(0,root);for(size_t i=0;i<parts.size();++i){if(i)out.push_back(u'\\');out+=parts[i];}
             if(base.size()>root&&base.back()==u'\\'&&!parts.empty())out.push_back(u'\\');
+            if(out.size()>=260){if(wide)mem.w(dst,0,2);else mem.w8(dst,0);return 0;}
             if(wide)write_w(dst,out);else write_a(dst,std::string(out.begin(),out.end()));
             return 1;
         });
@@ -5353,7 +5353,7 @@ inline void Guest::register_all() {
 #if defined(_WIN32)
         struct { DWORD length, load; DWORDLONG total_phys, avail_phys, total_page, avail_page, total_virtual, avail_virtual, avail_extended; } status{};
         status.length=sizeof(status);using Fn=BOOL(WINAPI*)(void*);static HMODULE k32=LoadLibraryExW(L"kernel32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-        auto fn=k32?reinterpret_cast<Fn>(GetProcAddress(k32,"GlobalMemoryStatusEx")):nullptr;
+        auto fn=k32?reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(k32,"GlobalMemoryStatusEx"))):nullptr;
         if(fn&&fn(&status)){total_phys=status.total_phys;avail_phys=status.avail_phys;total_commit=status.total_page;avail_commit=status.avail_page;}
 #elif defined(__linux__)
         struct sysinfo info{};
@@ -5415,7 +5415,7 @@ inline void Guest::register_all() {
         Host::NlsRequest id{};id.operation=Host::NlsOperation::LocaleNameToLCID;
         for(size_t i=0;i+1<response.output.size();i+=2){const char16_t ch=char16_t(response.output[i]|response.output[i+1]<<8);if(!ch)break;id.locale_name.push_back(ch);}
         Host::NlsResponse lcid=host.nls_call(id);if(!lcid.result){set_last_error(lcid.last_error);return 0;}
-        char text[9];std::snprintf(text,sizeof(text),"%08X",lcid.result);
+        char text[9];std::snprintf(text,sizeof(text),"%08x",lcid.result);
         c.reg[ESP]-=32;const uint32_t buffer=c.reg[ESP];for(uint32_t i=0;i<9;++i)mem.w(buffer+i*2,uint8_t(text[i]),2);
         c.call(callback,{buffer});
         c.reg[ESP]+=32;
@@ -5449,7 +5449,7 @@ inline void Guest::register_all() {
     auto system_directory_a=[this](Cpu& c,const char* api)->uint32_t {
 #if defined(_WIN32)
         using Fn=UINT(WINAPI*)(LPSTR,UINT);static HMODULE k32=LoadLibraryExW(L"kernel32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-        auto fn=k32?reinterpret_cast<Fn>(GetProcAddress(k32,api)):nullptr;if(!fn){set_last_error(ERROR_CALL_NOT_IMPLEMENTED);return 0;}
+        auto fn=k32?reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(k32,api))):nullptr;if(!fn){set_last_error(ERROR_CALL_NOT_IMPLEMENTED);return 0;}
         char path[260]{};const UINT n=fn(path,sizeof(path));if(!n||n>=sizeof(path)){set_last_error(n?122:GetLastError());return 0;}
         const uint32_t out=c.arg(0),cap=c.arg(1);if(!out||cap<=n)return n+1;
         mem.write_bytes(out,path,n+1);return n;
@@ -5521,8 +5521,14 @@ inline void Guest::register_all() {
         if(!c.arg(3)||c.arg(4)<24)return 0xC0000023u;  // STATUS_BUFFER_TOO_SMALL: one PROCESSOR_POWER_INFORMATION is 24 bytes
 #if defined(_WIN32)
         using Fn=LONG(WINAPI*)(int,PVOID,ULONG,PVOID,ULONG);static HMODULE power=LoadLibraryExW(L"powrprof.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-        auto fn=power?reinterpret_cast<Fn>(GetProcAddress(power,"CallNtPowerInformation")):nullptr;if(!fn)return 0xC0000002u;
-        std::vector<uint8_t> info(24*256);const LONG status=fn(11,nullptr,0,info.data(),ULONG(info.size()));if(status)return uint32_t(status);
+        auto fn=power?reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(power,"CallNtPowerInformation"))):nullptr;if(!fn)return 0xC0000002u;
+        std::vector<uint8_t> info; LONG status = 0;
+        for (size_t count = 256; count <= 4096; count *= 2) {
+            info.resize(24 * count);
+            status = fn(11, nullptr, 0, info.data(), ULONG(info.size()));
+            if (status != LONG(0xC0000023u)) break;
+        }
+        if (status) return uint32_t(status);
         mem.write_bytes(c.arg(3),info.data(),24);mem.w32(c.arg(3),0);return 0;
 #else
         return 0xC0000002u;
@@ -5542,7 +5548,7 @@ inline void Guest::register_all() {
         if((flags&2)&&!node)return fail(10022);  // AI_CANONNAME needs a node
         if(family!=0&&family!=2)return fail(10047);  // WSAEAFNOSUPPORT: no IPv6 resolution
         uint32_t port=0;
-        if(service){const std::string text=str(service);if(text.empty()||text.size()>5||text.find_first_not_of("0123456789")!=std::string::npos||std::stoul(text)>65535)return fail(10109);port=uint32_t(std::stoul(text));}
+        if(service){const std::string text=str(service);if(!text.empty()){if(text.size()>5||text.find_first_not_of("0123456789")!=std::string::npos||std::stoul(text)>65535)return fail(10109);port=uint32_t(std::stoul(text));}}
         auto dotted=[](const std::string& text,std::vector<uint8_t>& out)->bool {
             out.clear();size_t at=0;
             for(int part=0;part<4;++part){size_t end=part<3?text.find('.',at):text.size();if(end==std::string::npos||end==at||end-at>3)return false;
@@ -5568,14 +5574,20 @@ inline void Guest::register_all() {
         // Without a socket type Windows answers each address once as TCP and once as UDP; a given type keeps its protocol or
         // takes its default (TCP 6, UDP 17, raw 0).
         std::vector<std::pair<uint32_t,uint32_t>> kinds;
-        if(socktype==0){kinds.push_back({1,protocol?protocol:6});kinds.push_back({2,protocol?protocol:17});}
-        else if(socktype==1||socktype==2||socktype==3)kinds.push_back({socktype,protocol?protocol:socktype==1?6u:socktype==2?17u:0u});
-        else return fail(10044);  // WSAESOCKTNOSUPPORT
+        if (socktype == 0) {
+            if (protocol == 0) { kinds.push_back({1, 6}); kinds.push_back({2, 17}); }
+            else if (protocol == 6) kinds.push_back({1, 6});
+            else if (protocol == 17) kinds.push_back({2, 17});
+            else return fail(10043);  // WSAEPROTONOSUPPORT
+        } else if (socktype == 1 || socktype == 2 || socktype == 3) {
+            if ((socktype == 1 && protocol && protocol != 6) || (socktype == 2 && protocol && protocol != 17)) return fail(10043);
+            kinds.push_back({socktype, protocol ? protocol : socktype == 1 ? 6u : socktype == 2 ? 17u : 0u});
+        } else return fail(10044);  // WSAESOCKTNOSUPPORT
         uint32_t first=0,previous=0;
         for(size_t i=0;i<addresses.size();++i)for(size_t k=0;k<kinds.size();++k){
             const std::string name=i==0&&k==0&&(flags&2)?canonical:std::string();
             const uint32_t block=heap.alloc(uint32_t(48+name.size()+1));const std::vector<uint8_t> zero(48,0);mem.write_bytes(block,zero.data(),48);
-            mem.w32(block,flags);mem.w32(block+4,2);mem.w32(block+8,kinds[k].first);mem.w32(block+12,kinds[k].second);mem.w32(block+16,16);
+            mem.w32(block,0);mem.w32(block+4,2);mem.w32(block+8,kinds[k].first);mem.w32(block+12,kinds[k].second);mem.w32(block+16,16);
             mem.w32(block+20,name.empty()?0:block+48);mem.w32(block+24,block+32);
             mem.w(block+32,2,2);mem.w8(block+34,uint8_t(port>>8));mem.w8(block+35,uint8_t(port));mem.write_bytes(block+36,addresses[i].data(),4);
             if(!name.empty())mem.write_bytes(block+48,name.c_str(),uint32_t(name.size()+1));

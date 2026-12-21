@@ -47,6 +47,7 @@ int main() {
         uint32_t empty = call(o, "SysAllocStringLen", {source, 0}); CHECK(empty != 0 && call(o, "SysStringLen", {empty}) == 0 && mem.r(empty, 2) == 0);
         CHECK(call(o, "SysAllocStringLen", {source, 0xffffffffu}) == 0);
         CHECK(call(o, "SysStringLen", {0}) == 0);
+        CHECK(call(o, "SysStringLen", {2}) == 0);
         uint32_t plain = call(o, "SysAllocString", {source}); CHECK(call(o, "SysStringLen", {plain}) == 6);
         for (uint32_t b : {bstr, zeroed, with_nul, empty, plain}) call(o, "SysFreeString", {b});
     }
@@ -145,6 +146,19 @@ int main() {
         const uint8_t callback[] = {0x8B, 0x44, 0x24, 0x04, 0xA3, 0x00, 0x81, 0x00, 0x00, 0xB8, 0x01, 0x00, 0x00, 0x00, 0xC2, 0x04, 0x00};
         mem.write_bytes(0x8000, callback, sizeof(callback)); mem.w32(0x8100, 0);
         CHECK(call("kernel32.dll", "EnumSystemLocalesW", {0x8000, 1}) == 1 && mem.r32(0x8100) != 0 && guest.wstr(mem.r32(0x8100)) == u"00000409");
+        host.nls_call = [](const Host::NlsRequest& q) {
+            Host::NlsResponse r{};
+            if (q.operation == Host::NlsOperation::GetUserDefaultLocaleName) { const char16_t name[] = u"es-ES"; r.result = 6; for (char16_t ch : name) { r.output.push_back(uint8_t(ch)); r.output.push_back(uint8_t(ch >> 8)); } }
+            else if (q.operation == Host::NlsOperation::LocaleNameToLCID) r.result = q.locale_name == u"es-ES" ? 0x040au : 0u;
+            return r; };
+        mem.w32(0x8100, 0);
+        CHECK(call("kernel32.dll", "EnumSystemLocalesW", {0x8000, 1}) == 1 && mem.r32(0x8100) != 0 && guest.wstr(mem.r32(0x8100)) == u"0000040a");
+        host.nls_call = [](const Host::NlsRequest& q) {
+            Host::NlsResponse r{};
+            if (q.operation == Host::NlsOperation::GetUserDefaultLocaleName) { const char16_t name[] = u"en-US"; r.result = 6; for (char16_t ch : name) { r.output.push_back(uint8_t(ch)); r.output.push_back(uint8_t(ch >> 8)); } }
+            else if (q.operation == Host::NlsOperation::LocaleNameToLCID) r.result = q.locale_name == u"en-US" ? 0x409u : 0u;
+            else if (q.operation == Host::NlsOperation::GetLocaleInfoW) r.result = q.locale == 0x409 && q.type == 0x5c ? 6u : 0u;
+            return r; };
         CHECK(call("kernel32.dll", "EnumSystemLocalesW", {0, 1}) == 0 && error() == 87);
         CHECK(call("kernel32.dll", "IsValidLocale", {0x409, 1}) == 1);
         CHECK(call("kernel32.dll", "IsValidLocale", {0x1234, 1}) == 0);
@@ -251,6 +265,24 @@ int main() {
         host.timers.clear(); host.thread_messages[0].push_back({}); CHECK(call("user32.dll", "WaitMessage", {}) == 1 && last.empty());
         host.thread_messages.clear(); CHECK(call("user32.dll", "WaitMessage", {}) == 1 && last == "WaitMessage");
         host.window_call = nullptr;
+        uint32_t win = host.map_native_window(0x5555, 1);
+        host.window_meta[win].class_name = u"OwnedClass";
+        host.window_class_atoms[0xC001] = u"OwnedClass";
+        host.window_call = [&](Host::WindowCall& q) {
+            q.supported = true; q.result = 1;
+            if (q.name == "GetWindowRect") { int32_t rc[4] = {100, 100, 916, 739}; q.output.resize(16); memcpy(q.output.data(), rc, 16); }
+            else if (q.name == "GetClientRect") { int32_t rc[4] = {0, 0, 800, 600}; q.output.resize(16); memcpy(q.output.data(), rc, 16); }
+            else if (q.name == "ClientToScreen") { int32_t pt[2] = {108, 131}; q.output.resize(8); memcpy(q.output.data(), pt, 8); }
+            else if (q.name == "GetWindowLongW") q.result = int32_t(q.args[1]) == -16 ? 0x10CF0000u : 0x100u;
+            else if (q.name == "GetActiveWindow") q.result = 0x5555;
+        };
+        const uint32_t wi = 0x7800;
+        CHECK(call("user32.dll", "GetWindowInfo", {win, wi}) == 1);
+        CHECK(mem.r32(wi) == 60 && mem.r32(wi + 4) == 100 && mem.r32(wi + 8) == 100 && mem.r32(wi + 12) == 916 && mem.r32(wi + 16) == 739);
+        CHECK(mem.r32(wi + 20) == 108 && mem.r32(wi + 24) == 131 && mem.r32(wi + 28) == 908 && mem.r32(wi + 32) == 731);
+        CHECK(mem.r32(wi + 36) == 0x10CF0000u && mem.r32(wi + 40) == 0x100u && mem.r32(wi + 44) == 1);
+        CHECK(mem.r32(wi + 48) == 8 && mem.r32(wi + 52) == 8 && mem.r(wi + 56, 2) == 0xC001 && mem.r(wi + 58, 2) == 0x0400);
+        host.window_call = nullptr; host.window_meta.erase(win); host.window_class_atoms.erase(0xC001);
     }
 
     // shell32: no drop target exists; PIDLs are guest heap items; unknown folders and foreign PIDLs are refused.
@@ -277,6 +309,10 @@ int main() {
             const std::string b = base; mem.write_bytes(dst, b.c_str(), uint32_t(b.size() + 1)); ret = call("shlwapi.dll", "PathAppendA", {dst, guest.put_str(leaf)}); return guest.str(dst); };
         uint32_t ret = 0;
         CHECK(append_a("C:\\a\\b", "..\\c", ret) == "C:\\a\\c" && ret == 1);
+        CHECK(append_a("C:\\a\\\\b", "..\\c", ret) == "C:\\a\\c" && ret == 1);
+        CHECK(append_a("C:\\a\\\\", "..\\b", ret) == "C:\\b" && ret == 1);
+        CHECK(append_a("C:\\a", "/b", ret) == "C:\\a\\/b" && ret == 1);
+        CHECK(append_a(("C:\\" + std::string(150, 'a')).c_str(), ("..\\" + std::string(150, 'b')).c_str(), ret) == "C:\\" + std::string(150, 'b') && ret == 1);
         CHECK(append_a("C:\\a\\", "\\b", ret) == "C:\\a\\b" && ret == 1);
         CHECK(append_a("C:\\a", ".\\b\\.\\c", ret) == "C:\\a\\b\\c" && ret == 1);
         CHECK(append_a("C:\\a", "D:\\z", ret) == "D:\\z" && ret == 1);
@@ -356,6 +392,20 @@ int main() {
         mem.w32(hints + 8, 2); CHECK(call("ws2_32.dll", "getaddrinfo", {node, service, hints, res}) == 0);
         uint32_t only = mem.r32(res); CHECK(only && field(only, 8) == 2 && field(only, 12) == 17 && field(only, 28) == 0); call("ws2_32.dll", "freeaddrinfo", {only});
         mem.w32(hints + 8, 9); CHECK(call("ws2_32.dll", "getaddrinfo", {node, service, hints, res}) == 10044 && mem.r32(res) == 0);
+        mem.w32(hints, 0); mem.w32(hints + 4, 0); mem.w32(hints + 8, 0); mem.w32(hints + 12, 6);
+        CHECK(call("ws2_32.dll", "getaddrinfo", {node, service, hints, res}) == 0);
+        only = mem.r32(res); CHECK(only && field(only, 0) == 0 && field(only, 8) == 1 && field(only, 12) == 6 && field(only, 28) == 0); call("ws2_32.dll", "freeaddrinfo", {only});
+        mem.w32(hints + 12, 17);
+        CHECK(call("ws2_32.dll", "getaddrinfo", {node, service, hints, res}) == 0);
+        only = mem.r32(res); CHECK(only && field(only, 0) == 0 && field(only, 8) == 2 && field(only, 12) == 17 && field(only, 28) == 0); call("ws2_32.dll", "freeaddrinfo", {only});
+        mem.w32(hints + 12, 99);
+        CHECK(call("ws2_32.dll", "getaddrinfo", {node, service, hints, res}) == 10043 && mem.r32(res) == 0);
+        mem.w32(hints + 8, 1); mem.w32(hints + 12, 17);
+        CHECK(call("ws2_32.dll", "getaddrinfo", {node, service, hints, res}) == 10043 && mem.r32(res) == 0);
+        mem.w32(hints, 2); mem.w32(hints + 8, 1); mem.w32(hints + 12, 0);
+        CHECK(call("ws2_32.dll", "getaddrinfo", {node, guest.put_str(""), hints, res}) == 0);
+        only = mem.r32(res); CHECK(only && field(only, 0) == 0 && mem.r8(field(only, 24) + 2) == 0 && mem.r8(field(only, 24) + 3) == 0); call("ws2_32.dll", "freeaddrinfo", {only});
+        mem.w32(hints, 0); mem.w32(hints + 12, 0);
         mem.w32(hints + 8, 1); mem.w32(hints + 4, 23); CHECK(call("ws2_32.dll", "getaddrinfo", {node, service, hints, res}) == 10047);
         mem.w32(hints + 4, 0); mem.w32(hints, 1);  // AI_PASSIVE
         CHECK(call("ws2_32.dll", "getaddrinfo", {0, service, hints, res}) == 0);

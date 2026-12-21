@@ -900,7 +900,7 @@ inline void register_win32(Registry& r, Host& h) {
         else {
             using Fn = int (WINAPI*)(int);
             static HMODULE user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            auto fn = user ? reinterpret_cast<Fn>(GetProcAddress(user, "GetSystemMetrics")) : nullptr;
+            auto fn = user ? reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(user, "GetSystemMetrics"))) : nullptr;
             if (fn) { width = fn(0); height = fn(1); }
         }
 #endif
@@ -926,7 +926,7 @@ inline void register_win32(Registry& r, Host& h) {
         else {
             using Fn = int (WINAPI*)(int);
             static HMODULE user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            auto fn = user ? reinterpret_cast<Fn>(GetProcAddress(user, "GetSystemMetrics")) : nullptr;
+            auto fn = user ? reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(user, "GetSystemMetrics"))) : nullptr;
             if (fn) { width = fn(0); height = fn(1); }
         }
 #endif
@@ -971,7 +971,7 @@ inline void register_win32(Registry& r, Host& h) {
         else {
             using Fn = int (WINAPI*)(int);
             static HMODULE user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            auto fn = user ? reinterpret_cast<Fn>(GetProcAddress(user, "GetSystemMetrics")) : nullptr;
+            auto fn = user ? reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(user, "GetSystemMetrics"))) : nullptr;
             if (fn) { width = fn(0); height = fn(1); }
         }
 #endif
@@ -1538,7 +1538,8 @@ inline void register_win32(Registry& r, Host& h) {
         c.mem.w32(info, 60);
         for (uint32_t i = 0; i < 4; ++i) { c.mem.w32(info + 4 + i * 4, uint32_t(outer[i])); c.mem.w32(info + 20 + i * 4, uint32_t(screen[i])); }
         c.mem.w32(info + 36, uint32_t(style.result)); c.mem.w32(info + 40, uint32_t(ex_style.result)); c.mem.w32(info + 44, active.result == hwnd ? 1u : 0u);
-        c.mem.w32(info + 48, uint32_t(screen[0] - outer[0])); c.mem.w32(info + 52, uint32_t(screen[1] - outer[1]));
+        c.mem.w32(info + 48, uint32_t(std::max<int32_t>(0, screen[0] - outer[0])));
+        c.mem.w32(info + 52, uint32_t(std::max<int32_t>(0, outer[3] - screen[3])));
         uint32_t atom = 0; auto meta = h.window_meta.find(token);
         if (meta != h.window_meta.end()) for (const auto& kv : h.window_class_atoms) if (kv.second == meta->second.class_name) { atom = kv.first; break; }
         c.mem.w(info + 56, atom, 2); c.mem.w(info + 58, 0x0400, 2); return 1;
@@ -1557,7 +1558,7 @@ inline void register_win32(Registry& r, Host& h) {
         else {
             using Fn = int (WINAPI*)(int);
             static HMODULE user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            auto fn = user ? reinterpret_cast<Fn>(GetProcAddress(user, "GetSystemMetrics")) : nullptr;
+            auto fn = user ? reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(user, "GetSystemMetrics"))) : nullptr;
             if (fn) { width = fn(0); height = fn(1); }
         }
 #endif
@@ -3953,7 +3954,9 @@ inline void register_ws2(Registry& r, Host& h) {
                 static const uint32_t ws2_option[10] = {0, 1, 9, 10, 11, 12, 13, 4, 3, 14};
                 const uint32_t slot = c.reg[ESP] + 12, option = c.mem.r32(slot);
                 if (c.arg(1) != 0 || option >= 10) return inner(c);  // not IPPROTO_IP
-                c.mem.w32(slot, ws2_option[option]); const uint32_t result = inner(c); c.mem.w32(slot, option); return result;
+                struct OptionRestore { Memory& mem; uint32_t slot, value; ~OptionRestore() { mem.w32(slot, value); } } restore{c.mem, slot, option};
+                c.mem.w32(slot, ws2_option[option]);
+                return inner(c);
             };
         r.add("wsock32.dll", e.name, ws2.conv, ws2.argc, std::move(fn));
         r.add_ordinal("wsock32.dll", e.ordinal, e.name);
