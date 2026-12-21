@@ -900,7 +900,7 @@ inline void register_win32(Registry& r, Host& h) {
         else {
             using Fn = int (WINAPI*)(int);
             static HMODULE user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            auto fn = user ? reinterpret_cast<Fn>(GetProcAddress(user, "GetSystemMetrics")) : nullptr;
+            auto fn = user ? reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(user, "GetSystemMetrics"))) : nullptr;
             if (fn) { width = fn(0); height = fn(1); }
         }
 #endif
@@ -926,7 +926,7 @@ inline void register_win32(Registry& r, Host& h) {
         else {
             using Fn = int (WINAPI*)(int);
             static HMODULE user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            auto fn = user ? reinterpret_cast<Fn>(GetProcAddress(user, "GetSystemMetrics")) : nullptr;
+            auto fn = user ? reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(user, "GetSystemMetrics"))) : nullptr;
             if (fn) { width = fn(0); height = fn(1); }
         }
 #endif
@@ -971,7 +971,7 @@ inline void register_win32(Registry& r, Host& h) {
         else {
             using Fn = int (WINAPI*)(int);
             static HMODULE user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            auto fn = user ? reinterpret_cast<Fn>(GetProcAddress(user, "GetSystemMetrics")) : nullptr;
+            auto fn = user ? reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(user, "GetSystemMetrics"))) : nullptr;
             if (fn) { width = fn(0); height = fn(1); }
         }
 #endif
@@ -1467,6 +1467,127 @@ inline void register_win32(Registry& r, Host& h) {
             const unsigned unit = name[strlen(name) - 1] == 'W' ? 2 : 1; const uint32_t chars = std::min(uint32_t(size), 256u);  // key names are short
             auto q = call_window(c, name, {c.arg(0), 0, chars}, {}, size_t(chars) * unit);
             return q.supported ? write_text(c, out, q, chars, unit) : 0;
+        });
+    // Cursor, capture, input and window-info routes forward to the host's user32 records with guest window tokens resolved
+    // to native HWNDs; without a host record they fail with ERROR_CALL_NOT_IMPLEMENTED. Results that carry a native handle
+    // or several values come back in q.args (TrackMouseEvent TME_QUERY: flags, HWND, hover time; GetCursorInfo: flags,
+    // HCURSOR, x, y), so no native structure layout reaches the guest.
+    r.add("user32.dll", "SetCursorPos", Conv::Stdcall, 2, [count, call_window](Cpu& c) -> uint32_t {
+        count("SetCursorPos"); auto q = call_window(c, "SetCursorPos", {c.arg(0), c.arg(1)});
+        return q.supported && q.result ? 1u : 0u;
+    });
+    r.add("user32.dll", "SetCapture", Conv::Stdcall, 1, [count, native_window, guest_window, call_window, invalid_window](Cpu& c) -> uint32_t {
+        count("SetCapture"); const uintptr_t hwnd = native_window(c.arg(0)); if (!hwnd) return invalid_window(c);
+        auto q = call_window(c, "SetCapture", {hwnd}); return q.supported ? guest_window(q.result) : 0;
+    });
+    r.add("user32.dll", "ReleaseCapture", Conv::Stdcall, 0, [count, call_window](Cpu& c) -> uint32_t {
+        count("ReleaseCapture"); auto q = call_window(c, "ReleaseCapture", {}); return q.supported && q.result ? 1u : 0u;
+    });
+    // TRACKMOUSEEVENT is {cbSize = 16, dwFlags, hwndTrack, dwHoverTime}.
+    r.add("user32.dll", "TrackMouseEvent", Conv::Stdcall, 1, [count, native_window, guest_window, call_window, invalid_window](Cpu& c) -> uint32_t {
+        count("TrackMouseEvent"); const uint32_t tme = c.arg(0);
+        if (!tme || c.mem.r32(tme) != 16) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }
+        const uint32_t flags = c.mem.r32(tme + 4);
+        if (flags & 0x40000000u) {  // TME_QUERY: the structure receives the current tracking request
+            auto q = call_window(c, "TrackMouseEvent", {flags, 0, 0});
+            if (!q.supported || !q.result) return 0;
+            c.mem.w32(tme + 4, uint32_t(q.args[0])); c.mem.w32(tme + 8, guest_window(q.args[1])); c.mem.w32(tme + 12, uint32_t(q.args[2])); return 1;
+        }
+        const uintptr_t hwnd = native_window(c.mem.r32(tme + 8)); if (!hwnd) return invalid_window(c);
+        auto q = call_window(c, "TrackMouseEvent", {flags, hwnd, c.mem.r32(tme + 12)}); return q.supported && q.result ? 1u : 0u;
+    });
+    // CURSORINFO is {cbSize = 20, flags, hCursor, ptScreenPos}; the cursor handle becomes a guest user-handle token.
+    r.add("user32.dll", "GetCursorInfo", Conv::Stdcall, 1, [count, call_window, user_handle](Cpu& c) -> uint32_t {
+        count("GetCursorInfo"); const uint32_t info = c.arg(0);
+        if (!info || c.mem.r32(info) != 20) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }
+        auto q = call_window(c, "GetCursorInfo", {});
+        if (!q.supported || !q.result) return 0;
+        c.mem.w32(info + 4, uint32_t(q.args[0])); c.mem.w32(info + 8, user_handle(q.args[1]));
+        c.mem.w32(info + 12, uint32_t(q.args[2])); c.mem.w32(info + 16, uint32_t(q.args[3])); return 1;
+    });
+    // SendInput takes x86 INPUT records (28 bytes: type plus the largest of MOUSEINPUT/KEYBDINPUT/HARDWAREINPUT). The host
+    // receives them unchanged, with their count in args[0], and returns how many it inserted.
+    r.add("user32.dll", "SendInput", Conv::Stdcall, 3, [count, call_window](Cpu& c) -> uint32_t {
+        count("SendInput"); const uint32_t n = c.arg(0), inputs = c.arg(1);
+        if (c.arg(2) != 28 || !inputs || !n || n > 0x10000u) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }
+        auto q = call_window(c, "SendInput", {n, 0, 28}, c.mem.read_bytes(inputs, n * 28)); return q.supported ? uint32_t(q.result) : 0;
+    });
+    // WaitMessage returns at once while a guest thread message or timer is outstanding: those queues live here, where a
+    // native wait cannot see them. Otherwise the host waits on the native queue.
+    r.add("user32.dll", "WaitMessage", Conv::Stdcall, 0, [&h, count, call_window](Cpu& c) -> uint32_t {
+        count("WaitMessage"); const uint32_t tid = c.fs_base ? c.mem.r32(c.fs_base + 0x24) : 0u;
+        auto queued = h.thread_messages.find(tid);
+        if (!h.timers.empty() || (queued != h.thread_messages.end() && !queued->second.empty())) return 1;
+        auto q = call_window(c, "WaitMessage", {}); return q.supported && q.result ? 1u : 0u;
+    });
+    // WINDOWINFO (60 bytes) from the window's records: window and client rectangles in screen coordinates, styles, the
+    // active-caption status, the border widths between the rectangles, the class atom this guest registered and WINVER 4.0.
+    r.add("user32.dll", "GetWindowInfo", Conv::Stdcall, 2, [&h, count, native_window, call_window, invalid_window](Cpu& c) -> uint32_t {
+        count("GetWindowInfo"); const uint32_t token = c.arg(0), info = c.arg(1);
+        const uintptr_t hwnd = native_window(token); if (!hwnd) return invalid_window(c);
+        if (!info) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }
+        auto window = call_window(c, "GetWindowRect", {hwnd, 0}, {}, 16), client = call_window(c, "GetClientRect", {hwnd, 0}, {}, 16);
+        auto corner = call_window(c, "ClientToScreen", {hwnd, 0}, std::vector<uint8_t>(8, 0), 8);
+        auto style = call_window(c, "GetWindowLongW", {hwnd, uintptr_t(-16)}), ex_style = call_window(c, "GetWindowLongW", {hwnd, uintptr_t(-20)});
+        auto active = call_window(c, "GetActiveWindow", {});
+        if (!window.supported || !window.result || window.output.size() < 16 || !client.supported || !client.result || client.output.size() < 16 ||
+            !corner.supported || !corner.result || corner.output.size() < 8 || !style.supported || !ex_style.supported || !active.supported) return 0;
+        int32_t outer[4], inner[4], origin[2];
+        memcpy(outer, window.output.data(), 16); memcpy(inner, client.output.data(), 16); memcpy(origin, corner.output.data(), 8);
+        const int32_t screen[4] = {origin[0], origin[1], origin[0] + inner[2] - inner[0], origin[1] + inner[3] - inner[1]};
+        c.mem.w32(info, 60);
+        for (uint32_t i = 0; i < 4; ++i) { c.mem.w32(info + 4 + i * 4, uint32_t(outer[i])); c.mem.w32(info + 20 + i * 4, uint32_t(screen[i])); }
+        c.mem.w32(info + 36, uint32_t(style.result)); c.mem.w32(info + 40, uint32_t(ex_style.result)); c.mem.w32(info + 44, active.result == hwnd ? 1u : 0u);
+        c.mem.w32(info + 48, uint32_t(std::max<int32_t>(0, screen[0] - outer[0])));
+        c.mem.w32(info + 52, uint32_t(std::max<int32_t>(0, outer[3] - screen[3])));
+        uint32_t atom = 0; auto meta = h.window_meta.find(token);
+        if (meta != h.window_meta.end()) for (const auto& kv : h.window_class_atoms) if (kv.second == meta->second.class_name) { atom = kv.first; break; }
+        c.mem.w(info + 56, atom, 2); c.mem.w(info + 58, 0x0400, 2); return 1;
+    });
+    // ChangeDisplaySettingsA cannot switch the display: only the mode EnumDisplaySettings reports exists. A NULL mode, or one
+    // whose every set field matches it, succeeds without changing anything; dmDisplayFrequency 0 or 1 is the default rate.
+    // Any other request is DISP_CHANGE_BADMODE. DEVMODEA: dmSize @36, dmFields @40, dmBitsPerPel @104, dmPelsWidth @108,
+    // dmPelsHeight @112, dmDisplayFrequency @120.
+    r.add("user32.dll", "ChangeDisplaySettingsA", Conv::Stdcall, 2, [&h, count](Cpu& c) -> uint32_t {
+        count("ChangeDisplaySettingsA"); const uint32_t mode = c.arg(0);
+        if (!mode) return 0;  // DISP_CHANGE_SUCCESSFUL: the registry mode is the current one
+        if (c.mem.r(mode + 36, 2) < 124) return uint32_t(-5);  // DISP_CHANGE_BADPARAM: too short to hold the fields read here
+        int width = 1280, height = 720;
+        if (h.system_metrics) { h.system_metrics(0, width); h.system_metrics(1, height); }
+#if defined(_WIN32)
+        else {
+            using Fn = int (WINAPI*)(int);
+            static HMODULE user = LoadLibraryExW(L"user32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+            auto fn = user ? reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(user, "GetSystemMetrics"))) : nullptr;
+            if (fn) { width = fn(0); height = fn(1); }
+        }
+#endif
+        const uint32_t fields = c.mem.r32(mode + 40), rate = c.mem.r32(mode + 120);
+        const bool current = (!(fields & 0x40000u) || c.mem.r32(mode + 104) == 32) && (!(fields & 0x80000u) || c.mem.r32(mode + 108) == uint32_t(width)) &&
+            (!(fields & 0x100000u) || c.mem.r32(mode + 112) == uint32_t(height)) && (!(fields & 0x400000u) || rate == 60 || rate <= 1);
+        return current ? 0u : uint32_t(-2);
+    });
+    // CharUpperBuffA/CharLowerBuffA convert in place in the ANSI code page this surface reports (1252): ASCII, the Latin-1
+    // letters and 1252's caron, ligature and y-diaeresis pairs (0x8A/0x9A, 0x8C/0x9C, 0x8E/0x9E, 0x9F/0xFF). They return the
+    // number of bytes processed.
+    for (bool upper : {true, false})
+        r.add("user32.dll", upper ? "CharUpperBuffA" : "CharLowerBuffA", Conv::Stdcall, 2, [count, upper](Cpu& c) -> uint32_t {
+            count(upper ? "CharUpperBuffA" : "CharLowerBuffA"); const uint32_t text = c.arg(0), length = c.arg(1);
+            if (!text) return 0;
+            for (uint32_t i = 0; i < length; ++i) {
+                const uint8_t ch = c.mem.r8(text + i); uint8_t to = ch;
+                if (upper) {
+                    if ((ch >= 'a' && ch <= 'z') || (ch >= 0xE0 && ch <= 0xFE && ch != 0xF7)) to = uint8_t(ch - 32);
+                    else if (ch == 0x9A || ch == 0x9C || ch == 0x9E) to = uint8_t(ch - 16);
+                    else if (ch == 0xFF) to = 0x9F;
+                } else {
+                    if ((ch >= 'A' && ch <= 'Z') || (ch >= 0xC0 && ch <= 0xDE && ch != 0xD7)) to = uint8_t(ch + 32);
+                    else if (ch == 0x8A || ch == 0x8C || ch == 0x8E) to = uint8_t(ch + 16);
+                    else if (ch == 0x9F) to = 0xFF;
+                }
+                if (to != ch) c.mem.w8(text + i, to);
+            }
+            return length;
         });
     // Other frequent user32 imports in the ranked gap reports. These remain
     // explicit unsupported results until their input/output contracts can be
@@ -2078,8 +2199,9 @@ inline void register_win32(Registry& r, Host& h) {
         c.mem.w32(rect, c.arg(1)); c.mem.w32(rect + 4, c.arg(2));
         c.mem.w32(rect + 8, c.arg(3)); c.mem.w32(rect + 12, c.arg(4)); return 1;
     });
-    r.add("user32.dll", "wsprintfA", Conv::Cdecl, 2, [&h, count](Cpu& c) -> uint32_t {
-        count("wsprintfA");
+    // wvsprintfA formats the same way, reading its arguments from the guest va_list (consecutive 32-bit slots).
+    auto format_wsprintf_a = [&h, count](Cpu& c, const char* name, bool from_list) -> uint32_t {
+        count(name);
         const uint32_t dst = c.arg(0), fmt_ptr = c.arg(1);
         if (!dst || !fmt_ptr || !c.mem.range_accessible(fmt_ptr, 1, PROT_R)) {
             c.mem.w32(c.fs_base + 0x34, 87);
@@ -2088,7 +2210,7 @@ inline void register_win32(Registry& r, Host& h) {
         constexpr size_t limit = 1023;
         const std::string fmt = c.mem.read_cstr(fmt_ptr, 65536);
         unsigned arg_idx = 2;
-        auto next = [&]() -> uint32_t { return c.arg(arg_idx++); };
+        auto next = [&]() -> uint32_t { const unsigned i = arg_idx++; return from_list ? c.mem.r32(c.arg(2) + (i - 2) * 4) : c.arg(i); };
         auto parse_num = [&](size_t& pos) -> unsigned {
             unsigned n = 0;
             while (pos < fmt.size() && fmt[pos] >= '0' && fmt[pos] <= '9')
@@ -2250,7 +2372,9 @@ inline void register_win32(Registry& r, Host& h) {
         if (!out.empty()) c.mem.write_bytes(dst, out.data(), uint32_t(out.size()));
         c.mem.w8(dst + uint32_t(out.size()), 0);
         return uint32_t(out.size());
-    });
+    };
+    r.add("user32.dll", "wsprintfA", Conv::Cdecl, 2, [format_wsprintf_a](Cpu& c) -> uint32_t { return format_wsprintf_a(c, "wsprintfA", false); });
+    r.add("user32.dll", "wvsprintfA", Conv::Stdcall, 3, [format_wsprintf_a](Cpu& c) -> uint32_t { return format_wsprintf_a(c, "wvsprintfA", true); });
     auto message_box = [&r, &h, count](const char* name, bool wide) {
         r.add("user32.dll", name, Conv::Stdcall, 4, [&h, count, name, wide](Cpu& c) -> uint32_t {
             count(name);
@@ -2542,6 +2666,15 @@ inline void register_gl(Registry& r, Host& h) {
         if (atom) h.window_class_procs[cls] = c.mem.r32(wc + 4);
         return atom;
     });
+    // WNDCLASSA has WNDCLASSW's layout; the class name is read as ANSI, as RegisterClassExA reads it.
+    r.add("user32.dll", "RegisterClassA", Conv::Stdcall, 1, [&h, count, read_astr, register_class](Cpu& c) -> uint32_t {
+        count("RegisterClassA"); uint32_t wc = c.arg(0);
+        if (!c.mem.r32(wc + 36)) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }
+        auto cls = read_astr(c, c.mem.r32(wc + 36));
+        uint32_t atom = register_class(cls);
+        if (atom) h.window_class_procs[cls] = c.mem.r32(wc + 4);
+        return atom;
+    });
     r.add("user32.dll", "GetClassInfoExW", Conv::Stdcall, 3, [count, read_wstr](Cpu& c) -> uint32_t {
         count("GetClassInfoExW");
         if (!c.arg(1) || !c.arg(2) || c.mem.r32(c.arg(2)) < 48) { c.mem.w32(c.fs_base + 0x34, 87); return 0; }
@@ -2553,6 +2686,15 @@ inline void register_gl(Registry& r, Host& h) {
         count("UnregisterClassW");
         if (!h.unregister_window_class || !c.arg(0)) { c.mem.w32(c.fs_base + 0x34, 120); return 0; }
         std::u16string name = read_class_w(c, c.arg(0));
+        if (name.empty() || !h.unregister_window_class(name)) { c.mem.w32(c.fs_base + 0x34, 1411); return 0; }
+        for (auto it = h.window_class_atoms.begin(); it != h.window_class_atoms.end(); )
+            if (it->second == name) it = h.window_class_atoms.erase(it); else ++it;
+        return 1;
+    });
+    r.add("user32.dll", "UnregisterClassA", Conv::Stdcall, 2, [&h, count, read_class_a](Cpu& c) -> uint32_t {
+        count("UnregisterClassA");
+        if (!h.unregister_window_class || !c.arg(0)) { c.mem.w32(c.fs_base + 0x34, 120); return 0; }
+        std::u16string name = read_class_a(c, c.arg(0));
         if (name.empty() || !h.unregister_window_class(name)) { c.mem.w32(c.fs_base + 0x34, 1411); return 0; }
         for (auto it = h.window_class_atoms.begin(); it != h.window_class_atoms.end(); )
             if (it->second == name) it = h.window_class_atoms.erase(it); else ++it;
@@ -3794,5 +3936,30 @@ inline void register_ws2(Registry& r, Host& h) {
         if (!call_host(c, q, 0) || q.result < 0) return 0;
         return pack_hostent(c, q);
     });
+    // wsock32.dll is Winsock 1.1 over the same routes. Its ordinals are 1.1's (inet_addr 10, inet_ntoa 11, ioctlsocket 12,
+    // where ws2_32 uses 11, 12 and 10), and its getsockopt/setsockopt take 1.1's IPPROTO_IP option numbers (winsock.h),
+    // rewritten to ws2_32's (ws2ipdef.h) for the call.
+    static const struct { const char* name; uint16_t ordinal; } wsock32_exports[] = {
+        {"accept", 1}, {"bind", 2}, {"closesocket", 3}, {"connect", 4}, {"getpeername", 5}, {"getsockname", 6}, {"getsockopt", 7},
+        {"htonl", 8}, {"htons", 9}, {"inet_addr", 10}, {"inet_ntoa", 11}, {"ioctlsocket", 12}, {"listen", 13}, {"ntohl", 14},
+        {"ntohs", 15}, {"recv", 16}, {"recvfrom", 17}, {"select", 18}, {"send", 19}, {"sendto", 20}, {"setsockopt", 21},
+        {"shutdown", 22}, {"socket", 23}, {"gethostbyaddr", 51}, {"gethostbyname", 52}, {"gethostname", 57}, {"WSAAsyncSelect", 101},
+        {"WSAGetLastError", 111}, {"WSASetLastError", 112}, {"WSAStartup", 115}, {"WSACleanup", 116}, {"__WSAFDIsSet", 151}};
+    for (const auto& e : wsock32_exports) {
+        const Thunk& ws2 = r.map.at({"ws2_32.dll", Registry::key_sym(e.name)});
+        std::function<uint32_t(Cpu&)> fn = ws2.fn;
+        if (!strcmp(e.name, "getsockopt") || !strcmp(e.name, "setsockopt"))
+            fn = [inner = ws2.fn](Cpu& c) -> uint32_t {
+                // IP_OPTIONS 1 stays; MULTICAST_IF/TTL/LOOP, ADD/DROP_MEMBERSHIP 2-6 -> 9-13; TTL 7 -> 4; TOS 8 -> 3; DONTFRAGMENT 9 -> 14.
+                static const uint32_t ws2_option[10] = {0, 1, 9, 10, 11, 12, 13, 4, 3, 14};
+                const uint32_t slot = c.reg[ESP] + 12, option = c.mem.r32(slot);
+                if (c.arg(1) != 0 || option >= 10) return inner(c);  // not IPPROTO_IP
+                struct OptionRestore { Memory& mem; uint32_t slot, value; ~OptionRestore() { mem.w32(slot, value); } } restore{c.mem, slot, option};
+                c.mem.w32(slot, ws2_option[option]);
+                return inner(c);
+            };
+        r.add("wsock32.dll", e.name, ws2.conv, ws2.argc, std::move(fn));
+        r.add_ordinal("wsock32.dll", e.ordinal, e.name);
+    }
 }
 }

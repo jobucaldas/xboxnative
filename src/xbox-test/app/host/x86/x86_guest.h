@@ -25,6 +25,8 @@
 #include <vector>
 #if defined(_WIN32)
 #include <windows.h>
+#elif defined(__linux__)
+#include <sys/sysinfo.h>  // GlobalMemoryStatus: host RAM and swap
 #endif
 #include "x86_win32.h"
 #include "x86_steam.h"
@@ -4209,6 +4211,18 @@ inline void Guest::register_all() {
         return 0x80004001u;
     });
     reg.add_ordinal("oleaut32.dll",9,"VariantClear");
+    // SysAllocStringLen copies `len` characters (embedded NULs included), or leaves them zeroed for a NULL source, and always
+    // terminates; SysStringLen reads the byte-length prefix. Ordinals #4 and #7 are oleaut32.dll's.
+    reg.add("oleaut32.dll","SysAllocStringLen",Conv::Stdcall,2,[this](Cpu& c)->uint32_t {
+        const uint64_t bytes=uint64_t(c.arg(1))*2;if(bytes>0x7ffffff0u)return 0;
+        const uint32_t base=heap.alloc(uint32_t(bytes+6));if(!base)return 0;mem.w32(base,uint32_t(bytes));
+        std::vector<uint8_t> text=c.arg(0)&&bytes?mem.read_bytes(c.arg(0),uint32_t(bytes)):std::vector<uint8_t>(size_t(bytes),0);
+        if(bytes)mem.write_bytes(base+4,text.data(),uint32_t(bytes));
+        mem.w(base+4+uint32_t(bytes),0,2);return base+4;
+    });
+    reg.add_ordinal("oleaut32.dll",4,"SysAllocStringLen");
+    reg.add("oleaut32.dll","SysStringLen",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { return c.arg(0)>=4?mem.r32(c.arg(0)-4)/2:0; });
+    reg.add_ordinal("oleaut32.dll",7,"SysStringLen");
     reg.add("kernel32.dll", "DeleteFileA", Conv::Stdcall, 1, [this,guard_file,narrow_path](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0;}Host::FileCall q{Host::FileCall::Kind::AttributesA};q.operation=Host::FileCall::Operation::DeleteA;q.path_a=str(c.arg(0));
         if(!guard_file("DeleteFileA",narrow_path(q.path_a)))return 0;
@@ -4782,10 +4796,24 @@ inline void Guest::register_all() {
             }
             return dst;
         });
+        // PathAppend skips the leading backslashes of a non-UNC suffix, combines as PathCombine does, fails (emptying the path)
+        // at MAX_PATH, then canonicalizes: "." segments drop and ".." removes the segment before it, never the root.
         reg.add("shlwapi.dll","PathAppend"+suffix,Conv::Stdcall,2,[this,wide,write_a,write_w](Cpu& c)->uint32_t {
-            uint32_t dst=c.arg(0);if(!dst)return 0;
-            if(wide) {std::u16string base=wstr(dst),leaf=wstr(c.arg(1));const bool absolute=(!leaf.empty()&&(leaf[0]==u'\\'||leaf[0]==u'/'))||(leaf.size()>1&&leaf[1]==u':');if(absolute)base=leaf;else{if(!base.empty()&&!leaf.empty()&&base.back()!=u'\\'&&base.back()!=u'/')base.push_back(u'\\');base+=leaf;}write_w(dst,base);}
-            else {std::string base=str(dst),leaf=str(c.arg(1));const bool absolute=(!leaf.empty()&&(leaf[0]=='\\'||leaf[0]=='/'))||(leaf.size()>1&&leaf[1]==':');if(absolute)base=leaf;else{if(!base.empty()&&!leaf.empty()&&base.back()!='\\'&&base.back()!='/')base.push_back('\\');base+=leaf;}write_a(dst,base);}
+            uint32_t dst=c.arg(0);if(!dst||!c.arg(1))return 0;
+            std::u16string base,leaf;if(wide){base=wstr(dst);leaf=wstr(c.arg(1));}else{for(unsigned char ch:str(dst))base.push_back(ch);for(unsigned char ch:str(c.arg(1)))leaf.push_back(ch);}
+            if(!(leaf.size()>1&&leaf[0]==u'\\'&&leaf[1]==u'\\'))leaf.erase(0,std::min(leaf.size(),leaf.find_first_not_of(u'\\')));
+            const bool absolute=(!leaf.empty()&&leaf[0]==u'\\')||(leaf.size()>1&&leaf[1]==u':');
+            if(absolute)base=leaf;else{if(!base.empty()&&!leaf.empty()&&base.back()!=u'\\')base.push_back(u'\\');base+=leaf;}
+            const size_t npos=std::u16string::npos;size_t root=0;
+            if(base.size()>1&&base[1]==u':')root=base.size()>2&&base[2]==u'\\'?3:2;
+            else if(base.size()>1&&base[0]==u'\\'&&base[1]==u'\\'){size_t share=base.find(u'\\',2);share=share==npos?npos:base.find(u'\\',share+1);root=share==npos?base.size():share+1;}
+            else if(!base.empty()&&base[0]==u'\\')root=1;
+            std::vector<std::u16string> parts;
+            for(size_t i=root;i<base.size();){size_t end=std::min(base.find(u'\\',i),base.size());std::u16string part=base.substr(i,end-i);if(part==u".."){if(!parts.empty())parts.pop_back();}else if(!part.empty()&&part!=u".")parts.push_back(part);i=end+1;}
+            std::u16string out=base.substr(0,root);for(size_t i=0;i<parts.size();++i){if(i)out.push_back(u'\\');out+=parts[i];}
+            if(base.size()>root&&base.back()==u'\\'&&!parts.empty())out.push_back(u'\\');
+            if(out.size()>=260){if(wide)mem.w(dst,0,2);else mem.w8(dst,0);return 0;}
+            if(wide)write_w(dst,out);else write_a(dst,std::string(out.begin(),out.end()));
             return 1;
         });
         reg.add("shlwapi.dll","PathFindFileName"+suffix,Conv::Stdcall,1,[this,wide](Cpu& c)->uint32_t {
@@ -5306,6 +5334,272 @@ inline void Guest::register_all() {
     // directory handle; a fake handle keeps the caller off the real path.
     // NTSTATUS BaseGetNamedObjectDirectory(HANDLE *directory): one stdcall argument (Wine kernel32.spec).
     reg.add("kernel32.dll", "BaseGetNamedObjectDirectory", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { if (c.arg(0)) mem.w32(c.arg(0), 0x60000100u); return 0; });
+
+    // Owned-game import gaps. A call this surface cannot serve fails the way Windows reports that failure.
+    // call_route runs a registered route on a synthetic stdcall frame, so an A form reuses its W route.
+    auto call_route=[this](Cpu& c,const char* dll,const char* name,std::initializer_list<uint32_t> args)->uint32_t {
+        struct EspScope{Cpu& cpu;uint32_t saved;~EspScope(){cpu.reg[ESP]=saved;}} scope{c,c.reg[ESP]};
+        c.reg[ESP]-=uint32_t(4+4*args.size());uint32_t i=0;for(uint32_t a:args)mem.w32(c.reg[ESP]+4+4*i++,a);
+        return reg.map.at({dll,Registry::key_sym(name)}).fn(c);
+    };
+    // A wide result narrowed one character per byte; a character above U+00FF becomes '?'.
+    auto narrow_out=[this](uint32_t from,uint32_t to,uint32_t chars){for(uint32_t i=0;i<chars;++i){const uint16_t ch=uint16_t(mem.r(from+i*2,2));mem.w8(to+i,uint8_t(ch<0x100?ch:'?'));}};
+    // GlobalMemoryStatus cannot fail. The virtual fields are the guest's own 2 GiB address space (free pages between 64 KiB
+    // and 0x7FFF0000); the physical and commit fields are the host's, capped at 2 GiB as Windows caps them for a process
+    // without /LARGEADDRESSAWARE, and zero where the host does not report them.
+    reg.add("kernel32.dll","GlobalMemoryStatus",Conv::Stdcall,1,[this](Cpu& c)->uint32_t {
+        const uint32_t p=c.arg(0);if(!p)return 0;
+        uint64_t total_phys=0,avail_phys=0,total_commit=0,avail_commit=0;
+#if defined(_WIN32)
+        struct { DWORD length, load; DWORDLONG total_phys, avail_phys, total_page, avail_page, total_virtual, avail_virtual, avail_extended; } status{};
+        status.length=sizeof(status);using Fn=BOOL(WINAPI*)(void*);static HMODULE k32=LoadLibraryExW(L"kernel32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto fn=k32?reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(k32,"GlobalMemoryStatusEx"))):nullptr;
+        if(fn&&fn(&status)){total_phys=status.total_phys;avail_phys=status.avail_phys;total_commit=status.total_page;avail_commit=status.avail_page;}
+#elif defined(__linux__)
+        struct sysinfo info{};
+        if(!sysinfo(&info)){const uint64_t unit=info.mem_unit?info.mem_unit:1;total_phys=uint64_t(info.totalram)*unit;avail_phys=uint64_t(info.freeram)*unit;
+            total_commit=total_phys+uint64_t(info.totalswap)*unit;avail_commit=avail_phys+uint64_t(info.freeswap)*unit;}
+#endif
+        auto cap=[](uint64_t v){return uint32_t(v>0x7FFFFFFFull?0x7FFFFFFFull:v);};
+        uint32_t free_virtual=0;for(uint32_t a=0x10000u;a<0x7FFF0000u;a+=0x1000u)if(!mem.mapped(a))free_virtual+=0x1000u;
+        mem.w32(p,32);mem.w32(p+4,total_phys?uint32_t((total_phys-avail_phys)*100/total_phys):0);
+        mem.w32(p+8,cap(total_phys));mem.w32(p+12,cap(avail_phys));mem.w32(p+16,cap(total_commit));mem.w32(p+20,cap(avail_commit));
+        mem.w32(p+24,0x7FFE0000u);mem.w32(p+28,free_virtual);return 0;
+    });
+    // Guest file I/O completes before ReadFile/WriteFile return (a pending OVERLAPPED is completed only by the guest), so a
+    // valid handle has nothing outstanding to cancel. No pipe exists (CreatePipe is refused): PeekNamedPipe on a file or
+    // console handle is ERROR_INVALID_FUNCTION, as FSCTL_PIPE_PEEK is on a non-pipe device. Unknown handles are invalid.
+    auto io_handle=[this](uint32_t h){return file_handles.count(h)||h==Host::H_STDIN||h==Host::H_STDOUT||h==Host::H_STDERR;};
+    reg.add("kernel32.dll","CancelIo",Conv::Stdcall,1,[this,io_handle](Cpu& c)->uint32_t{if(io_handle(c.arg(0)))return 1;set_last_error(6);return 0;});
+    reg.add("kernel32.dll","PeekNamedPipe",Conv::Stdcall,6,[this,io_handle](Cpu& c)->uint32_t{set_last_error(io_handle(c.arg(0))?1u:6u);return 0;});
+    reg.add("kernel32.dll","SetFileAttributesA",Conv::Stdcall,2,[this,guard_file,narrow_path](Cpu& c)->uint32_t {
+        if(!c.arg(0)){set_last_error(87);return 0;}Host::FileCall q{Host::FileCall::Kind::SetAttributesW};q.path_w=narrow_path(str(c.arg(0)));q.args[0]=c.arg(1);
+        if(!guard_file("SetFileAttributesA",q.path_w))return 0;
+        if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}return 1; });
+    // MoveFileW is MoveFileWithProgressW(..., MOVEFILE_COPY_ALLOWED): the MoveFileExW host move with that flag.
+    reg.add("kernel32.dll","MoveFileW",Conv::Stdcall,2,[this,guard_file](Cpu& c)->uint32_t {
+        if(!c.arg(0)||!c.arg(1)){set_last_error(87);return 0;}
+        Host::FileCall q{Host::FileCall::Kind::Move};q.operation=Host::FileCall::Operation::MoveFileExW;q.path_w=wstr(c.arg(0));q.path2_w=wstr(c.arg(1));q.args[0]=2;
+        if(!guard_file("MoveFileW",q.path_w)||!guard_file("MoveFileW",q.path2_w))return 0;
+        if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}return 1; });
+    // GetFullPathNameA runs the GetFullPathNameW route on the widened name and narrows what it writes; the return is the
+    // W route's (the length without the terminator, or the size needed with it).
+    reg.add("kernel32.dll","GetFullPathNameA",Conv::Stdcall,4,[this,call_route,narrow_out,narrow_path](Cpu& c)->uint32_t {
+        if(!c.arg(0)){set_last_error(87);return 0;}
+        const uint32_t cap=c.arg(1),out=c.arg(2),part=c.arg(3),wide_cap=std::min(cap,32768u);
+        const uint32_t name=put_wstr(narrow_path(str(c.arg(0)))),buffer=wide_cap?heap.alloc(wide_cap*2):0,slot=heap.alloc(4);mem.w32(slot,0);
+        const uint32_t result=call_route(c,"kernel32.dll","GetFullPathNameW",{name,wide_cap,buffer,part?slot:0u});
+        if(result&&result<wide_cap&&out){narrow_out(buffer,out,result+1);if(part){const uint32_t at=mem.r32(slot);mem.w32(part,at?out+(at-buffer)/2:0);}}
+        heap.release(name);if(buffer)heap.release(buffer);heap.release(slot);return result;
+    });
+    // GetDateFormatA/GetTimeFormatA run the W formatter on the widened picture and narrow its output: the same characters,
+    // so the same count, terminator included.
+    auto format_locale_a=[this,call_route,narrow_out,narrow_path](Cpu& c,const char* wide_name)->uint32_t {
+        const uint32_t out=c.arg(4),chars=c.arg(5),wide_chars=int32_t(chars)>0?std::min(chars,32768u):0;
+        const uint32_t format=c.arg(3)?put_wstr(narrow_path(str(c.arg(3)))):0,buffer=out&&wide_chars?heap.alloc(wide_chars*2):0;
+        const uint32_t result=call_route(c,"kernel32.dll",wide_name,{c.arg(0),c.arg(1),c.arg(2),format,buffer,buffer?wide_chars:chars});
+        if(result&&buffer)narrow_out(buffer,out,result);
+        if(format)heap.release(format);
+        if(buffer)heap.release(buffer);
+        return result;
+    };
+    reg.add("kernel32.dll","GetDateFormatA",Conv::Stdcall,6,[format_locale_a](Cpu& c)->uint32_t{return format_locale_a(c,"GetDateFormatW");});
+    reg.add("kernel32.dll","GetTimeFormatA",Conv::Stdcall,6,[format_locale_a](Cpu& c)->uint32_t{return format_locale_a(c,"GetTimeFormatW");});
+    // EnumSystemLocalesW: as EnumSystemLocalesEx above, only the user's default locale is enumerated, here as the
+    // eight-hex-digit LCID string ("00000409") the callback receives. Enumeration stops when the callback returns FALSE.
+    reg.add("kernel32.dll","EnumSystemLocalesW",Conv::Stdcall,2,[this](Cpu& c)->uint32_t {
+        const uint32_t callback=c.arg(0);if(!callback){set_last_error(87);return 0;}
+        if(!host.nls_call){set_last_error(120);return 0;}
+        Host::NlsRequest name{};name.operation=Host::NlsOperation::GetUserDefaultLocaleName;name.output_capacity=85;name.output_null=false;
+        Host::NlsResponse response=host.nls_call(name);if(!response.result){set_last_error(response.last_error);return 0;}
+        Host::NlsRequest id{};id.operation=Host::NlsOperation::LocaleNameToLCID;
+        for(size_t i=0;i+1<response.output.size();i+=2){const char16_t ch=char16_t(response.output[i]|response.output[i+1]<<8);if(!ch)break;id.locale_name.push_back(ch);}
+        Host::NlsResponse lcid=host.nls_call(id);if(!lcid.result){set_last_error(lcid.last_error);return 0;}
+        char text[9];std::snprintf(text,sizeof(text),"%08x",lcid.result);
+        c.reg[ESP]-=32;const uint32_t buffer=c.reg[ESP];for(uint32_t i=0;i<9;++i)mem.w(buffer+i*2,uint8_t(text[i]),2);
+        c.call(callback,{buffer});
+        c.reg[ESP]+=32;
+        return 1;
+    });
+    // IsValidLocale: valid when the host NLS can name the locale (GetLocaleInfoW LOCALE_SNAME). The neutral and default
+    // pseudo-locales are not locales and answer FALSE, as kernelbase answers them.
+    reg.add("kernel32.dll","IsValidLocale",Conv::Stdcall,2,[this](Cpu& c)->uint32_t {
+        const uint32_t lcid=c.arg(0);if(lcid==0||lcid==0x400u||lcid==0x800u)return 0;
+        if(!host.nls_call){set_last_error(120);return 0;}
+        Host::NlsRequest request{};request.operation=Host::NlsOperation::GetLocaleInfoW;request.locale=lcid;request.type=0x5c;request.output_capacity=85;request.output_null=false;
+        return host.nls_call(request).result?1u:0u;
+    });
+    // ExpandEnvironmentStringsA: %NAME% becomes the guest environment's value. An unknown name keeps its leading % and text and
+    // its closing % may open the next reference, as RtlExpandEnvironmentStrings does; an unclosed % is copied. The return
+    // counts the expansion with its terminator, and a buffer too small for it is left unwritten.
+    reg.add("kernel32.dll","ExpandEnvironmentStringsA",Conv::Stdcall,3,[this](Cpu& c)->uint32_t {
+        if(!c.arg(0)){set_last_error(87);return 0;}
+        const std::string src=str(c.arg(0));std::string out;
+        for(size_t i=0;i<src.size();){
+            const size_t close=src[i]=='%'?src.find('%',i+1):std::string::npos;
+            if(close==std::string::npos){out.push_back(src[i++]);continue;}
+            auto value=close>i+1?guest_environment.find(env_key(src.substr(i+1,close-i-1))):guest_environment.end();
+            if(value!=guest_environment.end()){out+=value->second;i=close+1;}else{out.append(src,i,close-i);i=close;}
+        }
+        const uint32_t need=uint32_t(out.size()+1);
+        if(c.arg(1)&&c.arg(2)>=need)mem.write_bytes(c.arg(1),out.c_str(),need);
+        return need;
+    });
+    // System and Windows directories are the native ones where kernel32 exposes them; the off-device host has neither.
+    auto system_directory_a=[this](Cpu& c,const char* api)->uint32_t {
+#if defined(_WIN32)
+        using Fn=UINT(WINAPI*)(LPSTR,UINT);static HMODULE k32=LoadLibraryExW(L"kernel32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto fn=k32?reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(k32,api))):nullptr;if(!fn){set_last_error(ERROR_CALL_NOT_IMPLEMENTED);return 0;}
+        char path[260]{};const UINT n=fn(path,sizeof(path));if(!n||n>=sizeof(path)){set_last_error(n?122:GetLastError());return 0;}
+        const uint32_t out=c.arg(0),cap=c.arg(1);if(!out||cap<=n)return n+1;
+        mem.write_bytes(out,path,n+1);return n;
+#else
+        (void)c;(void)api;set_last_error(120);return 0;
+#endif
+    };
+    reg.add("kernel32.dll","GetSystemDirectoryA",Conv::Stdcall,2,[system_directory_a](Cpu& c)->uint32_t{return system_directory_a(c,"GetSystemDirectoryA");});
+    reg.add("kernel32.dll","GetWindowsDirectoryA",Conv::Stdcall,2,[system_directory_a](Cpu& c)->uint32_t{return system_directory_a(c,"GetWindowsDirectoryA");});
+    // A LANGID: the low word of what the native call returns (get_lcid reads a DWORD).
+    reg.add("kernel32.dll","GetUserDefaultUILanguage",Conv::Stdcall,0,[get_lcid](Cpu& c)->uint32_t{return get_lcid(c,"GetUserDefaultUILanguage")&0xffffu;});
+    // Absolute SECURITY_DESCRIPTOR (20 bytes on x86): Revision, Sbz1, Control (WORD), Owner, Group, Sacl, Dacl.
+    reg.add("advapi32.dll","InitializeSecurityDescriptor",Conv::Stdcall,2,[this](Cpu& c)->uint32_t {
+        if(c.arg(1)!=1){set_last_error(1305);return 0;}  // ERROR_UNKNOWN_REVISION
+        if(!c.arg(0)){set_last_error(87);return 0;}
+        for(uint32_t i=0;i<20;i+=4)mem.w32(c.arg(0)+i,0);
+        mem.w8(c.arg(0),1);
+        return 1;
+    });
+    reg.add("advapi32.dll","SetSecurityDescriptorDacl",Conv::Stdcall,4,[this](Cpu& c)->uint32_t {
+        const uint32_t sd=c.arg(0);if(!sd){set_last_error(87);return 0;}
+        if(mem.r8(sd)!=1){set_last_error(1305);return 0;}
+        uint16_t control=uint16_t(mem.r(sd+2,2));if(control&0x8000u){set_last_error(1338);return 0;}  // SE_SELF_RELATIVE: ERROR_INVALID_SECURITY_DESCR
+        if(!c.arg(1)){mem.w(sd+2,control&~0x4u,2);return 1;}  // SE_DACL_PRESENT cleared; the DACL and defaulted flag are ignored
+        control=uint16_t((control|0x4u)&~0x8u);if(c.arg(3))control|=0x8u;mem.w(sd+2,control,2);mem.w32(sd+16,c.arg(2));return 1;
+    });
+    // RegOpenKeyA is RegOpenKeyExA(key, subkey, 0, MAXIMUM_ALLOWED); a NULL or empty subkey hands back the key it was given.
+    reg.add("advapi32.dll","RegOpenKeyA",Conv::Stdcall,3,[this,call_route](Cpu& c)->uint32_t {
+        const uint32_t key=c.arg(0),subkey=c.arg(1),out=c.arg(2);if(!out)return 87;
+        if(subkey&&mem.r8(subkey))return call_route(c,"advapi32.dll","RegOpenKeyExA",{key,subkey,0,0x02000000u,out});
+        if(!(key>=0x80000000u&&key<=0x80000003u)&&!registry_handles.count(key)&&!steam_registry_keys.count(key))return 6;
+        mem.w32(out,key);return 0;
+    });
+    // RegEnumKeyA is RegEnumKeyExA with the buffer size in characters and no class or time; a short buffer is ERROR_MORE_DATA.
+    reg.add("advapi32.dll","RegEnumKeyA",Conv::Stdcall,4,[this,call_route](Cpu& c)->uint32_t {
+        const uint32_t size=heap.alloc(4);mem.w32(size,c.arg(3));
+        const uint32_t status=call_route(c,"advapi32.dll","RegEnumKeyExA",{c.arg(0),c.arg(1),c.arg(2),size,0,0,0,0});
+        heap.release(size);return status;
+    });
+    // No drop target is registered for a guest window, so no WM_DROPFILES or HDROP ever reaches the guest: a handle it
+    // passes holds no files, and the count query and every index answer 0.
+    reg.add("shell32.dll","DragQueryFileA",Conv::Stdcall,4,[](Cpu&)->uint32_t{return 0;});
+    // SHGetSpecialFolderLocation resolves the folder through SHGetSpecialFolderPathW and returns a one-item PIDL that carries
+    // the path ("XNPD" + UTF-16 text) in a guest heap block CoTaskMemFree releases. SHGetPathFromIDListA reads that item
+    // back; any other PIDL names no folder this surface knows and answers FALSE with an empty path.
+    reg.add("shell32.dll","SHGetSpecialFolderLocation",Conv::Stdcall,3,[this,call_route](Cpu& c)->uint32_t {
+        const uint32_t out=c.arg(2);if(!out)return 0x80070057u;mem.w32(out,0);  // E_INVALIDARG
+        const uint32_t buffer=heap.alloc(520);mem.w(buffer,0,2);
+        const uint32_t found=call_route(c,"shell32.dll","SHGetSpecialFolderPathW",{0,buffer,c.arg(1),0});
+        const std::u16string path=found?wstr(buffer):std::u16string();heap.release(buffer);
+        if(path.empty())return 0x80004005u;  // E_FAIL: no folder path for this CSIDL here
+        const uint32_t item=uint32_t(6+(path.size()+1)*2),pidl=heap.alloc(item+2);
+        mem.w(pidl,item,2);mem.write_bytes(pidl+2,"XNPD",4);
+        for(size_t i=0;i<=path.size();++i)mem.w(pidl+6+uint32_t(i*2),i<path.size()?path[i]:0,2);
+        mem.w(pidl+item,0,2);mem.w32(out,pidl);return 0;
+    });
+    reg.add("shell32.dll","SHGetPathFromIDListA",Conv::Stdcall,2,[this](Cpu& c)->uint32_t {
+        const uint32_t pidl=c.arg(0),out=c.arg(1);if(!out)return 0;
+        const uint32_t item=pidl&&heap.size_of(pidl)?uint32_t(mem.r(pidl,2)):0;
+        if(item<8||item+2>heap.size_of(pidl)||mem.r32(pidl+2)!=0x44504E58u){mem.w8(out,0);return 0;}  // "XNPD"
+        std::string path;for(uint32_t at=pidl+6;at+1<pidl+item;at+=2){const uint16_t ch=uint16_t(mem.r(at,2));if(!ch)break;path.push_back(char(ch<0x100?ch:'?'));}
+        if(path.size()>=260){mem.w8(out,0);return 0;}
+        mem.write_bytes(out,path.c_str(),uint32_t(path.size()+1));return 1;
+    });
+    // CallNtPowerInformation(ProcessorInformation) reports the one processor GetSystemInfo gives the guest, read from the
+    // native call where powrprof.dll exists. Other levels, and the off-device host, are STATUS_NOT_IMPLEMENTED.
+    reg.add("powrprof.dll","CallNtPowerInformation",Conv::Stdcall,5,[this](Cpu& c)->uint32_t {
+        if(c.arg(0)!=11)return 0xC0000002u;
+        if(!c.arg(3)||c.arg(4)<24)return 0xC0000023u;  // STATUS_BUFFER_TOO_SMALL: one PROCESSOR_POWER_INFORMATION is 24 bytes
+#if defined(_WIN32)
+        using Fn=LONG(WINAPI*)(int,PVOID,ULONG,PVOID,ULONG);static HMODULE power=LoadLibraryExW(L"powrprof.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+        auto fn=power?reinterpret_cast<Fn>(reinterpret_cast<uintptr_t>(GetProcAddress(power,"CallNtPowerInformation"))):nullptr;if(!fn)return 0xC0000002u;
+        std::vector<uint8_t> info; LONG status = 0;
+        for (size_t count = 256; count <= 4096; count *= 2) {
+            info.resize(24 * count);
+            status = fn(11, nullptr, 0, info.data(), ULONG(info.size()));
+            if (status != LONG(0xC0000023u)) break;
+        }
+        if (status) return uint32_t(status);
+        mem.write_bytes(c.arg(3),info.data(),24);mem.w32(c.arg(3),0);return 0;
+#else
+        return 0xC0000002u;
+#endif
+    });
+    // getaddrinfo answers IPv4 only, from a dotted-quad node or the host's gethostbyname: one addrinfo per address, each in
+    // one guest heap block (addrinfo, sockaddr_in, canonical name) that freeaddrinfo releases. A service must be a decimal
+    // port: there is no services database here (WSATYPE_NOT_FOUND).
+    reg.add("ws2_32.dll","getaddrinfo",Conv::Stdcall,4,[this](Cpu& c)->uint32_t {
+        const uint32_t node=c.arg(0),service=c.arg(1),hints=c.arg(2),res=c.arg(3);
+        auto fail=[this](uint32_t error){set_last_error(error);return error;};
+        if(!res)return fail(11003);  // WSANO_RECOVERY
+        mem.w32(res,0);
+        if(!host.wsa_startup_count)return fail(10093);  // WSANOTINITIALISED
+        const uint32_t flags=hints?mem.r32(hints):0,family=hints?mem.r32(hints+4):0,socktype=hints?mem.r32(hints+8):0,protocol=hints?mem.r32(hints+12):0;
+        if(!node&&!service)return fail(11001);  // WSAHOST_NOT_FOUND
+        if((flags&2)&&!node)return fail(10022);  // AI_CANONNAME needs a node
+        if(family!=0&&family!=2)return fail(10047);  // WSAEAFNOSUPPORT: no IPv6 resolution
+        uint32_t port=0;
+        if(service){const std::string text=str(service);if(!text.empty()){if(text.size()>5||text.find_first_not_of("0123456789")!=std::string::npos||std::stoul(text)>65535)return fail(10109);port=uint32_t(std::stoul(text));}}
+        auto dotted=[](const std::string& text,std::vector<uint8_t>& out)->bool {
+            out.clear();size_t at=0;
+            for(int part=0;part<4;++part){size_t end=part<3?text.find('.',at):text.size();if(end==std::string::npos||end==at||end-at>3)return false;
+                const std::string digits=text.substr(at,end-at);if(digits.find_first_not_of("0123456789")!=std::string::npos||std::stoul(digits)>255)return false;out.push_back(uint8_t(std::stoul(digits)));at=end+1;}
+            return true;
+        };
+        std::vector<std::vector<uint8_t>> addresses;std::string canonical;
+        if(!node)addresses.push_back(flags&1?std::vector<uint8_t>{0,0,0,0}:std::vector<uint8_t>{127,0,0,1});  // AI_PASSIVE: INADDR_ANY
+        else{
+            const std::string name=str(node);std::vector<uint8_t> address;
+            if(dotted(name,address)){addresses.push_back(address);canonical=name;}
+            else if(flags&4)return fail(11001);  // AI_NUMERICHOST
+            else{
+                if(!host.socket_call)return fail(11003);
+                Host::SocketCall q{};q.kind=Host::SocketCall::Kind::GetHostByName;q.has_addr=true;q.name=name;host.socket_call(q);
+                if(!q.supported)return fail(11003);
+                if(q.result<0)return fail(q.last_error?q.last_error:11001);
+                for(const auto& bytes:q.host_addrs)if(q.host_addrtype==2&&bytes.size()==4)addresses.push_back(bytes);
+                if(addresses.empty())return fail(11004);  // WSANO_DATA: no IPv4 address
+                canonical=q.name;
+            }
+        }
+        // Without a socket type Windows answers each address once as TCP and once as UDP; a given type keeps its protocol or
+        // takes its default (TCP 6, UDP 17, raw 0).
+        std::vector<std::pair<uint32_t,uint32_t>> kinds;
+        if (socktype == 0) {
+            if (protocol == 0) { kinds.push_back({1, 6}); kinds.push_back({2, 17}); }
+            else if (protocol == 6) kinds.push_back({1, 6});
+            else if (protocol == 17) kinds.push_back({2, 17});
+            else return fail(10043);  // WSAEPROTONOSUPPORT
+        } else if (socktype == 1 || socktype == 2 || socktype == 3) {
+            if ((socktype == 1 && protocol && protocol != 6) || (socktype == 2 && protocol && protocol != 17)) return fail(10043);
+            kinds.push_back({socktype, protocol ? protocol : socktype == 1 ? 6u : socktype == 2 ? 17u : 0u});
+        } else return fail(10044);  // WSAESOCKTNOSUPPORT
+        uint32_t first=0,previous=0;
+        for(size_t i=0;i<addresses.size();++i)for(size_t k=0;k<kinds.size();++k){
+            const std::string name=i==0&&k==0&&(flags&2)?canonical:std::string();
+            const uint32_t block=heap.alloc(uint32_t(48+name.size()+1));const std::vector<uint8_t> zero(48,0);mem.write_bytes(block,zero.data(),48);
+            mem.w32(block,0);mem.w32(block+4,2);mem.w32(block+8,kinds[k].first);mem.w32(block+12,kinds[k].second);mem.w32(block+16,16);
+            mem.w32(block+20,name.empty()?0:block+48);mem.w32(block+24,block+32);
+            mem.w(block+32,2,2);mem.w8(block+34,uint8_t(port>>8));mem.w8(block+35,uint8_t(port));mem.write_bytes(block+36,addresses[i].data(),4);
+            if(!name.empty())mem.write_bytes(block+48,name.c_str(),uint32_t(name.size()+1));
+            if(previous)mem.w32(previous+28,block);else first=block;
+            previous=block;
+        }
+        mem.w32(res,first);return 0;
+    });
+    reg.add("ws2_32.dll","freeaddrinfo",Conv::Stdcall,1,[this](Cpu& c)->uint32_t {
+        for(uint32_t ai=c.arg(0);ai&&heap.size_of(ai)>=48;){const uint32_t next=mem.r32(ai+28);heap.release(ai);ai=next;}
+        return 0;
+    });
 }
 
 }

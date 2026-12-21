@@ -613,4 +613,6 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wndproc.sh
       - name: "x86 Wine .spec thunk signatures, typed binders and mismatch rejection"
         run: bash src/xbox-test/app/tests/x86-spec-thunks.sh
+      - name: "x86 owned-game ws2_32, wsock32, oleaut32, kernel32, user32 and shell route contracts"
+        run: bash src/xbox-test/app/tests/x86-owned-routes.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.
