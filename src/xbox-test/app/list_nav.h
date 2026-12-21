@@ -119,13 +119,14 @@ inline SheetChoice storage_sheet_choice(const std::vector<std::string>& labels,
                                         const std::vector<std::string>& reasons,
                                         const std::vector<int>& dstIndices, int sel) {
     SheetChoice c;
+    if (sel < 0) return c;
     const size_t i = static_cast<size_t>(sel);
-    if (!reasons[i].empty()) {
+    if (i < reasons.size() && !reasons[i].empty()) {
         c.pick = SheetPick::refused;
     } else if (i < dstIndices.size() && dstIndices[i] >= 0) {
         c.pick = SheetPick::move;
         c.dst = dstIndices[i];
-    } else if (labels[i] == "Delete") {
+    } else if (i < labels.size() && labels[i] == "Delete") {
         c.pick = SheetPick::remove;
     }
     return c;
@@ -157,7 +158,7 @@ inline std::vector<app_models::MoveTarget> move_targets(const std::vector<storag
 
 // Title of the opened drive's games list.
 inline std::string drive_title(bool open, int sel, const std::vector<storage_roots::Choice>& roots) {
-    return open && sel >= 0 && sel < static_cast<int>(roots.size()) ?roots[static_cast<size_t>(sel)].name : std::string("Drive");
+    return open && sel >= 0 && sel < static_cast<int>(roots.size()) ? roots[static_cast<size_t>(sel)].name : std::string("Drive");
 }
 
 }  // namespace list_nav

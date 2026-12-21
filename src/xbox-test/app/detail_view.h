@@ -77,7 +77,7 @@ inline std::string last_played_text(uint64_t lastPlayed, ToLocal&& toLocal) {
     const std::time_t when = static_cast<std::time_t>(lastPlayed);
     std::tm local{};
     toLocal(when, local);
-    char b[32];
+    char b[32]{};
     std::strftime(b, sizeof b, "%d %b %Y", &local);
     return b;
 }
