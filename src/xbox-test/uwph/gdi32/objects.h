@@ -228,12 +228,13 @@ inline UINT WINAPI get_text_align(HDC dc) {
     auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return kGdiError;}
     return d->textAlign;
 }
-// Wine: an unknown DC returns 0 with last error untouched; only then is a mode
-// outside 1..4 refused (ERROR_INVALID_PARAMETER). Returns the previous mode.
+// Wine checks the mode range (1..4) before looking up the DC: an out-of-range
+// mode returns 0 with ERROR_INVALID_PARAMETER, and an unknown DC with a valid
+// mode returns 0 with last error untouched. Returns the previous mode.
 inline int WINAPI set_stretch_blt_mode(HDC dc,int mode) {
+    if(mode<kBlackOnWhite||mode>kMaxStretchMode){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto d=dc_obj(dc);if(!d)return 0;
-    if(mode<kBlackOnWhite||mode>kMaxStretchMode){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
     int old=d->stretchMode;d->stretchMode=mode;return old;
 }
 inline BOOL WINAPI delete_object(HGDIOBJ h) {

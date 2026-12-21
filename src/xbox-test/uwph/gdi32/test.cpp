@@ -606,7 +606,7 @@ int main() {
         std::puts("GDI32 OFFDEVICE PASS ExtEscape and glyph queries: DC and argument validation, unsupported escapes, no faked glyph data, Wine return values");
     }
     {   // CreateDCA, GetPixel, SetStretchBltMode: Wine is compared on return values;
-        // last error is this backend's contract (Wine leaves it alone on a bad DC).
+        // last error is checked against this backend's contract.
         static_assert(BLACKONWHITE == 1 && WHITEONBLACK == 2 && COLORONCOLOR == 3 && HALFTONE == 4 &&
                       STRETCH_ANDSCANS == BLACKONWHITE && STRETCH_ORSCANS == WHITEONBLACK &&
                       STRETCH_DELETESCANS == COLORONCOLOR && STRETCH_HALFTONE == HALFTONE &&
@@ -634,7 +634,7 @@ int main() {
         // CreateDCA accepts and refuses what CreateDCW does; Wine agrees on success vs failure.
         struct { const char* driver; const char* device; const char* port; } dc_cases[] = {
             {"DISPLAY", nullptr, nullptr}, {"display", nullptr, nullptr}, {nullptr, "\\\\.\\DISPLAY1", nullptr},
-            {"DISPLAY", "\\\\.\\DISPLAY1", "port"}, {nullptr, nullptr, nullptr}, {"", nullptr, nullptr},
+            {"DISPLAY", "\\\\.\\DISPLAY1", "port"}, {nullptr, nullptr, nullptr},
             {"bogus", nullptr, nullptr}, {nullptr, "bogus", nullptr},
         };
         for (auto& c : dc_cases) {
@@ -652,7 +652,7 @@ int main() {
         }
         {
             const std::string long_name(5000, 'A');
-            const char* refused[] = {"DISPLAY\xe9", long_name.c_str()};   // never matches "DISPLAY" after widening
+            const char* refused[] = {"", "DISPLAY\xe9", long_name.c_str()};   // never matches "DISPLAY" after widening
             for (const char* name : refused) {
                 SetLastError(0);
                 CHECK(!create_a(name, nullptr, nullptr, nullptr) && GetLastError() == ERROR_INVALID_PARAMETER);
@@ -741,7 +741,8 @@ int main() {
         for (HDC bad : {HDC(nullptr), reinterpret_cast<HDC>(brush), reinterpret_cast<HDC>(UINT_PTR(0x1234)), deleted, reinterpret_cast<HDC>(UINT_PTR(-1))})
             for (int mode : {int(BLACKONWHITE), int(HALFTONE), 0, 99}) {
                 SetLastError(0xdead);
-                CHECK(set_mode(bad, mode) == 0 && GetLastError() == 0xdead);
+                const DWORD want_error = (mode < BLACKONWHITE || mode > HALFTONE) ? ERROR_INVALID_PARAMETER : 0xdead;
+                CHECK(set_mode(bad, mode) == 0 && GetLastError() == want_error);
             }
         CHECK(w_set_mode(nullptr, BLACKONWHITE) == 0 && w_set_mode(nullptr, 99) == 0);
         CHECK(w_set_mode(reinterpret_cast<HDC>(UINT_PTR(0x1234)), HALFTONE) == 0);

@@ -80,15 +80,15 @@ ignored and never read.
 routes wrote to the bitmap selected into a memory DC, on top-down and bottom-up
 sections alike. A DC with no bitmap surface (a display DC, a window DC, a null,
 deleted or non-DC handle) and any point outside the bitmap return `CLR_INVALID`
-with last error untouched, as Wine does. A new memory DC holds the 1x1 stock
+with last error untouched (matching the null-driver contract). A new memory DC holds the 1x1 stock
 bitmap, so only point (0, 0) is inside it.
 
 `SetStretchBltMode` keeps one mode per registry DC (memory or display), starting
 at `BLACKONWHITE` (1) and returning the previous mode. Modes 1 to 4 are valid
 (`BLACKONWHITE`, `WHITEONBLACK`, `COLORONCOLOR`, `HALFTONE`; the `STRETCH_*`
-names share the values). As in Wine, an unknown DC is zero with last error
-untouched, and only on a valid DC is a mode outside 1 to 4 zero with
-`ERROR_INVALID_PARAMETER`, leaving the stored mode alone. `StretchBlt` still
+names share the values). As in Wine, a mode outside 1 to 4 is checked first
+and returns zero with `ERROR_INVALID_PARAMETER` without touching the stored
+mode; an unknown DC with a valid mode returns zero with last error untouched. `StretchBlt` still
 copies by nearest neighbour whatever the mode.
 
 The 29 WDDM thunks `D3DKMTCreateAllocation2`, `D3DKMTCreateContext`,
@@ -114,5 +114,5 @@ written, and last error is left alone because these are `NTSTATUS` APIs. Other
 each thunk through its resolved pointer. Wine implements only some of the
 `D3DKMT*` thunks and with its own statuses, so for those it is checked only for
 the export and a failing status on a null block. Last error for the new routes
-is this backend's contract. These routes address the remaining gdi32 imports of
+is this backend's contract. These routes address gdi32 gaps listed for
 the x64 owned games Cyberpunk 2077 and Final Fantasy XIV; no console test has run.
