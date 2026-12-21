@@ -95,6 +95,7 @@ jobs:
           python3 -m unittest src/tools/tests/test_pe_drop_empty_pdata.py
           python3 -I src/tools/tests/test_steam_provider_exports.py
           python3 -I src/tools/tests/test_build_speedups.py
+          python3 -I src/tools/tests/test_apt_install_action.py
           python3 -I src/tools/tests/test_gen_x86_spec_thunks.py
           python3 -m unittest discover -s src/xbox-test/uwph/display -p 'test_*.py'
           python3 -I -m unittest discover -s src/tools/xbox/tests -p 'test_load_config.py'
@@ -156,6 +157,11 @@ jobs:
       - name: offline VRX log reviewer tests
         run: |
           node --test src/xbox-test/vrx/tests/check-vrx-log.test.mjs src/xbox-test/vrx/tests/review-vrx-log.test.mjs
+      - name: cache pinned Mesa tarball
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mesa-tarball
+          key: mesa-src-${{ hashFiles('deps.pin') }}
       - name: build scripts parse their pins (offline)
         run: |
           set -e

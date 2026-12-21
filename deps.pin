@@ -16,6 +16,8 @@ sdl3-devel-vc  https://github.com/libsdl-org/SDL/releases/download/release-3.4.2
 sdl2-devel-vc  https://github.com/libsdl-org/SDL/releases/download/release-2.32.10/SDL2-devel-2.32.10-VC.zip  af347939395a58b365846aaea27391e69f9ec9d4dd650d6ac40802159b418a6e
 # OpenGL-on-D3D12 (see issue #176): Mesa 25.3.6 source tarball (SHA-256 verified; MIT) built by src/tools/build-mesa-d3d12.sh.
 mesa-src  https://archive.mesa3d.org/mesa-25.3.6.tar.xz  59217efeac3b64e7ced958324b9db7494f1e0741aeb22d780276514cc1b8f206
+# Fallback mirror for mesa-src when archive.mesa3d.org times out (same tarball, same SHA-256).
+mesa-src-mirror  https://src.fedoraproject.org/repo/pkgs/mesa/mesa-25.3.6.tar.xz/sha512/73620003e1e67c6b5ad076afb19e0b250214cfb6ed830166fb70058173ec3b19a2a8f5b5a78d8cce7a70745f5e4fa439913d15d8b38ca0002455b238f5865d38/mesa-25.3.6.tar.xz  59217efeac3b64e7ced958324b9db7494f1e0741aeb22d780276514cc1b8f206
 # Mesa's own wrap (subprojects/DirectX-Headers.wrap in 25.3.6) uses tag v1.618.1; this is the commit that tag resolves to.
 # Columns: NAME URL COMMIT TAG. The build script checks the wrap still names the tag and the checkout is exactly COMMIT.
 directx-headers  https://github.com/microsoft/DirectX-Headers.git  64c650b0c6642ab0f3cdf674e38401e02ccd2460  v1.618.1
