@@ -143,6 +143,7 @@ jobs:
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/depot_select_test.cpp -o /tmp/depot-select-test
           /tmp/depot-select-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/main-helpers-test.cpp -o /tmp/main-helpers-test && /tmp/main-helpers-test
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/app-models-test.cpp -o /tmp/app-models-test && /tmp/app-models-test
           python3 src/xbox-test/app/depot-fixtures/validate-vectors.py
       - name: strict resolver policy unit test
         run: bash src/xbox-test/uwph/strict-policy/tests/run-policy-test.sh
