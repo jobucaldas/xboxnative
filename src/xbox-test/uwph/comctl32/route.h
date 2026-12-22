@@ -39,6 +39,7 @@ struct Chain {
     std::vector<Entry> entries;   // oldest first; dispatch runs newest first
     unsigned busy = 0;            // dispatcher frames in flight, on any thread
     bool destroyed = false;       // WM_NCDESTROY seen
+    bool restoring = false;       // one thread is restoring the original procedure
 };
 struct State {
     std::mutex mutex;
@@ -59,25 +60,74 @@ inline Entry* find_live(Chain& chain, SubclassProc proc, UINT_PTR id) {
     for (auto& e : chain.entries) if (!e.dead && e.proc == proc && e.id == id) return &e;
     return nullptr;
 }
-// Caller holds the lock. When no frame is running, drops removed entries; the chain
-// is retired once it has no live entry or its window is destroyed. Returns true when
-// retired (the caller then restores the original procedure unless the window died).
+// Caller holds the lock. When no frame is running, drops removed entries. A destroyed
+// window's chain is erased immediately; an empty live chain stays installed as a
+// pass-through chain until restore_if_unwrapped confirms the original procedure is back,
+// so any raw SetWindowLongPtr wrapper above the dispatcher still forwards messages.
+// Returns true when the caller should run restore_if_unwrapped outside the lock.
 inline bool retire_if_idle(State& s, HWND window, const std::shared_ptr<Chain>& chain) {
     if (chain->busy) return false;
     for (size_t i = chain->entries.size(); i-- > 0;)
         if (chain->entries[i].dead) chain->entries.erase(chain->entries.begin() + static_cast<std::ptrdiff_t>(i));
-    if (!chain->destroyed && !chain->entries.empty()) return false;
-    auto it = s.chains.find(window);
-    if (it != s.chains.end() && it->second == chain) s.chains.erase(it);
+    if (chain->destroyed) {
+        auto it = s.chains.find(window);
+        if (it != s.chains.end() && it->second == chain) s.chains.erase(it);
+        return false;
+    }
+    if (!chain->entries.empty() || chain->restoring) return false;
+    chain->restoring = true;
     return true;
 }
 inline LRESULT CALLBACK dispatcher(HWND window, UINT message, WPARAM wparam, LPARAM lparam);
-inline void restore_original(HWND window, Wndproc original) {
-    const auto get = get_window_long.load();
-    const auto set = set_window_long.load();
-    // Only if nothing was subclassed over us since.
-    if (get && set && get(window, gwlp_wndproc) == reinterpret_cast<LONG_PTR>(&dispatcher))
-        set(window, gwlp_wndproc, reinterpret_cast<LONG_PTR>(original));
+inline void restore_if_unwrapped(State& s, HWND window, const std::shared_ptr<Chain>& chain) {
+    const Wndproc original = chain->original;
+    for (;;) {
+        const auto get = get_window_long.load();
+        const auto set = set_window_long.load();
+        bool restored = false;
+        // Only if nothing was subclassed over us since.
+        if (get && set && get(window, gwlp_wndproc) == reinterpret_cast<LONG_PTR>(&dispatcher))
+            restored = set(window, gwlp_wndproc, reinterpret_cast<LONG_PTR>(original)) != 0;
+        {
+            std::lock_guard<std::mutex> lock(s.mutex);
+            if (!restored) {
+                chain->restoring = false;
+                return;
+            }
+            if (chain->destroyed) {
+                chain->restoring = false;
+                if (!chain->busy) {
+                    auto it = s.chains.find(window);
+                    if (it != s.chains.end() && it->second == chain) s.chains.erase(it);
+                }
+                return;
+            }
+            if (chain->entries.empty() && !chain->busy) {
+                chain->restoring = false;
+                auto it = s.chains.find(window);
+                if (it != s.chains.end() && it->second == chain) s.chains.erase(it);
+                return;
+            }
+        }
+        // Another thread added an entry or entered the dispatcher while we restored original.
+        if (get && set && get(window, gwlp_wndproc) == reinterpret_cast<LONG_PTR>(original))
+            set(window, gwlp_wndproc, reinterpret_cast<LONG_PTR>(&dispatcher));
+        std::lock_guard<std::mutex> lock(s.mutex);
+        if (!chain->busy) {
+            for (size_t i = chain->entries.size(); i-- > 0;)
+                if (chain->entries[i].dead) chain->entries.erase(chain->entries.begin() + static_cast<std::ptrdiff_t>(i));
+        }
+        if (chain->destroyed && !chain->busy) {
+            chain->restoring = false;
+            auto it = s.chains.find(window);
+            if (it != s.chains.end() && it->second == chain) s.chains.erase(it);
+            return;
+        }
+        if (!chain->entries.empty() || chain->busy) {
+            chain->restoring = false;
+            return;
+        }
+    }
 }
 // Runs the next entry below `upper` (newest first, skipping removed ones), or the
 // original procedure when none is left.
@@ -120,16 +170,14 @@ inline LRESULT CALLBACK dispatcher(HWND window, UINT message, WPARAM wparam, LPA
         State& s; HWND window; UINT message; std::shared_ptr<Chain>& chain;
         ~Leave() {
             bool restore = false;
-            Wndproc original = nullptr;
             {
                 std::lock_guard<std::mutex> lock(s.mutex);
                 --chain->busy;
                 if (message == wm_ncdestroy) chain->destroyed = true;
-                original = chain->original;
                 // A dying window keeps no procedure to restore.
-                restore = retire_if_idle(s, window, chain) && !chain->destroyed;
+                restore = retire_if_idle(s, window, chain);
             }
-            if (restore) restore_original(window, original);
+            if (restore) restore_if_unwrapped(s, window, chain);
         }
     } leave{s, window, message, chain};
     return call_below(chain, window, top, message, wparam, lparam);
@@ -169,8 +217,14 @@ inline BOOL WINAPI set_window_subclass(HWND window, SubclassProc proc, UINT_PTR 
         }
         if (!set(window, gwlp_wndproc, reinterpret_cast<LONG_PTR>(&dispatcher))) {
             std::lock_guard<std::mutex> lock(s.mutex);
+            for (size_t i = chain->entries.size(); i-- > 0;) {
+                if (chain->entries[i].proc == proc && chain->entries[i].id == id) {
+                    chain->entries.erase(chain->entries.begin() + static_cast<std::ptrdiff_t>(i));
+                    break;
+                }
+            }
             auto it = s.chains.find(window);
-            if (it != s.chains.end() && it->second == chain) s.chains.erase(it);
+            if (it != s.chains.end() && it->second == chain && chain->entries.empty() && !chain->busy) s.chains.erase(it);
             return FALSE;
         }
         return TRUE;
@@ -191,7 +245,7 @@ inline BOOL WINAPI remove_window_subclass(HWND window, SubclassProc proc, UINT_P
     if (!valid_window(window)) return FALSE;
     State& s = state();
     bool restore = false;
-    Wndproc original = nullptr;
+    std::shared_ptr<Chain> chain;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
         auto it = s.chains.find(window);
@@ -200,11 +254,10 @@ inline BOOL WINAPI remove_window_subclass(HWND window, SubclassProc proc, UINT_P
         // A running dispatch may still need the entry's slot, so it is only marked;
         // the last frame to leave sweeps it (and restores the procedure) instead.
         e->dead = true;
-        const auto chain = it->second;
-        original = chain->original;
-        restore = retire_if_idle(s, window, chain) && !chain->destroyed;
+        chain = it->second;
+        restore = retire_if_idle(s, window, chain);
     }
-    if (restore) restore_original(window, original);
+    if (restore) restore_if_unwrapped(s, window, chain);
     return TRUE;
 }
 // Continues the message from the entry now running for this window on this thread. Outside a

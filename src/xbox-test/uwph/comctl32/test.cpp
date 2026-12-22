@@ -123,6 +123,12 @@ static LRESULT CALLBACK adder(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWOR
     if (m == WM_USER) { set_fn(h, subC, 3, 3); trace += "ADD "; }
     return def(h, m, w, l);
 }
+static Wndproc raw_prev = nullptr;
+static LRESULT CALLBACK raw_wrap(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_USER) trace += "raw ";
+    if (m == WM_NCDESTROY) trace += "raw-destroy ";
+    return f_call(raw_prev, h, m, w, l);
+}
 static std::string run(HWND h, UINT m = WM_USER, LRESULT* result = nullptr) {
     trace.clear();
     LRESULT r = send(h, m);
@@ -324,6 +330,38 @@ int main() {
     CHECK(api.set(again, subB, 2, 2) == TRUE && run(again) == "B(2) orig ");
     CHECK(api.remove(again, subB, 2));
 
+    // ---- Raw SetWindowLongPtrW wrapper stacked above SetWindowSubclass.
+    {
+        HWND wrapped = make_window(0x400, original);
+        CHECK(api.set(wrapped, subA, 1, 1) == TRUE);
+        raw_prev = reinterpret_cast<Wndproc>(f_set(wrapped, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&raw_wrap)));
+        CHECK(raw_prev != original);
+        CHECK(run(wrapped, WM_USER, &result) == "raw A(1) orig " && result == 100);
+        // Removing the last subclass entry keeps the wrapper and forwards through to original.
+        CHECK(api.remove(wrapped, subA, 1) == TRUE);
+        CHECK(proc_of(wrapped) == raw_wrap && api.get(wrapped, subA, 1, nullptr) == FALSE);
+        CHECK(run(wrapped, WM_USER, &result) == "raw orig " && result == 100);
+        // Adding a subclass entry while the wrapper is still on top reactivates the chain.
+        CHECK(api.set(wrapped, subB, 2, 20) == TRUE);
+        CHECK(run(wrapped, WM_USER, &result) == "raw B(20) orig " && result == 100);
+        CHECK(api.remove(wrapped, subB, 2) == TRUE);
+        CHECK(run(wrapped, WM_USER, &result) == "raw orig " && result == 100);
+        // Once unwrapped, the next idle dispatch restores original cleanly.
+        f_set(wrapped, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(raw_prev));
+        CHECK(run(wrapped, WM_USER, &result) == "orig " && result == 100);
+        CHECK(proc_of(wrapped) == original);
+        // Destroying a wrapped window with a pass-through chain forwards WM_NCDESTROY and clears state.
+        CHECK(api.set(wrapped, subA, 1, 1) == TRUE);
+        raw_prev = reinterpret_cast<Wndproc>(f_set(wrapped, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&raw_wrap)));
+        CHECK(api.remove(wrapped, subA, 1) == TRUE);
+        trace.clear();
+        destroy_window(wrapped);
+        CHECK(trace == "raw-destroy orig-destroy ");
+        HWND wrappedReuse = make_window(0x400, original);
+        CHECK(api.set(wrappedReuse, subC, 3, 3) == TRUE && run(wrappedReuse) == "C(3) orig ");
+        CHECK(api.remove(wrappedReuse, subC, 3) == TRUE && proc_of(wrappedReuse) == original);
+    }
+
     // ---- InitCommonControls / InitCommonControlsEx.
     {
         auto init = fn<void(WINAPI*)()>(resolve("comctl32.dll", "InitCommonControls", 0));
@@ -411,7 +449,7 @@ int main() {
                 CHECK(expected.find("send1=100/S(30) B(20) A(11) orig") != std::string::npos);
                 // Windows rejects invalid windows for the other two as well.
                 HWND dead = a;
-                // Wine's SetWindowSubclass accepts a destroyed window; Windows and this route refuse it.
+                // Destroyed handle: our route rejects Set while Get/Remove match the reference.
                 CHECK(ours().set(dead, sA, 1, 1) == FALSE);
                 CHECK(reference.get(dead, sA, 1, nullptr) == FALSE && ours().get(dead, sA, 1, nullptr) == FALSE);
                 CHECK(reference.remove(dead, sA, 1) == FALSE && ours().remove(dead, sA, 1) == FALSE);

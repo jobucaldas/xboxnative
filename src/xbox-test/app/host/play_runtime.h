@@ -30,6 +30,7 @@
 #include "guest_watchdog.h"   // contained_fault: which exceptions are real crashes
 #include "../../uwph/shell32/folder_chain.h" // launch.h uses folder_chain:: at global scope; include before the namespace
 #include "../../uwph/shell32/sh_dir.h" // global-scope Win32 ABI adapter for shell32 recursive directory creation
+#include "../../uwph/shell32/special_folder.h" // desktop_policy.h uses shell_folder:: at global scope; keep before the namespace
 namespace play_runtime {
 constexpr DWORD missingException=0xe0520001, exitException=0xe0520002;
 struct Module {
@@ -141,7 +142,6 @@ static Module* named(const std::wstring& name) {
 }
 #include "../../uwph/kernel32/guest_loader_queries.h"
 #include "../../uwph/kernel32/guest_resource_queries.h"
-#include "../../uwph/shell32/special_folder.h"
 static bool exists(const std::wstring& path) { DWORD a=GetFileAttributesW(path.c_str()); return a!=INVALID_FILE_ATTRIBUTES && !(a&FILE_ATTRIBUTE_DIRECTORY); }
 #include "../../uwph/kernel32/guest_loader_search.h"
 static uintptr_t resolve(const char*,const char*,WORD);

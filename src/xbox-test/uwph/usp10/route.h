@@ -16,7 +16,7 @@ using SCRIPT_CACHE = void*;
 struct ScriptControl {
     DWORD uDefaultLanguage : 16, fContextDigits : 1, fInvertPreBoundDir : 1, fInvertPostBoundDir : 1,
           fLinkStringBefore : 1, fLinkStringAfter : 1, fNeutralOverride : 1, fNumericOverride : 1,
-          fLegacyBidiClass : 1, fMergeNeutralItems : 1, fUseStandardBidi : 1, fReserved : 6;
+          fLegacyBidiClass : 1, fMergeNeutralItems : 1, fReserved : 7;
 };
 struct ScriptState {
     WORD uBidiLevel : 5, fOverrideDirection : 1, fInhibitSymSwap : 1, fCharShape : 1, fDigitSubstitute : 1,

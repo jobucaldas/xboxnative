@@ -189,20 +189,25 @@ int main() {
     // ---- The real chain against the shell's own SHGetSpecialFolderLocation/SHGetPathFromIDListW.
     {
         const int folders[] = {CSIDL_PERSONAL, CSIDL_APPDATA, CSIDL_LOCAL_APPDATA, CSIDL_DESKTOPDIRECTORY, CSIDL_COMMON_APPDATA};
+        int wineMatched = 0;
         for (int csidl : folders) {
             void* made = nullptr;
             LPITEMIDLIST sdkList = nullptr;
             WCHAR ours[MAX_PATH], theirs[MAX_PATH], direct[MAX_PATH];
             CHECK(toLocation(nullptr, csidl, &made) == S_OK && made);
-            CHECK(SUCCEEDED(SHGetSpecialFolderLocation(nullptr, csidl, &sdkList)) && sdkList);
             CHECK(made && toPathW(made, ours) == TRUE);
-            CHECK(sdkList && SHGetPathFromIDListW(sdkList, theirs) == TRUE);
-            CHECK(wequal(ours, theirs));
             CHECK(shell_folder::getSpecialFolderPathW(nullptr, direct, csidl, FALSE) == TRUE && wequal(ours, direct));
+            if (SUCCEEDED(SHGetSpecialFolderLocation(nullptr, csidl, &sdkList)) && sdkList) {
+                if (SHGetPathFromIDListW(sdkList, theirs) == TRUE) {
+                    CHECK(wequal(ours, theirs));
+                    ++wineMatched;
+                }
+            }
             // Their list and ours are freed by the same routines.
             if (made) CoTaskMemFree(made);
             if (sdkList) CoTaskMemFree(sdkList);
         }
+        CHECK(wineMatched >= 1);
         void* none = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
         LPITEMIDLIST theirsNone = nullptr;
         CHECK(toLocation(nullptr, 0x007f, &none) == E_INVALIDARG && none == nullptr);

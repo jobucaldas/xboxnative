@@ -27,8 +27,9 @@ template <class Ours, class Sdk> static bool same_bytes(const Ours& a, const Sdk
 static void layout() {
     SCRIPT_CONTROL sc{}; usp10_core::ScriptControl oc{};
     sc.uDefaultLanguage = 0xBEEF; oc.uDefaultLanguage = 0xBEEF;
-    sc.fContextDigits = oc.fContextDigits = 1; sc.fUseStandardBidi = oc.fUseStandardBidi = 1;
-    sc.fReserved = oc.fReserved = 0x2A; sc.fMergeNeutralItems = oc.fMergeNeutralItems = 1;
+    sc.fContextDigits = oc.fContextDigits = 1; sc.fInvertPreBoundDir = oc.fInvertPreBoundDir = 1;
+    sc.fLinkStringAfter = oc.fLinkStringAfter = 1; sc.fLegacyBidiClass = oc.fLegacyBidiClass = 1;
+    sc.fMergeNeutralItems = oc.fMergeNeutralItems = 1;
     CHECK(same_bytes(oc, sc));
     SCRIPT_STATE ss{}; usp10_core::ScriptState os{};
     ss.uBidiLevel = os.uBidiLevel = 21; ss.fOverrideDirection = os.fOverrideDirection = 1;
