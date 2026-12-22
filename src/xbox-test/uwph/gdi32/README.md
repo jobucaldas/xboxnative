@@ -70,3 +70,49 @@ not a usable pixel format or OpenGL implementation. `test.sh` exercises 36
 readable descriptor requests through the resolved WINAPI pointer, checking
 unchanged descriptors and last error. These are null-driver contract tests;
 the host Wine display driver may expose formats and is not their oracle.
+
+`CreateDCA` widens its ANSI names (code page `CP_ACP`, `NULL` stays `NULL`) and
+calls the `CreateDCW` route, so it accepts and refuses exactly the same display
+DCs and sets the same `ERROR_INVALID_PARAMETER`. The port and `DEVMODE` are
+ignored and never read.
+
+`GetPixel` reads back the pixel `SetPixel`, `BitBlt` and the other drawing
+routes wrote to the bitmap selected into a memory DC, on top-down and bottom-up
+sections alike. A DC with no bitmap surface (a display DC, a window DC, a null,
+deleted or non-DC handle) and any point outside the bitmap return `CLR_INVALID`
+with last error untouched (matching the null-driver contract). A new memory DC holds the 1x1 stock
+bitmap, so only point (0, 0) is inside it.
+
+`SetStretchBltMode` keeps one mode per registry DC (memory or display), starting
+at `BLACKONWHITE` (1) and returning the previous mode. Modes 1 to 4 are valid
+(`BLACKONWHITE`, `WHITEONBLACK`, `COLORONCOLOR`, `HALFTONE`; the `STRETCH_*`
+names share the values). As in Wine, a mode outside 1 to 4 is checked first
+and returns zero with `ERROR_INVALID_PARAMETER` without touching the stored
+mode; an unknown DC with a valid mode returns zero with last error untouched. `StretchBlt` still
+copies by nearest neighbour whatever the mode.
+
+The 29 WDDM thunks `D3DKMTCreateAllocation2`, `D3DKMTCreateContext`,
+`D3DKMTCreateDevice`, `D3DKMTCreateSynchronizationObject`, `...Object2`,
+`D3DKMTDestroyAllocation`, `D3DKMTDestroyContext`, `D3DKMTDestroyDevice`,
+`D3DKMTDestroyKeyedMutex`, `D3DKMTDestroySynchronizationObject`, `D3DKMTEscape`,
+`D3DKMTGetDeviceState`, `D3DKMTGetMultisampleMethodList`, `D3DKMTLock`,
+`D3DKMTOpenResource`, `D3DKMTPresent`, `D3DKMTQueryAdapterInfo`,
+`D3DKMTQueryAllocationResidency`, `D3DKMTQueryResourceInfo`, `D3DKMTRender`,
+`D3DKMTSetAllocationPriority`, `D3DKMTSetContextSchedulingPriority`,
+`D3DKMTSetDisplayPrivateDriverFormat`, `D3DKMTSetQueuedLimit`,
+`D3DKMTSignalSynchronizationObject`, `...Object2`, `D3DKMTUnlock`,
+`D3DKMTWaitForSynchronizationObject` and `...Object2` each take one pointer to
+their `D3DKMT_*` block and return an `NTSTATUS`. There is no WDDM adapter,
+device or kernel driver here, so no handle is created and nothing reaches the
+host: a null block is `STATUS_INVALID_PARAMETER` (`0xC000000D`) and any other
+pointer is `STATUS_NOT_SUPPORTED` (`0xC00000BB`). The block is never read or
+written, and last error is left alone because these are `NTSTATUS` APIs. Other
+`D3DKMT*` names stay unresolved.
+
+`test.sh` checks `CreateDCA` against Wine for success or failure, `GetPixel` and
+`SetStretchBltMode` against Wine return values over DIB sections and DCs, and
+each thunk through its resolved pointer. Wine implements only some of the
+`D3DKMT*` thunks and with its own statuses, so for those it is checked only for
+the export and a failing status on a null block. Last error for the new routes
+is this backend's contract. These routes address gdi32 gaps listed for
+the x64 owned games Cyberpunk 2077 and Final Fantasy XIV; no console test has run.

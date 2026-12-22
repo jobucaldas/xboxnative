@@ -14,6 +14,7 @@
 #include <cwchar>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <mutex>
 #include <map>
 #include <vector>
@@ -26,6 +27,7 @@ constexpr COLORREF kClrInvalid = 0xFFFFFFFFu;
 constexpr UINT kGdiError = 0xFFFFFFFFu;
 constexpr UINT kGgoGlyphIndex = 0x80, kGgoUnhinted = 0x100;
 constexpr UINT kTaLeft = 0;
+constexpr int kBlackOnWhite = 1, kMaxStretchMode = 4;   // BLACKONWHITE..HALFTONE (STRETCH_* share 1..4)
 constexpr int kPsSolid = 0, kPsNull = 5, kPsInsideFrame = 6;
 
 enum class Kind { Bitmap, Brush, Font, Region, Pen, MemoryDc, DisplayDc };
@@ -44,6 +46,7 @@ struct Object {
     int bkMode=kOpaque;
     COLORREF bkColor=RGB(255,255,255),textColor=RGB(0,0,0);
     UINT textAlign=kTaLeft;
+    int stretchMode=kBlackOnWhite;
     int selections=0;                 // bitmap selected into a DC
 };
 inline std::recursive_mutex objectsM;
@@ -137,6 +140,19 @@ inline HDC WINAPI create_dc_w(LPCWSTR driver,LPCWSTR device,LPCWSTR,const void*)
     o->selectedBrush=stock(Kind::Brush);o->selectedFont=stock(Kind::Font);o->selectedPen=stock(Kind::Pen);
     return (HDC)add(std::move(o));
 }
+// CreateDCA widens the ANSI names (CP_ACP, NULL stays NULL) and delegates, so it
+// accepts and refuses exactly what CreateDCW does. DEVMODEA is hidden by the UWP SDK.
+inline HDC WINAPI create_dc_a(LPCSTR driver,LPCSTR device,LPCSTR port,const void* mode) {
+    auto widen=[](LPCSTR s,std::wstring& out)->LPCWSTR {
+        if(!s)return nullptr;
+        int n=MultiByteToWideChar(CP_ACP,0,s,-1,nullptr,0);
+        if(n>0){out.assign(size_t(n),L'\0');n=MultiByteToWideChar(CP_ACP,0,s,-1,&out[0],n);}
+        if(n<=0)out.assign(1,L'\0');   // unconvertible: an empty name, which create_dc_w refuses
+        return out.c_str();
+    };
+    std::wstring wdriver,wdevice,wport;
+    return create_dc_w(widen(driver,wdriver),widen(device,wdevice),widen(port,wport),mode);
+}
 inline BOOL WINAPI delete_dc(HDC h) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto d=any(h);if(!d||(d->kind!=Kind::MemoryDc&&d->kind!=Kind::DisplayDc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
@@ -212,6 +228,15 @@ inline UINT WINAPI get_text_align(HDC dc) {
     auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return kGdiError;}
     return d->textAlign;
 }
+// Wine checks the mode range (1..4) before looking up the DC: an out-of-range
+// mode returns 0 with ERROR_INVALID_PARAMETER, and an unknown DC with a valid
+// mode returns 0 with last error untouched. Returns the previous mode.
+inline int WINAPI set_stretch_blt_mode(HDC dc,int mode) {
+    if(mode<kBlackOnWhite||mode>kMaxStretchMode){SetLastError(ERROR_INVALID_PARAMETER);return 0;}
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d)return 0;
+    int old=d->stretchMode;d->stretchMode=mode;return old;
+}
 inline BOOL WINAPI delete_object(HGDIOBJ h) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto o=any(h);if(!o||o->kind==Kind::MemoryDc||o->kind==Kind::DisplayDc){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
@@ -226,6 +251,16 @@ inline COLORREF WINAPI set_pixel(HDC dc,int x,int y,COLORREF c) {
     int row=b->topDown?y:b->height-1-y;
     ((DWORD*)(b->bits+size_t(row)*b->stride))[x]=(GetRValue(c)<<16)|(GetGValue(c)<<8)|GetBValue(c);
     return c;
+}
+// Reads back what set_pixel stores (BGRX dword, rows by the bitmap's orientation).
+// A DC without a bitmap surface, or a point outside it, is CLR_INVALID with last
+// error untouched (as Wine).
+inline COLORREF WINAPI get_pixel(HDC dc,int x,int y) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto b=dc_bitmap(dc);if(!b||x<0||y<0||x>=b->width||y>=b->height)return kClrInvalid;
+    int row=b->topDown?y:b->height-1-y;
+    const DWORD v=((const DWORD*)(b->bits+size_t(row)*b->stride))[x];
+    return RGB((v>>16)&0xff,(v>>8)&0xff,v&0xff);
 }
 // SRCCOPY between memory DCs. A window DC has no surface in this backend.
 inline BOOL WINAPI bit_blt(HDC dst,int x,int y,int w,int h,HDC src,int sx,int sy,DWORD rop) {

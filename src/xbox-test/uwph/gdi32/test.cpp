@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstddef>
 #include <initializer_list>
+#include <string>
 #include <type_traits>
 #define CHECK(x) do { if (!(x)) { std::printf("FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (0)
 static_assert(gdi32_core::kTransparent == TRANSPARENT && gdi32_core::kOpaque == OPAQUE, "BkMode constants");
@@ -603,6 +604,208 @@ int main() {
         CHECK(clean());
         CHECK(gdi32_core::delete_dc(mem) && gdi32_core::delete_dc(disp) && w_delete_dc(wdc) && gdi32_core::delete_object(brush));
         std::puts("GDI32 OFFDEVICE PASS ExtEscape and glyph queries: DC and argument validation, unsupported escapes, no faked glyph data, Wine return values");
+    }
+    {   // CreateDCA, GetPixel, SetStretchBltMode: Wine is compared on return values;
+        // last error is checked against this backend's contract.
+        static_assert(BLACKONWHITE == 1 && WHITEONBLACK == 2 && COLORONCOLOR == 3 && HALFTONE == 4 &&
+                      STRETCH_ANDSCANS == BLACKONWHITE && STRETCH_ORSCANS == WHITEONBLACK &&
+                      STRETCH_DELETESCANS == COLORONCOLOR && STRETCH_HALFTONE == HALFTONE &&
+                      gdi32_core::kBlackOnWhite == BLACKONWHITE && gdi32_core::kMaxStretchMode == HALFTONE, "stretch modes");
+        using CreateDc = HDC (WINAPI*)(LPCSTR, LPCSTR, LPCSTR, const void*);
+        auto resolve = [](const char* name) { return gdi32_core::resolve("gdi32.dll", name); };
+        auto create_a = reinterpret_cast<CreateDc>(resolve("CreateDCA"));
+        auto get_px = reinterpret_cast<decltype(&::GetPixel)>(resolve("GetPixel"));
+        auto set_px = reinterpret_cast<decltype(&::SetPixel)>(resolve("SetPixel"));
+        auto set_mode = reinterpret_cast<decltype(&::SetStretchBltMode)>(resolve("SetStretchBltMode"));
+        CHECK(create_a && get_px && set_px && set_mode);
+        CHECK(!resolve("createdca") && !resolve("getpixel") && !resolve("SetStretchBltmode") && !resolve("GetPixelV"));
+        auto w_create_a = fn_cast<CreateDc>(GetProcAddress(oracle, "CreateDCA"));
+        auto w_create_dc = fn_cast<decltype(&::CreateCompatibleDC)>(GetProcAddress(oracle, "CreateCompatibleDC"));
+        auto w_delete_dc = fn_cast<decltype(&::DeleteDC)>(GetProcAddress(oracle, "DeleteDC"));
+        auto w_get_px = fn_cast<decltype(&::GetPixel)>(GetProcAddress(oracle, "GetPixel"));
+        auto w_set_px = fn_cast<decltype(&::SetPixel)>(GetProcAddress(oracle, "SetPixel"));
+        auto w_set_mode = fn_cast<decltype(&::SetStretchBltMode)>(GetProcAddress(oracle, "SetStretchBltMode"));
+        auto w_dib = fn_cast<decltype(&::CreateDIBSection)>(GetProcAddress(oracle, "CreateDIBSection"));
+        auto w_select = fn_cast<decltype(&::SelectObject)>(GetProcAddress(oracle, "SelectObject"));
+        auto w_del_obj = fn_cast<decltype(&::DeleteObject)>(GetProcAddress(oracle, "DeleteObject"));
+        CHECK(w_create_a && w_create_dc && w_delete_dc && w_get_px && w_set_px && w_set_mode &&
+              w_dib && w_select && w_del_obj);
+
+        // CreateDCA accepts and refuses what CreateDCW does; Wine agrees on success vs failure.
+        struct { const char* driver; const char* device; const char* port; } dc_cases[] = {
+            {"DISPLAY", nullptr, nullptr}, {"display", nullptr, nullptr}, {nullptr, "\\\\.\\DISPLAY1", nullptr},
+            {"DISPLAY", "\\\\.\\DISPLAY1", "port"}, {nullptr, nullptr, nullptr},
+            {"bogus", nullptr, nullptr}, {nullptr, "bogus", nullptr},
+        };
+        for (auto& c : dc_cases) {
+            SetLastError(0xdead);
+            HDC ours = create_a(c.driver, c.device, c.port, nullptr);
+            DWORD error = GetLastError();
+            HDC theirs = w_create_a(c.driver, c.device, c.port, nullptr);
+            CHECK((ours != nullptr) == (theirs != nullptr));
+            if (ours) {
+                CHECK(error == 0xdead && gdi32_core::any(ours)->kind == gdi32_core::Kind::DisplayDc);
+                CHECK(gdi32_core::delete_dc(ours) && w_delete_dc(theirs));
+            } else {
+                CHECK(error == ERROR_INVALID_PARAMETER);
+            }
+        }
+        {
+            const std::string long_name(5000, 'A');
+            const char* refused[] = {"", "DISPLAY\xe9", long_name.c_str()};   // never matches "DISPLAY" after widening
+            for (const char* name : refused) {
+                SetLastError(0);
+                CHECK(!create_a(name, nullptr, nullptr, nullptr) && GetLastError() == ERROR_INVALID_PARAMETER);
+            }
+            // The port and DEVMODE are ignored, never dereferenced.
+            HDC first = create_a("DISPLAY", nullptr, "LPT1:", reinterpret_cast<const void*>(UINT_PTR(1)));
+            HDC second = create_a("DISPLAY", nullptr, nullptr, nullptr);
+            CHECK(first && second && first != second);
+            CHECK(gdi32_core::delete_dc(first) && gdi32_core::delete_dc(second));
+        }
+
+        // GetPixel reads back SetPixel on top-down and bottom-up DIB sections, as Wine does.
+        for (int height : {-3, 3}) {
+            BITMAPINFO info{};
+            info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            info.bmiHeader.biWidth = 4; info.bmiHeader.biHeight = height;
+            info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+            void* bits = nullptr; void* wbits = nullptr;
+            HBITMAP bm = gdi32_core::create_dib_section(nullptr, &info, 0, &bits, nullptr, 0);
+            HDC dc = gdi32_core::create_compatible_dc(nullptr);
+            HDC wdc = w_create_dc(nullptr);
+            HBITMAP wbm = w_dib(wdc, &info, DIB_RGB_COLORS, &wbits, nullptr, 0);
+            CHECK(bm && bits && dc && wdc && wbm && wbits && gdi32_core::select_object(dc, bm) && w_select(wdc, wbm));
+            for (int y = 0; y < 3; ++y)
+                for (int x = 0; x < 4; ++x) CHECK(get_px(dc, x, y) == 0 && w_get_px(wdc, x, y) == 0);   // a new surface is black
+            for (int y = 0; y < 3; ++y)
+                for (int x = 0; x < 4; ++x) {
+                    COLORREF color = RGB(10 + x * 40, 20 + y * 60, 200 - x * 10 - y * 20);
+                    CHECK(set_px(dc, x, y, color) == color);
+                    w_set_px(wdc, x, y, color);
+                }
+            for (int y = -1; y <= 3; ++y)
+                for (int x = -1; x <= 4; ++x) {
+                    const bool inside = x >= 0 && x < 4 && y >= 0 && y < 3;
+                    COLORREF expected = inside ? RGB(10 + x * 40, 20 + y * 60, 200 - x * 10 - y * 20) : CLR_INVALID;
+                    SetLastError(0xdead);
+                    CHECK(get_px(dc, x, y) == expected && GetLastError() == 0xdead);
+                    CHECK(get_px(dc, x, y) == w_get_px(wdc, x, y));
+                }
+            for (int x : {INT_MIN, -1, 4, INT_MAX})
+                for (int y : {INT_MIN, 0, 3, INT_MAX}) CHECK(get_px(dc, x, y) == CLR_INVALID);
+            // The pixel is the BGRX dword SetPixel stored, found by the bitmap's row order; the top byte is ignored.
+            const int row = height < 0 ? 0 : 2;   // pixel (2,0) is the first row top-down, the last bottom-up
+            DWORD* raw = static_cast<DWORD*>(bits);
+            CHECK(raw[row * 4 + 2] == ((DWORD(90) << 16) | (DWORD(20) << 8) | DWORD(180)));
+            raw[row * 4 + 2] = 0xff223344u;
+            CHECK(get_px(dc, 2, 0) == RGB(0x22, 0x33, 0x44));
+            // A blit carries pixels, and the DC reads whatever bitmap is selected.
+            HDC copy = gdi32_core::create_compatible_dc(nullptr);
+            HBITMAP other = gdi32_core::create_compatible_bitmap(nullptr, 2, 2);
+            CHECK(copy && other && gdi32_core::select_object(copy, other));
+            CHECK(gdi32_core::bit_blt(copy, 0, 0, 2, 2, dc, 1, 0, SRCCOPY));
+            CHECK(get_px(copy, 1, 0) == RGB(0x22, 0x33, 0x44) && get_px(copy, 2, 0) == CLR_INVALID);
+            CHECK(gdi32_core::delete_dc(copy));
+            CHECK(gdi32_core::select_object(dc, other) == bm);
+            CHECK(get_px(dc, 1, 0) == RGB(0x22, 0x33, 0x44) && get_px(dc, 3, 0) == CLR_INVALID);
+            CHECK(gdi32_core::select_object(dc, bm) == other && get_px(dc, 2, 0) == RGB(0x22, 0x33, 0x44));
+            CHECK(gdi32_core::delete_dc(dc) && w_delete_dc(wdc));
+            CHECK(gdi32_core::delete_object(other) && gdi32_core::delete_object(bm) && w_del_obj(wbm));
+        }
+
+        // SetStretchBltMode: previous mode returned, per-DC state, Wine return values.
+        HGDIOBJ brush = gdi32_core::create_solid_brush(RGB(1, 2, 3));   // a registry object, not a DC
+        HDC disp = gdi32_core::create_dc_w(L"DISPLAY", nullptr, nullptr, nullptr);
+        HDC mem = gdi32_core::create_compatible_dc(nullptr);
+        HDC mem2 = gdi32_core::create_compatible_dc(nullptr);
+        HDC wdc = w_create_dc(nullptr);
+        HDC deleted = gdi32_core::create_compatible_dc(nullptr);
+        CHECK(brush && disp && mem && mem2 && wdc && deleted);
+        int expected_previous = BLACKONWHITE;   // every new DC starts here, Wine's memory DC included
+        for (int mode : {int(BLACKONWHITE), int(WHITEONBLACK), int(COLORONCOLOR), int(HALFTONE), int(HALFTONE), int(BLACKONWHITE), int(COLORONCOLOR)}) {
+            SetLastError(0xdead);
+            int previous = set_mode(mem, mode);
+            CHECK(previous == expected_previous && previous == w_set_mode(wdc, mode) && GetLastError() == 0xdead);
+            expected_previous = mode;
+        }
+        CHECK(set_mode(mem2, STRETCH_ORSCANS) == BLACKONWHITE && set_mode(disp, STRETCH_HALFTONE) == BLACKONWHITE);   // independent of mem
+        CHECK(set_mode(disp, STRETCH_ANDSCANS) == HALFTONE && set_mode(mem2, STRETCH_DELETESCANS) == WHITEONBLACK);
+        for (int mode : {0, -1, 5, 0x100, INT_MIN, INT_MAX}) {
+            SetLastError(0xdead);
+            CHECK(set_mode(mem, mode) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+            CHECK(w_set_mode(wdc, mode) == 0);
+            CHECK(set_mode(mem, COLORONCOLOR) == COLORONCOLOR);   // a refused mode left the DC's mode alone
+        }
+        CHECK(gdi32_core::delete_dc(deleted));   // nothing registers an object until the handles below are checked
+        for (HDC bad : {HDC(nullptr), reinterpret_cast<HDC>(brush), reinterpret_cast<HDC>(UINT_PTR(0x1234)), deleted, reinterpret_cast<HDC>(UINT_PTR(-1))})
+            for (int mode : {int(BLACKONWHITE), int(HALFTONE), 0, 99}) {
+                SetLastError(0xdead);
+                const DWORD want_error = (mode < BLACKONWHITE || mode > HALFTONE) ? ERROR_INVALID_PARAMETER : 0xdead;
+                CHECK(set_mode(bad, mode) == 0 && GetLastError() == want_error);
+            }
+        CHECK(w_set_mode(nullptr, BLACKONWHITE) == 0 && w_set_mode(nullptr, 99) == 0);
+        CHECK(w_set_mode(reinterpret_cast<HDC>(UINT_PTR(0x1234)), HALFTONE) == 0);
+        for (HDC bad : {HDC(nullptr), reinterpret_cast<HDC>(brush), reinterpret_cast<HDC>(UINT_PTR(0x1234)), deleted, disp, reinterpret_cast<HDC>(UINT_PTR(-1))}) {
+            SetLastError(0xdead);   // no surface here (display DC) or no DC at all
+            CHECK(get_px(bad, 0, 0) == CLR_INVALID && GetLastError() == 0xdead);
+        }
+        CHECK(w_get_px(nullptr, 0, 0) == CLR_INVALID && w_get_px(reinterpret_cast<HDC>(UINT_PTR(0x1234)), 0, 0) == CLR_INVALID);
+        // A memory DC that never selected a bitmap holds the stock 1x1 bitmap, as Wine's does.
+        CHECK(get_px(mem2, 0, 0) == w_get_px(wdc, 0, 0) && get_px(mem2, 1, 0) == w_get_px(wdc, 1, 0) && get_px(mem2, 1, 0) == CLR_INVALID);
+        CHECK(gdi32_core::delete_dc(disp) && gdi32_core::delete_dc(mem) && gdi32_core::delete_dc(mem2) && w_delete_dc(wdc));
+        CHECK(gdi32_core::delete_object(brush));
+        std::puts("GDI32 OFFDEVICE PASS CreateDCA, GetPixel and SetStretchBltMode: CreateDCW parity, SetPixel round trip, bounds, previous mode, invalid DC and mode, Wine return values");
+    }
+    {   // 29 D3DKMT WDDM thunks: one pointer in, NTSTATUS out. No adapter or driver exists, so a null block is
+    // STATUS_INVALID_PARAMETER and any other is STATUS_NOT_SUPPORTED, with the block and last error untouched.
+        static const char* const names[] = {
+            "D3DKMTCreateAllocation2", "D3DKMTCreateContext", "D3DKMTCreateDevice",
+            "D3DKMTCreateSynchronizationObject", "D3DKMTCreateSynchronizationObject2",
+            "D3DKMTDestroyAllocation", "D3DKMTDestroyContext", "D3DKMTDestroyDevice",
+            "D3DKMTDestroyKeyedMutex", "D3DKMTDestroySynchronizationObject", "D3DKMTEscape",
+            "D3DKMTGetDeviceState", "D3DKMTGetMultisampleMethodList", "D3DKMTLock",
+            "D3DKMTOpenResource", "D3DKMTPresent", "D3DKMTQueryAdapterInfo",
+            "D3DKMTQueryAllocationResidency", "D3DKMTQueryResourceInfo", "D3DKMTRender",
+            "D3DKMTSetAllocationPriority", "D3DKMTSetContextSchedulingPriority",
+            "D3DKMTSetDisplayPrivateDriverFormat", "D3DKMTSetQueuedLimit",
+            "D3DKMTSignalSynchronizationObject", "D3DKMTSignalSynchronizationObject2",
+            "D3DKMTUnlock", "D3DKMTWaitForSynchronizationObject", "D3DKMTWaitForSynchronizationObject2",
+        };
+        constexpr size_t kCount = sizeof(names) / sizeof(names[0]);
+        static_assert(kCount == 29, "29 thunks");
+        static_assert(sizeof(gdi32_core::kD3dkmtNames) / sizeof(gdi32_core::kD3dkmtNames[0]) == kCount, "route table size");
+        using Thunk = LONG (WINAPI*)(void*);
+        const LONG invalid_parameter = static_cast<LONG>(0xC000000Du), not_supported = static_cast<LONG>(0xC00000BBu);
+        static_assert(sizeof(LONG) == 4, "NTSTATUS is 32 bits");
+        unsigned wine_exports = 0;
+        for (size_t i = 0; i < kCount; ++i) {
+            const char* name = names[i];
+            for (size_t j = i + 1; j < kCount; ++j) CHECK(strcmp(name, names[j]) != 0);
+            auto thunk = reinterpret_cast<Thunk>(gdi32_core::resolve("gdi32.dll", name));
+            CHECK(thunk && gdi32_core::resolve("GDI32.DLL", name));
+            unsigned char block[256], before[256];
+            memset(block, 0xa5, sizeof block);
+            memcpy(before, block, sizeof block);
+            SetLastError(0xdead);
+            CHECK(thunk(nullptr) == invalid_parameter && GetLastError() == 0xdead);
+            CHECK(thunk(block) == not_supported && GetLastError() == 0xdead && !memcmp(block, before, sizeof block));
+            CHECK(thunk(reinterpret_cast<void*>(UINT_PTR(1))) == not_supported);   // a non-null block is never read
+            CHECK(thunk(nullptr) == invalid_parameter && GetLastError() == 0xdead);
+            std::string lower(name);
+            for (auto& ch : lower) ch = static_cast<char>(ch | 0x20);
+            CHECK(!gdi32_core::resolve("gdi32.dll", lower.c_str()) && !gdi32_core::resolve("user32.dll", name) &&
+                  !gdi32_core::resolve("d3d11.dll", name) && !gdi32_core::resolve(nullptr, name));
+            // Wine exports only some of these; where it does, a null block is a failure status there too.
+            if (auto wine = fn_cast<Thunk>(GetProcAddress(oracle, name))) {
+                CHECK(wine(nullptr) < 0);
+                ++wine_exports;
+            }
+        }
+        for (const char* other : {"D3DKMTCreateAllocation", "D3DKMTCloseAdapter", "D3DKMTOpenAdapterFromHdc", "D3DKMT", "D3DKMTCreateContextVirtual"})
+            CHECK(!gdi32_core::resolve("gdi32.dll", other));   // other D3DKMT names stay unrouted
+        std::printf("GDI32 OFFDEVICE PASS %u D3DKMT thunks: resolver lookup, null is STATUS_INVALID_PARAMETER, non-null is STATUS_NOT_SUPPORTED, block and last error untouched (%u also exported by this Wine)\n",
+                    unsigned(kCount), wine_exports);
     }
     FreeLibrary(oracle);
     std::puts("GDI32 OFFDEVICE PASS null-driver pixel format/presentation failures, descriptor guards, last error");
