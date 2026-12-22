@@ -149,6 +149,7 @@ jobs:
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/app-models-test.cpp -o /tmp/app-models-test && /tmp/app-models-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/queue-view-test.cpp -o /tmp/queue-view-test && /tmp/queue-view-test
           c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/view-state-test.cpp -o /tmp/view-state-test && /tmp/view-state-test
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror src/xbox-test/app/tests/flow-state-test.cpp -o /tmp/flow-state-test && /tmp/flow-state-test
           python3 src/xbox-test/app/depot-fixtures/validate-vectors.py
       - name: strict resolver policy unit test
         run: bash src/xbox-test/uwph/strict-policy/tests/run-policy-test.sh
