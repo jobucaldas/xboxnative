@@ -30,7 +30,7 @@ struct Space {
 struct Choice { std::string root; std::string name; uint64_t freeBytes = 0; Space space; uint32_t type = 0; };
 
 inline std::string size_text(uint64_t b) {
-    char t[32]; if (b >= (1ull << 30)) std::snprintf(t, sizeof t, "%.1f GB", b / 1073741824.0); else std::snprintf(t, sizeof t, "%.0f MB", b / 1048576.0);
+    char t[32]; if (b >= (1ull << 30)) std::snprintf(t, sizeof t, "%.1f GB", static_cast<double>(b) / 1073741824.0); else std::snprintf(t, sizeof t, "%.0f MB", static_cast<double>(b) / 1048576.0);
     return t;
 }
 // "Internal (4.8 GB free)" / "USB E: (120.0 GB free)"

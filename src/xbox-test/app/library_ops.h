@@ -4,7 +4,8 @@
 // No Win32, WinRT or Winsock headers: main.cpp runs every lock and file write
 #pragma once
 
-#include "session_store.h"
+#include "app_models.h"
+#include "steam_wire.h"
 
 #include <algorithm>
 #include <array>
@@ -27,11 +28,11 @@ struct OwnedGame {
 
 inline std::string build_owned_games_cm_request(uint64_t steamid) {
     std::string body;
-    session_store::pb::u(body, 1, steamid);
-    session_store::pb::u(body, 2, 1u);   // include_appinfo
-    session_store::pb::u(body, 3, 1u);   // include_played_free_games
-    session_store::pb::u(body, 5, 1u);   // include_free_sub
-    session_store::pb::s(body, 7, "english");
+    pb_u(body, 1, steamid);
+    pb_u(body, 2, 1u);   // include_appinfo
+    pb_u(body, 3, 1u);   // include_played_free_games
+    pb_u(body, 5, 1u);   // include_free_sub
+    pb_s(body, 7, "english");
     return body;
 }
 
@@ -40,13 +41,13 @@ inline void parse_owned_games_cm_response(const std::string& body,
                                           std::vector<OwnedGame>& gamesOut) {
     ownedCountOut = 0;
     gamesOut.clear();
-    for (const auto& field : session_store::pb::parse(body)) {
+    for (const auto& field : pb_parse(body)) {
         if (field.f == 1) {
             ownedCountOut = static_cast<uint32_t>(field.u);
         } else if (field.f == 2) {
             OwnedGame game;
             std::string rawName;
-            for (const auto& sub : session_store::pb::parse(field.s)) {
+            for (const auto& sub : pb_parse(field.s)) {
                 if (sub.f == 1) game.appid = static_cast<uint32_t>(sub.u);
                 else if (sub.f == 2) rawName = sub.s;
                 else if (sub.f == 4) game.playtime = static_cast<uint32_t>(sub.u);
@@ -181,19 +182,11 @@ inline std::string format_library_txt(const std::vector<GamePtr>& games, StoreKi
     return out;
 }
 
-inline std::string ascii_lower(const std::string& input) {
-    std::string out = input;
-    for (char& ch : out) {
-        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    return out;
-}
-
 // Case-insensitively sorts storage game rows in place by name
 template <class RowT>
 inline void sort_storage_game_rows(std::vector<RowT>& rows) {
     std::stable_sort(rows.begin(), rows.end(), [](const RowT& a, const RowT& b) {
-        return ascii_lower(a.name) < ascii_lower(b.name);
+        return app_models::detail::ascii_lower(a.name) < app_models::detail::ascii_lower(b.name);
     });
 }
 

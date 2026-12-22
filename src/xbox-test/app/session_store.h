@@ -5,6 +5,7 @@
 #pragma once
 
 #include "account_flow.h"
+#include "steam_wire.h"
 
 #include <array>
 #include <atomic>
@@ -17,98 +18,6 @@
 #include <vector>
 
 namespace session_store {
-
-// Minimal -Wconversion-clean protobuf codec matching steam_wire.h wire layout
-namespace pb {
-
-inline void varint(std::string& out, uint64_t value) {
-    while (value >= 0x80u) {
-        out.push_back(static_cast<char>((value & 0x7Fu) | 0x80u));
-        value >>= 7;
-    }
-    out.push_back(static_cast<char>(value));
-}
-
-inline void u(std::string& out, int field, uint64_t value) {
-    varint(out, static_cast<uint64_t>(field) << 3);
-    varint(out, value);
-}
-
-inline void s(std::string& out, int field, const std::string& value) {
-    varint(out, (static_cast<uint64_t>(field) << 3) | 2u);
-    varint(out, static_cast<uint64_t>(value.size()));
-    out.append(value);
-}
-
-inline void fixed64(std::string& out, int field, uint64_t value) {
-    varint(out, (static_cast<uint64_t>(field) << 3) | 1u);
-    for (int i = 0; i < 8; ++i) {
-        out.push_back(static_cast<char>((value >> (8 * i)) & 0xFFu));
-    }
-}
-
-struct Field {
-    int f = 0;
-    int wt = 0;
-    uint64_t u = 0;
-    std::string s;
-};
-
-inline std::vector<Field> parse(const std::string& data) {
-    std::vector<Field> out;
-    size_t i = 0;
-    auto read_varint = [&](uint64_t& value) -> bool {
-        value = 0;
-        unsigned shift = 0;
-        while (i < data.size()) {
-            if (shift >= 64u) return false;
-            const uint8_t b = static_cast<uint8_t>(data[i++]);
-            value |= static_cast<uint64_t>(b & 0x7Fu) << shift;
-            if ((b & 0x80u) == 0u) return true;
-            shift += 7u;
-        }
-        return false;
-    };
-
-    while (i < data.size()) {
-        uint64_t tag = 0;
-        if (!read_varint(tag)) break;
-        Field field;
-        field.f = static_cast<int>(tag >> 3);
-        field.wt = static_cast<int>(tag & 7u);
-        if (field.wt == 0) {
-            if (!read_varint(field.u)) break;
-        } else if (field.wt == 2) {
-            uint64_t len = 0;
-            if (!read_varint(len) || len > data.size() - i) break;
-            field.s.assign(data, i, static_cast<size_t>(len));
-            i += static_cast<size_t>(len);
-        } else if (field.wt == 1) {
-            if (data.size() - i < 8u) break;
-            std::memcpy(&field.u, data.data() + i, 8u);
-            i += 8u;
-        } else if (field.wt == 5) {
-            if (data.size() - i < 4u) break;
-            uint32_t v = 0;
-            std::memcpy(&v, data.data() + i, 4u);
-            field.u = v;
-            i += 4u;
-        } else {
-            break;
-        }
-        out.push_back(std::move(field));
-    }
-    return out;
-}
-
-inline const Field* get(const std::vector<Field>& fields, int fieldNumber) {
-    for (const auto& f : fields) {
-        if (f.f == fieldNumber) return &f;
-    }
-    return nullptr;
-}
-
-}  // namespace pb
 
 // Steam IAuthenticationService QR & access-token wire helpers
 inline std::string steam_api_url(const std::string& apiBase, const char* iface, const char* method) {
@@ -132,27 +41,27 @@ struct QrSession {
 
 inline std::string build_begin_qr_request(const char* deviceName = "Xbox Native") {
     std::string deviceDetails;
-    pb::s(deviceDetails, 1, deviceName ? deviceName : "Xbox Native");
-    pb::u(deviceDetails, 2, 1u);   // EAuthTokenPlatformType.SteamClient
-    pb::u(deviceDetails, 3, 20u);  // EOSType.Win11
-    pb::u(deviceDetails, 4, 1u);   // gaming_device_type
+    pb_s(deviceDetails, 1, deviceName ? deviceName : "Xbox Native");
+    pb_u(deviceDetails, 2, 1u);   // EAuthTokenPlatformType.SteamClient
+    pb_u(deviceDetails, 3, 20u);  // EOSType.Win11
+    pb_u(deviceDetails, 4, 1u);   // gaming_device_type
     std::string req;
-    pb::s(req, 3, deviceDetails);
+    pb_s(req, 3, deviceDetails);
     return req;
 }
 
 inline bool parse_begin_qr_response(const std::string& body, QrSession& out) {
-    const auto fields = pb::parse(body);
-    const auto* clientId = pb::get(fields, 1);
-    const auto* url = pb::get(fields, 2);
-    const auto* requestId = pb::get(fields, 3);
+    const auto fields = pb_parse(body);
+    const auto* clientId = pb_get(fields, 1);
+    const auto* url = pb_get(fields, 2);
+    const auto* requestId = pb_get(fields, 3);
     if (!clientId || !url || !requestId) return false;
 
     out.clientId = clientId->u;
     out.url = url->s;
     out.requestId = requestId->s;
 
-    if (const auto* iv = pb::get(fields, 4)) {
+    if (const auto* iv = pb_get(fields, 4)) {
         const uint32_t bits = static_cast<uint32_t>(iv->u);
         float parsedInterval = 0.0f;
         std::memcpy(&parsedInterval, &bits, sizeof(parsedInterval));
@@ -165,8 +74,8 @@ inline bool parse_begin_qr_response(const std::string& body, QrSession& out) {
 
 inline std::string build_poll_qr_request(uint64_t clientId, const std::string& requestId) {
     std::string req;
-    pb::u(req, 1, clientId);
-    pb::s(req, 2, requestId);
+    pb_u(req, 1, clientId);
+    pb_s(req, 2, requestId);
     return req;
 }
 
@@ -180,16 +89,16 @@ struct PollOutcome {
 inline PollOutcome parse_poll_qr_response(const std::string& body, QrSession& session,
                                           std::string& refresh, std::string& access) {
     PollOutcome out;
-    const auto fields = pb::parse(body);
-    if (const auto* nextClient = pb::get(fields, 1)) session.clientId = nextClient->u;
-    if (const auto* nextUrl = pb::get(fields, 2)) {
+    const auto fields = pb_parse(body);
+    if (const auto* nextClient = pb_get(fields, 1)) session.clientId = nextClient->u;
+    if (const auto* nextUrl = pb_get(fields, 2)) {
         session.url = nextUrl->s;
         out.urlRotated = true;
     }
 
-    const auto* rt = pb::get(fields, 3);
-    const auto* at = pb::get(fields, 4);
-    const auto* ri = pb::get(fields, 5);
+    const auto* rt = pb_get(fields, 3);
+    const auto* at = pb_get(fields, 4);
+    const auto* ri = pb_get(fields, 5);
     if (rt && !rt->s.empty()) {
         refresh = rt->s;
         if (at) access = at->s;
@@ -202,14 +111,14 @@ inline PollOutcome parse_poll_qr_response(const std::string& body, QrSession& se
 
 inline std::string build_gen_access_request(const std::string& refresh, uint64_t steamid) {
     std::string req;
-    pb::s(req, 1, refresh);
-    pb::fixed64(req, 2, steamid);
+    pb_s(req, 1, refresh);
+    pb_fixed64(req, 2, steamid);
     return req;
 }
 
 inline bool parse_gen_access_response(const std::string& body, std::string& access) {
-    const auto fields = pb::parse(body);
-    const auto* tok = pb::get(fields, 1);
+    const auto fields = pb_parse(body);
+    const auto* tok = pb_get(fields, 1);
     if (!tok || tok->s.empty()) return false;
     access = tok->s;
     return true;
@@ -293,6 +202,10 @@ struct StoreRuntime {
         errOut = error;
     }
 
+    // `expectedGen` is the login generation the caller works for: a refresh that finishes
+    // after a logout or a new sign-in must not write its session back to disk (it would
+    // bring the signed-out account back). Epic rotates the refresh token, so the new one
+    // must be persisted unless the login ended meanwhile.
     template <class SaveFn>
     bool save_if_current(int expectedGen, const Session& updated, SaveFn&& saveFn) {
         std::lock_guard<std::mutex> lock(m);
@@ -320,11 +233,12 @@ struct StoreRuntime {
         state.store(1);
         count.store(-1);
         saveFn(newSession);
-        busy.store(true);
+        busy.store(true);   // supersedes a stale restore thread (its writes are already gen-guarded)
         return nextGen;
     }
 
-    // Clears state and invokes onLogout under m to preserve lock ordering (r.m -> g_gm)
+    // One m hold (then g_gm inside onLogout): a library load that already passed its
+    // generation check finishes first. Lock order is always r.m -> g_gm.
     template <class OnLogoutFn>
     Session logout(OnLogoutFn&& onLogout) {
         Session old;
@@ -340,6 +254,8 @@ struct StoreRuntime {
         return old;
     }
 
+    // Fetches the library with the stored session. One refresh-and-retry covers a token that
+    // looked fresh but was refused. `expectedGen` retires the work on sign-in or logout.
     template <class GameList, class FetchFn, class RefreshFn, class SaveFn,
               class FormatErrFn, class CommitGamesFn, class LogFailFn, class LogOkFn>
     bool load_library(int expectedGen, FetchFn&& fetchFn, RefreshFn&& refreshFn,
@@ -361,9 +277,11 @@ struct StoreRuntime {
             }
         }
 
-        // Generation check and commit share one mutex hold (lock order r.m -> g_gm)
+        // The generation check and every commit below share one m hold, so a logout (which
+        // bumps the generation and drops the games under the same lock) cannot slip in
+        // between. Lock order is always r.m -> g_gm.
         std::lock_guard<std::mutex> lock(m);
-        if (gen.load() != expectedGen) return false;
+        if (gen.load() != expectedGen) return false;   // signed out or in again meanwhile: stale
         if (!ok) {
             logFailFn(err);
             error = formatErrFn(err);
@@ -383,6 +301,7 @@ struct StoreRuntime {
     void restore(LoadFn&& loadFn, NowFn&& nowFn, RefreshFn&& refreshFn, SaveFn&& saveFn,
                  FormatErrFn&& formatErrFn, LoadLibFn&& loadLibFn,
                  LogFailFn&& logFailFn, LogOkFn&& logOkFn) {
+        // Taken before any disk or network work: a sign-in or logout meanwhile retires this restore
         const int expectedGen = gen.load();
         Session loaded;
         if (!loadFn(loaded)) {
@@ -401,6 +320,7 @@ struct StoreRuntime {
 
         std::string err;
         bool ready = true;
+        // A token that is missing, expired or within five minutes of expiring is refreshed first
         if (account_flow::is_session_stale(loaded.accessToken.empty(), loaded.expiresAt, nowFn())) {
             if (loaded.refreshToken.empty()) {
                 err = "no refresh token";
@@ -417,7 +337,7 @@ struct StoreRuntime {
             if (gen.load() != expectedGen) return;
             error = formatErrFn(err);
             signedIn.store(false);
-            state.store(3);
+            state.store(3);   // the file stays: an offline start can retry, a sign-in replaces it
             return;
         }
         {
@@ -448,12 +368,12 @@ struct StoreLoginState {
     std::string userCode;
     std::string altHint;
     std::atomic<int> loginStore{0};       // 0 = Steam, 1..3 = Epic/GOG/Amazon
-    std::atomic<bool> epicPairFallback{false};
-    std::atomic<bool> refreshReq{false};
-    std::atomic<int> loginGen{0};
-    std::atomic<int> activeLogin{-1};
+    std::atomic<bool> epicPairFallback{false};  // X on Epic: LAN pairing instead of the device code
+    std::atomic<bool> refreshReq{false};        // A: a fresh code / retry
+    std::atomic<int> loginGen{0};               // bumped by every start and cancel: retires the previous flow
+    std::atomic<int> activeLogin{-1};           // the StoreKind a flow is waiting on, -1 none
     std::atomic<int> qrGen{0};
-    std::atomic<double> expiry{0.0};
+    std::atomic<double> expiry{0.0};            // now_s() the code expires at, 0 = no countdown
 
     int begin_other(int storeIndex) {
         const int nextGen = ++loginGen;
@@ -517,16 +437,16 @@ struct StoreLoginState {
         return quitting || expectedGen != loginGen.load() || !onLoginScreen;
     }
 
-    // Returns true when the caller should switch the UI back to the library tab
-    bool finish(int expectedGen, bool done, bool onLoginScreen) {
+    // Runs onLeaveLogin() before resetting loginStore so the UI never draws an
+    // S_LOGIN frame with loginStore reset to Steam; returns true when visible
+    template <class LeaveLoginFn>
+    bool finish(int expectedGen, bool done, bool onLoginScreen, LeaveLoginFn&& onLeaveLogin) {
         activeLogin.store(-1);
         const bool current = expectedGen == loginGen.load();
-        if (done) {
-            if (current) loginStore.store(0);
-            return current && onLoginScreen;
-        }
-        if (current) loginStore.store(0);
-        return false;
+        const bool visible = done && current && onLoginScreen;
+        if (visible) onLeaveLogin();
+        if (expectedGen == loginGen.load()) loginStore.store(0);
+        return visible;
     }
 };
 

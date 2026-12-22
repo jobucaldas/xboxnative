@@ -78,7 +78,7 @@ inline std::string canonical_dir(std::string d) {
 // com1, ...), and never the launcher-owned steam\ (provider settings and saves).
 inline bool deletable_installdir(const std::string& d) {
     if (d.empty() || d.size() > 128 || d.front() == '.' || d.back() == '.' || d.find("..") != std::string::npos) return false;
-    for (unsigned char c : d) if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return false;
+    for (char ch : d) { const unsigned char c = static_cast<unsigned char>(ch); if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) return false; }
     std::string base = d.substr(0, d.find('.'));
     static const char* devices[] = {"con", "prn", "aux", "nul", "conin$", "conout$"};
     for (const char* dev : devices) if (base == dev) return false;

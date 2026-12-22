@@ -12,26 +12,52 @@
 constexpr uint32_t SteamClientProtocolVersion = 65580;
 
 // ---------------------------------------------------------------- minimal protobuf
-inline void pb_varint(std::string& o, uint64_t v) { while (v >= 0x80) { o += (char)(v | 0x80); v >>= 7; } o += (char)v; }
-inline void pb_u(std::string& o, int f, uint64_t v) { pb_varint(o, (uint64_t)f << 3); pb_varint(o, v); }
-inline void pb_s(std::string& o, int f, const std::string& s) { pb_varint(o, ((uint64_t)f << 3) | 2); pb_varint(o, s.size()); o += s; }
-inline void pb_fixed64(std::string& o, int f, uint64_t v) { pb_varint(o, ((uint64_t)f << 3) | 1); for (int i = 0; i < 8; i++) o += (char)(v >> (8 * i)); }
+inline void pb_varint(std::string& o, uint64_t v) {
+    while (v >= 0x80u) { o.push_back(static_cast<char>((v & 0x7Fu) | 0x80u)); v >>= 7; }
+    o.push_back(static_cast<char>(v));
+}
+inline void pb_u(std::string& o, int f, uint64_t v) { pb_varint(o, static_cast<uint64_t>(f) << 3); pb_varint(o, v); }
+inline void pb_s(std::string& o, int f, const std::string& s) {
+    pb_varint(o, (static_cast<uint64_t>(f) << 3) | 2u);
+    pb_varint(o, static_cast<uint64_t>(s.size()));
+    o.append(s);
+}
+inline void pb_fixed64(std::string& o, int f, uint64_t v) {
+    pb_varint(o, (static_cast<uint64_t>(f) << 3) | 1u);
+    for (int i = 0; i < 8; i++) o.push_back(static_cast<char>((v >> (8 * i)) & 0xFFu));
+}
 struct PBField { int f, wt; uint64_t u; std::string s; };
 inline std::vector<PBField> pb_parse(const std::string& d) {
     std::vector<PBField> out; size_t i = 0;
-    auto rv = [&](uint64_t& v) { v = 0; int sh = 0; while (i < d.size()) { uint8_t b = d[i++]; v |= (uint64_t)(b & 0x7f) << sh; if (!(b & 0x80)) return true; sh += 7; } return false; };
+    auto rv = [&](uint64_t& v) {
+        v = 0; unsigned sh = 0;
+        while (i < d.size()) {
+            if (sh >= 64u) return false;
+            const uint8_t b = static_cast<uint8_t>(d[i++]);
+            v |= static_cast<uint64_t>(b & 0x7Fu) << sh;
+            if ((b & 0x80u) == 0u) return true;
+            sh += 7u;
+        }
+        return false;
+    };
     while (i < d.size()) {
-        uint64_t tag; if (!rv(tag)) break; PBField p{(int)(tag >> 3), (int)(tag & 7), 0, {}};
+        uint64_t tag = 0; if (!rv(tag)) break;
+        PBField p{static_cast<int>(tag >> 3), static_cast<int>(tag & 7u), 0, {}};
         if (p.wt == 0) { if (!rv(p.u)) break; }
-        else if (p.wt == 2) { uint64_t n; if (!rv(n) || i + n > d.size()) break; p.s = d.substr(i, (size_t)n); i += (size_t)n; }
-        else if (p.wt == 1) { if (i + 8 > d.size()) break; memcpy(&p.u, &d[i], 8); i += 8; }
-        else if (p.wt == 5) { if (i + 4 > d.size()) break; uint32_t v; memcpy(&v, &d[i], 4); p.u = v; i += 4; }
+        else if (p.wt == 2) {
+            uint64_t n = 0;
+            if (!rv(n) || n > d.size() - i) break;
+            p.s.assign(d, i, static_cast<size_t>(n));
+            i += static_cast<size_t>(n);
+        }
+        else if (p.wt == 1) { if (d.size() - i < 8u) break; std::memcpy(&p.u, d.data() + i, 8u); i += 8u; }
+        else if (p.wt == 5) { if (d.size() - i < 4u) break; uint32_t v32 = 0; std::memcpy(&v32, d.data() + i, 4u); p.u = v32; i += 4u; }
         else break;
         out.push_back(std::move(p));
     }
     return out;
 }
-inline const PBField* pb_get(const std::vector<PBField>& v, int f) { for (auto& x : v) if (x.f == f) return &x; return nullptr; }
+inline const PBField* pb_get(const std::vector<PBField>& v, int f) { for (const auto& x : v) if (x.f == f) return &x; return nullptr; }
 
 // ---------------------------------------------------------------- VDF text parser (PICS appinfo buffer)
 struct Vdf {

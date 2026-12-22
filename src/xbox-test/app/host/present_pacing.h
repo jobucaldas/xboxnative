@@ -58,7 +58,6 @@ inline Config parse(const std::string& text) {
         std::string tok=text.substr(b,i-b);
         if(tok=="off")return Config{};
         if(tok.rfind("sync=",0)==0) {
-            uint32_t v;
             if(!parse_uint(tok.c_str()+5,c.sync))return Config{};
             c.syncSet=true;c.enabled=true;
             if(c.sync>4)c.sync=4;
@@ -108,7 +107,7 @@ inline SampleStats sample_stats(std::vector<double> s) {
     if(s.empty())return st;
     std::sort(s.begin(),s.end());
     double sum=0;for(double x:s)sum+=x;
-    st.avg=sum/s.size();
+    st.avg=sum/static_cast<double>(s.size());
     st.p50=percentile_sorted(s,50);
     st.p99=percentile_sorted(s,99);
     st.max=s.back();
@@ -143,7 +142,7 @@ inline IntervalStats interval_stats(const std::vector<double>& atMs) {
 template<typename Clock>
 class Limiter {
 public:
-    explicit Limiter(Clock& clock):clock(clock){}
+    explicit Limiter(Clock& c):clock(c){}
     // fps=0 disables (the pass-through the default config gives).
     void set_cap(uint32_t fps) {
         slot=fps?int64_t(clock.ticks_per_second()/fps):0;

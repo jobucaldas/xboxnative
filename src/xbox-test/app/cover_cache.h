@@ -4,6 +4,8 @@
 // No Win32, WinRT or Winsock headers: main.cpp runs HTTP and WIC decoding
 #pragma once
 
+#include "list_nav.h"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -178,20 +180,11 @@ struct LazyImageMap {
 };
 
 // Visible cover window calculation and eviction across filtered and full game lists
-struct WindowRange {
-    int lo = 0;
-    int hi = 0;
-};
+using WindowRange = list_nav::CoverWindow;
 
-inline WindowRange compute_window(int topRow, int cols, size_t listSize,
-                                  int visibleRows = 4, int marginRows = 1) {
+inline WindowRange compute_window(int topRow, int cols, size_t listSize) {
     if (cols <= 0 || listSize == 0u) return {0, 0};
-    const int loRow = topRow > marginRows ? topRow - marginRows : 0;
-    const int hiRow = topRow + visibleRows + marginRows;
-    const int maxCount = static_cast<int>(listSize);
-    const int lo = loRow * cols;
-    const int hi = hiRow * cols < maxCount ? hiRow * cols : maxCount;
-    return {lo < maxCount ? lo : maxCount, hi > 0 ? hi : 0};
+    return list_nav::cover_window(topRow, cols, listSize);
 }
 
 // Queues covers inside the visible window (0 -> 3) and evicts every cover outside (1|2 -> 0)
@@ -202,7 +195,7 @@ inline size_t sync_cover_window(const std::vector<GamePtr>& shown,
     const WindowRange win = compute_window(topRow, cols, shown.size());
     auto evict = [](auto& game) {
         const int state = game.cover.load();
-        if (state == 1 || state == 2) {
+        if (list_nav::cover_evictable(state)) {
             game.cover.store(0);
             std::vector<uint32_t>().swap(game.pix);
         }
@@ -212,7 +205,7 @@ inline size_t sync_cover_window(const std::vector<GamePtr>& shown,
     const int count = static_cast<int>(shown.size());
     for (int i = 0; i < count; ++i) {
         auto& game = *shown[static_cast<size_t>(i)];
-        if (i >= win.lo && i < win.hi) {
+        if (list_nav::in_window(win, i)) {
             int expected = 0;
             if (game.cover.compare_exchange_strong(expected, 3)) {
                 enqueueFn(shown[static_cast<size_t>(i)]);
@@ -223,6 +216,8 @@ inline size_t sync_cover_window(const std::vector<GamePtr>& shown,
         }
     }
 
+    // Every cover outside the visible window goes, whichever store tab it belongs to (the
+    // lists of the other tabs are not walked above), so a switch of view never keeps them
     using RawPtr = decltype(std::declval<const GamePtr&>().get());
     std::set<RawPtr> inWindow;
     for (int i = win.lo; i < win.hi; ++i) {

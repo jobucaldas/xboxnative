@@ -6,6 +6,7 @@
 #pragma once
 
 #include "host/d3d12_sm_cap.h"
+#include "host/present_pacing.h"
 #include "overlay_menu.h"
 
 #include <algorithm>
@@ -161,64 +162,16 @@ inline std::string format_frametimes_csv(const std::vector<FrameSample>& frames,
     return out;
 }
 
-inline double percentile_sorted(const std::vector<double>& sorted, size_t q) {
-    if (sorted.empty()) return 0.0;
-    const size_t idx = sorted.size() * q / 100u;
-    const size_t last = sorted.size() - 1u;
-    return sorted[idx < last ? idx : last];
-}
-
-struct SampleStats {
-    uint32_t n = 0;
-    double avg = 0.0;
-    double p50 = 0.0;
-    double p99 = 0.0;
-    double max = 0.0;
-    uint32_t over25 = 0;
-    uint32_t over50 = 0;
-};
+using present_pacing::percentile_sorted;
+using SampleStats = present_pacing::SampleStats;
+using IntervalStats = present_pacing::IntervalStats;
 
 inline SampleStats compute_sample_stats(std::vector<double> samples) {
-    SampleStats st;
-    st.n = static_cast<uint32_t>(samples.size());
-    if (samples.empty()) return st;
-    std::sort(samples.begin(), samples.end());
-    double sum = 0.0;
-    for (double x : samples) {
-        sum += x;
-        if (x > 25.0) ++st.over25;
-        if (x > 50.0) ++st.over50;
-    }
-    st.avg = sum / static_cast<double>(samples.size());
-    st.p50 = percentile_sorted(samples, 50u);
-    st.p99 = percentile_sorted(samples, 99u);
-    st.max = samples.back();
-    return st;
+    return present_pacing::sample_stats(std::move(samples));
 }
 
-struct IntervalStats {
-    uint32_t n = 0;
-    double avg = 0.0;
-    double p50 = 0.0;
-    double p99 = 0.0;
-    uint32_t over25 = 0;
-};
-
 inline IntervalStats compute_interval_stats(const std::vector<double>& atMs) {
-    IntervalStats out;
-    if (atMs.size() < 2u) return out;
-    std::vector<double> deltas;
-    deltas.reserve(atMs.size() - 1u);
-    for (size_t i = 1u; i < atMs.size(); ++i) {
-        deltas.push_back(atMs[i] - atMs[i - 1u]);
-    }
-    const SampleStats st = compute_sample_stats(std::move(deltas));
-    out.n = st.n;
-    out.avg = st.avg;
-    out.p50 = st.p50;
-    out.p99 = st.p99;
-    out.over25 = st.over25;
-    return out;
+    return present_pacing::interval_stats(atMs);
 }
 
 struct FrameWindow {
@@ -239,6 +192,12 @@ struct FrameWindow {
         if (t < nextSummary || samples.empty()) return false;
         nextSummary = t + 10.0;
 
+        // Both populations go through the pure, total stats helpers (no
+        // hand-rolled percentile indexing anywhere): frameMs as its own
+        // sample set, and the present-to-present interval (consecutive
+        // atMs deltas only) as the other, the delivery cadence the display
+        // sees, the number that should sit at the slot (16.7 ms at
+        // fpscap=60 on a 60 Hz chain).
         std::vector<double> frameMs;
         std::vector<double> atMs;
         frameMs.reserve(samples.size());

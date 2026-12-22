@@ -118,6 +118,10 @@ static const int W = 1920, H = 1080;
 static std::vector<uint32_t> g_fb(W * H);
 static inline uint32_t C3(int r, int g, int b) { return shader_trace::fb_c3(r, g, b); }
 static void fill(int x, int y, int w, int h, uint32_t c) { shader_trace::fb_fill(g_fb.data(), W, H, x, y, w, h, c); }
+// Bitmap-font text, named text8 so the name `text` stays free for ui::theme's
+// color constants (ui_guide.h draws with `using namespace ui::theme` and must
+// not see an ambiguous global). Used by the font-failure fallback and the
+// launch-option picker.
 static void text8(int x, int y, const std::string& s, int sc, uint32_t c) {
     shader_trace::fb_text8(g_fb.data(), W, H, font8x8_basic, x, y, s, sc, c);
 }
@@ -351,9 +355,13 @@ static std::vector<std::string> xbox_user_names() { std::lock_guard<std::mutex> 
 static ui::Image to_ui_image(const cover_cache::DecodedImage& img) {
     return img.valid() ? ui::Image{img.data(), img.w, img.h, img.w} : ui::Image{};
 }
+// Item D25: the console user's own picture (Windows.System.User.GetPictureAsync),
+// decoded once on the same worker. The library's profile row shows the XBOX
+// identity (name and avatar), and the Steam persona lives on the profile page.
 static cover_cache::SingleImageSlot g_xboxPicSlot;
 static bool wic_decode_buf(const std::string& jpg, std::vector<uint32_t>& pix, int& w, int& h, int maxW, int maxH, int& hrOut);   // defined below
 static ui::Image xbox_user_picture() {
+    // UI-thread-only: keeps the decoded pixel buffer alive for the returned ui::Image
     static cover_cache::DecodedImage held;
     held = g_xboxPicSlot.snapshot();
     return to_ui_image(held);
@@ -621,6 +629,10 @@ static void cover_worker() {
 }
 static void start_covers() { static std::atomic<bool> started{false}; if (started.exchange(true, std::memory_order_acq_rel)) return; for (int i = 0; i < 4; i++) std::thread(cover_worker).detach(); }
 
+// Item D21: the download queue's rows show the same tall library art the grid
+// tile uses. The queue is short and its rows are always on screen, so the
+// covers are fetched on demand here (the grid's lazy worker only knows the
+// visible grid rows) and cached per appid for the session.
 static cover_cache::LazyImageMap g_qcoverMap;
 static void queue_cover_fetch(uint32_t appid) {
     init_apartment(apartment_type::multi_threaded);
@@ -628,13 +640,19 @@ static void queue_cover_fetch(uint32_t appid) {
     if (decode_steam_cover_buf(appid, pix, w, h, "qcover")) g_qcoverMap.publish(appid, std::move(pix), w, h);
     else { logf("qcover: appid=%u no art", appid); g_qcoverMap.fail(appid); }
 }
-static cover_cache::DecodedImage queue_cover_buf(uint32_t appid) {
+static cover_cache::DecodedImage queue_cover_buf(uint32_t appid) {   // every frame from the draw: starts the fetch once, never blocks
     bool shouldFetch = false;
     auto entry = g_qcoverMap.get_or_claim(appid, shouldFetch);
     if (shouldFetch) std::thread(queue_cover_fetch, appid).detach();
     return entry.state == cover_cache::kStateReady ? entry.img : cover_cache::DecodedImage{};
 }
 
+// The signed-in account's Steam avatar (issue 51 item 24): hex form of the
+// persona push's avatar_hash, the decoded ARGB pixels, and the fetch state
+// (same lazy one-shot pattern as the detail page's hero banner). The pixels are
+// fetched on a worker thread (WinHTTP + WIC) and never block the UI; the
+// decoded copy is cached for the session. The hash and the pixels are the
+// owner's own: never logged, never written outside the process.
 static cover_cache::SingleImageSlot g_avatarSlot;
 static void avatar_fetch() {
     init_apartment(apartment_type::multi_threaded);
@@ -647,15 +665,24 @@ static void avatar_fetch() {
     g_avatarSlot.publish(std::move(pix), w, h);
 }
 static void start_avatar_fetch() {
+    // 0 none or 3 failed: (re)start. A failed fetch retries on the next call;
+    // loading (1) and ready (2) stay.
     if (g_avatarSlot.try_start_fetch(true)) std::thread(avatar_fetch).detach();
 }
+// Item D25: the decoded Steam avatar for the PROFILE page (the account list).
+// The library's sidebar row shows the Xbox user's picture instead, so this is
+// the only place the Steam identity's face appears.
 static ui::Image steam_avatar() {
+    // UI-thread-only: keeps the decoded pixel buffer alive for the returned ui::Image
     static cover_cache::DecodedImage held;
     held = g_avatarSlot.snapshot();
     return to_ui_image(held);
 }
 
 // ---------------------------------------------------------------- detail-page hero banner (item 13)
+// Steam's wide library_hero.jpg for the game page background, fetched
+// asynchronously when the detail page opens (header.jpg fallback). One
+// decoded copy per appid, kept while the page shows it, freed on close.
 using Hero = cover_cache::LazyImageMap::Entry;
 static cover_cache::LazyImageMap g_heroMap;
 static void hero_fetch(uint32_t appid) {
@@ -675,7 +702,7 @@ static Hero hero_get(uint32_t appid) {   // every frame from the draw: starts th
     bool shouldFetch = false;
     Hero h = g_heroMap.get_or_claim(appid, shouldFetch);
     if (shouldFetch) std::thread(hero_fetch, appid).detach();
-    return h;
+    return h;   // shared_ptr copy, no pixel copy
 }
 static void hero_release(uint32_t appid) { g_heroMap.release(appid); }
 static std::shared_ptr<CmSession> user_session();   // store.h asks Steam for the depot size on the account's own session
@@ -863,6 +890,7 @@ static bool store_fetch_games(store::StoreKind k, const store::StoreSession& s, 
     default: err = "not a store"; return false;
     }
 }
+// Token refresh HTTP dispatch; generation-guarded disk persistence lives in StoreRuntime::save_if_current.
 static bool store_refresh_http(store::StoreKind k, store::StoreSession& s, std::string& err) {
     const int64_t now = epoch_now();
     switch (k) {
@@ -872,6 +900,11 @@ static bool store_refresh_http(store::StoreKind k, store::StoreSession& s, std::
     default: err = "not a store"; return false;
     }
 }
+// A failure that reached the server (HTTP 4xx from the token endpoint) means the session is
+// no longer good; anything else (no response) is just offline and retried by the next start.
+// Fetches the library with the stored session. One refresh-and-retry covers a token that looked
+// fresh but was refused. `gen` retires the work when a sign-in or logout happened meanwhile.
+// Lock order is always r.m -> g_gm.
 static bool store_load_library(store::StoreKind k, int gen) {
     return store_rt(k).load_library<std::vector<store::StoreGame>>(
         gen,
@@ -913,6 +946,7 @@ static void store_retry(store::StoreKind k) {   // A on a failed store tab: reco
 }
 static void store_logout(store::StoreKind k) {
     if (!store_is_other(k)) return;
+    // One r.m hold (then g_gm inside drop_store_games): a library load that already passed its generation check finishes first.
     store::StoreSession old = store_rt(k).logout([k] { store_delete_session(k); drop_store_games(k); });
     logf("store: %s signed out (local session deleted)", store::store_id(k));
     if (k == store::StoreKind::Amazon && old.valid()) {   // best effort: free the device registration on Amazon's side
@@ -927,6 +961,7 @@ static void store_logout(store::StoreKind k) {
     }
 }
 static bool store_signed_in(store::StoreKind k) { return k == store::StoreKind::Steam ? g_steamSignedIn.load() : store_rt(k).signedIn.load(); }
+// The sidebar tab's figure: games listed, -1 signed out, -2 still connecting.
 static int store_sidebar_count(store::StoreKind k) {
     if (k == store::StoreKind::Steam) {
         const bool signedIn = g_steamSignedIn.load();
@@ -946,18 +981,24 @@ static std::string store_status_text(store::StoreKind k) {   // the accounts she
     return app_models::store_status_text(signedIn, st, displayName, err);
 }
 
-// ---- QR sign-in for the other stores (state owned by session_store::StoreLoginState)
+// ---- QR sign-in for the other stores. Steam keeps its own flow (net_thread) and its own
+// g_qrUrl / g_status; g_storeLogin carries the Epic / GOG / Amazon screen so the two never
+// interfere. loginStore says which flow the S_LOGIN screen shows.
 static session_store::StoreLoginState g_storeLogin;
 static std::atomic<int> g_switchViewReq{0};              // sidebar view entry the UI should switch to after a sign-in
 static std::mutex g_loginRunM;                           // one flow at a time
 static store::StoreKind login_store() { return static_cast<store::StoreKind>(g_storeLogin.loginStore.load()); }
+// Steam's library load is done: show the library, unless the user has since opened another store's QR sign-in.
 static void steam_show_library() {
     if (!account_flow::steam_show_library_allowed(g_screen.load(), S_LOGIN, login_store() == store::StoreKind::Steam)) return;
     g_screen = S_LIBRARY;
 }
-static session_store::PendingCodes<4> g_pendingCodes;
+static session_store::PendingCodes<4> g_pendingCodes;    // codes fed through cmd.txt
 static bool store_take_pending_code(store::StoreKind k, std::string& out) { return g_pendingCodes.take((size_t)k, out); }
 
+// A new session: persist it, flip the UI to the store's tab, then load the library on its own
+// thread (busy-guarded like store_retry, so a retry cannot start a second fetch and the caller,
+// which may hold g_loginRunM, never waits on library pagination).
 static void store_complete_signin(store::StoreKind k, const store::StoreSession& session, bool switch_tab) {
     const int gen = store_rt(k).complete_signin(session, store_save_session);
     logf("store: %s signed in; library loading", store::store_id(k));
@@ -976,11 +1017,14 @@ static void store_signin_thread(store::StoreKind kind, int gen) {
         g_storeLogin.show(qr, st, code, hint, expiry);
     };
     auto sleep_ok = [&](int ms) { for (int i = 0; i < ms / 50 && !cancelled(); ++i) Sleep(50); return !cancelled(); };
+    // after a failure: wait up to 10 s (or A) and try again; false = cancelled
     auto wait_retry = [&](const std::string& msg) {
         status(msg + ". Retrying in 10 s - or press A");
         for (int i = 0; i < 100 && !cancelled(); ++i) { if (g_storeLogin.refreshReq.exchange(false)) return true; Sleep(100); }
         return !cancelled();
     };
+    // LAN pairing round: serve the store's sign-in page, show its QR, wait for the phone's code.
+    // 1 = got a code, 0 = start over, -1 = cancelled. The server stops when this returns.
     auto pair_round = [&](store::StoreKind sk, const std::string& signInUrl, const std::string& msg, std::string& codeOut, bool epic_toggle) {
         store::qrpair::PairingServer srv;
         std::string pairUrl, err;
@@ -1071,22 +1115,28 @@ static void store_signin_thread(store::StoreKind kind, int gen) {
             if (pr < 0) break;
         }
     }
-    const bool visible = g_storeLogin.finish(gen, done, g_screen.load() == S_LOGIN);
+    const bool visible = g_storeLogin.finish(gen, done, g_screen.load() == S_LOGIN, [] {
+        g_screen = S_LIBRARY;   // the library shows the store's tab while its games load
+    });
     if (done) {
-        if (visible) g_screen = S_LIBRARY;   // the library shows the store's tab while its games load
         store_complete_signin(kind, session, visible);
     }
 }
+// Opens the QR sign-in for a store. Steam goes through the net thread as before.
 static void begin_signin(store::StoreKind k) {
     if (!store_is_other(k)) { g_storeLogin.loginStore = 0; g_signInReq = true; return; }
     const int gen = g_storeLogin.begin_other((int)k);
     g_screen = S_LOGIN;
     std::thread(store_signin_thread, k, gen).detach();
 }
+// B on the store sign-in screen: retires the flow (its pairing page stops within 100 ms).
 static void cancel_store_signin() {
     g_storeLogin.cancel();
     g_screen = S_LIBRARY;
 }
+// cmd.txt `authcode <epic|gog|amazon> <code_or_url>`: feeds a sign-in code to the waiting flow,
+// or (Epic, GOG) completes a sign-in on its own. Amazon needs its flow open first: the PKCE
+// verifier that matches the code lives there. The code itself is never logged.
 static void store_feed_authcode(const std::string& arg) {
     const auto parsed = account_flow::parse_authcode_arg(arg);
     if (parsed.status == account_flow::AuthcodeStatus::bad_store) { logf("cmd.txt: authcode needs <epic|gog|amazon> <code_or_url>"); return; }
@@ -1107,6 +1157,15 @@ static void store_feed_authcode(const std::string& arg) {
     }).detach();
 }
 
+// Persona name + avatar hash for the sidebar profile row (issue 51 item 24).
+// Root cause of the empty name fixed here: player_name is field 15 of
+// CMsgClientPersonaState's friends[] entry (avatar_hash 31), not field 4:
+// steam_persona.h's parser and issue #180 both carry
+// 15, and the hand-built protobuf test in tests/steam_presence_test.cpp pins
+// the shape. Runs on the CM reader thread. The keeper in launch.h replaces
+// the push handler when a game launches; the launcher restarts when the game
+// ends, so the name keeps working for every library screen. Nothing here is
+// ever logged: the name and the hash are the owner's own.
 static void persona_push(const JobMsg& m) {
     if (m.emsg != steam_presence::ClientPersonaState) return;
     uint64_t self = 0; { auto s = user_session(); if (s) self = s->steamid; }
@@ -2422,6 +2481,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         LARGE_INTEGER now{},freq{};
         double presentSilence=0;
         if(QueryPerformanceCounter(&now)&&QueryPerformanceFrequency(&freq)&&freq.QuadPart>0) {
+            // A present stamped after `now` was read is skew, not silence: count it as fresh, as evaluate() does.
             presentSilence=shader_trace::present_silence_seconds(
                 uint64_t(now.QuadPart), guest_overlay::lastPresentTick.load(std::memory_order_acquire),
                 uint64_t(freq.QuadPart), guest_watchdog::kSilenceSeconds+1);
@@ -3573,7 +3633,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // row model under the same locks the queue state uses
         static std::vector<ui_launcher::QueueRowVM> rows;
         static std::vector<queue_view::QueueRow> rowModels;
-        static std::vector<cover_cache::DecodedImage> rowArts;   // shared_ptr pixel owners for every row
+        static std::vector<cover_cache::DecodedImage> rowArts;   // item D21: shared_ptr pixel owners the rows point into
         rows.clear(); rowModels.clear(); rowArts.clear();
         std::vector<uint32_t> dq; std::string dlName, dlMsg;
         { std::lock_guard<std::mutex> l(g_dqm); dq.assign(g_queueState.dq.begin(), g_queueState.dq.end()); }

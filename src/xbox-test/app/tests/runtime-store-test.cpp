@@ -5,6 +5,7 @@
 #include "../library_ops.h"
 #include "../session_store.h"
 #include "../shader_trace.h"
+#include "../steam_wire.h"
 
 #include <atomic>
 #include <cassert>
@@ -12,8 +13,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -67,30 +70,37 @@ void test_session_store_wire() {
 
     // Malformed >64-bit varint must fail cleanly without undefined shift
     const std::string badVarint(12u, '\x80');
-    assert(session_store::pb::parse(badVarint).empty());
+    assert(pb_parse(badVarint).empty());
+
+    // Wire-type 2 length overflow (len = UINT64_MAX) must fail cleanly without wraparound
+    std::string badLen;
+    pb_varint(badLen, (1ull << 3) | 2u);
+    pb_varint(badLen, std::numeric_limits<uint64_t>::max());
+    badLen.append("abc");
+    assert(pb_parse(badLen).empty());
 
     // BeginAuthSessionViaQR request layout
     const std::string beginReq = session_store::build_begin_qr_request("Test Console");
-    const auto reqFields = session_store::pb::parse(beginReq);
-    const auto* ddField = session_store::pb::get(reqFields, 3);
+    const auto reqFields = pb_parse(beginReq);
+    const auto* ddField = pb_get(reqFields, 3);
     assert(ddField != nullptr && ddField->wt == 2);
-    const auto dd = session_store::pb::parse(ddField->s);
-    assert(session_store::pb::get(dd, 1)->s == "Test Console");
-    assert(session_store::pb::get(dd, 2)->u == 1u);
-    assert(session_store::pb::get(dd, 3)->u == 20u);
-    assert(session_store::pb::get(dd, 4)->u == 1u);
+    const auto dd = pb_parse(ddField->s);
+    assert(pb_get(dd, 1)->s == "Test Console");
+    assert(pb_get(dd, 2)->u == 1u);
+    assert(pb_get(dd, 3)->u == 20u);
+    assert(pb_get(dd, 4)->u == 1u);
 
     // BeginAuthSessionViaQR response parsing (valid + out-of-range interval)
     auto encode_fixed32_float = [](std::string& out, int field, float val) {
-        session_store::pb::varint(out, (static_cast<uint64_t>(field) << 3) | 5u);
+        pb_varint(out, (static_cast<uint64_t>(field) << 3) | 5u);
         uint32_t bits = 0;
         std::memcpy(&bits, &val, sizeof(bits));
         for (int i = 0; i < 4; ++i) out.push_back(static_cast<char>((bits >> (8 * i)) & 0xFFu));
     };
     std::string beginResp;
-    session_store::pb::u(beginResp, 1, 987654321ull);
-    session_store::pb::s(beginResp, 2, "https://s.team/q/1/abc");
-    session_store::pb::s(beginResp, 3, "req-bytes");
+    pb_u(beginResp, 1, 987654321ull);
+    pb_s(beginResp, 2, "https://s.team/q/1/abc");
+    pb_s(beginResp, 3, "req-bytes");
     encode_fixed32_float(beginResp, 4, 7.5f);
 
     session_store::QrSession qr;
@@ -102,9 +112,9 @@ void test_session_store_wire() {
 
     // Out-of-range interval keeps previous valid default
     std::string badIvResp;
-    session_store::pb::u(badIvResp, 1, 111ull);
-    session_store::pb::s(badIvResp, 2, "https://s.team/q/1/def");
-    session_store::pb::s(badIvResp, 3, "req-2");
+    pb_u(badIvResp, 1, 111ull);
+    pb_s(badIvResp, 2, "https://s.team/q/1/def");
+    pb_s(badIvResp, 3, "req-2");
     encode_fixed32_float(badIvResp, 4, 99.0f);
     session_store::QrSession qrDefault;
     assert(session_store::parse_begin_qr_response(badIvResp, qrDefault));
@@ -112,20 +122,20 @@ void test_session_store_wire() {
 
     // Missing required field fails
     std::string incompleteResp;
-    session_store::pb::u(incompleteResp, 1, 111ull);
+    pb_u(incompleteResp, 1, 111ull);
     assert(!session_store::parse_begin_qr_response(incompleteResp, qrDefault));
 
     // PollAuthSessionStatus request & responses
     const std::string pollReq = session_store::build_poll_qr_request(qr.clientId, qr.requestId);
-    const auto pollFields = session_store::pb::parse(pollReq);
-    assert(session_store::pb::get(pollFields, 1)->u == 987654321ull);
-    assert(session_store::pb::get(pollFields, 2)->s == "req-bytes");
+    const auto pollFields = pb_parse(pollReq);
+    assert(pb_get(pollFields, 1)->u == 987654321ull);
+    assert(pb_get(pollFields, 2)->s == "req-bytes");
 
     std::string refresh, access;
     {
         std::string waitBody;
-        session_store::pb::u(waitBody, 1, 987654322ull);
-        session_store::pb::s(waitBody, 2, "https://s.team/q/1/rotated");
+        pb_u(waitBody, 1, 987654322ull);
+        pb_s(waitBody, 2, "https://s.team/q/1/rotated");
         const auto res = session_store::parse_poll_qr_response(waitBody, qr, refresh, access);
         assert(res.result == session_store::PollResult::wait);
         assert(res.urlRotated);
@@ -134,15 +144,15 @@ void test_session_store_wire() {
     }
     {
         std::string scannedBody;
-        session_store::pb::u(scannedBody, 5, 1u);
+        pb_u(scannedBody, 5, 1u);
         const auto res = session_store::parse_poll_qr_response(scannedBody, qr, refresh, access);
         assert(res.result == session_store::PollResult::scanned);
         assert(!res.urlRotated);
     }
     {
         std::string okBody;
-        session_store::pb::s(okBody, 3, "refresh-tok");
-        session_store::pb::s(okBody, 4, "access-tok");
+        pb_s(okBody, 3, "refresh-tok");
+        pb_s(okBody, 4, "access-tok");
         const auto res = session_store::parse_poll_qr_response(okBody, qr, refresh, access);
         assert(res.result == session_store::PollResult::ok);
         assert(refresh == "refresh-tok");
@@ -151,13 +161,13 @@ void test_session_store_wire() {
 
     // GenerateAccessTokenForApp request & response (synthetic numeric id)
     const std::string genReq = session_store::build_gen_access_request("refresh-tok", 420001ull);
-    const auto genFields = session_store::pb::parse(genReq);
-    assert(session_store::pb::get(genFields, 1)->s == "refresh-tok");
-    assert(session_store::pb::get(genFields, 2)->wt == 1);
-    assert(session_store::pb::get(genFields, 2)->u == 420001ull);
+    const auto genFields = pb_parse(genReq);
+    assert(pb_get(genFields, 1)->s == "refresh-tok");
+    assert(pb_get(genFields, 2)->wt == 1);
+    assert(pb_get(genFields, 2)->u == 420001ull);
 
     std::string genResp;
-    session_store::pb::s(genResp, 1, "new-access");
+    pb_s(genResp, 1, "new-access");
     std::string parsedAccess;
     assert(session_store::parse_gen_access_response(genResp, parsedAccess));
     assert(parsedAccess == "new-access");
@@ -349,11 +359,16 @@ void test_pending_codes_and_store_runtime() {
     login.cancel();
     assert(login.is_cancelled(lg1, false, true));
     assert(login.loginStore.load() == 0);
-    assert(!login.finish(lg1, true, true));
+    bool leftCancelled = false;
+    assert(!login.finish(lg1, true, true, [&] { leftCancelled = true; }));
+    assert(!leftCancelled);
 
+    // Finish must leave the login screen before loginStore resets to 0 (Steam)
     const int lg2 = login.begin_other(2);
     login.activeLogin.store(2);
-    assert(login.finish(lg2, true, true));
+    int storeSeenOnLeave = -1;
+    assert(login.finish(lg2, true, true, [&] { storeSeenOnLeave = login.loginStore.load(); }));
+    assert(storeSeenOnLeave == 2);
     assert(login.activeLogin.load() == -1 && login.loginStore.load() == 0);
 }
 
@@ -418,61 +433,172 @@ void test_cover_cache() {
     auto failed = heroes.get_or_claim(480u, shouldFetch);
     assert(!shouldFetch && failed.state == cover_cache::kStateFailed);
 
-    // Visible cover window & cross-store eviction
+    // Visible cover window matches list_nav::cover_window exactly ((top+3)*cols upper bound)
     const auto emptyWin = cover_cache::compute_window(0, 7, 0);
     assert(emptyWin.lo == 0 && emptyWin.hi == 0);
+
+    const auto top0Win = cover_cache::compute_window(0, 7, 100);
+    const auto nav0 = list_nav::cover_window(0, 7, 100);
+    assert(top0Win.lo == 0 && top0Win.hi == 21);
+    assert(top0Win.lo == nav0.lo && top0Win.hi == nav0.hi);
+
     const auto midWin = cover_cache::compute_window(2, 7, 50);
-    assert(midWin.lo == 7 && midWin.hi == 49);
+    const auto nav2 = list_nav::cover_window(2, 7, 50);
+    assert(midWin.lo == 7 && midWin.hi == 35);
+    assert(midWin.lo == nav2.lo && midWin.hi == nav2.hi);
+
+    const auto deepWin = cover_cache::compute_window(5, 7, 100);
+    const auto nav5 = list_nav::cover_window(5, 7, 100);
+    assert(deepWin.lo == 28 && deepWin.hi == 56);
+    assert(deepWin.lo == nav5.lo && deepWin.hi == nav5.hi);
 
     std::vector<std::shared_ptr<MockGame>> allGames;
-    for (int i = 0; i < 40; ++i) {
+    for (int i = 0; i < 46; ++i) {
         auto g = std::make_shared<MockGame>();
         g->appid = static_cast<uint32_t>(100 + i);
-        g->store = (i < 35) ? 0 : 1;
+        g->store = (i < 42) ? 0 : 1;
         allGames.push_back(std::move(g));
     }
-    // Pre-populate a ready cover outside the visible window and on another store tab
+    // Pre-populate covers outside [7, 35): before lo, right at hi (35), and on another store tab
     allGames[0]->cover.store(1);
     allGames[0]->pix = {1, 2, 3};
-    allGames[38]->cover.store(1);
-    allGames[38]->pix = {4, 5, 6};
+    allGames[35]->cover.store(1);
+    allGames[35]->pix = {7, 8, 9};
+    allGames[44]->cover.store(1);
+    allGames[44]->pix = {4, 5, 6};
     allGames[10]->cover.store(3);  // already in-flight
 
-    std::vector<std::shared_ptr<MockGame>> shown(allGames.begin(), allGames.begin() + 35);
+    std::vector<std::shared_ptr<MockGame>> shown(allGames.begin(), allGames.begin() + 42);
     std::vector<uint32_t> queuedIds;
     const size_t queued = cover_cache::sync_cover_window(
         shown, allGames, 2, 7, [&](const std::shared_ptr<MockGame>& g) { queuedIds.push_back(g->appid); });
-    // Window for topRow=2, cols=7, size=35 is [7, 35) -> 28 slots, minus slot 10 already in flight = 27
+    // Window for topRow=2, cols=7, size=42 is [7, 35) -> 28 slots, minus slot 10 already in flight = 27
     assert(queued == 27u && queuedIds.size() == 27u);
     assert(allGames[0]->cover.load() == 0 && allGames[0]->pix.empty());
-    assert(allGames[38]->cover.load() == 0 && allGames[38]->pix.empty());
+    assert(allGames[35]->cover.load() == 0 && allGames[35]->pix.empty());
+    assert(allGames[44]->cover.load() == 0 && allGames[44]->pix.empty());
     assert(allGames[10]->cover.load() == 3);
     assert(allGames[7]->cover.load() == 3);
+    assert(allGames[34]->cover.load() == 3);
+}
+
+void test_cover_cache_multithreaded_stress() {
+    // Concurrent writers and readers on SingleImageSlot (verified under ASan + TSan)
+    {
+        cover_cache::SingleImageSlot slot;
+        std::atomic<bool> stop{false};
+
+        auto writer = [&](uint32_t baseColor) {
+            for (uint32_t iter = 0; iter < 200u; ++iter) {
+                slot.update_key("key-" + std::to_string(baseColor + (iter & 7u)));
+                (void)slot.try_start_fetch(true);
+                if ((iter & 3u) == 0u) {
+                    slot.fail();
+                } else {
+                    const uint32_t color = 0xFF000000u | (baseColor << 16) | iter;
+                    slot.publish(std::vector<uint32_t>(16u, color), 4, 4);
+                }
+            }
+        };
+
+        auto reader = [&]() {
+            while (!stop.load(std::memory_order_acquire)) {
+                (void)slot.key();
+                (void)slot.state();
+                const auto snap = slot.snapshot();
+                if (snap.valid()) {
+                    assert(snap.w == 4 && snap.h == 4);
+                    assert(snap.pix->size() == 16u);
+                    const uint32_t first = snap.data()[0];
+                    assert(snap.data()[15] == first);
+                }
+            }
+        };
+
+        std::thread r1(reader);
+        std::thread r2(reader);
+        std::thread w1(writer, 1u);
+        std::thread w2(writer, 2u);
+        w1.join();
+        w2.join();
+        stop.store(true, std::memory_order_release);
+        r1.join();
+        r2.join();
+    }
+
+    // Concurrent writers and readers on LazyImageMap (verified under ASan + TSan)
+    {
+        cover_cache::LazyImageMap cache;
+        std::atomic<bool> stop{false};
+
+        auto writer = [&](uint32_t tag) {
+            for (uint32_t iter = 0; iter < 200u; ++iter) {
+                const uint32_t appid = 1u + (iter % 12u);
+                bool shouldFetch = false;
+                auto entry = cache.get_or_claim(appid, shouldFetch);
+                if (entry.state == cover_cache::kStateReady && entry.img.valid()) {
+                    assert(entry.img.data()[0] == entry.img.data()[entry.img.pix->size() - 1u]);
+                }
+                if ((iter % 7u) == 0u) {
+                    cache.fail(appid);
+                } else {
+                    const uint32_t color = 0xFF000000u | (tag << 16) | iter;
+                    cache.publish(appid, std::vector<uint32_t>(9u, color), 3, 3);
+                }
+                if ((iter % 5u) == 0u) cache.release(appid);
+                if (iter == 100u && tag == 1u) cache.clear();
+            }
+        };
+
+        auto reader = [&]() {
+            uint32_t step = 0;
+            while (!stop.load(std::memory_order_acquire)) {
+                const uint32_t appid = 1u + (step++ % 12u);
+                bool shouldFetch = false;
+                auto entry = cache.get_or_claim(appid, shouldFetch);
+                if (entry.state == cover_cache::kStateReady && entry.img.valid()) {
+                    assert(entry.img.w == 3 && entry.img.h == 3);
+                    assert(entry.img.data()[0] == entry.img.data()[8]);
+                }
+                (void)cache.size();
+            }
+        };
+
+        std::thread r1(reader);
+        std::thread r2(reader);
+        std::thread w1(writer, 1u);
+        std::thread w2(writer, 2u);
+        w1.join();
+        w2.join();
+        stop.store(true, std::memory_order_release);
+        r1.join();
+        r2.join();
+    }
 }
 
 void test_library_ops() {
     // CM Player.GetOwnedGames#1 request & response
     const std::string req = library_ops::build_owned_games_cm_request(123456ull);
-    const auto rf = session_store::pb::parse(req);
-    assert(session_store::pb::get(rf, 1)->u == 123456ull);
-    assert(session_store::pb::get(rf, 2)->u == 1u);
-    assert(session_store::pb::get(rf, 3)->u == 1u);
-    assert(session_store::pb::get(rf, 5)->u == 1u);
-    assert(session_store::pb::get(rf, 7)->s == "english");
+    const auto rf = pb_parse(req);
+    assert(pb_get(rf, 1)->u == 123456ull);
+    assert(pb_get(rf, 2)->u == 1u);
+    assert(pb_get(rf, 3)->u == 1u);
+    assert(pb_get(rf, 5)->u == 1u);
+    assert(pb_get(rf, 7)->s == "english");
 
     std::string g1;
-    session_store::pb::u(g1, 1, 620u);
-    session_store::pb::s(g1, 2, "Portal 2");
-    session_store::pb::u(g1, 4, 120u);
-    session_store::pb::u(g1, 11, 1700000000ull);
+    pb_u(g1, 1, 620u);
+    pb_s(g1, 2, "Portal 2");
+    pb_u(g1, 4, 120u);
+    pb_u(g1, 11, 1700000000ull);
 
     std::string g2;
-    session_store::pb::u(g2, 1, 480u);  // unnamed -> "App 480"
+    pb_u(g2, 1, 480u);  // unnamed -> "App 480"
 
     std::string resp;
-    session_store::pb::u(resp, 1, 2u);
-    session_store::pb::s(resp, 2, g1);
-    session_store::pb::s(resp, 2, g2);
+    pb_u(resp, 1, 2u);
+    pb_s(resp, 2, g1);
+    pb_s(resp, 2, g2);
 
     uint32_t ownedCount = 0;
     std::vector<library_ops::OwnedGame> recs;
@@ -612,6 +738,7 @@ int main() {
     test_session_store_wire();
     test_pending_codes_and_store_runtime();
     test_cover_cache();
+    test_cover_cache_multithreaded_stress();
     test_library_ops();
     test_shader_trace();
     std::printf("runtime-store-test: ok\n");
