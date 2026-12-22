@@ -208,6 +208,11 @@ void test_overlay_menu() {
         [](uint32_t, uint32_t s, unsigned a) { return s | (a << 24); });
     assert(dst[3 * 4 + 3] == 0x80112233u);
     assert(dst[0] == 0xFF000000u);
+    overlay_menu::composite_argb_rect(dst.data(), 4, 4, src.data(), 2, 2, -1, 0,
+        [](uint32_t, uint32_t s, unsigned a) { return s | (a << 24); });
+    assert(dst[0] == 0xFF000000u);
+    assert(dst[1 * 4 + 0] == 0xFF445566u);
+    assert(dst[1 * 4 + 1] == 0xFF000000u);
 
     overlay_menu::FrameSummaryArgs fsa;
     fsa.n = 60;

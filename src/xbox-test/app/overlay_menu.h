@@ -180,14 +180,14 @@ inline void composite_argb_rect(uint32_t* dst, int dstW, int dstH,
     for (int y = 0; y < srcH; ++y) {
         const int gy = dstY + y;
         if (gy < 0 || gy >= dstH) continue;
-        uint32_t* drow = dst + static_cast<size_t>(gy) * static_cast<size_t>(dstW) + dstX;
+        uint32_t* drow = dst + static_cast<size_t>(gy) * static_cast<size_t>(dstW);
         const uint32_t* srow = src + static_cast<size_t>(y) * static_cast<size_t>(srcW);
         for (int x = 0; x < srcW; ++x) {
             const int gx = dstX + x;
             if (gx < 0 || gx >= dstW) continue;
             const unsigned a = (srow[x] >> 24) & 0xFFu;
             if (a == 0) continue;
-            drow[x] = blend(drow[x], srow[x], a);
+            drow[gx] = blend(drow[gx], srow[x], a);
         }
     }
 }
