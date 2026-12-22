@@ -37,6 +37,7 @@
 #include "x86_d3d11.h"
 #include "x86_dsound.h"
 #include "x86_x3daudio.h"
+#include "x86_gdi_advapi_ws2.h"
 namespace x86 {
 // Loaded guest DLLs, shared between the loader and the Guest surface. Kept in
 // x86_pe.h's Dll form so GetProcAddress reads the same export tables the
@@ -5616,6 +5617,7 @@ inline void Guest::register_all() {
         for(uint32_t ai=c.arg(0);ai&&heap.size_of(ai)>=48;){const uint32_t next=mem.r32(ai+28);heap.release(ai);ai=next;}
         return 0;
     });
+    register_gdi_advapi_ws2(*this);
 }
 
 }

@@ -635,4 +635,6 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-x3daudio.sh
       - name: "x86 Castle Crashers, GTA IV, and Qt5 system route contracts"
         run: bash src/xbox-test/app/tests/x86-castle-routes.sh
+      - name: "x86 multi-game gdi32, advapi32 and ws2_32 tail route contracts"
+        run: bash src/xbox-test/app/tests/x86-gdi-advapi-ws2.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.
