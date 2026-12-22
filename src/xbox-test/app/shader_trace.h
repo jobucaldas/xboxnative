@@ -5,6 +5,7 @@
 // No Win32, WinRT or Winsock headers: main.cpp runs every file and OS call
 #pragma once
 
+#include "app_helpers.h"
 #include "host/d3d12_sm_cap.h"
 #include "host/present_pacing.h"
 #include "overlay_menu.h"
@@ -77,42 +78,6 @@ struct MkdirsPlan {
     int rejected = 0;
 };
 
-inline bool sanitize_mkdir_line(std::string line, std::string& out, bool& wasEmpty) {
-    while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
-        line.pop_back();
-    }
-    size_t start = 0;
-    while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) ++start;
-    line.erase(0, start);
-    if (line.empty()) {
-        wasEmpty = true;
-        out.clear();
-        return false;
-    }
-    wasEmpty = false;
-    for (char& ch : line) {
-        if (ch == '/') ch = '\\';
-    }
-    bool bad = line.size() > 240u || line[0] == '\\' ||
-               line.find(':') != std::string::npos ||
-               line.find("..") != std::string::npos;
-    if (!bad) {
-        for (char ch : line) {
-            const unsigned char c = static_cast<unsigned char>(ch);
-            if (c < 32u || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
-                bad = true;
-                break;
-            }
-        }
-    }
-    if (bad) {
-        out.clear();
-        return false;
-    }
-    out = std::move(line);
-    return true;
-}
-
 inline MkdirsPlan plan_mkdirs(const std::string& content) {
     MkdirsPlan plan;
     size_t pos = 0;
@@ -122,10 +87,10 @@ inline MkdirsPlan plan_mkdirs(const std::string& content) {
         const std::string raw = content.substr(pos, end - pos);
         pos = end + 1u;
         std::string normalized;
-        bool wasEmpty = false;
-        if (sanitize_mkdir_line(raw, normalized, wasEmpty)) {
+        const app_helpers::RelPathStatus st = app_helpers::sanitize_rel_path(raw, normalized);
+        if (st == app_helpers::RelPathStatus::ok) {
             plan.paths.push_back(std::move(normalized));
-        } else if (!wasEmpty) {
+        } else if (st == app_helpers::RelPathStatus::rejected) {
             ++plan.rejected;
         }
     }

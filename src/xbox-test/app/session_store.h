@@ -237,8 +237,8 @@ struct StoreRuntime {
         return nextGen;
     }
 
-    // One m hold (then g_gm inside onLogout): a library load that already passed its
-    // generation check finishes first. Lock order is always r.m -> g_gm.
+    // One m hold (then caller callback lock inside onLogout): a library load that already passed
+    // its generation check finishes first. Lock order is always m -> caller callback lock.
     template <class OnLogoutFn>
     Session logout(OnLogoutFn&& onLogout) {
         Session old;
@@ -279,7 +279,7 @@ struct StoreRuntime {
 
         // The generation check and every commit below share one m hold, so a logout (which
         // bumps the generation and drops the games under the same lock) cannot slip in
-        // between. Lock order is always r.m -> g_gm.
+        // between. Lock order is always m -> caller callback lock.
         std::lock_guard<std::mutex> lock(m);
         if (gen.load() != expectedGen) return false;   // signed out or in again meanwhile: stale
         if (!ok) {

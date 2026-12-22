@@ -900,8 +900,6 @@ static bool store_refresh_http(store::StoreKind k, store::StoreSession& s, std::
     default: err = "not a store"; return false;
     }
 }
-// A failure that reached the server (HTTP 4xx from the token endpoint) means the session is
-// no longer good; anything else (no response) is just offline and retried by the next start.
 // Fetches the library with the stored session. One refresh-and-retry covers a token that looked
 // fresh but was refused. `gen` retires the work when a sign-in or logout happened meanwhile.
 // Lock order is always r.m -> g_gm.
@@ -3266,7 +3264,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     inline static ui_launcher::QrRun g_qrRuns[4096];
     int g_qrRunCount = 0;
     inline static int g_qrSize = 29;         // side of the QR the runs describe, in modules (draw_signin scales to it)
-    inline static uint64_t g_qrRunGen = 0;   // g_qrGen / g_storeQrGen value the runs were built for
+    inline static uint64_t g_qrRunGen = 0;   // g_qrGen / g_storeLogin.qrGen value the runs were built for
     inline static int g_qrRunStore = -1;     // which flow's code the runs hold (the store the sign-in screen shows)
     void build_qr_runs() {
         const store::StoreKind flow = login_store();
