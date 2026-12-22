@@ -13,6 +13,8 @@
 #include "../../uwph/dwmapi/route.h"
 #include "../../uwph/usp10/route.h"
 #include "../../uwph/comctl32/route.h"
+#include "../../uwph/x3daudio/route.h"
+#include "../../uwph/xapofx/route.h"
 #include <map>
 #include <set>
 #include <mutex>
@@ -122,6 +124,8 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     // GameInput is Play's bridge over the same pads plus the hardware keyboard
     // and mouse; the console runs no GameInput service for a system DLL to reach.
     if(!address) address=gameinput_core::route(dll,name);
+    if(!address) address=x3daudio_core::resolve(dll,name);
+    if(!address) address=xapofx_core::resolve(dll,name);
     if(address) outcome=gap_summary::Outcome::routed;
     // The console refuses HKCU writes (ERROR_ACCESS_DENIED): Unity PlayerPrefs and
     // other guests use the uwph registry (LocalState\registry.sqlite) instead.

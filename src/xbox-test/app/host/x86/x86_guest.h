@@ -35,6 +35,7 @@
 #include "x86_d3d9.h"
 #include "x86_d3d11.h"
 #include "x86_dsound.h"
+#include "x86_x3daudio.h"
 namespace x86 {
 // Loaded guest DLLs, shared between the loader and the Guest surface. Kept in
 // x86_pe.h's Dll form so GetProcAddress reads the same export tables the
@@ -1718,6 +1719,7 @@ inline void Guest::register_all() {
         return object->second.native_event;
     };
     register_dsound(reg, host);
+    register_x3daudio(reg);
     register_ws2(reg, host);
     // GDI handles are guest tokens, never native pointers. DIB pixels live in
     // interpreter memory; blits, DIB transfers and text draw only into a memory

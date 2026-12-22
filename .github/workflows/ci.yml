@@ -305,6 +305,10 @@ jobs:
         run: bash src/xbox-test/uwph/comctl32/test.sh
       - name: Shell32 SHGetMalloc and PIDL round-trip Wine regression
         run: bash src/xbox-test/uwph/shell32/pidl-test.sh
+      - name: X3DAudio 1.7 math contract and Wine differential
+        run: bash src/xbox-test/uwph/x3daudio/test.sh
+      - name: XAPOFX 1.5 refusal contract
+        run: bash src/xbox-test/uwph/xapofx/test.sh
       - name: Owned x86 Steam provider gate and PE32 import resolution
         run: bash src/xbox-test/app/tests/x86-steam-provider.sh
       - name: "Audio ABI contract: XAudio2 and WASAPI SDK signatures"
@@ -625,4 +629,6 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-owned-routes.sh
       - name: "x86 dsound ordinal table and d3d9 D3DPERF route contracts"
         run: bash src/xbox-test/app/tests/x86-dx-dsound-routes.sh
+      - name: "x86 x3daudio1_7, mfplat and physxloader route contracts"
+        run: bash src/xbox-test/app/tests/x86-x3daudio.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.
