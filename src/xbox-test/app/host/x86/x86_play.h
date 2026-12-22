@@ -603,6 +603,21 @@ inline void install_nls_host(Host& host) {
             response.result = reinterpret_cast<LcidFn>(proc)(request.locale_name_null ? nullptr : locale.data(), request.flags);
             break;
         }
+        case Host::NlsOperation::LCIDToLocaleName: {
+            using NameFn = int(WINAPI*)(LCID, LPWSTR, int, DWORD);
+            FARPROC proc = nls_kernel_proc("LCIDToLocaleName");
+            if (!proc) { response.last_error = ERROR_CALL_NOT_IMPLEMENTED; return response; }
+            std::vector<wchar_t> output(request.output_null ? 0 : std::min<uint32_t>(request.output_capacity, 256u));
+            const int capacity = int(request.output_null ? request.output_capacity : uint32_t(output.size()));
+            response.result = uint32_t(reinterpret_cast<NameFn>(proc)(request.locale,
+                output.empty() ? nullptr : output.data(), capacity, request.flags));
+            if (response.result && !output.empty()) {
+                if (response.result > output.size()) { response.result = 0; response.last_error = ERROR_INSUFFICIENT_BUFFER; return response; }
+                const auto* bytes = reinterpret_cast<const uint8_t*>(output.data());
+                response.output.assign(bytes, bytes + size_t(response.result) * sizeof(wchar_t));
+            }
+            break;
+        }
         case Host::NlsOperation::IsValidLocaleName: {
             using ValidFn = int(WINAPI*)(LPCWSTR);
             FARPROC proc = nls_kernel_proc("IsValidLocaleName");
