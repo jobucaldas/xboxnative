@@ -405,9 +405,14 @@ int main() {
         HWND shared = make_window(0x9000, stress_original);
         CHECK(set_fn(shared, stress_sub, 1, 1));
         stress_orig_calls = 0;
+        std::atomic<int> ready{0};
         std::atomic<bool> stop{false};
         std::vector<std::thread> threads;
-        for (int t = 0; t < 3; ++t) threads.emplace_back([shared, &stop] { while (!stop) send(shared, WM_USER); });
+        for (int t = 0; t < 3; ++t) threads.emplace_back([shared, &ready, &stop] {
+            ++ready;
+            do { send(shared, WM_USER); } while (!stop.load());
+        });
+        while (ready.load() < 3) std::this_thread::yield();
         for (int i = 0; i < 2000; ++i) { set_fn(shared, stress_sub, 2, i); remove_fn(shared, stress_sub, 2); }
         stop = true;
         for (auto& th : threads) th.join();

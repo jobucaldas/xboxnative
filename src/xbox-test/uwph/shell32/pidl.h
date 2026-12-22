@@ -70,12 +70,23 @@ inline BOOL WINAPI path_from_id_list_a(const void* list, LPSTR path) {
 // CoTaskMem blocks cannot be sized or recognized, so GetSize answers -1 (the
 // documented reply for a block the allocator does not know) and DidAlloc -1
 // (unable to determine).
-struct Malloc final : IMalloc {
+// IMalloc is desktop-only in the Windows SDK (<objidlbase.h> hides it from WINAPI_FAMILY_APP).
+// Declare the exact COM vtable layout over IUnknown so UWP compiles cleanly and desktop guests
+// calling through IMalloc* dispatch to the same slots.
+struct MallocInterface : IUnknown {
+    virtual void* STDMETHODCALLTYPE Alloc(SIZE_T cb) = 0;
+    virtual void* STDMETHODCALLTYPE Realloc(void* pv, SIZE_T cb) = 0;
+    virtual void STDMETHODCALLTYPE Free(void* pv) = 0;
+    virtual SIZE_T STDMETHODCALLTYPE GetSize(void* pv) = 0;
+    virtual int STDMETHODCALLTYPE DidAlloc(void* pv) = 0;
+    virtual void STDMETHODCALLTYPE HeapMinimize() = 0;
+};
+struct Malloc final : MallocInterface {
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
         if (!object) return E_POINTER;
         *object = nullptr;
         if (!IsEqualGUID(riid, iid_iunknown) && !IsEqualGUID(riid, iid_imalloc)) return E_NOINTERFACE;
-        *object = static_cast<IMalloc*>(this);
+        *object = static_cast<MallocInterface*>(this);
         return S_OK;
     }
     ULONG STDMETHODCALLTYPE AddRef() override { return 1; }    // lives for the process
@@ -87,8 +98,8 @@ struct Malloc final : IMalloc {
     int STDMETHODCALLTYPE DidAlloc(void*) override { return -1; }
     void STDMETHODCALLTYPE HeapMinimize() override {}
 };
-inline IMalloc* shell_malloc() { static Malloc instance; return &instance; }
-inline HRESULT WINAPI get_malloc(IMalloc** malloc) {
+inline MallocInterface* shell_malloc() { static Malloc instance; return &instance; }
+inline HRESULT WINAPI get_malloc(void** malloc) {
     if (!malloc) return E_INVALIDARG;
     *malloc = shell_malloc();
     return S_OK;
