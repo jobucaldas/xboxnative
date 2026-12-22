@@ -759,32 +759,28 @@ inline void register_k32_tail(Guest& g) {
     // --- ANSI string helpers ---
     reg.add("kernel32.dll", "lstrcmpA", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t {
         const uint32_t p1 = c.arg(0), p2 = c.arg(1);
+        if (!p1 && !p2) return 0;
+        if (!p1) return 0xFFFFFFFFu;
+        if (!p2) return 1u;
         if (g.host.nls_call) {
             Host::NlsRequest req{};
             req.operation = Host::NlsOperation::CompareStringA;
             req.locale = 0x400u;
             req.flags = 0u;
-            req.input_null = (p1 == 0);
+            req.input_null = false;
             req.input_length = -1;
-            if (p1) {
-                const std::string s1 = g.str(p1);
-                req.input.assign(s1.begin(), s1.end());
-                req.input.push_back(0);
-            }
-            req.input2_null = (p2 == 0);
+            const std::string s1 = g.str(p1);
+            req.input.assign(s1.begin(), s1.end());
+            req.input.push_back(0);
+            req.input2_null = false;
             req.input2_length = -1;
-            if (p2) {
-                const std::string s2 = g.str(p2);
-                req.input2.assign(s2.begin(), s2.end());
-                req.input2.push_back(0);
-            }
+            const std::string s2 = g.str(p2);
+            req.input2.assign(s2.begin(), s2.end());
+            req.input2.push_back(0);
             const Host::NlsResponse resp = g.host.nls_call(req);
             if (!resp.result) { g.set_last_error(resp.last_error); return 0; }
             return uint32_t(int32_t(resp.result) - 2);
         }
-        if (!p1 && !p2) return 0;
-        if (!p1) return 0xFFFFFFFFu;
-        if (!p2) return 1u;
         const std::string s1 = g.str(p1), s2 = g.str(p2);
         const size_t n = std::min(s1.size(), s2.size());
         // Linguistic fallback: primary folded comparison first, then length, then case tie-break.

@@ -382,6 +382,10 @@ int main() {
             return Host::NlsResponse{1u, 0u, false, {}};  // CSTR_LESS_THAN -> -1
         };
         CHECK(call("lstrcmpA", {sa, sB}) == 0xFFFFFFFFu && saw_nls);
+        saw_nls = false;
+        CHECK(call("lstrcmpA", {0, a}) == 0xFFFFFFFFu && !saw_nls);
+        CHECK(call("lstrcmpA", {a, 0}) == 1u && !saw_nls);
+        CHECK(call("lstrcmpA", {0, 0}) == 0u && !saw_nls);
         host.nls_call = nullptr;
         CHECK(call("lstrlenA", {0}) == 0);
         CHECK(call("lstrlenA", {a}) == 3);
