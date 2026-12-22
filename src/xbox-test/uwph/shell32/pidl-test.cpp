@@ -15,6 +15,12 @@ static int checks, failures;
 
 static size_t wlen(const WCHAR* s) { size_t n = 0; while (s[n]) ++n; return n; }
 static bool wequal(const WCHAR* a, const WCHAR* b) { size_t i = 0; for (; a[i] && a[i] == b[i]; ++i) {} return a[i] == b[i]; }
+static WCHAR wlower(WCHAR c) { return c >= 'A' && c <= 'Z' ? static_cast<WCHAR>(c + 32) : c; }
+static bool wequal_ci(const WCHAR* a, const WCHAR* b) {
+    size_t i = 0;
+    for (; a[i] && wlower(a[i]) == wlower(b[i]); ++i) {}
+    return wlower(a[i]) == wlower(b[i]);
+}
 static void wfill(WCHAR* out, WCHAR c, size_t n) { for (size_t i = 0; i < n; ++i) out[i] = c; out[n] = 0; }
 
 using PathFromW = BOOL (WINAPI*)(const void*, LPWSTR);
@@ -193,13 +199,15 @@ int main() {
         for (int csidl : folders) {
             void* made = nullptr;
             LPITEMIDLIST sdkList = nullptr;
-            WCHAR ours[MAX_PATH], theirs[MAX_PATH], direct[MAX_PATH];
+            WCHAR ours[MAX_PATH], theirs[MAX_PATH], direct[MAX_PATH], sdkPath[MAX_PATH];
             CHECK(toLocation(nullptr, csidl, &made) == S_OK && made);
             CHECK(made && toPathW(made, ours) == TRUE);
             CHECK(shell_folder::getSpecialFolderPathW(nullptr, direct, csidl, FALSE) == TRUE && wequal(ours, direct));
+            const bool haveSdkPath = SHGetSpecialFolderPathW(nullptr, sdkPath, csidl, FALSE) == TRUE;
+            CHECK(haveSdkPath && wequal(ours, sdkPath));
             if (SUCCEEDED(SHGetSpecialFolderLocation(nullptr, csidl, &sdkList)) && sdkList) {
-                if (SHGetPathFromIDListW(sdkList, theirs) == TRUE) {
-                    CHECK(wequal(ours, theirs));
+                if (SHGetPathFromIDListW(sdkList, theirs) == TRUE && haveSdkPath && wequal_ci(theirs, sdkPath)) {
+                    CHECK(wequal_ci(ours, theirs));
                     ++wineMatched;
                 }
             }
@@ -207,7 +215,7 @@ int main() {
             if (made) CoTaskMemFree(made);
             if (sdkList) CoTaskMemFree(sdkList);
         }
-        CHECK(wineMatched >= 1);
+        CHECK(wineMatched >= 4);
         void* none = reinterpret_cast<void*>(static_cast<uintptr_t>(1));
         LPITEMIDLIST theirsNone = nullptr;
         CHECK(toLocation(nullptr, 0x007f, &none) == E_INVALIDARG && none == nullptr);
