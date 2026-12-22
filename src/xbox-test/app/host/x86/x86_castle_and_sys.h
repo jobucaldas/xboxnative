@@ -764,10 +764,10 @@ inline void register_castle_and_sys(GuestT& g) {
         return need;
     });
 
-    // ---- dwmapi.dll (3 exports: composition disabled to match uxtheme Classic mode) ----
+    // ---- dwmapi.dll (3 exports: composition enabled to match Windows 8+ and uwph/dwmapi) ----
     reg.add("dwmapi.dll", "DwmIsCompositionEnabled", Conv::Stdcall, 1, [&mem](Cpu& c) -> uint32_t {
         if (!can_write(mem, c.arg(0), 4)) return kEInvalidArg;
-        mem.w32(c.arg(0), 0);
+        mem.w32(c.arg(0), 1);
         return kSOk;
     });
     reg.add("dwmapi.dll", "DwmExtendFrameIntoClientArea", Conv::Stdcall, 2, [&mem](Cpu& c) -> uint32_t {

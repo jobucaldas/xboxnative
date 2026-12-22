@@ -32,6 +32,7 @@
 #include "x86_steam.h"
 #include "x86_version.h"
 #include "x86_dinput8.h"
+#include "x86_castle_and_sys.h"
 #include "x86_d3d9.h"
 #include "x86_d3d11.h"
 #include "x86_dsound.h"
@@ -1721,6 +1722,7 @@ inline void Guest::register_all() {
     register_dsound(reg, host);
     register_x3daudio(reg);
     register_ws2(reg, host);
+    register_castle_and_sys(*this);
     // GDI handles are guest tokens, never native pointers. DIB pixels live in
     // interpreter memory; blits, DIB transfers and text draw only into a memory
     // DC's bitmap. Window DC presentation has no host backend and fails closed.

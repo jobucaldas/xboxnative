@@ -59,7 +59,6 @@ int main() {
     Guest guest(mem, host, reg);
     guest.cur_teb = 0x1000;
     guest.register_all();
-    register_castle_and_sys(guest);
 
     Cpu cpu(mem, table);
     cpu.reg[ESP] = 0x2f000;
@@ -295,8 +294,8 @@ int main() {
     // ---- dwmapi.dll (3) ----
     {
         const char* d = "dwmapi.dll";
-        mem.w32(scratch, 1);
-        CHECK(call(d, "DwmIsCompositionEnabled", {scratch}) == 0 && mem.r32(scratch) == 0);
+        mem.w32(scratch, 0);
+        CHECK(call(d, "DwmIsCompositionEnabled", {scratch}) == 0 && mem.r32(scratch) == 1);
         CHECK(call(d, "DwmIsCompositionEnabled", {0}) == 0x80070057u);
         CHECK(call(d, "DwmIsCompositionEnabled", {bad}) == 0x80070057u);
         CHECK(call(d, "DwmExtendFrameIntoClientArea", {0, scratch}) == 0x80070006u);
