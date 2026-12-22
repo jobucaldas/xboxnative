@@ -189,7 +189,7 @@ inline bool encode_idn_label(const std::vector<uint32_t>& label, bool std3, std:
     if (label.empty()) return true;
     bool all_ascii = true;
     for (uint32_t cp : label) {
-        if (cp >= 0x80) { all_ascii = false; break; }
+        if (cp >= 0x80) { all_ascii = false; continue; }
         if (std3 && !((cp >= 'a' && cp <= 'z') || (cp >= 'A' && cp <= 'Z') ||
                       (cp >= '0' && cp <= '9') || cp == '-')) {
             return false;
@@ -328,7 +328,6 @@ inline bool decode_base64(const std::string& src, size_t start, size_t end, bool
     for (size_t i = start; i < end; ++i) {
         unsigned char c = static_cast<unsigned char>(src[i]);
         if (is_ascii_ws(c)) {
-            if (strict) return false;
             continue;
         }
         if (c == '=') {
@@ -391,7 +390,7 @@ inline bool decode_base64_header(const std::string& src, bool strict, std::vecto
     size_t footer = src.find("-----END ", body);
     if (footer == std::string::npos) return false;
     if (!decode_base64(src, body, footer, strict, out)) return false;
-    skip = uint32_t(body);
+    skip = uint32_t(begin);
     return true;
 }
 
@@ -427,6 +426,7 @@ inline std::vector<uint32_t> collect_modules(const GuestT& g) {
         if (it != g.dlls.end()) push(it->second.image.base);
     }
     for (const auto& kv : g.dlls) push(kv.second.image.base);
+    for (const auto& kv : g.os_modules) push(kv.second);
     for (const auto& kv : g.modules) push(kv.second);
     return bases;
 }
@@ -742,6 +742,10 @@ inline void register_castle_and_sys(GuestT& g) {
             return uint32_t(wrote);
         }
 #endif
+        if (!include_nul && !input.empty() && input.back() == 0) {
+            input.pop_back();
+            include_nul = true;
+        }
         std::u16string ascii;
         if (!idn_to_ascii_pure(input, flags, ascii)) {
             g.set_last_error(kErrInvalidData);
@@ -912,6 +916,8 @@ inline void register_castle_and_sys(GuestT& g) {
         bool ok = false;
         switch (fmt) {
         case 0:  // CRYPT_STRING_BASE64HEADER
+        case 3:  // CRYPT_STRING_BASE64REQUESTHEADER
+        case 9:  // CRYPT_STRING_BASE64X509CRLHEADER
             ok = decode_base64_header(input, strict, decoded, skip);
             break;
         case 1:  // CRYPT_STRING_BASE64
@@ -932,7 +938,7 @@ inline void register_castle_and_sys(GuestT& g) {
         case 7:  // CRYPT_STRING_ANY
             if (decode_base64_header(input, strict, decoded, skip)) { ok = true; used_fmt = 0; }
             else if (decode_base64(input, 0, input.size(), strict, decoded)) { ok = true; used_fmt = 1; }
-            else if (decode_hex(input, !strict, decoded)) { ok = true; used_fmt = 4; }
+            else { decoded.assign(input.begin(), input.end()); ok = true; used_fmt = 2; }
             break;
         case 8:  // CRYPT_STRING_HEX_ANY
             if (decode_hex(input, false, decoded)) { ok = true; used_fmt = 12; }
@@ -1040,9 +1046,31 @@ inline void register_castle_and_sys(GuestT& g) {
                 if (kv.second.image.base == mod) {
                     base = kv.second.image.base;
                     size = kv.second.image.size;
-                    entry = kv.second.image.entry;
+                    entry = (kv.second.image.entry == kv.second.image.base) ? 0u : kv.second.image.entry;
                     found = true;
                     break;
+                }
+            }
+            if (!found) {
+                for (const auto& kv : g.os_modules) {
+                    if (kv.second == mod) {
+                        base = kv.second;
+                        size = GuestT::kOsModuleStride;
+                        entry = 0;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                for (const auto& kv : g.modules) {
+                    if (kv.second == mod) {
+                        base = kv.second;
+                        size = GuestT::kOsModuleStride;
+                        entry = 0;
+                        found = true;
+                        break;
+                    }
                 }
             }
             if (!found) {

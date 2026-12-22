@@ -272,12 +272,20 @@ int main() {
 
         // Explicit length (no NUL included)
         CHECK(call(d, "IdnToAscii", {0, src, uint32_t(unicode_host.size()), out, 64}) == uint32_t(want_host.size()) && err() == 0);
+        // Explicit length including trailing NUL on non-ASCII input
+        const std::u16string bucher = u"b\u00fccher";
+        const std::u16string bucher_want = u"xn--bcher-kva";
+        uint32_t bsrc = guest.put_wstr(bucher);
+        CHECK(call(d, "IdnToAscii", {0, bsrc, uint32_t(bucher.size() + 1), out, 64}) == uint32_t(bucher_want.size() + 1) &&
+              err() == 0 && guest.wstr(out) == bucher_want);
 
         // Plain ASCII passthrough and STD3 rule check
         uint32_t ascii_src = guest.put_wstr(u"example.com.");
         CHECK(call(d, "IdnToAscii", {0, ascii_src, 0xFFFFFFFFu, out, 64}) == 13 && guest.wstr(out) == u"example.com.");
         uint32_t bad_std3 = guest.put_wstr(u"bad_host.example");
         CHECK(call(d, "IdnToAscii", {2, bad_std3, 0xFFFFFFFFu, out, 64}) == 0 && err() == 13);
+        uint32_t bad_std3_uni = guest.put_wstr(u"\u00fc_x");
+        CHECK(call(d, "IdnToAscii", {2, bad_std3_uni, 0xFFFFFFFFu, out, 64}) == 0 && err() == 13);
         uint32_t empty_label = guest.put_wstr(u"a..b");
         CHECK(call(d, "IdnToAscii", {0, empty_label, 0xFFFFFFFFu, out, 64}) == 0 && err() == 13);
         CHECK(call(d, "IdnToAscii", {0, 0, 0xFFFFFFFFu, out, 64}) == 0 && err() == 87);
@@ -376,8 +384,21 @@ int main() {
         uint32_t pem = guest.put_str("-----BEGIN TEST-----\nAQID\n-----END TEST-----\n");
         mem.w32(pcb, 16);
         CHECK(call(d, "CryptStringToBinaryA", {pem, 0, 7, dst, pcb, pskip, pflags}) == 1 &&
-              err() == 0 && mem.r32(pcb) == 3 && mem.r32(pskip) == 21 && mem.r32(pflags) == 0);
+              err() == 0 && mem.r32(pcb) == 3 && mem.r32(pskip) == 0 && mem.r32(pflags) == 0);
         CHECK(mem.r8(dst) == 1 && mem.r8(dst + 1) == 2 && mem.r8(dst + 2) == 3);
+        uint32_t pem_pre = guest.put_str("junk-----BEGIN TEST-----\nAQID\n-----END TEST-----\n");
+        mem.w32(pcb, 16);
+        CHECK(call(d, "CryptStringToBinaryA", {pem_pre, 0, 0, dst, pcb, pskip, 0}) == 1 &&
+              err() == 0 && mem.r32(pcb) == 3 && mem.r32(pskip) == 4);
+        for (uint32_t hdr_fmt : {3u, 9u}) {
+            mem.w32(pcb, 16);
+            CHECK(call(d, "CryptStringToBinaryA", {pem, 0, hdr_fmt, dst, pcb, 0, 0}) == 1 && mem.r32(pcb) == 3);
+        }
+        mem.w32(pcb, 16);
+        CHECK(call(d, "CryptStringToBinaryA", {guest.put_str("AQID\r\n"), 0, 0x20000001u, dst, pcb, 0, 0}) == 1 && mem.r32(pcb) == 3);
+        mem.w32(pcb, 16);
+        CHECK(call(d, "CryptStringToBinaryA", {guest.put_str("hello world!"), 0, 7, dst, pcb, 0, pflags}) == 1 &&
+              mem.r32(pcb) == 12 && mem.r32(pflags) == 2);
 
         uint32_t hex = guest.put_str("de ad be ef");
         mem.w32(pcb, 16);
@@ -424,6 +445,16 @@ int main() {
         CHECK(mem.r32(info) == 0x00400000u && mem.r32(info + 4) == 0x2000u && mem.r32(info + 8) == 0x00401000u);
         CHECK(call(d, "GetModuleInformation", {0xFFFFFFFFu, 0x10000000u, info, 12}) == 1 && err() == 0);
         CHECK(mem.r32(info) == 0x10000000u && mem.r32(info + 4) == 0x4000u && mem.r32(info + 8) == 0x10001000u);
+        auto& noentry = guest.dlls["noentry.dll"];
+        noentry.image.base = 0x11000000u;
+        noentry.image.size = 0x2000u;
+        noentry.image.entry = 0x11000000u;
+        CHECK(call(d, "GetModuleInformation", {0xFFFFFFFFu, 0x11000000u, info, 12}) == 1 &&
+              mem.r32(info) == 0x11000000u && mem.r32(info + 4) == 0x2000u && mem.r32(info + 8) == 0u);
+        guest.os_modules["kernel32.dll"] = 0x68000000u;
+        guest.modules["kernel32.dll"] = 0x68000000u;
+        CHECK(call(d, "GetModuleInformation", {0xFFFFFFFFu, 0x68000000u, info, 12}) == 1 && err() == 0 &&
+              mem.r32(info) == 0x68000000u && mem.r32(info + 4) == Guest::kOsModuleStride && mem.r32(info + 8) == 0u);
         CHECK(call(d, "GetModuleInformation", {0xFFFFFFFFu, 0x20000000u, info, 12}) == 0 && err() == 6);
         CHECK(call(d, "GetModuleInformation", {0xFFFFFFFFu, 0, info, 8}) == 0 && err() == 122);
         CHECK(call(d, "GetModuleInformation", {0xFFFFFFFFu, 0, bad, 12}) == 0 && err() == 87);
