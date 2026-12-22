@@ -32,7 +32,10 @@ constexpr uint32_t kInetWrongHandleType = 12018u, kInetCannotConnect = 12029u;
 constexpr uint32_t kLdapServerDown = 0x51u, kLdapParamError = 0x59u;
 constexpr uint32_t kMaxAlloc = 0x04000000u;
 
+struct Jump { uint32_t esp, eip; size_t depth; };          // one _setjmp3 capture
+
 struct State {
+    std::map<uint32_t, Jump> jumps;                            // jmp_buf address -> capture
     std::set<uint32_t> ldap;                                   // live LDAP structures (guest heap)
     std::map<uint32_t, uint32_t> ldap_errors;                  // code -> guest string
     std::map<uint32_t, uint32_t> inet;                         // HINTERNET -> status callback
@@ -226,12 +229,14 @@ inline uint32_t crack_url(Guest& g, Cpu& c) {
 
     const uint32_t offsets[6] = {4, 16, 28, 36, 44, 52};
     const bool decode = (flags & 0x90000000u) != 0;  // ICU_DECODE | ICU_ESCAPE
+    // Decoding needs caller buffers: reject before writing any of the six components.
+    for (const uint32_t off : offsets)
+        if (decode && !g.mem.r32(uc + off) && g.mem.r32(uc + off + 4)) return fail(kErrInvalidParameter);
     bool fits = true;
     for (int i = 0; i < 6; ++i) {
         const uint32_t ptr = g.mem.r32(uc + offsets[i]), cap = g.mem.r32(uc + offsets[i] + 4);
         if (!ptr) {
             if (!cap) continue;
-            if (decode) return fail(kErrInvalidParameter);  // decoding needs caller buffers
             g.mem.w32(uc + offsets[i], part[i].len ? urlp + uint32_t(part[i].at * 2) : 0);
             g.mem.w32(uc + offsets[i] + 4, uint32_t(part[i].len));
             continue;
@@ -266,12 +271,18 @@ inline void aligned_free(Guest& g, State& s, uint32_t at) {
 
 // longjmp over the 32-bit _JUMP_BUFFER: Ebp Ebx Edi Esi Esp Eip Registration TryLevel Cookie.
 // SEH termination handlers between the two frames are not run.
-inline uint32_t long_jump(Guest& g, Cpu& c) {
+inline uint32_t long_jump(Guest& g, const State& s, Cpu& c) {
     const uint32_t buf = c.arg(0), value = c.arg(1) ? c.arg(1) : 1u, esp = c.mem.r32(buf + 16);
     const bool leaves_handler = c.in_seh_handler() && esp >= c.seh_frames.back().esp;
     const uint32_t floor = leaves_handler ? c.seh_frames.back().outer_call_esp
                                           : (c.call_entry_esps.empty() ? 0u : c.call_entry_esps.back());
-    if (floor && esp >= floor) throw Fault(FaultKind::Unsupported, c.eip, buf, "longjmp: cannot unwind across a host callback frame");
+    // A callback's entry ESP can sit above the target, so also compare host call depth. Copied or
+    // stale buffers have no matching capture and rely on the ESP floor alone.
+    const auto jump = s.jumps.find(buf);
+    const size_t live = leaves_handler ? c.seh_frames.back().depth : c.call_entry_esps.size();
+    const bool deeper = jump != s.jumps.end() && jump->second.esp == esp &&
+                        jump->second.eip == c.mem.r32(buf + 20) && live > jump->second.depth;
+    if (deeper || (floor && esp >= floor)) throw Fault(FaultKind::Unsupported, c.eip, buf, "longjmp: cannot unwind across a host callback frame");
     c.reg[EBP] = c.mem.r32(buf); c.reg[EBX] = c.mem.r32(buf + 4); c.reg[EDI] = c.mem.r32(buf + 8); c.reg[ESI] = c.mem.r32(buf + 12);
     if (c.fs_base) g.mem.w32(c.fs_base, c.mem.r32(buf + 24));
     c.reg[EAX] = value;
@@ -284,15 +295,23 @@ inline uint32_t long_jump(Guest& g, Cpu& c) {
 inline uint32_t memory_resource(Guest& g, const std::shared_ptr<State>& s, Cpu& c) {
     auto found = s->memory_resources.find(&c.thunks);
     if (found != s->memory_resources.end()) return found->second;
-    const uint32_t object = g.heap.alloc(20), vtable = object + 4;
+    const size_t thunks = c.thunks.entries.size();
+    const uint32_t object = g.heap.alloc(24), vtable = object + 8;  // vtable[-1] (RTTI) stays null
+    g.mem.w32(object + 4, 0);
     auto method = [&](uint32_t slot, const char* name, unsigned argc, std::function<uint32_t(Cpu&)> fn) {
         g.mem.w32(vtable + slot * 4, c.thunks.add(Thunk{"msvcp140_1.dll", name, Conv::Stdcall, argc, std::move(fn)}));
     };
     Guest* gp = &g;
-    method(0, "memory_resource::~memory_resource", 1, [](Cpu& x) -> uint32_t { return x.reg[ECX]; });
-    method(1, "memory_resource::do_allocate", 2, [gp, s](Cpu& x) -> uint32_t { return aligned_alloc(*gp, *s, x.arg(0), x.arg(1)); });
-    method(2, "memory_resource::do_deallocate", 3, [gp, s](Cpu& x) -> uint32_t { aligned_free(*gp, *s, x.arg(0)); return 0; });
-    method(3, "memory_resource::do_is_equal", 1, [](Cpu& x) -> uint32_t { return x.arg(0) == x.reg[ECX] ? 1u : 0u; });
+    try {
+        method(0, "memory_resource::~memory_resource", 1, [](Cpu& x) -> uint32_t { return x.reg[ECX]; });
+        method(1, "memory_resource::do_allocate", 2, [gp, s](Cpu& x) -> uint32_t { return aligned_alloc(*gp, *s, x.arg(0), x.arg(1)); });
+        method(2, "memory_resource::do_deallocate", 3, [gp, s](Cpu& x) -> uint32_t { aligned_free(*gp, *s, x.arg(0)); return 0; });
+        method(3, "memory_resource::do_is_equal", 1, [](Cpu& x) -> uint32_t { return x.arg(0) == x.reg[ECX] ? 1u : 0u; });
+    } catch (...) {
+        c.thunks.truncate(thunks);
+        g.heap.release(object);
+        throw;
+    }
     g.mem.w32(object, vtable);
     s->memory_resources[&c.thunks] = object;
     return object;
@@ -487,7 +506,8 @@ inline void register_qt_and_misc_routes(Guest& g) {
     };
     auto ldap_bind = [s](Cpu& c) -> uint32_t { return s->ldap.count(c.arg(0)) ? kLdapServerDown : kLdapParamError; };
     ldap(22, "ldap_err2string", 1, [gp, s](Cpu& c) -> uint32_t {
-        const uint32_t code = c.arg(0);
+        uint32_t code = c.arg(0);
+        if (code != 0 && code != kLdapServerDown && code != kLdapParamError) code = 0xffffffffu;  // one "unknown" entry
         auto it = s->ldap_errors.find(code);
         if (it != s->ldap_errors.end()) return it->second;
         const char* text = code == 0 ? "Success" : code == kLdapServerDown ? "Server Down"
@@ -601,14 +621,15 @@ inline void register_qt_and_misc_routes(Guest& g) {
         if (gp->in_thread_body) throw Guest::ThreadExit{};
         return 0;
     });
-    c_call(crt, "_setjmp3", 2, [](Cpu& c) -> uint32_t {
+    c_call(crt, "_setjmp3", 2, [s](Cpu& c) -> uint32_t {
         const uint32_t buf = c.arg(0), esp = c.reg[ESP];
         const uint32_t words[9] = {c.reg[EBP], c.reg[EBX], c.reg[EDI], c.reg[ESI], esp, c.mem.r32(esp),
                                    c.fs_base ? c.mem.r32(c.fs_base) : 0xffffffffu, 0xffffffffu, 0x56433230u};
         for (uint32_t i = 0; i < 9; ++i) c.mem.w32(buf + i * 4, words[i]);
+        s->jumps[buf] = {esp, words[5], c.call_entry_esps.size()};
         return 0;
     });
-    c_call(crt, "longjmp", 2, [gp](Cpu& c) { return long_jump(*gp, c); });
+    c_call(crt, "longjmp", 2, [gp, s](Cpu& c) { return long_jump(*gp, *s, c); });
 
     // ---- oleaut32 ----
     std_call("oleaut32.dll", "OleCreatePropertyFrame", 11, [](Cpu&) -> uint32_t { return kNotImpl; });

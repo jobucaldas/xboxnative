@@ -169,6 +169,8 @@ void test_ldap(Fixture& f) {
     const uint32_t down = f.call(dll, "ldap_err2string", {0x51});
     CHECK(f.guest.str(down) == "Server Down" && f.call(dll, "ldap_err2string", {0x51}) == down);
     CHECK(f.guest.str(f.call(dll, "ldap_err2string", {0})) == "Success");
+    const uint32_t unknown = f.call(dll, "ldap_err2string", {0x1234});
+    CHECK(f.guest.str(unknown) == "Unknown Error" && f.call(dll, "ldap_err2string", {0x5678}) == unknown);
     CHECK(f.call(dll, "ldap_first_entry", {ld, 0}) == 0);
     CHECK(f.call(dll, "ldap_next_entry", {ld, 0}) == 0);
     CHECK(f.call(dll, "ldap_get_dn", {ld, 0}) == 0);
@@ -235,6 +237,12 @@ void test_wininet(Fixture& f) {
     f.mem.w32(uc, 60); f.mem.w32(uc + 44, out); f.mem.w32(uc + 48, 64);
     CHECK(f.call(dll, "InternetCrackUrlW", {url, 0, 0x90000000u, uc}) == 1);
     CHECK(f.read(out) == u"/p q?x=1#f" && f.mem.r32(uc + 48) == 10);
+    // Decoding with a later pointer-mode component fails before anything is written.
+    f.mem.w32(uc + 8, 0); f.mem.w32(uc + 12, kSentinel); f.mem.w32(uc + 56, 1);
+    f.mem.w32(uc + 48, 64); f.mem.w32(out, kSentinel);
+    CHECK(f.call(dll, "InternetCrackUrlW", {url, 0, 0x90000000u, uc}) == 0 && f.err() == 87);
+    CHECK(f.mem.r32(out) == kSentinel && f.mem.r32(uc + 48) == 64 && f.mem.r32(uc + 12) == kSentinel);
+    f.mem.w32(uc + 56, 0);
     f.mem.w32(uc + 48, 2);
     CHECK(f.call(dll, "InternetCrackUrlW", {url, 0, 0, uc}) == 0 && f.err() == 122 && f.mem.r32(uc + 48) > 2);
     f.text(url, u"no scheme");
@@ -301,6 +309,50 @@ void test_crt(Fixture& f) {
     f.cpu.reg[ESP] = kStack;
     CHECK(f.cpu.call(kCode + 0x100, {}) == 1);
     CHECK(f.mem.r32(kData) == 0x11111111u && f.cpu.reg[ESP] == kStack && f.mem.r32(0x1000) == 0xffffffffu);
+}
+
+// longjmp across host callbacks and out of SEH handlers, as real guest code.
+void test_longjmp_unwind(Fixture& f) {
+    const uint32_t jb = kData + 0x200, top = kCode + 0x300, jumper = kCode + 0x380, faulter = kCode + 0x3a0;
+    const uint32_t set = f.stub("msvcrt.dll", "_setjmp3"), jump = f.stub("msvcrt.dll", "longjmp");
+    // A 1-arg callback enters with a higher ESP than the 2-arg _setjmp3, so the ESP floor misses it.
+    const uint32_t callback = f.table.add(Thunk{"test", "callback", C, 1, [&f, jb](Cpu& c) -> uint32_t {
+        CHECK(f.mem.r32(jb + 16) < c.reg[ESP]);
+        c.call(c.arg(0), {});
+        return 0;
+    }});
+    auto load = [&](uint32_t at, const Asm& a) { f.mem.write_bytes(at, a.b.data(), uint32_t(a.b.size())); };
+    Asm thrower, fault;
+    thrower.op({0x6A, 0x01, 0x68}).imm(jb).op({0xB8}).imm(jump).op({0xFF, 0xD0, 0xCC});
+    fault.op({0xA1}).imm(0).op({0xC3});                                        // mov eax, [0]
+    load(jumper, thrower); load(faulter, fault);
+    // Registers `jumper` as SEH handler, runs setjmp, then `body`; returns longjmp's value.
+    auto run = [&](const Asm& body) {
+        Asm a;
+        a.op({0x68}).imm(jumper).op({0x64, 0xFF, 0x35}).imm(0).op({0x64, 0x89, 0x25}).imm(0)
+         .op({0x6A, 0x00, 0x68}).imm(jb).op({0xB8}).imm(set).op({0xFF, 0xD0, 0x83, 0xC4, 0x08})
+         .op({0x85, 0xC0, 0x75, uint8_t(body.b.size() + 1)});                   // test eax; jnz done
+        a.b.insert(a.b.end(), body.b.begin(), body.b.end());
+        a.op({0xCC, 0x64, 0x8F, 0x05}).imm(0).op({0x83, 0xC4, 0x04, 0xC3});      // done: unregister; ret
+        load(top, a);
+        f.cpu.reg[ESP] = kStack; f.mem.w32(0x1000, 0xffffffffu);
+        uint32_t result = 0;
+        try { result = f.cpu.call(top, {}); }
+        catch (const Fault& e) { CHECK(std::string(e.what()).find("host callback frame") != std::string::npos); }
+        f.mem.w32(0x1000, 0xffffffffu);
+        return result;
+    };
+    auto through = [&](uint32_t fn) {
+        Asm a;
+        a.op({0x68}).imm(fn).op({0xB8}).imm(callback).op({0xFF, 0xD0, 0x83, 0xC4, 0x04});
+        return a;
+    };
+    Asm direct;
+    direct.op({0xA1}).imm(0);
+    CHECK(run(through(jumper)) == 0);   // longjmp inside a callback: rejected
+    CHECK(run(direct) == 1);            // longjmp from an SEH handler: resumes
+    CHECK(run(through(faulter)) == 0);  // handler for a fault inside a callback: rejected
+    CHECK(f.cpu.call_entry_esps.empty() && f.cpu.seh_frames.empty());
 }
 
 void test_oleaut(Fixture& f) {
@@ -385,9 +437,20 @@ void test_openmp_pmr(Fixture& f) {
     f.cpu.call(fork, {1, 2, kCode + 0x200, 7, 9});
     CHECK(f.mem.r32(kData) == 7009 && f.cpu.reg[ESP] == kStack);
 
+    // A thunk page that fills up halfway through the vtable leaves no stubs or heap block behind.
+    const size_t stubs = f.table.entries.size();
+    auto used = [&] { size_t n = 0; for (const auto& b : f.guest.heap.blocks) n += !b.free; return n; };
+    const size_t live = used();
+    f.table.capacity = uint32_t(stubs + 2);
+    bool full = false;
+    try { f.call("msvcp140_1.dll", "_Aligned_get_default_resource", {}); } catch (const std::runtime_error&) { full = true; }
+    CHECK(full && f.table.entries.size() == stubs && used() == live);
+    f.table.capacity = 512;
+
     const uint32_t res = f.call("msvcp140_1.dll", "_Aligned_get_default_resource", {});
     CHECK(res && f.call("msvcp140_1.dll", "_Aligned_get_default_resource", {}) == res);
     const uint32_t vtable = f.mem.r32(res);
+    CHECK(vtable == res + 8 && f.mem.r32(vtable - 4) == 0);
     auto method = [&](uint32_t slot, std::initializer_list<uint32_t> args) {
         f.cpu.reg[ESP] = kStack; f.cpu.reg[ECX] = res;
         return f.cpu.call(f.mem.r32(vtable + slot * 4), args);
@@ -408,6 +471,7 @@ int main() {
     test_ldap(f);
     test_wininet(f);
     test_crt(f);
+    test_longjmp_unwind(f);
     test_oleaut(f);
     test_shell(f);
     test_openmp_pmr(f);
