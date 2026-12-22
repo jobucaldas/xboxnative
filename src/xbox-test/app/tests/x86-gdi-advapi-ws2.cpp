@@ -47,7 +47,6 @@ int main() {
     Guest guest(mem, host, reg);
     guest.cur_teb = 0x1000;
     guest.register_all();
-    register_gdi_advapi_ws2(guest);
 
     Cpu cpu(mem, table);
     cpu.reg[ESP] = 0x3f000;
