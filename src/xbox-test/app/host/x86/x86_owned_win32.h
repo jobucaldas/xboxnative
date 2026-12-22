@@ -211,7 +211,7 @@ inline uint32_t format_wsprintf_w(Guest& g, Cpu& c) {
         if (pos < fmt.size() && fmt[pos] == u'.') { ++pos; precision = int(parse_num(pos)); }
         char length = 0;
         bool is64 = false;
-        if (pos < fmt.size() && (fmt[pos] == u'h' || fmt[pos] == u'l' || fmt[pos] == u'I')) {
+        if (pos < fmt.size() && (fmt[pos] == u'h' || fmt[pos] == u'l' || fmt[pos] == u'w' || fmt[pos] == u'I')) {
             length = char(fmt[pos++]);
             if (length == 'l' && pos < fmt.size() && fmt[pos] == u'l') { ++pos; is64 = true; }
             else if (length == 'I') {
@@ -223,11 +223,11 @@ inline uint32_t format_wsprintf_w(Guest& g, Cpu& c) {
         if (!type16) break;
         const char type = type16 < 0x80 ? char(type16) : '?';
         if ((length == 'h' && !std::strchr("cCdiouxXsS", type)) || (length == 'l' && !std::strchr("cCdiouxXsS", type)) ||
-            (length == 'I' && !std::strchr("diuoxX", type))) continue;
+            (length == 'w' && !std::strchr("cCsS", type)) || (length == 'I' && !std::strchr("diuoxX", type))) continue;
         if (type == 'c' || type == 'C') {
             const uint32_t ch = next();
             if ((length == 'h' || length == 'l') && ch == 0) continue;
-            const bool input_wide = length == 'l' || (length != 'h' && type == 'c');
+            const bool input_wide = length == 'l' || length == 'w' || (length != 'h' && type == 'c');
             std::u16string value;
             if (input_wide) value.push_back(char16_t(uint16_t(ch))); else value = widen_ansi(g, std::string(1, char(ch)));
             emit_field(out, value, width, left);
@@ -235,7 +235,7 @@ inline uint32_t format_wsprintf_w(Guest& g, Cpu& c) {
         }
         if (type == 's' || type == 'S') {
             const uint32_t ptr = next();
-            const bool is_wide = length == 'l' || (length != 'h' && type == 's');
+            const bool is_wide = length == 'l' || length == 'w' || (length != 'h' && type == 's');
             std::u16string value;
             if (ptr) {
                 const uint32_t cap = precision < 0 ? 2048u : std::min(2048u, uint32_t(precision));
@@ -250,7 +250,7 @@ inline uint32_t format_wsprintf_w(Guest& g, Cpu& c) {
                         if (!ch) break;
                         bytes.push_back(char(ch));
                     }
-                    value = widen_ansi(g, bytes);
+                    if (!bad_argument) value = widen_ansi(g, bytes);
                 }
             }
             if (precision >= 0 && value.size() > size_t(precision)) value.resize(size_t(precision));
@@ -337,7 +337,7 @@ inline bool resolve_path(Guest& g, const std::u16string& path, bool short_form, 
         i = end + 1;
         if (part.empty()) continue;
         if (part.find_first_of(u"*?") != std::u16string::npos) { error = 123; return false; }
-        if (!out.empty() && out.back() != u'\\') out.push_back(u'\\');
+        if (!out.empty() && out.back() != u'\\' && out.back() != u':') out.push_back(u'\\');
         if (part == u"." || part == u"..") { out += part; continue; }
         Host::FileCall q{Host::FileCall::Kind::FindFirstW}; q.path_w = out + part;
         if (!g.call_file(q)) { error = q.error ? q.error : 2; return false; }
@@ -407,6 +407,13 @@ inline void register_kernel32(Guest& g) {
     }
     // GlobalAlloc hands out heap blocks whose handle is their address; the lock count lives beside the heap per guest
     auto locks = std::make_shared<std::map<uint32_t, uint32_t>>();
+    if (auto it = g.reg.map.find({"kernel32.dll", "globalfree"}); it != g.reg.map.end()) {
+        auto orig = it->second.fn;
+        it->second.fn = [locks, orig](Cpu& c) -> uint32_t {
+            locks->erase(c.arg(0));
+            return orig(c);
+        };
+    }
     add_route(g, "kernel32.dll", "GlobalLock", Conv::Stdcall, 1, [locks](Guest& g, Cpu& c) -> uint32_t {
         const uint32_t h = c.arg(0);
         if (!live_block(g, h)) { locks->erase(h); g.set_last_error(kInvalidHandle); return 0; }
@@ -538,7 +545,7 @@ inline void register_kernel32(Guest& g) {
         std::u16string root;
         if (c.arg(0)) {
             if (!read_wide(g, c.arg(0), root, 32768)) { g.set_last_error(kNoAccess); return 0; }
-            if (root.empty() || root.back() != u'\\') { g.set_last_error(145); return 0; }  // ERROR_DIR_NOT_EMPTY, as for "C:"
+            if (root.empty() || root.back() != u'\\') { g.set_last_error(123); return 0; }  // ERROR_INVALID_NAME, as for "C:"
         }
         const struct { uint32_t pointer; uint64_t bytes; } outputs[] = {{c.arg(1), uint64_t(c.arg(2)) * 2}, {c.arg(3), 4}, {c.arg(4), 4}, {c.arg(5), 4}, {c.arg(6), uint64_t(c.arg(7)) * 2}};
         for (const auto& out : outputs) if (out.pointer && !writable(g, out.pointer, out.bytes)) { g.set_last_error(kNoAccess); return 0; }
@@ -829,8 +836,11 @@ inline void register_user32_windows(Guest& g) {
         const bool named = index == -8 || index == -10 || index == -12 || index == -14 || index == -16 || index == -18 || index == -20 ||
             index == -24 || index == -26 || index == -32 || index == -34;
         if (index < 0 && !named) { g.set_last_error(1413); return 0; }  // ERROR_INVALID_INDEX
+        const bool host_word = index >= 0 || index == -18 || index == -20 || index == -26 || index == -32;
+        if (!host_word) { g.set_last_error(kNotImplemented); return 0; }
         auto q = window_op(g, "GetClassLongW", {native_window(g, token), uintptr_t(int32_t(index))});
         if (!q.supported) { g.set_last_error(kNotImplemented); return 0; }
+        if (!q.result && q.last_error) g.set_last_error(q.last_error);
         return uint32_t(q.result);
     });
     // The system palette of this surface is the Windows 10 light theme: there is no host theme query behind it
@@ -849,7 +859,7 @@ inline void register_user32_windows(Guest& g) {
     // yet reported and QS_ALLPOSTMESSAGE any queued message; the high word is the part new since the last call
     add_route(g, "user32.dll", "GetQueueStatus", Conv::Stdcall, 1, [](Guest& g, Cpu& c) -> uint32_t {
         const uint32_t flags = c.arg(0);
-        if (flags & ~0x5ffu) { g.set_last_error(1004); return 0; }  // ERROR_INVALID_FLAGS
+        if (flags & ~0x1dffu) { g.set_last_error(1004); return 0; }  // ERROR_INVALID_FLAGS
         auto queue = g.host.thread_messages.find(current_thread(c));
         uint32_t current = 0, changed = 0;
         if (queue != g.host.thread_messages.end()) {
@@ -885,7 +895,7 @@ inline void register_user32_windows(Guest& g) {
     // No icon is ever drawn: the guest has no bitmap behind an icon handle
     add_route(g, "user32.dll", "DrawIconEx", Conv::Stdcall, 9, [](Guest& g, Cpu& c) -> uint32_t {
         if (c.arg(8) & ~0x1fu) { g.set_last_error(kInvalidParameter); return 0; }
-        if (!c.arg(3)) { g.set_last_error(1414); return 0; }  // ERROR_INVALID_CURSOR_HANDLE
+        if (!c.arg(3)) { g.set_last_error(1402); return 0; }  // ERROR_INVALID_CURSOR_HANDLE
         if (!c.arg(0)) { g.set_last_error(kInvalidHandle); return 0; }
         g.set_last_error(kNotSupported);
         return 0;
@@ -893,8 +903,8 @@ inline void register_user32_windows(Guest& g) {
     // Hooks run inside the native message loop, which the guest cannot enter, so none is installed and none can be removed
     add_route(g, "user32.dll", "SetWindowsHookExW", Conv::Stdcall, 4, [](Guest& g, Cpu& c) -> uint32_t {
         const int32_t kind = int32_t(c.arg(0));
-        if (kind < -1 || kind > 14) { g.set_last_error(1171); return 0; }  // ERROR_INVALID_HOOK_FILTER
-        if (!c.arg(1)) { g.set_last_error(1172); return 0; }  // ERROR_INVALID_FILTER_PROC
+        if (kind < -1 || kind > 14) { g.set_last_error(1426); return 0; }  // ERROR_INVALID_HOOK_FILTER
+        if (!c.arg(1)) { g.set_last_error(1427); return 0; }  // ERROR_INVALID_FILTER_PROC
         g.set_last_error(kNotSupported);
         return 0;
     });
@@ -930,14 +940,14 @@ inline void register_comdlg32(Guest& g) {
     add_route(g, "comdlg32.dll", "GetFileTitleW", Conv::Stdcall, 3, [](Guest& g, Cpu& c) -> uint32_t {
         const uint32_t capacity = c.arg(2) & 0xffffu;
         std::u16string name;
-        if (!c.arg(0) || !c.arg(1) || !read_wide(g, c.arg(0), name, 32768) || name.empty()) return 0xffffffffu;
+        if (!c.arg(0) || !read_wide(g, c.arg(0), name, 32768) || name.empty()) return 0xffffffffu;
         if (name.find_first_of(u"*[]") != std::u16string::npos) return 0xffffffffu;
         if (name.back() == u'\\' || name.back() == u'/' || name.back() == u':') return 0xffffffffu;
         const size_t separator = name.find_last_of(u"\\/:");
         const std::u16string file = separator == std::u16string::npos ? name : name.substr(separator + 1);
         const uint32_t needed = uint32_t(file.size() + 1);
         if (capacity < needed) return needed;
-        if (!put_wide(g, c.arg(1), file)) return 0xffffffffu;
+        if (!c.arg(1) || !put_wide(g, c.arg(1), file)) return 0xffffffffu;
         return 0;
     });
     // No dialog can be shown, so the request ends as a cancelled one: FALSE, ERROR_CANCELLED, and the OPENFILENAME is only

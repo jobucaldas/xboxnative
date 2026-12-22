@@ -168,6 +168,13 @@ int main() {
         CHECK(call(k, "GlobalLock", {h}) == 0 && error() == 6);
         CHECK(call(k, "GlobalUnlock", {h}) == 0 && error() == 6);
         CHECK(call(k, "GlobalFlags", {h}) == 0x8000 && error() == 6);
+        // Freeing a still-locked block must clear its lock count before address reuse
+        uint32_t h1 = call(k, "GlobalAlloc", {2, 64});
+        CHECK(call(k, "GlobalLock", {h1}) == h1 && call(k, "GlobalFlags", {h1}) == 1);
+        call(k, "GlobalFree", {h1});
+        uint32_t h2 = call(k, "GlobalAlloc", {2, 64});
+        CHECK(h2 == h1 && call(k, "GlobalFlags", {h2}) == 0);
+        call(k, "GlobalFree", {h2});
         CHECK(call(k, "GlobalLock", {0x1234}) == 0 && error() == 6);
         CHECK(call(k, "GlobalLock", {0}) == 0 && error() == 6);
     }
@@ -243,6 +250,13 @@ int main() {
         resolves(false, u"C:\\Windows\\..\\PROGRA~1", u"C:\\Windows\\..\\Program Files");  // dot segments are kept as written
         resolves(false, u"\\\\srv\\share\\DATA~1", u"\\\\srv\\share\\Data");
         CHECK(long_of(u"C:\\Nope") == 0 && error() == 2);
+        {
+            std::vector<std::u16string> seen;
+            auto prev = host.file_call;
+            host.file_call = [&](Host::FileCall& q) { if (q.kind == Host::FileCall::Kind::FindFirstW) seen.push_back(q.path_w); prev(q); };
+            CHECK(long_of(u"C:foo") == 0 && error() == 2 && !seen.empty() && seen.back() == u"C:foo");
+            host.file_call = prev;
+        }
         CHECK(long_of(u"Z:\\Anything") == 0 && error() == 3);
         CHECK(long_of(u"C:\\a*") == 0 && error() == 123 && long_of(u"C:\\a?b") == 0 && error() == 123);
         CHECK(long_of(u"") == 0 && error() == 3);
@@ -381,8 +395,8 @@ int main() {
         host.file_call = [](Host::FileCall& q) { q.succeeded = q.kind == Host::FileCall::Kind::DriveTypeW; q.value = q.path_w == u"C:\\" ? 3 : 1; };
         CHECK(call(k, "GetVolumeInformationW", {wide(u"C:\\"), label, 32, serial, comp, vflags, fs, 32}) == 0 && error() == 50 && mem.r32(serial) == 0x11111111);
         CHECK(call(k, "GetVolumeInformationW", {wide(u"Z:\\"), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 3);
-        CHECK(call(k, "GetVolumeInformationW", {wide(u"C:"), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 145);
-        CHECK(call(k, "GetVolumeInformationW", {wide(u""), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 145);
+        CHECK(call(k, "GetVolumeInformationW", {wide(u"C:"), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 123);
+        CHECK(call(k, "GetVolumeInformationW", {wide(u""), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 123);
         CHECK(call(k, "GetVolumeInformationW", {0, 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 50);  // the current volume exists
         CHECK(call(k, "GetVolumeInformationW", {kUnmapped, 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 998);
         CHECK(call(k, "GetVolumeInformationW", {wide(u"C:\\"), kReadOnly, 4, 0, 0, 0, 0, 0}) == 0 && error() == 998);
@@ -485,8 +499,10 @@ int main() {
         CHECK(call_with(true, u, "wsprintfW", {buf, wide(u"%s"), kUnmapped}) == 0 && error() == 998);
         CHECK(call_with(true, u, "wsprintfW", {buf, wide(u"%S"), kUnmapped}) == 0 && error() == 998);
         CHECK(call_with(true, u, "wsprintfW", {buf, wide(u"%s"), at_page_end(u"no end", false)}) == 0 && error() == 998);  // a string that runs off the mapping
+        CHECK(call_with(true, u, "wsprintfW", {buf, wide(u"%ws %wc"), wide(u"ok"), uint32_t('!')}) == 4 && guest.wstr(buf) == u"ok !");
         mem.write_bytes(kPageEnd - 6, "xxxxxx", 6);
-        CHECK(call_with(true, u, "wsprintfW", {buf, wide(u"%hs"), kPageEnd - 6}) == 0 && error() == 998);  // ANSI text with no terminator before the page end        freed(buf);
+        CHECK(call_with(true, u, "wsprintfW", {buf, wide(u"%hs"), kPageEnd - 6}) == 0 && error() == 998);  // ANSI text with no terminator before the page end
+        freed(buf);
     }
 
     // user32: CharLowerBuffW and CharUpperBuffW map in place, CharLowerW and CharUpperW map a character or a string
@@ -631,7 +647,7 @@ int main() {
         CHECK(call(u, "GetClassLongW", {w1, uint32_t(-99)}) == 0 && error() == 1413 && call(u, "GetClassLongW", {0x1234, uint32_t(-24)}) == 0 && error() == 1400);
         reset(); result = 0x77;
         CHECK(call(u, "GetClassLongW", {w1, uint32_t(-26)}) == 0x77 && names[0] == "GetClassLongW" && argv[0][0] == 0x11 && int32_t(argv[0][1]) == -26);
-        CHECK(call(u, "GetClassLongW", {w2, uint32_t(-24)}) == 0x77);  // a class the registry does not hold goes to the host
+        CHECK(call(u, "GetClassLongW", {w2, uint32_t(-24)}) == 0 && error() == 120);  // pointer class words never truncate host values
         supported = false; CHECK(call(u, "GetClassLongW", {w1, uint32_t(-26)}) == 0 && error() == 120);
         supported = true;
         host.window_call = nullptr;
@@ -674,12 +690,12 @@ int main() {
         CHECK(call(u, "PostThreadMessageW", {5, 0x401, 3, 4}) == 1 && call(u, "PostThreadMessageW", {5, 0x402, 5, 6}) == 1);
         auto& queue = guest.host.thread_messages[5];
         CHECK(queue.size() == 2 && queue[0].message == 0x401 && queue[0].wp == 3 && queue[0].lp == 4 && queue[1].message == 0x402);
-        CHECK(call(u, "GetQueueStatus", {0x1000}) == 0 && error() == 1004);
+        CHECK(call(u, "GetQueueStatus", {0x2000}) == 0 && error() == 1004);
+        CHECK(call(u, "GetQueueStatus", {0x1cff}) == ((0x8u << 16) | 0x8u));  // Win8+ QS_ALLINPUT (includes touch/pointer, not QS_ALLPOSTMESSAGE) is valid
         CHECK(call(u, "GetQueueStatus", {0x2}) == 0);  // mouse state is not tracked here
-        CHECK(call(u, "GetQueueStatus", {0x8}) == ((0x8u << 16) | 0x8u));
-        CHECK(call(u, "GetQueueStatus", {0x8}) == 0);  // reported once: no longer new, no longer unseen
+        CHECK(call(u, "GetQueueStatus", {0x8}) == 0);  // reported once by 0x1cff above: no longer new, no longer unseen
         CHECK(call(u, "GetQueueStatus", {0x100}) == 0x100);  // QS_ALLPOSTMESSAGE still counts the queued messages
-        queue.clear(); CHECK(call(u, "GetQueueStatus", {0x4ff}) == 0);
+        queue.clear(); CHECK(call(u, "GetQueueStatus", {0x1cff}) == 0);
         call(u, "PostThreadMessageW", {5, 0x403, 0, 0});
         CHECK(call(u, "GetQueueStatus", {0x108}) == ((0x108u << 16) | 0x108u));
         queue.clear();
@@ -719,13 +735,13 @@ int main() {
     {
         const char* u = "user32.dll";
         CHECK(call(u, "DrawIconEx", {0x100, 0, 0, 0x200, 16, 16, 0, 0, 3}) == 0 && error() == 50);
-        CHECK(call(u, "DrawIconEx", {0x100, 0, 0, 0, 16, 16, 0, 0, 3}) == 0 && error() == 1414);
+        CHECK(call(u, "DrawIconEx", {0x100, 0, 0, 0, 16, 16, 0, 0, 3}) == 0 && error() == 1402);
         CHECK(call(u, "DrawIconEx", {0, 0, 0, 0x200, 16, 16, 0, 0, 3}) == 0 && error() == 6);
         CHECK(call(u, "DrawIconEx", {0x100, 0, 0, 0x200, 16, 16, 0, 0, 0x20}) == 0 && error() == 87);
         CHECK(call(u, "SetWindowsHookExW", {2, 0x401000, 0, 5}) == 0 && error() == 50 && call(u, "SetWindowsHookExW", {uint32_t(-1), 0x401000, 0, 5}) == 0 && error() == 50);
         CHECK(call(u, "SetWindowsHookExW", {14, 0x401000, 0x400000, 0}) == 0 && error() == 50);
-        CHECK(call(u, "SetWindowsHookExW", {15, 0x401000, 0, 5}) == 0 && error() == 1171 && call(u, "SetWindowsHookExW", {uint32_t(-2), 0x401000, 0, 5}) == 0 && error() == 1171);
-        CHECK(call(u, "SetWindowsHookExW", {2, 0, 0, 5}) == 0 && error() == 1172);
+        CHECK(call(u, "SetWindowsHookExW", {15, 0x401000, 0, 5}) == 0 && error() == 1426 && call(u, "SetWindowsHookExW", {uint32_t(-2), 0x401000, 0, 5}) == 0 && error() == 1426);
+        CHECK(call(u, "SetWindowsHookExW", {2, 0, 0, 5}) == 0 && error() == 1427);
         CHECK(call(u, "UnhookWindowsHookEx", {0x1234}) == 0 && error() == 1404 && call(u, "UnhookWindowsHookEx", {0}) == 0 && error() == 1404);
     }
 
@@ -774,6 +790,7 @@ int main() {
         CHECK(run(u"C:\\dir\\file.txt", 0x10000 | 9) == 0);  // the size is a WORD
         CHECK(run(u"C:\\dir\\file.txt", 0x10000) == 9);
         for (const char16_t* bad : {u"", u"dir\\", u"dir/", u"C:", u"a*b", u"a[b", u"a]b"}) CHECK(run(bad, 260) == kNo);
+        CHECK(call(c, "GetFileTitleW", {wide(u"C:\\dir\\file.txt"), 0, 0}) == 9);
         CHECK(call(c, "GetFileTitleW", {0, title, 260}) == kNo && call(c, "GetFileTitleW", {wide(u"x"), 0, 260}) == kNo);
         CHECK(call(c, "GetFileTitleW", {kUnmapped, title, 260}) == kNo && call(c, "GetFileTitleW", {at_page_end(u"name", false), title, 260}) == kNo);
         CHECK(call(c, "GetFileTitleW", {wide(u"name"), kReadOnly, 260}) == kNo);
