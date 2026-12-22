@@ -32,6 +32,15 @@ struct GridStep {
     bool toHeader = false;    // Up on the first row: the focus moves to the header controls
 };
 
+// Smooth row scroll easing toward target row (dt clamped to 0.1 s by caller)
+inline double ease_scroll(double current, double target, double dt) {
+    const double clampedDt = dt > 0.1 ? 0.1 : (dt < 0.0 ? 0.0 : dt);
+    const double d = target - current;
+    if (d < 0.004 && d > -0.004) return target;
+    const double alpha = clampedDt * 14.0;
+    return current + d * (alpha > 1.0 ? 1.0 : alpha);
+}
+
 // First visible row after the selection moved: the selected row stays in view,
 // two rows are shown at a time.
 inline int scroll_top(int sel, int top, int cols) {

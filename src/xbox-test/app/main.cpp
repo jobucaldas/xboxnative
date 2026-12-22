@@ -27,6 +27,11 @@ extern "C" unsigned ZSTD_isError(size_t code);
 #include "queue_view.h"
 #include "list_nav.h"
 #include "detail_view.h"
+#include "cmd_parse.h"
+#include "account_flow.h"
+#include "overlay_menu.h"
+#include "action_state.h"
+#include "screen_input.h"
 #include "host/d3d12_diag.h"   // set_trace_requested: the LocalState\d3d12trace.txt probe
 #include "host/d3d12_sm_cap.h"
 #include "../uwph/display/gamepad.h"
@@ -229,7 +234,7 @@ static bool begin_qr(QrSession& q) {
     auto f = pb_parse(r.body); auto c = pb_get(f, 1), u = pb_get(f, 2), id = pb_get(f, 3), iv = pb_get(f, 4);
     if (!c || !u || !id) return false;
     q.clientId = c->u; q.url = u->s; q.requestId = id->s;
-    if (iv) { uint32_t b = (uint32_t)iv->u; float fl; memcpy(&fl, &b, 4); if (fl >= 1 && fl <= 30) q.interval = fl; }
+    if (iv) { uint32_t b = (uint32_t)iv->u; float fl; memcpy(&fl, &b, 4); if (account_flow::qr_interval_valid(fl)) q.interval = fl; }
     return true;
 }
 enum PollRes { POLL_WAIT, POLL_SCANNED, POLL_OK, POLL_FAIL };
@@ -964,7 +969,7 @@ static bool store_refresh(store::StoreKind k, store::StoreSession& s, std::strin
 }
 // A token that is missing, expired or within five minutes of expiring is refreshed first.
 static bool store_prepare(store::StoreKind k, store::StoreSession& s, std::string& err, int gen) {
-    const bool stale = s.accessToken.empty() || (s.expiresAt > 0 && s.expiresAt - epoch_now() < 300);
+    const bool stale = account_flow::is_session_stale(s.accessToken.empty(), s.expiresAt, epoch_now());
     if (!stale) return true;
     if (s.refreshToken.empty()) { err = "no refresh token"; return false; }
     return store_refresh(k, s, err, gen);
@@ -1116,7 +1121,10 @@ static std::atomic<int> g_switchViewReq{0};              // sidebar view entry t
 static std::string g_storeQrUrl, g_storeStatus, g_storeUserCode, g_storeAltHint;   // guarded by g_sm
 static std::mutex g_loginRunM;                           // one flow at a time
 // Steam's library load is done: show the library, unless the user has since opened another store's QR sign-in.
-static void steam_show_library() { if (g_screen.load() == S_LOGIN && g_loginStore.load() != store::StoreKind::Steam) return; g_screen = S_LIBRARY; }
+static void steam_show_library() {
+    if (!account_flow::steam_show_library_allowed(g_screen.load(), S_LOGIN, g_loginStore.load() == store::StoreKind::Steam)) return;
+    g_screen = S_LIBRARY;
+}
 static std::mutex g_codeM;
 static std::string g_pendingCode[4];                     // guarded by g_codeM: codes fed through cmd.txt
 static bool store_take_pending_code(store::StoreKind k, std::string& out) {
@@ -1186,6 +1194,19 @@ static void store_signin_thread(store::StoreKind kind, int gen) {
     store::StoreSession session;
     bool done = false;
     std::string err;
+    auto run_pair_login = [&](const std::string& signInUrl, const char* prompt, const char* signingMsg,
+                              const char* refusedLog, const char* refusedMsg, bool epicToggle, auto&& exchange) {
+        std::string code;
+        const int rr = pair_round(kind, signInUrl, prompt, code, epicToggle);
+        if (rr < 0) return -1;
+        if (rr == 0) return 0;
+        status(signingMsg);
+        if (exchange(code)) { done = true; return 1; }
+        logf("%s: %s", refusedLog, err.c_str());
+        status(refusedMsg);
+        sleep_ok(1500);
+        return 0;
+    };
     if (kind == store::StoreKind::Epic) {
         while (!done && !cancelled()) {
             if (!g_epicUsePairFallback.load()) {
@@ -1221,35 +1242,26 @@ static void store_signin_thread(store::StoreKind kind, int gen) {
                     Sleep(100);
                 }
             } else {
-                std::string code;
-                const int rr = pair_round(kind, store::epic::auth_code_login_url(), "Open the page on your phone, sign in, then send the code", code, true);
-                if (rr < 0) break;
-                if (rr == 0) continue;
-                status("Signing in to Epic Games...");
-                if (store::epic::exchange_auth_code(http_store, code, session, epoch_now(), err)) done = true;
-                else { logf("store: epic code refused: %s", err.c_str()); status("Epic Games refused that code. Starting over..."); sleep_ok(1500); }
+                const int pr = run_pair_login(store::epic::auth_code_login_url(), "Open the page on your phone, sign in, then send the code",
+                    "Signing in to Epic Games...", "store: epic code refused", "Epic Games refused that code. Starting over...", true,
+                    [&](const std::string& code) { return store::epic::exchange_auth_code(http_store, code, session, epoch_now(), err); });
+                if (pr < 0) break;
             }
         }
     } else if (kind == store::StoreKind::Gog) {
         while (!done && !cancelled()) {
-            std::string code;
-            const int rr = pair_round(kind, store::gog::login_url(), "Scan with your phone, sign in to GOG, then send the code", code, false);
-            if (rr < 0) break;
-            if (rr == 0) continue;
-            status("Signing in to GOG...");
-            if (store::gog::exchange_auth_code(http_store, code, session, epoch_now(), err)) done = true;
-            else { logf("store: gog code refused: %s", err.c_str()); status("GOG refused that code. Starting over..."); sleep_ok(1500); }
+            const int pr = run_pair_login(store::gog::login_url(), "Scan with your phone, sign in to GOG, then send the code",
+                "Signing in to GOG...", "store: gog code refused", "GOG refused that code. Starting over...", false,
+                [&](const std::string& code) { return store::gog::exchange_auth_code(http_store, code, session, epoch_now(), err); });
+            if (pr < 0) break;
         }
     } else if (kind == store::StoreKind::Amazon) {
         const store::amazon::AuthChallenge ch = store::amazon::make_auth_challenge();   // the PKCE verifier stays here, on the console
         while (!done && !cancelled()) {
-            std::string code;
-            const int rr = pair_round(kind, ch.loginUrl, "Scan with your phone, sign in to Amazon, then send the code", code, false);
-            if (rr < 0) break;
-            if (rr == 0) continue;
-            status("Signing in to Amazon Games...");
-            if (store::amazon::register_device(http_store, ch, code, session, epoch_now(), err)) done = true;
-            else { logf("store: amazon code refused: %s", err.c_str()); status("Amazon refused that code. Starting over..."); sleep_ok(1500); }
+            const int pr = run_pair_login(ch.loginUrl, "Scan with your phone, sign in to Amazon, then send the code",
+                "Signing in to Amazon Games...", "store: amazon code refused", "Amazon refused that code. Starting over...", false,
+                [&](const std::string& code) { return store::amazon::register_device(http_store, ch, code, session, epoch_now(), err); });
+            if (pr < 0) break;
         }
     }
     g_activeLogin = -1;
@@ -1283,11 +1295,12 @@ static void cancel_store_signin() {
 // or (Epic, GOG) completes a sign-in on its own. Amazon needs its flow open first: the PKCE
 // verifier that matches the code lives there. The code itself is never logged.
 static void store_feed_authcode(const std::string& arg) {
-    const size_t sp = arg.find(' ');
+    const auto parsed = account_flow::parse_authcode_arg(arg);
+    if (parsed.status == account_flow::AuthcodeStatus::bad_store) { logf("cmd.txt: authcode needs <epic|gog|amazon> <code_or_url>"); return; }
+    if (parsed.status == account_flow::AuthcodeStatus::empty_code) { logf("cmd.txt: authcode has no code"); return; }
     store::StoreKind k = store::StoreKind::Steam;
-    if (sp == std::string::npos || !store::store_from_id(arg.substr(0, sp), k) || !store_is_other(k)) { logf("cmd.txt: authcode needs <epic|gog|amazon> <code_or_url>"); return; }
-    std::string code(store::trim_input(std::string_view(arg).substr(sp + 1)));
-    if (code.empty()) { logf("cmd.txt: authcode has no code"); return; }
+    if (!store::store_from_id(parsed.storeId, k) || !store_is_other(k)) { logf("cmd.txt: authcode needs <epic|gog|amazon> <code_or_url>"); return; }
+    std::string code = parsed.code;
     logf("cmd.txt: authcode for %s (%zu chars, not logged)", store::store_id(k), code.size());
     if (g_activeLogin.load() == (int)k) { std::lock_guard<std::mutex> l(g_codeM); g_pendingCode[(int)k] = std::move(code); return; }
     if (k == store::StoreKind::Amazon) { logf("cmd.txt: authcode amazon ignored: open its QR sign-in first"); return; }
@@ -1340,35 +1353,27 @@ static void adopt_user_session(std::shared_ptr<CmSession> s) {
 }
 
 // ---- download queue (A on a game, or LocalState\autodownload.txt)
-static std::mutex g_dqm; static std::condition_variable g_dqcv; static std::deque<uint32_t> g_dq;
-static void enqueue_download(uint32_t appid) { { std::lock_guard<std::mutex> l(g_dqm); if (std::find(g_dq.begin(), g_dq.end(), appid) != g_dq.end()) return; g_dq.push_back(appid); } g_dqcv.notify_all(); logf("download queued: appid %u", appid); }
-static bool is_queued(uint32_t appid) { std::lock_guard<std::mutex> l(g_dqm); return std::find(g_dq.begin(), g_dq.end(), appid) != g_dq.end(); }
+static std::mutex g_dqm; static std::condition_variable g_dqcv; static action_state::QueueState g_queueState;
+static void enqueue_download(uint32_t appid) { { std::lock_guard<std::mutex> l(g_dqm); if (!g_queueState.enqueue(appid)) return; } g_dqcv.notify_all(); logf("download queued: appid %u", appid); }
+static bool is_queued(uint32_t appid) { std::lock_guard<std::mutex> l(g_dqm); return g_queueState.is_queued(appid); }
 // Install folders: one download or one delete (game_delete.h) at a time, never both,
 // because another app may share the folder and its marker must not appear while the
 // folder is removed. Both flags live under g_dqm, so popping a queued job and claiming
 // the folders is one step, and a delete only starts with nothing running or queued.
-static bool g_fsDownloading = false, g_fsDeleting = false;   // guarded by g_dqm
 static bool begin_download() {   // autodownload.txt path: wait out a running delete
     std::unique_lock<std::mutex> l(g_dqm);
-    while (g_fsDeleting && !g_quit) g_dqcv.wait_for(l, std::chrono::milliseconds(200));
-    if (g_quit) return false; g_fsDownloading = true; return true;
+    while (g_queueState.fsDeleting && !g_quit) g_dqcv.wait_for(l, std::chrono::milliseconds(200));
+    if (g_quit) return false; g_queueState.fsDownloading = true; return true;
 }
-static void end_download() { { std::lock_guard<std::mutex> l(g_dqm); g_fsDownloading = false; } g_dqcv.notify_all(); }
-static bool try_begin_delete() { std::lock_guard<std::mutex> l(g_dqm); if (g_fsDownloading || g_fsDeleting || !g_dq.empty()) return false; g_fsDeleting = true; return true; }
-static void end_delete() { { std::lock_guard<std::mutex> l(g_dqm); g_fsDeleting = false; } g_dqcv.notify_all(); }
-static bool deleting_now() { std::lock_guard<std::mutex> l(g_dqm); return g_fsDeleting; }
-static std::set<uint32_t> g_dqCancel;   // guarded by g_dqm: popped by the queue thread, cancelled before it started
+static void end_download() { { std::lock_guard<std::mutex> l(g_dqm); g_queueState.end_download(); } g_dqcv.notify_all(); }
+static bool try_begin_delete() { std::lock_guard<std::mutex> l(g_dqm); return g_queueState.try_begin_delete(); }
+static void end_delete() { { std::lock_guard<std::mutex> l(g_dqm); g_queueState.end_delete(); } g_dqcv.notify_all(); }
+static bool deleting_now() { std::lock_guard<std::mutex> l(g_dqm); return g_queueState.fsDeleting; }
 static bool cancel_queued(uint32_t appid) {   // A on the detail page: drop a job that has not started
     std::lock_guard<std::mutex> l(g_dqm);
-    auto it = std::find(g_dq.begin(), g_dq.end(), appid);
-    if (it != g_dq.end()) { g_dq.erase(it); return true; }
-    // A popped job consumes this token before download_app starts. Once the
-    // current job is already running, the caller sets g_dl.cancel directly;
-    // leaving a token behind would cancel the next reinstall of this app.
-    if (g_fsDownloading && !(g_dl.appid == appid && g_dl.state == 1)) g_dqCancel.insert(appid);
-    return false;
+    return g_queueState.cancel_queued(appid, g_dl.appid.load(), g_dl.state.load());
 }
-static bool take_queued_cancel(uint32_t appid) { std::lock_guard<std::mutex> l(g_dqm); return g_dqCancel.erase(appid) != 0; }
+static bool take_queued_cancel(uint32_t appid) { std::lock_guard<std::mutex> l(g_dqm); return g_queueState.take_queued_cancel(appid); }
 static std::atomic<int> g_dlSeq{0}; static std::atomic<uint32_t> g_dlLastApp{0}; static std::atomic<bool> g_dlLastOk{false};   // bumped when a queued download finishes (detail page refreshes, never launches)
 static std::shared_ptr<CmSession> g_cmAnon;
 static std::shared_ptr<CmSession> session_for_download() {
@@ -1414,8 +1419,8 @@ static void dl_thread() {
     }
     while (!g_quit) {
         uint32_t id = 0;
-        { std::unique_lock<std::mutex> l(g_dqm); g_dqcv.wait_for(l, std::chrono::milliseconds(500), [] { return (!g_dq.empty() && !g_fsDeleting) || g_quit; });
-          if (g_quit || g_dq.empty() || g_fsDeleting) continue; id = g_dq.front(); g_dq.pop_front(); g_fsDownloading = true; }
+        { std::unique_lock<std::mutex> l(g_dqm); g_dqcv.wait_for(l, std::chrono::milliseconds(500), [] { return (!g_queueState.dq.empty() && !g_queueState.fsDeleting) || g_quit; });
+          if (g_quit || !g_queueState.pop_next(id)) continue; }
         auto s = session_for_download(); if (!s) { g_dl.appid = id; g_dl.state = 3; dl_msg("Cannot reach Steam"); g_dlLastApp = id; g_dlLastOk = false; take_queued_cancel(id); end_download(); g_dlSeq++; continue; }
         bool dok = download_app(*s, id, take_queued_cancel(id)); end_download(); g_dlLastApp = id; g_dlLastOk = dok; g_dlSeq++;
     }
@@ -1611,12 +1616,12 @@ static void net_thread() {
                 // let the account popup offer Sign in (never force the QR screen)
                 g_steamRestore = 4; g_steamSignedIn = false; restorePending = false; refresh.clear(); access.clear();
                 set_status("Sign in to Steam");
-            } else if (++restoreAttempts >= 3) {
+            } else if (++restoreAttempts >= account_flow::kMaxRestoreAttempts) {
                 logf("session restore: giving up after %d attempts (eresult %d); library stays usable", restoreAttempts, er);
                 g_steamRestore = 3; restorePending = false;
             } else {
                 logf("session restore: transient failure (eresult %d %s), retry %d", er, err.c_str(), restoreAttempts);
-                for (int k = 0; k < (er == 84 ? 600 : 200) && !g_quit; k++) Sleep(100);   // then the next pass retries
+                for (int k = 0; k < account_flow::restore_retry_ticks(er) && !g_quit; k++) Sleep(100);   // then the next pass retries
             }
             if (restorePending) { Sleep(100); continue; }
         }
@@ -1630,7 +1635,7 @@ static void net_thread() {
             for (;;) {
                 for (int i = 0; i < (int)(q.interval * 10) && !g_refreshReq && !g_quit; i++) Sleep(100);
                 if (g_quit || g_refreshReq.exchange(false)) { logf("QR refresh requested"); break; }
-                if (now_s() - g_qrStart > 270) { logf("QR auto-refresh before expiry"); break; }
+                if (account_flow::qr_expired(now_s(), g_qrStart.load())) { logf("QR auto-refresh before expiry"); break; }
                 PollRes pr = poll_qr(q, refresh, access);
                 { std::lock_guard<std::mutex> l(g_sm); if (g_qrUrl != q.url) { g_qrUrl = q.url; g_qrStart = now_s(); g_qrGen++; } }
                 if (pr == POLL_SCANNED && !g_scanned) { g_scanned = true; set_status("Scanned - approve the sign-in on your phone"); logf("QR scanned, waiting for approval"); }
@@ -1824,7 +1829,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // (default focus, item 14). Nothing runs until A on an enabled row.
     std::vector<app_models::MoveTarget> collect_move_targets(const std::string& srcRoot, int skipIndex, const std::string& dirName, uint64_t bytes) {
         bool busy = false;
-        { std::lock_guard<std::mutex> l(g_dqm); busy = g_fsDownloading || g_fsDeleting || !g_dq.empty(); }
+        { std::lock_guard<std::mutex> l(g_dqm); busy = g_queueState.is_busy(); }
         return list_nav::move_targets(m_roots, skipIndex, srcRoot, dirName,
             [&](const storage_roots::Choice& dst) {
                 std::wstring dstDir = (dst.root.empty() ? g_dir : installs::ascii(dst.root)) + L"\\" + installs::ascii(dirName);
@@ -1869,9 +1874,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             m_moveMarkerSrc = installs::marker_path(g_dir, m_stActionApp);
             m_moveMarkerDst = m_moveMarkerSrc;   // the marker stays in LocalState; only its text changes
             // the marker text keeps installdir and bytes but names the new root
-            m_moveMarkerText = "app " + std::to_string(m_stActionApp) +
-                               (dst.root.empty() ? std::string() : " root " + dst.root) +
-                               " installdir " + ii.dir + "\nbytes " + std::to_string(ii.bytes) + "\n";
+            m_moveMarkerText = account_flow::move_marker_text(m_stActionApp, dst.root, ii.dir, ii.bytes);
         }
         m_move.running = true; m_move.cancel = false; m_move.failed = false; m_move.done = false;
         m_move.appid = m_stActionApp;
@@ -1952,14 +1955,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (g_screen != S_LIBRARY || t < next) return;
         next = t + 1.0;
         std::wstring path = g_dir + L"\\autotest.txt";
-        if (FILE* f = _wfopen(path.c_str(), L"rb")) {
-            char line[80]; unsigned count = 0;
-            while (fgets(line, sizeof line, f) && count < 64) {
-                if (std::string(line) == "down\n" || std::string(line) == "down\r\n" || std::string(line) == "down") {
-                    commands.push_back(GamepadButtons::DPadDown); ++count;
-                }
-            }
-            fclose(f);
+        std::string all;
+        if (read_file_s(path, all)) {
+            const unsigned count = cmd_parse::parse_autotest_downs(all);
+            for (unsigned i = 0; i < count; ++i) commands.push_back(GamepadButtons::DPadDown);
             if (!DeleteFileW(path.c_str())) { commands.clear(); logf("autotest: consume failed; no input"); }
             else logf("autotest: consumed file; queued %u explicit Down commands (legacy marker ignored)", count);
         }
@@ -2079,27 +2078,28 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // (title, store, developer, cover): the Steam depot download and Play paths key on an
     // appid these games do not have, so none of them can start from here. A says so.
     std::shared_ptr<Game> m_dStoreGame;
+    void reset_detail_overlays() {
+        m_dNote.clear(); m_dScroll = 0; m_dFocus = 0; m_dlWatch = 0;
+        launch_picker::close(m_pick);
+        m_sortOpen = false; m_sortFocus = 0; m_hdrFocus = -1; m_filtersOpen = false; m_filtersFocus = 0; m_searchOpen = false;
+        m_confirmLogout = false; m_logoutYes = false; m_accountsOpen = false; m_optOpen = false;
+        m_confirmDelete = false; m_delYes = false; m_cloudOpen = false; m_cloudFocus = 0;
+    }
     void open_store_detail(std::shared_ptr<Game> g, const char* via) {
         if (!g) return;
-        m_dStoreGame = g; m_dApp = 0; m_dName = g->name; m_dNote.clear(); m_dScroll = 0; m_dFocus = 0; m_dlWatch = 0;
-        launch_picker::close(m_pick);   // a picker left open belongs to the previous game
-        m_sortOpen = false; m_sortFocus = 0; m_hdrFocus = -1; m_filtersOpen = false; m_filtersFocus = 0; m_searchOpen = false;
-        m_confirmLogout = false; m_logoutYes = false; m_accountsOpen = false; m_optOpen = false; m_confirmDelete = false; m_cloudOpen = false;
+        m_dStoreGame = g; m_dApp = 0; m_dName = g->name;
+        reset_detail_overlays();
         g_screen = S_DETAIL; logf("detail: open %s game (%s)", store::store_id(g->store), via);
     }
     void open_detail(uint32_t id, const std::string& nm, const char* via) {
         m_dStoreGame.reset();
-        m_dApp = id; m_dName = app_models::display_title(id, nm); m_dNote.clear(); m_dScroll = 0; m_dInstT = -10; m_dBroken = false; m_confirmDelete = false; m_delYes = false; m_dlStartT = -1e9; m_dlWatch = 0;
-        launch_picker::close(m_pick);   // a picker left open belongs to the previous game
-        // header popups are closed with the screen (item 15: only one can be open)
-        m_sortOpen = false; m_sortFocus = 0; m_hdrFocus = -1; m_filtersOpen = false; m_filtersFocus = 0; m_searchOpen = false;
-        // After a restart that unloaded a failed game, its page says why (this session's launches show in the launch panel).
-        if (g_launch.phase == 0) { std::string why = launch_report::failure(read_bytes(g_dir + L"\\launch_result.json"), id); if (!why.empty()) m_dNote = "Last launch failed: " + why; }
+        m_dApp = id; m_dName = app_models::display_title(id, nm); m_dInstT = -10; m_dBroken = false; m_dlStartT = -1e9;
+        reset_detail_overlays();
+        if (g_launch.phase.load() == 0) { std::string why = launch_report::failure(read_bytes(g_dir + L"\\launch_result.json"), id); if (!why.empty()) m_dNote = "Last launch failed: " + why; }
         m_roots.clear(); m_rootSel = 0; m_rootKeep.clear(); m_rootUnavailable = false; refresh_roots("detail open");
-        m_optApp = 0;   // a fresh page: the run-option count is read again (a download may have cached appinfo)
+        m_optApp = 0;
         auto si = std::make_shared<StoreInfo>(); si->appid = id; si->want_depot = !read_install(id).installed; m_dSi = si; std::thread(store_worker, si).detach();
-        { InstallInfo ii = read_install(id); if (ii.installed && !g_demo) cloud_async(id, ii.folder, false); }   // status line: what the cloud holds
-        m_confirmLogout = false; m_logoutYes = false; m_accountsOpen = false; m_cloudOpen = false; m_cloudFocus = 0; m_dFocus = 0;
+        { InstallInfo ii = read_install(id); if (ii.installed && !g_demo) cloud_async(id, ii.folder, false); }
         g_screen = S_DETAIL; logf("detail: open appid=%u name='%s' via=%s", id, m_dName.c_str(), via);
     }
     void close_detail(const char* why) {
@@ -2199,13 +2199,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (kind == OptKind::kOptMove) {
             const int dsti = m_optDst[(size_t)m_optSel];
             if (dsti < 0 || dsti >= (int)m_roots.size()) return;
-            // the move job's source is the game's own drive, not the storage
-            // screen's focus: find it in the roots list
-            m_stSel = 0;
-            for (size_t i = 0; i < m_roots.size(); ++i) {
-                installs::Info ii = installs::read(g_dir, appid);
-                if (m_roots[i].root == ii.root) { m_stSel = (int)i; break; }
-            }
+            const installs::Info ii = installs::read(g_dir, appid);
+            m_stSel = (int)storage_roots::index_of(m_roots, ii.root);
             m_stActionApp = appid;
             m_stActionBytes = read_install(appid).bytes;
             storage_start_move((size_t)dsti, via);
@@ -2239,24 +2234,27 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (has(edge, GamepadButtons::DPadUp)) { ui_nav::accounts_move(m_accountsSel, n, false, x); logf("accounts: row %d/%d (%s)", m_accountsSel + 1, n + 2 + x, source); }
         else if (has(edge, GamepadButtons::DPadDown)) { ui_nav::accounts_move(m_accountsSel, n, true, x); logf("accounts: row %d/%d (%s)", m_accountsSel + 1, n + 2 + x, source); }
         else if (has(edge, GamepadButtons::A)) {
-            switch (ui_nav::accounts_activate(m_accountsSel, n, x)) {
-            case ui_nav::AccountAction::cancel: m_accountsOpen = false; logf("accounts: cancelled (%s)", source); break;
-            case ui_nav::AccountAction::steam:
-                m_accountsOpen = false;
-                if (g_steamSignedIn.load()) { m_confirmLogout = true; m_logoutYes = false; m_logoutStore = store::StoreKind::Steam; logf("accounts: log out -> confirmation sheet, focus on Cancel (%s)", source); }
-                else { g_loginStore = store::StoreKind::Steam; g_signInReq = true; logf("accounts: sign in -> QR screen (%s)", source); }
-                break;
-            case ui_nav::AccountAction::epic:
-            case ui_nav::AccountAction::gog:
-            case ui_nav::AccountAction::amazon: {
-                const auto act = ui_nav::accounts_activate(m_accountsSel, n, x);
-                const store::StoreKind k = act == ui_nav::AccountAction::epic ? store::StoreKind::Epic : act == ui_nav::AccountAction::gog ? store::StoreKind::Gog : store::StoreKind::Amazon;
-                m_accountsOpen = false;
-                if (store_signed_in(k)) { m_confirmLogout = true; m_logoutYes = false; m_logoutStore = k; logf("accounts: %s log out -> confirmation sheet, focus on Cancel (%s)", store::store_id(k), source); }
-                else if (sign_in_available(k)) { begin_signin(k); logf("accounts: %s sign in -> QR screen (%s)", store::store_id(k), source); }
-                else logf("accounts: %s is still connecting (%s)", store::store_id(k), source);
-                break;
-            }
+            const auto act = ui_nav::accounts_activate(m_accountsSel, n, x);
+            const auto target = act == ui_nav::AccountAction::cancel ? account_flow::AccountTarget::cancel
+                              : act == ui_nav::AccountAction::steam ? account_flow::AccountTarget::steam
+                              : (act == ui_nav::AccountAction::epic || act == ui_nav::AccountAction::gog || act == ui_nav::AccountAction::amazon)
+                                    ? account_flow::AccountTarget::other_store
+                                    : account_flow::AccountTarget::info;
+            const store::StoreKind k = act == ui_nav::AccountAction::epic ? store::StoreKind::Epic
+                                     : act == ui_nav::AccountAction::gog ? store::StoreKind::Gog
+                                     : store::StoreKind::Amazon;
+            const auto out = account_flow::resolve_account_click(
+                target, g_steamSignedIn.load(),
+                target == account_flow::AccountTarget::other_store && store_signed_in(k),
+                target == account_flow::AccountTarget::other_store && sign_in_available(k));
+            if (out != account_flow::AccountOutcome::info_only) m_accountsOpen = false;
+            switch (out) {
+            case account_flow::AccountOutcome::cancel: logf("accounts: cancelled (%s)", source); break;
+            case account_flow::AccountOutcome::steam_sign_out: m_confirmLogout = true; m_logoutYes = false; m_logoutStore = store::StoreKind::Steam; logf("accounts: log out -> confirmation sheet, focus on Cancel (%s)", source); break;
+            case account_flow::AccountOutcome::steam_sign_in: g_loginStore = store::StoreKind::Steam; g_signInReq = true; logf("accounts: sign in -> QR screen (%s)", source); break;
+            case account_flow::AccountOutcome::store_sign_out: m_confirmLogout = true; m_logoutYes = false; m_logoutStore = k; logf("accounts: %s log out -> confirmation sheet, focus on Cancel (%s)", store::store_id(k), source); break;
+            case account_flow::AccountOutcome::store_sign_in: begin_signin(k); logf("accounts: %s sign in -> QR screen (%s)", store::store_id(k), source); break;
+            case account_flow::AccountOutcome::store_connecting: logf("accounts: %s is still connecting (%s)", store::store_id(k), source); break;
             default: logf("accounts: row %d is information only (%s)", m_accountsSel, source); break;
             }
         }
@@ -2304,23 +2302,26 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         v.sel = m_accountsSel;
         ui_launcher::draw_accounts_sheet(c, g_font, v);
     }
+    static void draw_action_sheet_vm(ui::Canvas& c, const std::string& title, const std::string& subtitle,
+                                     const std::vector<std::string>& labels, const std::vector<std::string>& reasons, int sel) {
+        static std::vector<const char*> labelPtrs, reasonPtrs;
+        labelPtrs.clear(); reasonPtrs.clear();
+        for (const std::string& l : labels) labelPtrs.push_back(l.c_str());
+        for (const std::string& r : reasons) reasonPtrs.push_back(r.c_str());
+        ui_launcher::ActionSheetVM a;
+        a.title = title.c_str(); a.subtitle = subtitle.c_str();
+        a.labels = labelPtrs.data(); a.reasons = reasonPtrs.data();
+        a.n = (int)labelPtrs.size(); a.sel = sel;
+        ui_launcher::draw_action_sheet(c, g_font, a);
+    }
     // The shared sheet fill (draw side): title = game name, subtitle = size
     // and drive when installed, else the library's only line.
     void draw_options(ui::Canvas& c) {
-        ui_launcher::ActionSheetVM a;
         static std::string aTitle, aSubtitle;
-        static std::vector<const char*> labelPtrs, reasonPtrs;
         aTitle = app_models::clipped_title(m_optGame, m_optName, 36);
         InstallInfo ii = read_install(m_optGame);
         aSubtitle = app_models::options_sheet_subtitle(ii.installed, ii.bytes, ii.root, m_roots);
-        labelPtrs.clear(); reasonPtrs.clear();
-        for (const std::string& l : m_optLabels) labelPtrs.push_back(l.c_str());
-        for (const std::string& r : m_optReasons) reasonPtrs.push_back(r.c_str());
-        a.title = aTitle.c_str(); a.subtitle = aSubtitle.c_str();
-        a.labels = labelPtrs.data(); a.reasons = reasonPtrs.data();
-        a.n = (int)labelPtrs.size();
-        a.sel = m_optSel;
-        ui_launcher::draw_action_sheet(c, g_font, a);
+        draw_action_sheet_vm(c, aTitle, aSubtitle, m_optLabels, m_optReasons, m_optSel);
     }
     // ---- storage screen (item 22): the focused drive's installed-games list
     // Games installed under the focused root: appid -> (dir, root, bytes) from
@@ -2352,7 +2353,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     void detail_delete(const char* via) {     // X: ask to delete an installed game
         m_dInst = read_install(m_dApp); m_dInstT = now_s();
         if (!m_dInst.installed || deleting_mine()) return;
-        if (detail_view::launch_active(g_launch.phase.load()) || play_runtime::observed.load(std::memory_order_acquire) != nullptr) { m_dNote = "A game was started: reopen the app to delete."; return; }
+        const char* ref = action_state::detail_delete_refusal(
+            m_dInst.installed, deleting_mine(), detail_view::launch_active(g_launch.phase.load()),
+            play_runtime::observed.load(std::memory_order_acquire) != nullptr);
+        if (*ref) { m_dNote = ref; return; }
         m_delKind = delete_kind_for(m_dApp, m_dInst.dir, m_dInst.root); m_dNote.clear(); m_confirmDelete = true; logf("detail: delete asked appid=%u (%s)", m_dApp, via);
     }
     void detail_delete_confirm(const char* via) {
@@ -2363,92 +2367,61 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     void detail_cloud(const char* via, steam_cloud::Prefer prefer = steam_cloud::Prefer::Auto) {      // Y: sync; LB/RB after a conflict: use the cloud / this console's copy
         m_dInst = read_install(m_dApp); m_dInstT = now_s();
         if (!m_dInst.installed || g_demo) return;
-        if (cloud_blocked()) { m_dNote = "A game was started: reopen the app to sync cloud saves."; return; }
+        const char* ref = action_state::detail_cloud_refusal(m_dInst.installed, g_demo.load(), cloud_blocked(), g_cloudBusy.load());
+        if (*ref) { m_dNote = ref; return; }
         if (g_cloudBusy) { logf("detail: Y ignored, cloud pass already running"); return; }
         m_dNote.clear(); logf("detail: cloud sync asked appid=%u (%s)", m_dApp, via);
         cloud_async(m_dApp, m_dInst.folder, true, prefer);
     }
     void detail_action(const char* via) {   // A: Install, Play, or cancel a download at once
-        if (detail_view::launch_active(g_launch.phase.load())) { logf("detail: A ignored, launch attempt running"); return; }
-        m_dInst = read_install(m_dApp);
-        if (deleting_mine()) { logf("detail: A ignored, delete running"); return; }
-        // a running or queued download is cancelled first, broken install or
-        // not: A never queues a second download over one already going
-        if (dl_is_mine() || is_queued(m_dApp)) {
-            detail_input::State st;
-            st.installed = m_dInst.installed;
-            st.download = dl_is_mine() ? detail_input::Download::running : detail_input::Download::queued;
-            st.sinceStart = now_s() - m_dlStartT;
-            switch (detail_input::press_a(st)) {
-            case detail_input::Action::ignore:   // the press that started the install cannot also cancel it
-                logf("detail: A ignored, %.2f s after the install started (%s)", st.sinceStart, via); return;
-            case detail_input::Action::cancel:   // the same cleanup as any other cancelled download (steamdl.h fail())
-                m_dlWatch = 0;
-                if (st.download == detail_input::Download::running) { g_dl.cancel = true; logf("detail: download cancel requested (A, %s)", via); }
-                else {
-                    bool dropped = cancel_queued(m_dApp);
-                    if (!dropped && g_dl.appid == m_dApp && g_dl.state == 1) g_dl.cancel = true;   // the queue started it meanwhile
-                    logf("detail: queued download cancel (A, %s): %s", via, dropped ? "dropped from the queue" : "already started, cancel requested");
-                }
-                return;
-            default: break;
-            }
-        }
-        // a marker with no payload behind it is not playable: A reinstalls (the
-        // status row says the install is broken), it never starts a launch
-        if (m_dInst.installed && installs::health_of(g_dir, m_dInst) != installs::Health::ok) {
-            m_dNote.clear(); logf("detail: A on a broken install appid=%u (%s) -> reinstall", m_dApp, via);
-            if (g_demo) { m_dNote = "Demo list: installing is disabled."; return; }
-            if (deleting_now()) { m_dNote = "Wait for the delete to finish."; return; }
-            refresh_roots("reinstall");
-            if (m_rootUnavailable) { m_dNote = "The selected install drive is not connected."; return; }
-            const storage_roots::Choice& where = m_roots[m_rootSel];
-            if (where.freeBytes < (64ull << 20)) { m_dNote = storage_roots::refusal_text(where, m_roots, m_rootSel); return; }
-            set_install_root(m_dApp, where.root);
-            // the stale marker would keep its drive (download_app reads the
-            // marker before the chosen root): remove it, the payload it named
-            // is gone, and the download records itself fresh (begin_partial)
-            if (!installs::clear_marker(g_dir, m_dApp)) { m_dNote = "Cannot clear the broken install record (file in use?)"; return; }
-            m_dInst.installed = false; m_dBroken = false; m_dInstT = -10;
-            m_dlStartT = now_s(); m_dlWatch = m_dApp; m_dlWatchSeq = g_dlSeq;
-            logf("detail: reinstall pressed appid=%u (%s) to %s", m_dApp, via, storage_roots::label(where).c_str()); enqueue_download(m_dApp);
-            return;
-        }
-        detail_input::State st;
-        st.installed = m_dInst.installed;
-        st.download = dl_is_mine() ? detail_input::Download::running : is_queued(m_dApp) ? detail_input::Download::queued : detail_input::Download::none;
-        st.sinceStart = now_s() - m_dlStartT;
-        switch (detail_input::press_a(st)) {
-        case detail_input::Action::ignore:   // the press that started the install cannot also cancel it
-            logf("detail: A ignored, %.2f s after the install started (%s)", st.sinceStart, via); return;
-        case detail_input::Action::cancel:   // the same cleanup as any other cancelled download (steamdl.h fail())
+        const bool launchAct = detail_view::launch_active(g_launch.phase.load());
+        if (!launchAct) m_dInst = read_install(m_dApp);
+        const bool delMine = deleting_mine();
+        const bool dlRun = dl_is_mine();
+        const bool dlQue = is_queued(m_dApp);
+        const bool healthOk = !m_dInst.installed || installs::health_of(g_dir, m_dInst) == installs::Health::ok;
+        const double sinceStart = now_s() - m_dlStartT;
+        const auto kind = action_state::classify_detail_action(launchAct, delMine, m_dInst.installed, healthOk, dlRun, dlQue, sinceStart);
+        switch (kind) {
+        case action_state::DetailActionKind::ignore_launch: logf("detail: A ignored, launch attempt running"); return;
+        case action_state::DetailActionKind::ignore_delete: logf("detail: A ignored, delete running"); return;
+        case action_state::DetailActionKind::ignore_guard: logf("detail: A ignored, %.2f s after the install started (%s)", sinceStart, via); return;
+        case action_state::DetailActionKind::cancel_running:
+            m_dlWatch = 0; g_dl.cancel = true; logf("detail: download cancel requested (A, %s)", via); return;
+        case action_state::DetailActionKind::cancel_queued: {
             m_dlWatch = 0;
-            if (st.download == detail_input::Download::running) { g_dl.cancel = true; logf("detail: download cancel requested (A, %s)", via); }
-            else {
-                bool dropped = cancel_queued(m_dApp);
-                if (!dropped && g_dl.appid == m_dApp && g_dl.state == 1) g_dl.cancel = true;   // the queue started it meanwhile
-                logf("detail: queued download cancel (A, %s): %s", via, dropped ? "dropped from the queue" : "already started, cancel requested");
-            }
+            bool dropped = cancel_queued(m_dApp);
+            if (!dropped && g_dl.appid.load() == m_dApp && g_dl.state.load() == 1) g_dl.cancel = true;
+            logf("detail: queued download cancel (A, %s): %s", via, dropped ? "dropped from the queue" : "already started, cancel requested");
             return;
-        case detail_input::Action::play:
-            m_dNote.clear(); detail_play(via); return;
-        case detail_input::Action::install:
-        case detail_input::Action::back:
-            break;
         }
-        if (g_demo) { m_dNote = "Demo list: installing is disabled."; return; }
-        if (deleting_now()) { m_dNote = "Wait for the delete to finish."; return; }
-        refresh_roots("install");
-        if (m_rootUnavailable) { m_dNote = "The selected install drive is not connected."; return; }
+        case action_state::DetailActionKind::play: m_dNote.clear(); detail_play(via); return;
+        case action_state::DetailActionKind::reinstall:
+        case action_state::DetailActionKind::install: break;
+        }
+        const bool reinstall = kind == action_state::DetailActionKind::reinstall;
+        if (reinstall) { m_dNote.clear(); logf("detail: A on a broken install appid=%u (%s) -> reinstall", m_dApp, via); }
+        auto pre = action_state::preflight_install(g_demo.load(), deleting_now());
+        if (pre != action_state::InstallRefusal::ok) { m_dNote = action_state::install_refusal_note(pre); return; }
+        refresh_roots(reinstall ? "reinstall" : "install");
+        const uint64_t freeBytes = m_rootSel < m_roots.size() ? m_roots[m_rootSel].freeBytes : 0;
+        pre = action_state::preflight_root(m_rootUnavailable, freeBytes);
+        if (pre == action_state::InstallRefusal::root_unavailable) { m_dNote = action_state::install_refusal_note(pre); return; }
         const storage_roots::Choice& where = m_roots[m_rootSel];
-        if (where.freeBytes < (64ull << 20)) {
+        if (pre == action_state::InstallRefusal::low_space) {
             m_dNote = storage_roots::refusal_text(where, m_roots, m_rootSel);
-            std::string one = m_dNote; for (auto& ch : one) if (ch == '\n') ch = ' ';
-            logf("detail: Install refused appid=%u, %s", m_dApp, one.c_str()); return;
+            if (!reinstall) { std::string one = m_dNote; for (auto& ch : one) if (ch == '\n') ch = ' '; logf("detail: Install refused appid=%u, %s", m_dApp, one.c_str()); }
+            return;
         }
         set_install_root(m_dApp, where.root);
-        m_dlStartT = now_s(); m_dlWatch = m_dApp; m_dlWatchSeq = g_dlSeq; m_dNote.clear();
-        logf("detail: Install pressed appid=%u (%s) to %s - no launch when it finishes", m_dApp, via, storage_roots::label(where).c_str()); enqueue_download(m_dApp);
+        if (reinstall) {
+            if (!installs::clear_marker(g_dir, m_dApp)) { m_dNote = "Cannot clear the broken install record (file in use?)"; return; }
+            m_dInst.installed = false; m_dBroken = false; m_dInstT = -10;
+        } else m_dNote.clear();
+        m_dlStartT = now_s(); m_dlWatch = m_dApp; m_dlWatchSeq = g_dlSeq.load();
+        logf("detail: %s pressed appid=%u (%s) to %s%s", reinstall ? "reinstall" : "Install", m_dApp, via,
+             storage_roots::label(where).c_str(), reinstall ? "" : " - no launch when it finishes");
+        enqueue_download(m_dApp);
     }
     void detail_back(const char* via) {         // B: back to the library; a download keeps running in the background
         m_dlWatch = 0;
@@ -2486,18 +2459,23 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     // View+Menu would otherwise open the guide mid-game).
     uint16_t m_scriptedButtons=0;   // gpad's held XINPUT mask this tick (PollGuestControllers)
     static GamepadButtons guide_buttons(uint16_t xinput) {
-        struct Map { uint16_t bit; GamepadButtons button; };
-        static const Map map[]={
-            {gpad::BTN_DPAD_UP,GamepadButtons::DPadUp},{gpad::BTN_DPAD_DOWN,GamepadButtons::DPadDown},
-            {gpad::BTN_DPAD_LEFT,GamepadButtons::DPadLeft},{gpad::BTN_DPAD_RIGHT,GamepadButtons::DPadRight},
-            {gpad::BTN_START,GamepadButtons::Menu},{gpad::BTN_BACK,GamepadButtons::View},
-            {gpad::BTN_LB,GamepadButtons::LeftShoulder},{gpad::BTN_RB,GamepadButtons::RightShoulder},
-            {gpad::BTN_LSTICK,GamepadButtons::LeftThumbstick},{gpad::BTN_RSTICK,GamepadButtons::RightThumbstick},
-            {gpad::BTN_A,GamepadButtons::A},{gpad::BTN_B,GamepadButtons::B},
-            {gpad::BTN_X,GamepadButtons::X},{gpad::BTN_Y,GamepadButtons::Y}};
-        GamepadButtons out=GamepadButtons::None;
-        for(const Map& m:map)if(xinput&m.bit)out=out|m.button;
-        return out;
+        static const overlay_menu::PadMaskEntry map[] = {
+            {gpad::BTN_DPAD_UP, (uint32_t)GamepadButtons::DPadUp},
+            {gpad::BTN_DPAD_DOWN, (uint32_t)GamepadButtons::DPadDown},
+            {gpad::BTN_DPAD_LEFT, (uint32_t)GamepadButtons::DPadLeft},
+            {gpad::BTN_DPAD_RIGHT, (uint32_t)GamepadButtons::DPadRight},
+            {gpad::BTN_START, (uint32_t)GamepadButtons::Menu},
+            {gpad::BTN_BACK, (uint32_t)GamepadButtons::View},
+            {gpad::BTN_LB, (uint32_t)GamepadButtons::LeftShoulder},
+            {gpad::BTN_RB, (uint32_t)GamepadButtons::RightShoulder},
+            {gpad::BTN_LSTICK, (uint32_t)GamepadButtons::LeftThumbstick},
+            {gpad::BTN_RSTICK, (uint32_t)GamepadButtons::RightThumbstick},
+            {gpad::BTN_A, (uint32_t)GamepadButtons::A},
+            {gpad::BTN_B, (uint32_t)GamepadButtons::B},
+            {gpad::BTN_X, (uint32_t)GamepadButtons::X},
+            {gpad::BTN_Y, (uint32_t)GamepadButtons::Y},
+        };
+        return static_cast<GamepadButtons>(overlay_menu::xinput_to_mask(xinput, map, sizeof(map) / sizeof(map[0])));
     }
     // What guest_menu reads as the pad: the physical reading, plus scripted
     // presses only while the guide is open or the guest is dead (see above).
@@ -2546,25 +2524,18 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // guide stays open: there is nothing to resume); the block/unblock
         // dance above stays harmless (the game runs no code), so it is left
         // shared.
-        if(guest_overlay::guestDead.load(std::memory_order_acquire)) {
+        if (guest_overlay::guestDead.load(std::memory_order_acquire)) {
             using guest_watchdog::GuideAction;
-            const bool open=guest_overlay::menuOpen.load(std::memory_order_acquire);
-            int row=guest_overlay::selection.load(std::memory_order_acquire);
-            // The guide model below speaks Home rows only (Resume/Quit/Force
-            // quit). If the guest died with the guide open on another tab
-            // (Achievements, Settings), snap it back: a "select" there would
-            // map to the wrong command (a Settings row instead of the kill).
-            if(open&&guest_overlay::ui_guideTab.load()!=0) {
-                guest_overlay::ui_guideTab=0;
-                guest_overlay::achTop=0;
-                row=guest_watchdog::kForceQuitRow;   // the dead-open focus
-                guest_overlay::selection=row;
-            }
-            if(row<0||row>=guest_watchdog::kHomeRows)row=0;   // atomics out of range: re-clamp before the model reads them
-            const auto s=guest_watchdog::guide_step(true,open,row,
-                pressed(combo),
-                pressed(GamepadButtons::DPadUp),pressed(GamepadButtons::DPadDown),
-                pressed(GamepadButtons::A),pressed(GamepadButtons::B));
+            const bool open = guest_overlay::menuOpen.load(std::memory_order_acquire);
+            const auto prep = overlay_menu::prepare_dead_home_row(
+                open, guest_overlay::ui_guideTab.load(),
+                guest_overlay::selection.load(std::memory_order_acquire),
+                guest_watchdog::kHomeRows, guest_watchdog::kForceQuitRow);
+            if (prep.resetTab) { guest_overlay::ui_guideTab = 0; guest_overlay::achTop = 0; guest_overlay::selection = prep.row; }
+            const auto s = guest_watchdog::guide_step(
+                true, open, prep.row, pressed(combo),
+                pressed(GamepadButtons::DPadUp), pressed(GamepadButtons::DPadDown),
+                pressed(GamepadButtons::A), pressed(GamepadButtons::B));
             if(s.action!=GuideAction::none)logf("%s",guest_watchdog::guide_action_line(s.action).c_str());
             switch(s.action) {
             case GuideAction::toggle:
@@ -2596,15 +2567,18 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             // activates, B closes. D-pad left/right also switch tabs unless
             // the focused row uses them (the Settings toggles flip in place).
             using ui_guide::Button;
-            const bool rowUsesLeftRight=guest_overlay::ui_guideTab.load()==2;
-            if(pressed(GamepadButtons::DPadUp))guest_overlay::guide_press(Button::Up,rowUsesLeftRight);
-            else if(pressed(GamepadButtons::DPadDown))guest_overlay::guide_press(Button::Down,rowUsesLeftRight);
-            else if(pressed(GamepadButtons::LeftShoulder))guest_overlay::guide_press(Button::LB,rowUsesLeftRight);
-            else if(pressed(GamepadButtons::RightShoulder))guest_overlay::guide_press(Button::RB,rowUsesLeftRight);
-            else if(pressed(GamepadButtons::DPadLeft))guest_overlay::guide_press(Button::Left,rowUsesLeftRight);
-            else if(pressed(GamepadButtons::DPadRight))guest_overlay::guide_press(Button::Right,rowUsesLeftRight);
-            else if(pressed(GamepadButtons::A))menu_command("select","controller");
-            else if(pressed(GamepadButtons::B))menu_command("toggle","controller");
+            const bool rowUsesLeftRight = guest_overlay::ui_guideTab.load() == 2;
+            const struct { GamepadButtons key; Button btn; } nav[] = {
+                {GamepadButtons::DPadUp, Button::Up}, {GamepadButtons::DPadDown, Button::Down},
+                {GamepadButtons::LeftShoulder, Button::LB}, {GamepadButtons::RightShoulder, Button::RB},
+                {GamepadButtons::DPadLeft, Button::Left}, {GamepadButtons::DPadRight, Button::Right},
+            };
+            bool handled = false;
+            for (const auto& entry : nav) {
+                if (pressed(entry.key)) { guest_overlay::guide_press(entry.btn, rowUsesLeftRight); handled = true; break; }
+            }
+            if (!handled && pressed(GamepadButtons::A)) menu_command("select", "controller");
+            else if (!handled && pressed(GamepadButtons::B)) menu_command("toggle", "controller");
         }
         m_menuPrev=b;
         guide_log();
@@ -2640,58 +2614,43 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         for(auto& x:m_frameWindow){v.push_back(x.frameMs);ats.push_back(x.atMs);present+=x.presentMs;}
         present_pacing::SampleStats fr=present_pacing::sample_stats(std::move(v));
         present_pacing::IntervalStats pi=present_pacing::interval_stats(ats);
-        logf("frames: n=%u avg=%.1fms p50=%.1f p99=%.1f max=%.1f >25ms=%u >50ms=%u present_avg=%.1fms present_int n=%u avg=%.1fms p50=%.1f p99=%.1f >25ms=%u resizes=%u (last %ux%u count=%u hr=0x%08lx)",fr.n,fr.avg,
-             fr.p50,fr.p99,fr.max,fr.over25,fr.over50,present/fr.n,
-             pi.n,pi.avg,pi.p50,pi.p99,pi.over25,
-             guest_overlay::resizes.load(),guest_overlay::lastResizeW.load(),guest_overlay::lastResizeH.load(),guest_overlay::lastResizeCount.load(),(unsigned long)guest_overlay::lastResizeHr.load());
+        const overlay_menu::FrameSummaryArgs args{
+            fr.n, fr.avg, fr.p50, fr.p99, fr.max, fr.over25, fr.over50, present / fr.n,
+            pi.n, pi.avg, pi.p50, pi.p99, pi.over25,
+            guest_overlay::resizes.load(), guest_overlay::lastResizeW.load(),
+            guest_overlay::lastResizeH.load(), guest_overlay::lastResizeCount.load(),
+            (unsigned long)guest_overlay::lastResizeHr.load()};
+        logf("%s", overlay_menu::format_frame_summary(args).c_str());
         m_frameWindow.clear();
     }
     void menu_command(const std::string& c,const char* via) {
         using namespace guest_overlay;
-        // The menu only opens where it can be drawn: blocking the pad behind an
-        // invisible menu would leave the game with a dead controller. The
-        // watchdog's dead state lifts this: the card is drawn by the launcher
-        // itself (draw_guest_dead), never by a guest present, so `drawable`
-        // (latched from guest presents) says nothing about the dead state.
         const bool dead=guestDead.load(std::memory_order_acquire);
-        if(c=="toggle"&&!menuOpen&&!drawable&&!dead){logf("overlay: menu unavailable (present hooks or back-buffer format unsupported) (%s)",via);return;}
-        if(c=="toggle"){if(busy)return;menuOpen=!menuOpen;guest_overlay::ui_guideTab=0;
-                        // Opening while dead focuses Force quit (bugbot
-                        // r4559524001): the player's one-press kill. Alive,
-                        // the old focus (Resume, row 0) is kept.
-                        selection=menuOpen&&dead?(int)guest_overlay::Item::ForceQuit:0;
-                        guest_overlay::achTop=0;
-                        if(menuOpen)block_input(true);logf("overlay: menu %s (Home)%s",menuOpen?"opened":"closed",dead?" (guest dead)":"");return;}
-        // Turning the FPS counter off can strand the selection on the graph
-        // row (Settings row 1), which disappears; re-clamp into range.
-        auto reclamp=[this](bool on){ if(!on&&ui_guideTab.load()==2&&selection.load()>0)selection=0; };
-        // `selection` is the active tab's focused row (guide_press keeps the
-        // atomics in sync); map it to the tab's commands.
-        const int tab=ui_guideTab.load(),row=selection.load();
-        const char* names[3][2]={{"Resume","Quit game"},{"",""},{"FPS counter","Frame-time graph"}};
-        const char* name=tab<3&&row<2?names[tab][row]:"";
-        if(busy)return;
-        // cmd.txt synthetic commands (gquit/gforce/gfps) act without selection.
-        if(c=="quit"||c=="force"){menuOpen=true;}
-        if(c=="quit"){quit_game(via);return;}
-        if(c=="force"){force_quit();return;}
-        if(c=="fps"){fpsOn=!fpsOn;write_text(g_dir+L"\\overlay.txt",fpsOn?"fps=1\n":"fps=0\n");logf("overlay: FPS counter now %s",fpsOn?"on":"off");reclamp(fpsOn);return;}
-        if(c=="select"&&*name)logf("overlay: %s (tab %d row %d) (%s)",name,tab,row,via);
-        if(c=="select"&&tab==0) {
-            if(row==0){menuOpen=false;return;}   // Resume: input returns once buttons are released
-            if(row==1) {   // Quit game
-                quit_game(via);
-                return;
-            }
-            force_quit();   // row 2: Force quit
-            return;
+        const overlay_menu::MenuState cur{menuOpen.load(), ui_guideTab.load(), selection.load(), fpsOn.load(), graphOn.load()};
+        const auto dec=overlay_menu::plan_menu_command(c, cur, drawable.load(), dead, busy.load());
+        if(dec.action==overlay_menu::MenuAction::unavailable){logf("overlay: menu unavailable (present hooks or back-buffer format unsupported) (%s)",via);return;}
+        if(dec.action==overlay_menu::MenuAction::none)return;
+        if(dec.openForSynthetic)menuOpen=true;
+        if(c=="select"&&*dec.logName)logf("overlay: %s (tab %d row %d) (%s)",dec.logName,cur.tab,cur.sel,via);
+        switch(dec.action) {
+        case overlay_menu::MenuAction::toggle_open:
+        case overlay_menu::MenuAction::toggle_close:
+            menuOpen=dec.next.open; ui_guideTab=dec.next.tab; selection=dec.next.sel; achTop=0;
+            if(dec.next.open)block_input(true);
+            logf("overlay: menu %s (Home)%s",dec.next.open?"opened":"closed",dead?" (guest dead)":"");
+            break;
+        case overlay_menu::MenuAction::resume: menuOpen=false; break;
+        case overlay_menu::MenuAction::quit_game: quit_game(via); break;
+        case overlay_menu::MenuAction::force_quit: force_quit(); break;
+        case overlay_menu::MenuAction::toggle_fps:
+            fpsOn=dec.next.fpsOn; write_text(g_dir+L"\\overlay.txt",dec.next.fpsOn?"fps=1\n":"fps=0\n");
+            logf("overlay: FPS counter now %s",dec.next.fpsOn?"on":"off"); selection=dec.next.sel;
+            break;
+        case overlay_menu::MenuAction::toggle_graph:
+            graphOn=dec.next.graphOn; logf("overlay: frame-time graph now %s",dec.next.graphOn?"on":"off");
+            break;
+        default: break;
         }
-        if(c=="select"&&tab==2) {
-            if(row==0){fpsOn=!fpsOn;write_text(g_dir+L"\\overlay.txt",fpsOn?"fps=1\n":"fps=0\n");logf("overlay: FPS counter now %s",fpsOn?"on":"off");reclamp(fpsOn);return;}
-            if(row==1&&fpsOn){graphOn=!graphOn;logf("overlay: frame-time graph now %s",graphOn?"on":"off");return;}   // reachable only while the counter is on
-            return;
-        }
-        // tab 1 (Achievements): the rows are not commands.
     }
     void quit_watchdog_tick() {
         if(!m_quitRequestedAt||m_quitEscalated)return;
@@ -2849,7 +2808,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         bool installing = si && st == 1;
         apib::Result gfx = apib::combine(apib::lookup(m_dApp), si && st == 1 ? si->dxKind : 0, si && st == 1 ? si->dxNote : std::string());   // store fields are read only once published
         std::string title = detail_view::page_title(installing, installing ? si->name : std::string(), m_dName);
-        int dl = g_dl.state; bool mine = g_dl.appid == m_dApp, down = mine && dl == 1, queued = !down && is_queued(m_dApp);
+        int dl = g_dl.state.load(); bool mine = g_dl.appid.load() == m_dApp, down = mine && dl == 1, queued = !down && is_queued(m_dApp);
         bool launching = detail_view::launching_here(g_launch.phase.load(), g_launch.appid.load(), m_dApp);
         bool retained = play_runtime::observed.load(std::memory_order_acquire) != nullptr;
         bool deleting = deleting_mine(), delDone = detail_view::delete_finished_here(g_del.appid.load(), g_del.state.load(), m_dApp);
@@ -2883,7 +2842,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             m_dBroken = instSt.broken;
         }
         vSize = app_models::detail_size_text(
-            m_dInst.installed, m_dInst.bytes, down, g_dl.done, g_dl.total,
+            m_dInst.installed, m_dInst.bytes, down, g_dl.done.load(), g_dl.total.load(),
             si != nullptr, st, si && si->want_depot,
             si ? si->depot.load() : 0, si ? si->depot_bytes.load() : uint64_t(0),
             installing ? si->download_size : std::string());
@@ -3076,7 +3035,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // cmd.txt is accepted there; the QR screen stays scriptable too.
         // Multi-store: the Epic / GOG / Amazon sign-in screen stays scriptable too, so `authcode`
         // can feed it a code; only the Steam QR screen keeps cmd.txt closed.
-        if (g_screen == S_LOGIN && g_loginStore.load() == store::StoreKind::Steam) return;
+        if (!cmd_parse::accept_cmd_screen(g_screen.load(), S_LOGIN, g_loginStore.load() == store::StoreKind::Steam)) return;
         // Alternate command file name; some hosts cannot create a file with the canonical
         // name. The canonical name is tried first, then the alternate. Same parse/consume path.
         for (const wchar_t* name : { L"\\cmd.txt", L"\\cmd2.txt" }) {
@@ -3090,119 +3049,66 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         }
         if (q.empty() || t < holdUntil) return;
         std::string c = q.front(); q.pop_front(); holdUntil = t + 0.6;
-        if (c.rfind("authcode ", 0) == 0) {   // the code or URL after the store id is a credential: log the store only
-            const size_t e = c.find(' ', 9);
-            logf("cmd.txt SYNTHETIC command: 'authcode %s <redacted>' (screen=%d)", c.substr(9, e == std::string::npos ? std::string::npos : e - 9).c_str(), (int)g_screen.load());
-        } else logf("cmd.txt SYNTHETIC command: '%s' (screen=%d)", c.c_str(), (int)g_screen.load());
-        if (c.rfind("open ", 0) == 0) { uint32_t id = (uint32_t)strtoul(c.c_str() + 5, nullptr, 10); if (id) open_detail(id, game_name(id), "cmd.txt open (synthetic)"); return; }
-        if (c.rfind("sleep ", 0) == 0) { holdUntil = t + std::min(600.0, atof(c.c_str() + 6)); return; }
-        if (c.rfind("authcode ", 0) == 0) { store_feed_authcode(c.substr(9)); return; }   // authcode <epic|gog|amazon> <code_or_url>
-        // gdead/galive: a synthetic guest death for a console run of the dead page
-        // and guide. gdead runs the same apply_guest_verdict the watchdog runs;
-        // galive drops the hold and the watchdog decides on its next tick (a
-        // guest that presents again recovers, a truly dead one stays dead).
-        if (c == "gdead") {
+        const std::string logged = cmd_parse::redact_for_log(c);
+        logf("cmd.txt SYNTHETIC command: '%s' (screen=%d)", logged.c_str(), (int)g_screen.load());
+        const cmd_parse::Command cmd = cmd_parse::parse_command(c);
+        switch (cmd.kind) {
+        case cmd_parse::Kind::open: if (cmd.appid) open_detail(cmd.appid, game_name(cmd.appid), "cmd.txt open (synthetic)"); return;
+        case cmd_parse::Kind::sleep: holdUntil = t + cmd.sleepSec; return;
+        case cmd_parse::Kind::authcode: store_feed_authcode(cmd.arg); return;
+        case cmd_parse::Kind::gdead:
             if (guest_overlay::guestDead.load(std::memory_order_acquire)) { logf("cmd.txt: gdead ignored (guest already dead)"); return; }
             if (!m_guestSurface) { logf("cmd.txt: gdead ignored, no game running"); return; }
-            logf("overlay: gdead (synthetic)");
-            m_synthDead = true;
+            logf("overlay: gdead (synthetic)"); m_synthDead = true;
             apply_guest_verdict(guest_watchdog::Verdict{true, guest_watchdog::Reason::silent},
                                 guest_overlay::lastPresentTick.load(std::memory_order_acquire), false);
             return;
-        }
-        if (c == "galive") {
+        case cmd_parse::Kind::galive:
             if (!m_synthDead) { logf("cmd.txt: galive ignored (no synthetic dead)"); return; }
-            m_synthDead = false;
-            logf("overlay: galive (synthetic)");
-            return;
-        }
-        if (c == "gmenu" || c == "gquit" || c == "gforce" || c == "gfps") {   // in-game menu (guest_overlay.h)
+            m_synthDead = false; logf("overlay: galive (synthetic)"); return;
+        case cmd_parse::Kind::gmenu: case cmd_parse::Kind::gquit: case cmd_parse::Kind::gforce: case cmd_parse::Kind::gfps:
             if (!guest_session_up()) { logf("cmd.txt: no game running"); return; }
-            menu_command(c == "gmenu" ? "toggle" : c == "gquit" ? "quit" : c == "gforce" ? "force" : "fps", "cmd.txt (synthetic)"); return;
-        }
-        // Item D20: the guide's tabs are switched by the pad's shoulders, which a
-        // script cannot press; 'gtab N' selects Home/Achievements/Settings the
-        // same way guide_press does, so the console can capture each tab.
-        if (c.rfind("gtab ", 0) == 0) {
+            menu_command(cmd.arg, "cmd.txt (synthetic)"); return;
+        case cmd_parse::Kind::gtab:
             if (!guest_overlay::menuOpen) { logf("cmd.txt: gtab ignored (guide closed)"); return; }
-            const int n = atoi(c.c_str() + 5);
-            if (n < 0 || n > 2) { logf("cmd.txt: gtab %d out of range", n); return; }
-            guest_overlay::ui_guideTab = n; guest_overlay::selection = 0; guest_overlay::achTop = 0;
-            logf("cmd.txt: guide tab -> %d (synthetic)", n); return;
-        }
-        if (c == "stacks") { dump_thread_stacks(); logf("cmd.txt: thread stacks written to launch_probe.log"); return; }
-        // `key <vk> [hold_ms]` reaches game keyboard consumers through the same
-        // record feed as CoreWindow input: WM_KEY*, GetAsyncKeyState and GetKeyState.
-        if (c.rfind("key ",0)==0) {
+            if (cmd.tab < 0 || cmd.tab > 2) { logf("cmd.txt: gtab %d out of range", cmd.tab); return; }
+            guest_overlay::ui_guideTab = cmd.tab; guest_overlay::selection = 0; guest_overlay::achTop = 0;
+            logf("cmd.txt: guide tab -> %d (synthetic)", cmd.tab); return;
+        case cmd_parse::Kind::stacks: dump_thread_stacks(); logf("cmd.txt: thread stacks written to launch_probe.log"); return;
+        case cmd_parse::Kind::key: {
             key_script::Key key{};
             if (!m_guestSurface || !guest_input()) { logf("cmd.txt: key ignored, no active game input"); return; }
-            if (!key_script::parse(c.c_str()+4,&key)) { logf("cmd.txt: key rejected (use key <decimal-vk> [hold_ms])"); return; }
-            if (m_keyScript.armed && m_keyScript.down && !scripted_key_event(m_keyScript.key.vk,false)) m_input.release_all();
-            m_keyScript.arm(key,GetTickCount64());
-            logf("cmd.txt: key armed vk=%u hold_ms=%u",key.vk,key.hold_ms);
-            return;
+            if (!key_script::parse(cmd.arg.c_str(), &key)) { logf("cmd.txt: key rejected (use key <decimal-vk> [hold_ms])"); return; }
+            if (m_keyScript.armed && m_keyScript.down && !scripted_key_event(m_keyScript.key.vk, false)) m_input.release_all();
+            m_keyScript.arm(key, GetTickCount64()); logf("cmd.txt: key armed vk=%u hold_ms=%u", key.vk, key.hold_ms); return;
         }
-        // gpad / gpadseq: drive the running game's pad (see uwph/xinput/gpad.h).
-        // Safety: armed only from this cmd.txt channel and only while a guest
-        // is on screen; the game and the network cannot reach this path. The
-        // armed program is cleared when the guest ends (guest_ended).
-        if (c.rfind("gpad ", 0) == 0 || c == "gpad") {
+        case cmd_parse::Kind::gpad: {
             if (!guest_session_up()) { logf("cmd.txt: gpad ignored, no game running"); return; }
-            const char* perr = nullptr;
-            std::vector<gpad::Press> prog;
-            if (!gpad::parse_gpad(c.c_str() + 4, c.size() - 4, &prog, &perr) || prog.empty()) {
-                logf("cmd.txt: gpad rejected: %s", perr ? perr : "empty");
-                return;
-            }
-            m_gpad.arm(std::move(prog), GetTickCount64());
-            m_gpadSession=true;
-            logf("cmd.txt: gpad armed (%zu step(s))", m_gpad.program.size());
-            return;
+            const char* perr = nullptr; std::vector<gpad::Press> prog;
+            if (!gpad::parse_gpad(cmd.arg.c_str(), cmd.arg.size(), &prog, &perr) || prog.empty()) { logf("cmd.txt: gpad rejected: %s", perr ? perr : "empty"); return; }
+            m_gpad.arm(std::move(prog), GetTickCount64()); m_gpadSession = true;
+            logf("cmd.txt: gpad armed (%zu step(s))", m_gpad.program.size()); return;
         }
-        if (c.rfind("gpadseq", 0) == 0 && (c.size() == 7 || c[7] == ' ')) {
+        case cmd_parse::Kind::gpadseq: {
             if (!guest_session_up()) { logf("cmd.txt: gpadseq ignored, no game running"); return; }
-            const char* name = c.size() > 8 ? c.c_str() + 8 : "";
-            if (!*name || strchr(name, '/') || strchr(name, '\\') || strchr(name, '.') || strstr(name, "..")) {
-                logf("cmd.txt: gpadseq: bad program name");
-                return;
-            }
+            if (!cmd_parse::valid_gpadseq_name(cmd.arg)) { logf("cmd.txt: gpadseq: bad program name"); return; }
             std::string body;
-            if (!read_file_s(g_dir + L"\\gpadseq\\" + widen(name) + L".txt", body)) {
-                logf("cmd.txt: gpadseq '%s' not found (LocalState\\gpadseq\\%s.txt)", name, name);
-                return;
-            }
-            const char* perr = nullptr;
-            std::vector<gpad::Press> prog;
-            if (!gpad::parse_seq(body.data(), body.size(), &prog, &perr)) {
-                logf("cmd.txt: gpadseq '%s' rejected: %s", name, perr ? perr : "no steps");
-                return;
-            }
-            m_gpad.arm(std::move(prog), GetTickCount64());
-            m_gpadSession=true;
-            logf("cmd.txt: gpadseq '%s' armed, %zu step(s)", name, m_gpad.program.size());
-            return;
+            if (!read_file_s(g_dir + L"\\gpadseq\\" + widen(cmd.arg) + L".txt", body)) { logf("cmd.txt: gpadseq '%s' not found (LocalState\\gpadseq\\%s.txt)", cmd.arg.c_str(), cmd.arg.c_str()); return; }
+            const char* perr = nullptr; std::vector<gpad::Press> prog;
+            if (!gpad::parse_seq(body.data(), body.size(), &prog, &perr)) { logf("cmd.txt: gpadseq '%s' rejected: %s", cmd.arg.c_str(), perr ? perr : "no steps"); return; }
+            m_gpad.arm(std::move(prog), GetTickCount64()); m_gpadSession = true;
+            logf("cmd.txt: gpadseq '%s' armed, %zu step(s)", cmd.arg.c_str(), m_gpad.program.size()); return;
         }
-        // item 19: named shortcuts for testers — harmless openers only.
-        if (c == "sort") { if (g_screen == S_LIBRARY) { ui_nav::popup_exclusive(m_sortOpen, m_filtersOpen, m_searchOpen, 0); m_sortFocus = g_sortMode.load(); logf("cmd.txt: sort dropdown open"); } return; }
-        if (c == "filters") { if (g_screen == S_LIBRARY) { ui_nav::popup_exclusive(m_sortOpen, m_filtersOpen, m_searchOpen, 1); m_filtersFocus = 0; logf("cmd.txt: filters panel open"); } return; }
-        if (c == "search") { if (g_screen == S_LIBRARY) { ui_nav::popup_exclusive(m_sortOpen, m_filtersOpen, m_searchOpen, 2); m_searchKey = 0; ui_nav::search_clamp_caret(m_search); logf("cmd.txt: search overlay open"); } return; }
-        // Item D13: 'type <text>' sets the on-screen keyboard's query through
-        // the same state machine A uses, so a tester can enter (or clear, with
-        // an empty text) a query without 30 D-pad steps. Only while the
-        // keyboard is up.
-        if (c.rfind("type", 0) == 0 && (c.size() == 4 || c[4] == ' ')) {
+        case cmd_parse::Kind::sort: if (g_screen == S_LIBRARY) open_library_popup(0, "cmd.txt"); return;
+        case cmd_parse::Kind::filters: if (g_screen == S_LIBRARY) open_library_popup(1, "cmd.txt"); return;
+        case cmd_parse::Kind::search: if (g_screen == S_LIBRARY) open_library_popup(2, "cmd.txt"); return;
+        case cmd_parse::Kind::type:
             if (!m_searchOpen) { logf("cmd.txt: type ignored (keyboard closed)"); return; }
             m_search.query.clear(); m_search.caret = 0;
-            for (char ch : c.size() > 5 ? c.substr(5) : std::string()) ui_nav::search_insert(m_search, ch);
-            grid_position(0, 0, "cmd.txt type");
-            logf("cmd.txt: query now '%s' (%zu chars)", m_search.query.c_str(), m_search.query.size());
-            return;
-        }
-        if (c == "profile") { if (g_screen == S_LIBRARY) { m_focus = ui_nav::Focus::sidebar; m_sidebar = ui_nav::kSidebarProfile; logf("cmd.txt: profile row focused (nothing opened)"); } return; }
-        // item D10: 'menu' opens the game options popup for the focused tile
-        // (library) or the open page's game (detail) — the same sheet Menu
-        // and the cog open.
-        if (c == "menu") {
+            for (char ch : cmd.arg) ui_nav::search_insert(m_search, ch);
+            grid_position(0, 0, "cmd.txt type"); logf("cmd.txt: query now '%s' (%zu chars)", m_search.query.c_str(), m_search.query.size()); return;
+        case cmd_parse::Kind::profile: if (g_screen == S_LIBRARY) { m_focus = ui_nav::Focus::sidebar; m_sidebar = ui_nav::kSidebarProfile; logf("cmd.txt: profile row focused (nothing opened)"); } return;
+        case cmd_parse::Kind::menu:
             if (g_screen == S_LIBRARY) {
                 std::vector<std::shared_ptr<Game>> list; { std::lock_guard<std::mutex> l(g_gm); list = shown_games(); }
                 if (!list.empty() && m_sel < (int)list.size()) open_options(list[(size_t)m_sel]->appid, "cmd.txt menu");
@@ -3210,24 +3116,31 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             } else if (g_screen == S_DETAIL) open_options(m_dApp, "cmd.txt menu");
             else logf("cmd.txt: menu ignored on this screen");
             return;
-        }
-        if (c.rfind("pick ", 0) == 0) {
+        case cmd_parse::Kind::pick: {
             size_t index = 0;
-            if (!launch_picker::parse_pick(c, index)) { logf("picker: invalid command '%s'", c.c_str()); return; }
+            if (!launch_picker::parse_pick(cmd.arg, index)) { logf("picker: invalid command '%s'", cmd.arg.c_str()); return; }
             if (!launch_picker::select(m_pick, index)) { logf("picker: index %zu out of range", index); return; }
-            const launch_target::Choice* choice = launch_picker::current(m_pick);
-            logf("picker: options=%zu chose=%zu label=\"%s\"", m_pick.rows.size(), index, choice->label.c_str());
-            detail_picker_a("cmd.txt pick");
+            logf("picker: options=%zu chose=%zu label=\"%s\"", m_pick.rows.size(), index, launch_picker::current(m_pick)->label.c_str());
+            detail_picker_a("cmd.txt pick"); return;
+        }
+        case cmd_parse::Kind::view_noop: logf("cmd.txt: 'view' is a no-op (the View filter chip is gone; use 'profile'/'filters'/'search')"); return;
+        case cmd_parse::Kind::button: {
+            static constexpr cmd_parse::ButtonMasks kMasks{
+                (uint32_t)GamepadButtons::A, (uint32_t)GamepadButtons::B, (uint32_t)GamepadButtons::X,
+                (uint32_t)GamepadButtons::Y, (uint32_t)GamepadButtons::DPadUp, (uint32_t)GamepadButtons::DPadDown,
+                (uint32_t)GamepadButtons::DPadLeft, (uint32_t)GamepadButtons::DPadRight,
+                (uint32_t)GamepadButtons::LeftShoulder, (uint32_t)GamepadButtons::RightShoulder,
+                (uint32_t)GamepadButtons::LeftThumbstick};
+            GamepadReading fake{};
+            fake.Buttons = static_cast<GamepadButtons>(cmd_parse::button_to_mask(cmd.button, kMasks));
+            input(t, fake, true, "cmd.txt (synthetic)");
+            input(t + 0.001, GamepadReading{}, true, "cmd.txt release (synthetic)");
             return;
         }
-        GamepadButtons m = GamepadButtons::None;
-        if (c == "press" || c == "a") m = GamepadButtons::A; else if (c == "back" || c == "b") m = GamepadButtons::B;
-        else if (c == "up") m = GamepadButtons::DPadUp; else if (c == "down") m = GamepadButtons::DPadDown; else if (c == "left") m = GamepadButtons::DPadLeft; else if (c == "right") m = GamepadButtons::DPadRight;
-        else if (c == "lb") m = GamepadButtons::LeftShoulder; else if (c == "rb") m = GamepadButtons::RightShoulder; else if (c == "x") m = GamepadButtons::X; else if (c == "y") m = GamepadButtons::Y;
-        else if (c == "l3") m = GamepadButtons::LeftThumbstick;   // item D13: caps lock on the search keyboard
-        else if (c == "view") { logf("cmd.txt: 'view' is a no-op (the View filter chip is gone; use 'profile'/'filters'/'search')"); return; }
-        if (m == GamepadButtons::None) { logf("cmd.txt: unknown command ignored"); return; }
-        GamepadReading fake{}; fake.Buttons = m; input(t, fake, true, "cmd.txt (synthetic)"); input(t + 0.001, GamepadReading{}, true, "cmd.txt release (synthetic)");
+        default:
+            logf("cmd.txt: unknown command ignored");
+            return;
+        }
     }
 
     IFrameworkView CreateView() { return *this; }
@@ -3647,7 +3560,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         { std::lock_guard<std::mutex> l(g_gm);
           sb.all_count = (int)g_games.size();
           sb.installed_count = (int)m_installed.size();
-          size_t q; { std::lock_guard<std::mutex> ql(g_dqm); q = g_dq.size(); }
+          size_t q; { std::lock_guard<std::mutex> ql(g_dqm); q = g_queueState.dq.size(); }
           sb.queue_count = (int)q; }   // item D11: jobs waiting behind the running one
         // Item D11: the Downloads block shows the RUNNING download (name,
         // progress, speed) and how many jobs wait behind it; idle when none is
@@ -3731,20 +3644,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (guest_overlay::menuOpen.load(std::memory_order_acquire)) {
             ui::Canvas cardC(nullptr, 0, 0, 0);
             auto& card = guest_overlay::draw_guide_canvas(cardC);
-            const int cw = cardC.width(), ch = cardC.height();
-            const int cx0 = int(ui_guide::kCardX), cy0 = int(ui_guide::kCardY);
-            uint32_t* dst = g_fb.data();
-            for (int y = 0; y < ch; ++y) {
-                const int gy = cy0 + y;
-                if (gy < 0 || gy >= H) continue;
-                uint32_t* drow = dst + size_t(gy) * W + cx0;
-                const uint32_t* srow = card.data() + size_t(y) * cw;
-                for (int x = 0; x < cw; ++x) {
-                    const unsigned a = (srow[x] >> 24) & 0xFF;
-                    if (a == 0) continue;
-                    drow[x] = ui_guide::composite_pixel(drow[x], srow[x], a, false);
-                }
-            }
+            overlay_menu::composite_argb_rect(
+                g_fb.data(), W, H, card.data(), cardC.width(), cardC.height(),
+                int(ui_guide::kCardX), int(ui_guide::kCardY),
+                [](uint32_t d, uint32_t s, unsigned a) { return ui_guide::composite_pixel(d, s, a, false); });
         }
     }
 
@@ -3782,9 +3685,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         if (const int sv = g_switchViewReq.exchange(0)) set_view(sv, t, "store sign-in finished");   // multi-store: land on the new store's tab
         ui::Canvas c(g_fb.data(), W, H, W);
         // smooth row scroll: m_scroll (in rows) eases toward m_top; position changes still only come via grid_position()
-        { double dt = m_scrollT > 0 ? std::min(0.1, t - m_scrollT) : 0.0; m_scrollT = t;
-          double d = (double)m_top - m_scroll;
-          if (std::fabs(d) < 0.004) m_scroll = m_top; else m_scroll += d * std::min(1.0, dt * 14.0); }
+        { const double dt = m_scrollT > 0 ? t - m_scrollT : 0.0; m_scrollT = t;
+          m_scroll = list_nav::ease_scroll(m_scroll, (double)m_top, dt); }
         // tile view-models + cover management under g_gm (same lazy load/evict as before)
         static std::vector<ui_launcher::TileVM> tiles;
         static std::vector<ui::Image> arts;   // pixel memory the TileVMs point into
@@ -3931,7 +3833,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         static std::vector<ui::Image> rowArts;   // item D21: pixel memory the rows point into
         rows.clear(); rowModels.clear(); rowArts.clear();
         std::vector<uint32_t> dq; std::string dlName, dlMsg;
-        { std::lock_guard<std::mutex> l(g_dqm); dq.assign(g_dq.begin(), g_dq.end()); }
+        { std::lock_guard<std::mutex> l(g_dqm); dq.assign(g_queueState.dq.begin(), g_queueState.dq.end()); }
         const uint32_t dlApp = g_dl.appid.load(); const int dlState = g_dl.state.load();
         const double dlPct = queue_view::download_fraction(g_dl.done.load(), g_dl.total.load());
         { std::lock_guard<std::mutex> l(g_dl.m); dlName = g_dl.name; dlMsg = g_dl.msg; }
@@ -4027,19 +3929,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                                   !(m_confirmDelete || m_stActionOpen || m_moveSheetOpen));
 
         if (m_stActionOpen) {   // item 33: the action sheet over the dimmed page
-            ui_launcher::ActionSheetVM a;
             static std::string aTitle, aSubtitle;
             aTitle = app_models::clipped_title(m_stActionApp, game_name(m_stActionApp), 36);
             aSubtitle = app_models::storage_sheet_subtitle(m_stActionBytes, m_stSel >= 0 ? (size_t)m_stSel : roots.size(), roots);
-            static std::vector<const char*> labelPtrs, reasonPtrs;
-            labelPtrs.clear(); reasonPtrs.clear();
-            for (const std::string& l : m_stActionLabels) labelPtrs.push_back(l.c_str());
-            for (const std::string& r : m_stActionReasons) reasonPtrs.push_back(r.c_str());
-            a.title = aTitle.c_str(); a.subtitle = aSubtitle.c_str();
-            a.labels = labelPtrs.data(); a.reasons = reasonPtrs.data();
-            a.n = (int)labelPtrs.size();
-            a.sel = m_stActionSel;
-            ui_launcher::draw_action_sheet(c, g_font, a);
+            draw_action_sheet_vm(c, aTitle, aSubtitle, m_stActionLabels, m_stActionReasons, m_stActionSel);
         } else if (m_moveSheetOpen) {   // item 33: the move job's progress sheet
             ui_launcher::ProgressSheetVM ps;
             static std::string psTitle, psDetail;
@@ -4089,388 +3982,307 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         else { fill(0, 0, W, H, C3(14, 17, 22)); std::string st; { std::lock_guard<std::mutex> l(g_sm); st = g_status; } text8(80, 480, st.c_str(), 4, C3(255, 255, 255)); }
     }
 
+    void open_library_popup(int which, const char* source) {
+        ui_nav::popup_exclusive(m_sortOpen, m_filtersOpen, m_searchOpen, which);
+        if (which == 0) { m_sortFocus = g_sortMode.load(); logf("sort popup open (%s)", source); }
+        else if (which == 1) { m_filtersFocus = 0; logf("filters panel open (%s)", source); }
+        else if (which == 2) { m_searchKey = 0; ui_nav::search_clamp_caret(m_search); logf("search overlay open (%s)", source); }
+    }
+    void handle_sidebar_edge(const screen_input::Edges& e, double t, const char* screen, const char* source,
+                             bool allowBack, bool allowClearSearch, bool resetQueueSel) {
+        switch (screen_input::step_sidebar(e, allowBack, allowClearSearch)) {
+        case screen_input::SidebarAct::back: g_screen = S_LIBRARY; logf("%s: back to the library (%s)", screen, source); break;
+        case screen_input::SidebarAct::up: ui_nav::sidebar_move(m_sidebar, false); logf("sidebar: entry %d (%s)", m_sidebar, source); break;
+        case screen_input::SidebarAct::down: ui_nav::sidebar_move(m_sidebar, true); logf("sidebar: entry %d (%s)", m_sidebar, source); break;
+        case screen_input::SidebarAct::right:
+            if (ui_nav::lateral(m_focus, 0, false)) { if (resetQueueSel) m_qSel = 0; else logf("%s: focus -> grid/roots (%s)", screen, source); }
+            break;
+        case screen_input::SidebarAct::activate: sidebar_activate(t, source); break;
+        case screen_input::SidebarAct::clear_search:
+            m_search.query.clear(); m_search.caret = 0; grid_position(0, 0, "search cleared");
+            logf("search: query cleared (X on the sidebar Search row, %s)", source);
+            break;
+        default: break;
+        }
+    }
+    template <class OnConfirm>
+    void handle_confirm_sheet(const screen_input::Edges& e, bool& open, bool& yes, const char* label,
+                              const char* yesLabel, const char* source, OnConfirm&& onConfirm) {
+        const auto st = account_flow::step_confirm_sheet(e.left || e.right, e.a, e.b, yes);
+        if (st.kind == account_flow::ConfirmKind::toggle) { yes = st.nextYes; logf("%s: focus -> %s (%s)", label, yes ? yesLabel : "Cancel", source); }
+        else if (st.kind == account_flow::ConfirmKind::confirm) onConfirm();
+        else if (st.kind == account_flow::ConfirmKind::cancel) { open = false; logf("%s: cancelled (%s)", label, source); }
+    }
     // ---- input
+    static screen_input::Edges edges_of(GamepadButtons edge) {
+        return {has(edge, GamepadButtons::DPadUp), has(edge, GamepadButtons::DPadDown),
+                has(edge, GamepadButtons::DPadLeft), has(edge, GamepadButtons::DPadRight),
+                has(edge, GamepadButtons::A), has(edge, GamepadButtons::B),
+                has(edge, GamepadButtons::X), has(edge, GamepadButtons::Y),
+                has(edge, GamepadButtons::LeftShoulder), has(edge, GamepadButtons::RightShoulder),
+                has(edge, GamepadButtons::LeftThumbstick), has(edge, GamepadButtons::Menu)};
+    }
     void input(double t, const GamepadReading& rd, bool connected, const char* source = "controller") {
         const GamepadButtons edge = static_cast<GamepadButtons>(m_pad.step(
             t, static_cast<uint32_t>(rd.Buttons), rd.LeftThumbstickX, rd.LeftThumbstickY,
             connected, kPadNavMasks));
         if (edge == GamepadButtons::None) return;
+        const auto e = edges_of(edge);
         for (auto m : {GamepadButtons::A, GamepadButtons::B, GamepadButtons::X, GamepadButtons::Y, GamepadButtons::DPadUp, GamepadButtons::DPadDown, GamepadButtons::DPadLeft, GamepadButtons::DPadRight})
             if (has(edge, m)) logf("button event mask=0x%x screen=%d", (unsigned)m, (int)g_screen);
         logf("input source=%s edge=0x%x buttons=0x%x stick=(%.3f,%.3f) held=%.3f", source, (unsigned)edge, (unsigned)rd.Buttons, rd.LeftThumbstickX, rd.LeftThumbstickY, t - m_pad.heldSince);
-        // item D22: the launch banner owns the screen while a launch prepares;
-        // B cancels it (only before game code starts), A and every other
-        // button are ignored so the game page underneath cannot act.
-        // Guest watchdog first (bugbot r4558727825, same precedence as draw):
-        // while dead, the launcher screens are unreachable — the dead page
-        // covers them and no edge may act on a page the player cannot see
-        // (bugbot r4559305224). The pad is routed to the guide ONLY, by
-        // guest_menu in the Run loop's dead branch, through the pure
-        // guest_watchdog::dead_input (tested in tests/guest-watchdog.cpp);
-        // everything reaching input() while dead is swallowed here.
         if (guest_overlay::guestDead.load(std::memory_order_acquire)) return;
         else if (ui_nav::launch_banner_up(g_launch.phase.load(), m_guestSurface)) {
-            if (has(edge, GamepadButtons::B)) {
+            if (e.b) {
                 if (cancel_launch(source)) logf("launch banner: cancelled (%s)", source);
                 else logf("launch banner: B ignored, the game already started (%s)", source);
             }
             return;
         }
-        // A running guest owns the controller (it reads the same pad through XInput/WGI).
-        // While its surface is up the launcher UI is not visible either (also during the
-        // final save upload before the restart), so it must not act on those presses.
         if (auto guest = play_runtime::observed.load(std::memory_order_acquire); m_guestSurface || (guest && !guest->finished.load(std::memory_order_acquire))) {
             logf("input: game surface up; launcher UI ignores controller"); return;
         }
-        int s = g_screen;
-        if (s == S_LOGIN && g_loginStore.load() != store::StoreKind::Steam) {
-            // Multi-store sign-in (Epic / GOG / Amazon). A asks for a fresh code, X on Epic switches
-            // between the device code and the LAN pairing page, B leaves (the pairing page stops).
+        const int s = g_screen;
+        if (s == S_LOGIN) {
             const store::StoreKind flow = g_loginStore.load();
-            if (has(edge, GamepadButtons::B)) { cancel_store_signin(); logf("sign-in screen: B back to the library (%s)", source); }
-            else if (has(edge, GamepadButtons::X) && flow == store::StoreKind::Epic) {
-                g_epicUsePairFallback = !g_epicUsePairFallback.load(); g_storeRefreshReq = true;
-                logf("sign-in screen: Epic %s (%s)", g_epicUsePairFallback.load() ? "browser code fallback (LAN pairing)" : "device code", source);
+            const bool other = flow != store::StoreKind::Steam;
+            const auto act = account_flow::login_key_action(other, flow == store::StoreKind::Epic, e.a, e.b, e.x);
+            if (other) {
+                if (act == account_flow::LoginKeyAction::back) { cancel_store_signin(); logf("sign-in screen: B back to the library (%s)", source); }
+                else if (act == account_flow::LoginKeyAction::epic_toggle_pair) {
+                    g_epicUsePairFallback = !g_epicUsePairFallback.load(); g_storeRefreshReq = true;
+                    logf("sign-in screen: Epic %s (%s)", g_epicUsePairFallback.load() ? "browser code fallback (LAN pairing)" : "device code", source);
+                } else if (act == account_flow::LoginKeyAction::refresh) { g_storeRefreshReq = true; logf("sign-in screen: new code requested (%s)", source); }
+            } else {
+                if (act == account_flow::LoginKeyAction::refresh) { g_refreshReq = true; set_status("Refreshing QR..."); logf("Refresh button pressed"); }
+                else if (act == account_flow::LoginKeyAction::back) { g_screen = S_LIBRARY; logf("sign-in screen: B back to the library (%s)", source); }
             }
-            else if (has(edge, GamepadButtons::A) || has(edge, GamepadButtons::X)) { g_storeRefreshReq = true; logf("sign-in screen: new code requested (%s)", source); }
-        }
-        else if (s == S_LOGIN) {   // item D16: the QR screen is reached from the account popup; B returns to the library
-            if (has(edge, GamepadButtons::A) || has(edge, GamepadButtons::X)) { g_refreshReq = true; set_status("Refreshing QR..."); logf("Refresh button pressed"); }
-            else if (has(edge, GamepadButtons::B)) { g_screen = S_LIBRARY; logf("sign-in screen: B back to the library (%s)", source); }
-        }
-        else if (s == S_BOOT || s == S_LOADING) {   // item D15: the failure state's 'A Retry' (nothing else is actionable while loading)
+        } else if (s == S_BOOT || s == S_LOADING) {
             std::string err; { std::lock_guard<std::mutex> l(g_sm); err = g_err; }
-            if (!err.empty() && has(edge, GamepadButtons::A)) { g_reloadReq = true; set_status("Retrying..."); logf("startup: retry requested (%s)", source); }
-        }
-        else if (s == S_DETAIL) {
-            // Multi-store: an Epic / GOG / Amazon game page is read-only. B goes back, the focus
-            // walks the same three slots, and A (or Menu) only says that install is not there yet.
+            if (!err.empty() && e.a) { g_reloadReq = true; set_status("Retrying..."); logf("startup: retry requested (%s)", source); }
+        } else if (s == S_DETAIL) {
             if (m_dStoreGame) {
-                if (has(edge, GamepadButtons::B)) detail_back(source);
-                else if (has(edge, GamepadButtons::DPadRight)) m_dFocus = detail_view::focus_right(m_dFocus, detail_view::kStoreSlots);
-                else if (has(edge, GamepadButtons::DPadLeft)) m_dFocus = detail_view::focus_left(m_dFocus);
-                else if (has(edge, GamepadButtons::A) || has(edge, GamepadButtons::Menu)) {
+                switch (screen_input::step_store_detail(e, m_dFocus)) {
+                case screen_input::StoreDetailAct::back: detail_back(source); break;
+                case screen_input::StoreDetailAct::unsupported:
                     m_dNote = std::string("Install support for ") + store::store_label(m_dStoreGame->store) + " games is coming next";
                     logf("detail: %s game action ignored, no install support yet (%s)", store::store_id(m_dStoreGame->store), source);
+                    break;
+                default: break;
                 }
                 return;
             }
-            // item D10: the game options popup owns the pad while it is up
             if (options_input(edge, source)) return;
-            if (m_pick.open) {   // the launch-option picker owns the pad while it is up
-                if (has(edge, GamepadButtons::DPadUp)) { launch_picker::move(m_pick, -1); logf("detail: launch option %d/%zu (%s)", m_pick.sel + 1, m_pick.rows.size(), source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { launch_picker::move(m_pick, 1); logf("detail: launch option %d/%zu (%s)", m_pick.sel + 1, m_pick.rows.size(), source); }
-                else if (has(edge, GamepadButtons::A)) detail_picker_a(source);
-                else if (has(edge, GamepadButtons::B)) { launch_picker::close(m_pick); logf("detail: launch-option picker cancelled (%s)", source); }
-                return;
-            }
-            if (m_confirmDelete) {   // item 14: focus starts on Cancel; left/right toggles; A on 'Delete' deletes
-                if (has(edge, GamepadButtons::DPadLeft) || has(edge, GamepadButtons::DPadRight)) { m_delYes = !m_delYes; logf("detail: delete sheet focus -> %s (%s)", m_delYes ? "Delete" : "Cancel", source); }
-                else if (has(edge, GamepadButtons::A)) { if (m_delYes) detail_delete_confirm(source); else { m_confirmDelete = false; logf("detail: delete cancelled (%s)", source); } }
-                else if (has(edge, GamepadButtons::B)) { m_confirmDelete = false; logf("detail: delete cancelled (%s)", source); }
-                return;
-            }
-            if (m_cloudOpen) {   // cloud sheet over the dimmed page: A activates, B closes
-                CloudStatus cs = cloud_status(m_dApp);
-                bool conflict = detail_view::cloud_conflict(cs.text);
-                if (has(edge, GamepadButtons::DPadUp)) m_cloudFocus = detail_view::cloud_focus_move(m_cloudFocus, false);
-                else if (has(edge, GamepadButtons::DPadDown)) m_cloudFocus = detail_view::cloud_focus_move(m_cloudFocus, true);
-                else if (has(edge, GamepadButtons::A)) {
-                    if (m_cloudFocus == 0) detail_cloud("cloud sheet sync");
-                    else if (m_cloudFocus == 1 && conflict) detail_cloud("cloud sheet use cloud", steam_cloud::Prefer::Cloud);
-                    else if (m_cloudFocus == 2 && conflict) detail_cloud("cloud sheet keep local", steam_cloud::Prefer::Local);
-                    m_cloudOpen = false;
+            if (m_pick.open) {
+                switch (screen_input::step_picker(e)) {
+                case screen_input::PickerAct::up: launch_picker::move(m_pick, -1); logf("detail: launch option %d/%zu (%s)", m_pick.sel + 1, m_pick.rows.size(), source); break;
+                case screen_input::PickerAct::down: launch_picker::move(m_pick, 1); logf("detail: launch option %d/%zu (%s)", m_pick.sel + 1, m_pick.rows.size(), source); break;
+                case screen_input::PickerAct::confirm: detail_picker_a(source); break;
+                case screen_input::PickerAct::close: launch_picker::close(m_pick); logf("detail: launch-option picker cancelled (%s)", source); break;
+                default: break;
                 }
-                else if (has(edge, GamepadButtons::B)) { m_cloudOpen = false; logf("detail: cloud sheet closed (%s)", source); }
                 return;
             }
-            // focus ring: 0 primary, 1 trash, 2 cloud, 3 cog (ui_nav slots)
-            bool installed = m_dInst.installed;
-            int slots = ui_nav::focus_count(installed);
-            if (has(edge, GamepadButtons::DPadRight)) { m_dFocus = detail_view::focus_right(m_dFocus, slots); logf("detail: focus slot %d (%s)", m_dFocus, source); }
-            if (has(edge, GamepadButtons::DPadLeft)) { m_dFocus = detail_view::focus_left(m_dFocus); logf("detail: focus slot %d (%s)", m_dFocus, source); }
-            if (has(edge, GamepadButtons::DPadDown)) m_dScroll = detail_view::scroll_down(m_dScroll);   // d-pad never cancels: it scrolls the description
-            if (has(edge, GamepadButtons::DPadUp)) m_dScroll = detail_view::scroll_up(m_dScroll);
-            if (detail_view::cloud_conflict(cloud_status(m_dApp).text)) {
-                if (has(edge, GamepadButtons::LeftShoulder)) { detail_cloud("LB use cloud", steam_cloud::Prefer::Cloud); return; }
-                if (has(edge, GamepadButtons::RightShoulder)) { detail_cloud("RB keep Xbox", steam_cloud::Prefer::Local); return; }
+            if (m_confirmDelete) {
+                handle_confirm_sheet(e, m_confirmDelete, m_delYes, "detail: delete sheet", "Delete", source, [&] { detail_delete_confirm(source); });
+                return;
             }
-            if (has(edge, GamepadButtons::A)) {
-                int icon = ui_nav::icon_for_slot(installed, m_dFocus);
-                if (icon == 0) detail_action(source);             // the primary button (or its id)
-                else if (icon == 1) detail_delete(source);        // trash
-                else if (icon == 2) { m_cloudOpen = true; m_cloudFocus = 0; logf("detail: cloud sheet open (%s)", source); }   // cloud
-                else open_options(m_dApp, "detail cog");          // item D10: the cog opens the game options popup
-            }
-            if (has(edge, GamepadButtons::B)) detail_back(source);
-            // item D10: Menu opens the SAME options popup the cog does (the
-            // hint bar already labels it "Manage").
-            if (has(edge, GamepadButtons::Menu)) open_options(m_dApp, "detail Menu");
-            // item 14: Menu/View no longer leaves the page — B is the one back
-            // route, like every other screen (a single press that leaves the
-            // page invited stray confirms on the next screen).
-        }
-        else if (s == S_LIBRARY) {
-            std::vector<std::shared_ptr<Game>> list; { std::lock_guard<std::mutex> l(g_gm); list = shown_games(); } size_t n = list.size();
-            // item D10: the game options popup owns the pad while it is up
-            if (options_input(edge, source)) return;
-            if (accounts_input(edge, source)) return;   // item D14: the account list
-            if (m_confirmLogout) {   // item 14: focus starts on Cancel; left/right toggles; only A on 'Log out' logs out
-                if (has(edge, GamepadButtons::DPadLeft) || has(edge, GamepadButtons::DPadRight)) { m_logoutYes = !m_logoutYes; logf("logout sheet: focus -> %s (%s)", m_logoutYes ? "Log out" : "Cancel", source); }
-                else if (has(edge, GamepadButtons::A)) {
-                    if (m_logoutYes && m_logoutStore != store::StoreKind::Steam) { m_confirmLogout = false; store_logout(m_logoutStore); m_logoutStore = store::StoreKind::Steam; grid_position(0, 0, "store logout confirmed"); }
-                    else if (m_logoutYes) { m_confirmLogout = false; g_logoutReq = true; grid_position(0, 0, "logout confirmed"); logf("logout confirmed: deleting local session file only (no revoke call)"); }
-                    else { m_confirmLogout = false; logf("logout cancelled (%s)", source); }
+            if (m_cloudOpen) {
+                const bool conflict = detail_view::cloud_conflict(cloud_status(m_dApp).text);
+                switch (screen_input::step_cloud_sheet(e, m_cloudFocus, conflict)) {
+                case screen_input::CloudSheetAct::sync: detail_cloud("cloud sheet sync"); m_cloudOpen = false; break;
+                case screen_input::CloudSheetAct::use_cloud: detail_cloud("cloud sheet use cloud", steam_cloud::Prefer::Cloud); m_cloudOpen = false; break;
+                case screen_input::CloudSheetAct::keep_local: detail_cloud("cloud sheet keep local", steam_cloud::Prefer::Local); m_cloudOpen = false; break;
+                case screen_input::CloudSheetAct::noop_activate: m_cloudOpen = false; break;
+                case screen_input::CloudSheetAct::close: m_cloudOpen = false; logf("detail: cloud sheet closed (%s)", source); break;
+                default: break;
                 }
-                else if (has(edge, GamepadButtons::B)) { m_confirmLogout = false; logf("logout cancelled"); }
                 return;
             }
-            // item D16: with the library load failed and nothing focused to act
-            // on, A retries the fetch (the grid stays usable either way). After
-            // the modal sheets, so A on a sheet never doubles as a retry.
+            const bool installed = m_dInst.installed;
+            const auto rs = screen_input::step_detail_ring(e, m_dFocus, ui_nav::focus_count(installed), m_dScroll,
+                                                           detail_view::cloud_conflict(cloud_status(m_dApp).text));
+            m_dFocus = rs.focus; m_dScroll = rs.scroll;
+            if (rs.focusMoved) logf("detail: focus slot %d (%s)", m_dFocus, source);
+            if (rs.lbCloud) { detail_cloud("LB use cloud", steam_cloud::Prefer::Cloud); return; }
+            if (rs.rbLocal) { detail_cloud("RB keep Xbox", steam_cloud::Prefer::Local); return; }
+            if (rs.activate) {
+                const int icon = ui_nav::icon_for_slot(installed, m_dFocus);
+                if (icon == 0) detail_action(source);
+                else if (icon == 1) detail_delete(source);
+                else if (icon == 2) { m_cloudOpen = true; m_cloudFocus = 0; logf("detail: cloud sheet open (%s)", source); }
+                else open_options(m_dApp, "detail cog");
+            }
+            if (rs.back) detail_back(source);
+            if (rs.openOptions) open_options(m_dApp, "detail Menu");
+        } else if (s == S_LIBRARY) {
+            std::vector<std::shared_ptr<Game>> list; { std::lock_guard<std::mutex> l(g_gm); list = shown_games(); }
+            const size_t n = list.size();
+            if (options_input(edge, source) || accounts_input(edge, source)) return;
+            if (m_confirmLogout) {
+                handle_confirm_sheet(e, m_confirmLogout, m_logoutYes, "logout sheet", "Log out", source, [&] {
+                    m_confirmLogout = false;
+                    if (m_logoutStore != store::StoreKind::Steam) { store_logout(m_logoutStore); m_logoutStore = store::StoreKind::Steam; grid_position(0, 0, "store logout confirmed"); }
+                    else { g_logoutReq = true; grid_position(0, 0, "logout confirmed"); logf("logout confirmed: deleting local session file only (no revoke call)"); }
+                });
+                return;
+            }
             { std::string err; { std::lock_guard<std::mutex> l(g_sm); err = g_err; }
-              if (!err.empty() && n == 0 && m_view <= ui_nav::store_view_entry(0) && has(edge, GamepadButtons::A)) { g_reloadReq = true; set_status("Retrying..."); logf("library: retry requested (%s)", source); return; } }
-            // item 1: the sort dropdown owns the pad while it is up (A confirms,
-            // B closes, up/down moves with wrap).
+              if (!err.empty() && n == 0 && m_view <= ui_nav::store_view_entry(0) && e.a) { g_reloadReq = true; set_status("Retrying..."); logf("library: retry requested (%s)", source); return; } }
             if (m_sortOpen) {
-                if (has(edge, GamepadButtons::DPadUp)) { ui_nav::sort_open_move(m_sortFocus, ui_nav::kSortOptionCount, false); logf("sort: up -> option %d (%s)", m_sortFocus, source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { ui_nav::sort_open_move(m_sortFocus, ui_nav::kSortOptionCount, true); logf("sort: down -> option %d (%s)", m_sortFocus, source); }
-                else if (has(edge, GamepadButtons::A)) {
+                const auto act = screen_input::step_list_popup(e);
+                if (act == screen_input::ListPopupAct::move_up || act == screen_input::ListPopupAct::move_down) {
+                    const bool down = act == screen_input::ListPopupAct::move_down;
+                    ui_nav::sort_open_move(m_sortFocus, ui_nav::kSortOptionCount, down);
+                    logf("sort: %s -> option %d (%s)", down ? "down" : "up", m_sortFocus, source);
+                } else if (act == screen_input::ListPopupAct::activate) {
                     int selected = g_sortMode.load();
                     if (ui_nav::sort_confirm(m_sortFocus, selected, m_sortOpen)) {
-                        g_sortMode = selected; { std::lock_guard<std::mutex> l(g_gm); sort_games(selected); } grid_position(0, 0, "sort confirm"); logf("sort mode -> %s", app_models::sort_name(selected));                    }
-                }
-                else if (has(edge, GamepadButtons::B)) { ui_nav::sort_close(m_sortOpen); logf("sort popup closed (%s)", source); }
+                        g_sortMode = selected; { std::lock_guard<std::mutex> l(g_gm); sort_games(selected); }
+                        grid_position(0, 0, "sort confirm"); logf("sort mode -> %s", app_models::sort_name(selected));
+                    }
+                } else if (act == screen_input::ListPopupAct::close) { ui_nav::sort_close(m_sortOpen); logf("sort popup closed (%s)", source); }
                 return;
             }
-            // item 1: the filters panel owns the pad while it is up (A toggles
-            // the focused row, B closes, up/down moves with wrap).
             if (m_filtersOpen) {
-                bool on[kFilterRows] = {m_filterPlayable, m_filterFavorites};   // item D10: Playable, Favorites
-                if (has(edge, GamepadButtons::DPadUp)) { ui_nav::filters_move(m_filtersFocus, kFilterRows, false); logf("filters: up -> row %d (%s)", m_filtersFocus, source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { ui_nav::filters_move(m_filtersFocus, kFilterRows, true); logf("filters: down -> row %d (%s)", m_filtersFocus, source); }
-                else if (has(edge, GamepadButtons::A)) {
+                bool on[kFilterRows] = {m_filterPlayable, m_filterFavorites};
+                const auto act = screen_input::step_list_popup(e);
+                if (act == screen_input::ListPopupAct::move_up || act == screen_input::ListPopupAct::move_down) {
+                    const bool down = act == screen_input::ListPopupAct::move_down;
+                    ui_nav::filters_move(m_filtersFocus, kFilterRows, down);
+                    logf("filters: %s -> row %d (%s)", down ? "down" : "up", m_filtersFocus, source);
+                } else if (act == screen_input::ListPopupAct::activate) {
                     ui_nav::filters_toggle(on, kFilterRows, m_filtersFocus);
                     if (m_filterPlayable != on[0] || m_filterFavorites != on[1]) {
-                        m_filterPlayable = on[0]; m_filterFavorites = on[1];
-                        grid_position(0, 0, "filters toggle");
+                        m_filterPlayable = on[0]; m_filterFavorites = on[1]; grid_position(0, 0, "filters toggle");
                         logf("filters: playable -> %s, favorites -> %s (%s)", m_filterPlayable ? "on" : "off", m_filterFavorites ? "on" : "off", source);
                     }
-                }
-                else if (has(edge, GamepadButtons::B)) { m_filtersOpen = false; logf("filters panel closed (%s)", source); }
+                } else if (act == screen_input::ListPopupAct::close) { m_filtersOpen = false; logf("filters panel closed (%s)", source); }
                 return;
             }
-            // item 1: the search overlay owns the pad while it is up. Item D13:
-            // D-pad moves the key cursor, A types the focused key, X deletes,
-            // LB/RB move the caret, Y applies (closes, keeps the query), L3
-            // toggles caps lock, B closes.
             if (m_searchOpen) {
-                if (has(edge, GamepadButtons::DPadUp)) { ui_nav::search_move(m_searchKey, 0, -1); logf("search: key %d (%s)", m_searchKey, source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { ui_nav::search_move(m_searchKey, 0, 1); logf("search: key %d (%s)", m_searchKey, source); }
-                else if (has(edge, GamepadButtons::DPadLeft)) { ui_nav::search_move(m_searchKey, -1, 0); logf("search: key %d (%s)", m_searchKey, source); }
-                else if (has(edge, GamepadButtons::DPadRight)) { ui_nav::search_move(m_searchKey, 1, 0); logf("search: key %d (%s)", m_searchKey, source); }
-                else if (has(edge, GamepadButtons::A)) { if (ui_nav::search_activate(m_searchKey, m_search, m_searchOpen)) grid_position(0, 0, "search type"); logf("search: activate (%s)", source); }
-                else if (has(edge, GamepadButtons::X)) { if (ui_nav::search_backspace(m_search)) grid_position(0, 0, "search delete"); logf("search: X delete (%s)", source); }
-                else if (has(edge, GamepadButtons::LeftShoulder)) { ui_nav::search_caret_move(m_search, -1); logf("search: caret -> %d (%s)", m_search.caret, source); }
-                else if (has(edge, GamepadButtons::RightShoulder)) { ui_nav::search_caret_move(m_search, 1); logf("search: caret -> %d (%s)", m_search.caret, source); }
-                else if (has(edge, GamepadButtons::Y)) { m_searchOpen = false; logf("search: applied '%s' (%s)", m_search.query.c_str(), source); }
-                else if (has(edge, GamepadButtons::LeftThumbstick)) { logf("search: caps -> %s (%s)", ui_nav::search_toggle_caps(m_search) ? "on" : "off", source); }
-                else if (has(edge, GamepadButtons::B)) { m_searchOpen = false; logf("search overlay closed (%s)", source); }
+                switch (screen_input::step_search(e)) {
+                case screen_input::SearchAct::up: ui_nav::search_move(m_searchKey, 0, -1); logf("search: key %d (%s)", m_searchKey, source); break;
+                case screen_input::SearchAct::down: ui_nav::search_move(m_searchKey, 0, 1); logf("search: key %d (%s)", m_searchKey, source); break;
+                case screen_input::SearchAct::left: ui_nav::search_move(m_searchKey, -1, 0); logf("search: key %d (%s)", m_searchKey, source); break;
+                case screen_input::SearchAct::right: ui_nav::search_move(m_searchKey, 1, 0); logf("search: key %d (%s)", m_searchKey, source); break;
+                case screen_input::SearchAct::activate: if (ui_nav::search_activate(m_searchKey, m_search, m_searchOpen)) grid_position(0, 0, "search type"); logf("search: activate (%s)", source); break;
+                case screen_input::SearchAct::backspace: if (ui_nav::search_backspace(m_search)) grid_position(0, 0, "search delete"); logf("search: X delete (%s)", source); break;
+                case screen_input::SearchAct::caret_left: ui_nav::search_caret_move(m_search, -1); logf("search: caret -> %d (%s)", m_search.caret, source); break;
+                case screen_input::SearchAct::caret_right: ui_nav::search_caret_move(m_search, 1); logf("search: caret -> %d (%s)", m_search.caret, source); break;
+                case screen_input::SearchAct::apply: m_searchOpen = false; logf("search: applied '%s' (%s)", m_search.query.c_str(), source); break;
+                case screen_input::SearchAct::caps: logf("search: caps -> %s (%s)", ui_nav::search_toggle_caps(m_search) ? "on" : "off", source); break;
+                case screen_input::SearchAct::close: m_searchOpen = false; logf("search overlay closed (%s)", source); break;
+                default: break;
+                }
                 return;
             }
-            // Multi-store: LB / RB cycle the six library views (All games, Installed, Steam, Epic
-            // Games, GOG, Amazon Games) from the sidebar, the header controls or the grid alike.
-            // (They used to jump the grid two rows; the search keyboard keeps its caret keys above.)
-            if (has(edge, GamepadButtons::LeftShoulder) || has(edge, GamepadButtons::RightShoulder)) {
-                set_view(ui_nav::view_cycle(m_view, has(edge, GamepadButtons::RightShoulder)), t, source);
-                return;
-            }
-            // Sidebar focus: up/down moves the entry, A switches the view, right
-            // returns to the grid. The View filter chip is gone; Installed is a
-            // sidebar entry now. The drawer derives its focused row from
-            // (m_focus, m_sidebar) (sidebar_focus_row), on the queue/storage
-            // screens that is the entry that was pressed, i.e. their active row.
+            if (e.lb || e.rb) { set_view(ui_nav::view_cycle(m_view, e.rb), t, source); return; }
             if (m_focus == ui_nav::Focus::sidebar) {
-                if (has(edge, GamepadButtons::DPadUp)) { ui_nav::sidebar_move(m_sidebar, false); logf("sidebar: entry %d (%s)", m_sidebar, source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { ui_nav::sidebar_move(m_sidebar, true); logf("sidebar: entry %d (%s)", m_sidebar, source); }
-                else if (has(edge, GamepadButtons::DPadRight)) { ui_nav::lateral(m_focus, 0, false); logf("sidebar: back to the grid (%s)", source); }
-                else if (has(edge, GamepadButtons::A)) sidebar_activate(t, source);
-                // Item D7: X on the Search row clears the query, so a filtered
-                // grid is always one press from the whole library again.
-                else if (has(edge, GamepadButtons::X) && m_sidebar == ui_nav::kSidebarSearch && !m_search.query.empty()) {
-                    m_search.query.clear(); m_search.caret = 0;
-                    grid_position(0, 0, "search cleared");
-                    logf("search: query cleared (X on the sidebar Search row, %s)", source);
-                }
+                handle_sidebar_edge(e, t, "library", source, false, m_sidebar == ui_nav::kSidebarSearch && !m_search.query.empty(), false);
                 return;
             }
-            // Header controls row (item 1): left/right walk Sort/Filters/Search,
-            // down returns to the grid, left from Sort to the sidebar. A opens
-            // the focused control; B on an open popup closes it.
             if (m_hdrFocus >= 0) {
-                if (has(edge, GamepadButtons::DPadRight)) { m_hdrFocus = ui_nav::header_move(m_hdrFocus, true); logf("header: focus %d (%s)", m_hdrFocus, source); }
-                else if (has(edge, GamepadButtons::DPadLeft)) {
-                    if (m_hdrFocus == 0) { m_hdrFocus = -1; m_focus = ui_nav::Focus::sidebar; logf("header: focus -> sidebar (%s)", source); }
-                    else { m_hdrFocus = ui_nav::header_move(m_hdrFocus, false); logf("header: focus %d (%s)", m_hdrFocus, source); }
+                switch (screen_input::step_header(e, m_hdrFocus)) {
+                case screen_input::HeaderAct::move_right: m_hdrFocus = ui_nav::header_move(m_hdrFocus, true); logf("header: focus %d (%s)", m_hdrFocus, source); break;
+                case screen_input::HeaderAct::move_left: m_hdrFocus = ui_nav::header_move(m_hdrFocus, false); logf("header: focus %d (%s)", m_hdrFocus, source); break;
+                case screen_input::HeaderAct::to_sidebar: m_hdrFocus = -1; m_focus = ui_nav::Focus::sidebar; logf("header: focus -> sidebar (%s)", source); break;
+                case screen_input::HeaderAct::to_grid: m_hdrFocus = -1; logf("header: focus -> grid (%s)", source); break;
+                case screen_input::HeaderAct::open: open_library_popup(m_hdrFocus, source); break;
+                case screen_input::HeaderAct::back: ui_nav::header_back(m_hdrFocus, m_focus); logf("header: B -> sidebar rail (item D24) (%s)", source); break;
+                default: break;
                 }
-                else if (has(edge, GamepadButtons::DPadDown)) { m_hdrFocus = -1; logf("header: focus -> grid (%s)", source); }
-                else if (has(edge, GamepadButtons::A)) {
-                    // item 15: opening one popup closes the others (ui_nav::popup_exclusive)
-                    if (m_hdrFocus == 0) { ui_nav::popup_exclusive(m_sortOpen, m_filtersOpen, m_searchOpen, 0); m_sortFocus = g_sortMode.load(); logf("sort popup open (%s)", source); }
-                    else if (m_hdrFocus == 1) { ui_nav::popup_exclusive(m_sortOpen, m_filtersOpen, m_searchOpen, 1); m_filtersFocus = 0; logf("filters panel open (%s)", source); }
-                    else if (m_hdrFocus == 2) { ui_nav::popup_exclusive(m_sortOpen, m_filtersOpen, m_searchOpen, 2); m_searchKey = 0; ui_nav::search_clamp_caret(m_search); logf("search overlay open (%s)", source); }
-                }
-                // Item D24: B anywhere on the main screen lands on the sidebar
-                // rail — from the header controls too, not back into the grid.
-                else if (has(edge, GamepadButtons::B)) { ui_nav::header_back(m_hdrFocus, m_focus); logf("header: B -> sidebar rail (item D24) (%s)", source); }
                 return;
             }
-            // Grid focus. The grid draws kGridCols columns (ui_launcher.h geometry);
-            // movement uses the same constant so the ring never lies.
-            const int COLS = ui_launcher::kGridCols;
-            const list_nav::GridStep step = list_nav::step_grid(m_sel, m_top, n, COLS,
-                {has(edge, GamepadButtons::DPadUp), has(edge, GamepadButtons::DPadDown),
-                 has(edge, GamepadButtons::DPadLeft), has(edge, GamepadButtons::DPadRight)});
+            const list_nav::GridStep step = list_nav::step_grid(m_sel, m_top, n, ui_launcher::kGridCols, {e.up, e.down, e.left, e.right});
             if (step.toSidebar) { ui_nav::lateral(m_focus, 0, true); logf("grid: focus -> sidebar (%s)", source); }
             if (step.toHeader) { m_hdrFocus = 0; logf("grid: focus -> header Sort (%s)", source); }
             grid_position(step.sel, step.top, source);
-            if (has(edge, GamepadButtons::A) && !n && run_empty_action(source)) return;   // multi-store: the signed-out tab's Sign in / Retry
-            if (has(edge, GamepadButtons::A) && n) {
-                // a store game (appid 0) opens its read-only page; only a Steam game reaches the Steam detail path
+            if (e.a && !n && run_empty_action(source)) return;
+            if (e.a && n) {
                 if (list[m_sel]->store != store::StoreKind::Steam) { open_store_detail(list[m_sel], source); return; }
                 uint32_t aid; std::string nm; { std::lock_guard<std::mutex> l(g_gm); aid = list[m_sel]->appid; nm = list[m_sel]->name; } open_detail(aid, nm, source); return;
             }
-            // item D10: Menu on the focused tile opens the SAME game options
-            // popup the detail cog does (the hint bar labels it "Manage").
-            if (has(edge, GamepadButtons::Menu) && n) { uint32_t aid = 0; { std::lock_guard<std::mutex> l(g_gm); aid = list[m_sel]->appid; } open_options(aid, "library Menu"); return; }
-            // item 14: B on the library root does NOTHING destructive (Xbox
-            // convention) — no popup/sheet is open here (each popup's handler
-            // returned above). Item D5: the root has nowhere to go back TO, so
-            // B moves the focus to the sidebar rail instead of doing nothing:
-            // a visible answer that matches the "B Back" hint. Logout lives on
-            // the sidebar's PROFILE row (A) and is never reachable from B.
-            if (has(edge, GamepadButtons::B)) {
+            if (e.menu && n) { uint32_t aid = 0; { std::lock_guard<std::mutex> l(g_gm); aid = list[m_sel]->appid; } open_options(aid, "library Menu"); return; }
+            if (e.b) {
                 if (ui_nav::back_at_root(m_focus, true)) logf("library: B -> sidebar rail (item D5) (%s)", source);
                 else logf("library: B ignored on the sidebar rail (item 14) (%s)", source);
             }
-        }
-        else if (s == S_QUEUE) {
-            // The shared sidebar stays live (up/down/A as on the library);
-            // right moves to the rows. In the rows: up/down move the focus, A
-            // cancels the focused row (the running download or a queued job),
-            // B back to the library. Pause has no backend and is not offered.
-            std::deque<uint32_t> dq; { std::lock_guard<std::mutex> l(g_dqm); dq = g_dq; }
-            uint32_t dlApp = g_dl.appid.load(); int dlState = g_dl.state.load();
-            bool activeRow = queue_view::has_active_row(dlState, dlApp);   // the same row draw_queue puts first
-            int nrows = ui_nav::queue_row_total((activeRow ? 1 : 0) + (int)dq.size(), 0);   // row 0 Auto-update, then downloads, then the queue (0 updates)
+        } else if (s == S_QUEUE) {
+            std::deque<uint32_t> dq; { std::lock_guard<std::mutex> l(g_dqm); dq = g_queueState.dq; }
+            const uint32_t dlApp = g_dl.appid.load();
+            const int dlState = g_dl.state.load();
+            const bool activeRow = queue_view::has_active_row(dlState, dlApp);
+            const int nrows = ui_nav::queue_row_total((activeRow ? 1 : 0) + (int)dq.size(), 0);
             if (m_focus == ui_nav::Focus::sidebar) {
-                // item D19: B leaves the queue from EITHER focus — with the
-                // sidebar live (the entry point) it was a dead key.
-                if (has(edge, GamepadButtons::B)) { g_screen = S_LIBRARY; logf("queue: back to the library (%s)", source); }
-                else if (has(edge, GamepadButtons::DPadUp)) { ui_nav::sidebar_move(m_sidebar, false); logf("sidebar: entry %d (%s)", m_sidebar, source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { ui_nav::sidebar_move(m_sidebar, true); logf("sidebar: entry %d (%s)", m_sidebar, source); }
-                else if (has(edge, GamepadButtons::DPadRight) && ui_nav::lateral(m_focus, 0, false)) { m_qSel = 0; }
-                else if (has(edge, GamepadButtons::A)) sidebar_activate(t, source);
+                handle_sidebar_edge(e, t, "queue", source, true, false, true);
             } else {
-                // item 28: row 0 is the Auto-update row (a real focusable row);
-                // up/down walk it and the downloads with wrap (ui_nav helpers).
-                m_qSel = ui_nav::queue_row_clamp(m_qSel, nrows);
-                if (has(edge, GamepadButtons::B)) { g_screen = S_LIBRARY; logf("queue: back to the library (%s)", source); }
-                else if (has(edge, GamepadButtons::DPadLeft)) { ui_nav::lateral(m_focus, 0, true); logf("queue: focus -> sidebar (%s)", source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { ui_nav::queue_row_move(m_qSel, nrows, true); logf("queue: row %d/%d (%s)", m_qSel, nrows, source); }
-                else if (has(edge, GamepadButtons::DPadUp)) { ui_nav::queue_row_move(m_qSel, nrows, false); logf("queue: row %d/%d (%s)", m_qSel, nrows, source); }
-                else if (has(edge, GamepadButtons::A)) {
-                    if (m_qSel == 0) { m_autoUpdate = !m_autoUpdate; logf("queue: auto-update -> %s (A on the row, %s)", m_autoUpdate ? "on" : "off", source); }   // item 28: A on Auto-update toggles
-                    else if (activeRow && m_qSel == 1) { g_dl.cancel = true; logf("queue: download cancel requested appid=%u (%s)", dlApp, source); }
-                    else {
-                        int qi = ui_nav::queue_row_index(m_qSel, activeRow);
-                        if (qi >= 0 && qi < (int)dq.size()) { uint32_t id = dq[(size_t)qi]; cancel_queued(id); logf("queue: cancel asked appid=%u (%s)", id, source); }
-                    }
+                const auto qs = screen_input::step_queue_rows(e, m_qSel, nrows, activeRow);
+                m_qSel = qs.sel;
+                switch (qs.act) {
+                case screen_input::QueueAct::back: g_screen = S_LIBRARY; logf("queue: back to the library (%s)", source); break;
+                case screen_input::QueueAct::focus_sidebar: ui_nav::lateral(m_focus, 0, true); logf("queue: focus -> sidebar (%s)", source); break;
+                case screen_input::QueueAct::row_down:
+                case screen_input::QueueAct::row_up: logf("queue: row %d/%d (%s)", m_qSel, nrows, source); break;
+                case screen_input::QueueAct::toggle_auto_update: m_autoUpdate = !m_autoUpdate; logf("queue: auto-update -> %s (A on the row, %s)", m_autoUpdate ? "on" : "off", source); break;
+                case screen_input::QueueAct::cancel_active: g_dl.cancel = true; logf("queue: download cancel requested appid=%u (%s)", dlApp, source); break;
+                case screen_input::QueueAct::cancel_queued:
+                    if (qs.queuedIndex >= 0 && qs.queuedIndex < (int)dq.size()) { uint32_t id = dq[(size_t)qs.queuedIndex]; cancel_queued(id); logf("queue: cancel asked appid=%u (%s)", id, source); }
+                    break;
+                default: break;
                 }
             }
-        }
-        else if (s == S_STORAGE) {
-            // The shared sidebar stays live (up/down/A); right moves to the
-            // root list. Item 22: A on a drive opens its games list (the first
-            // row is 'Set as install location'); up/down move, A on a game
-            // opens the detail page's Delete confirm sheet, B backs out one
-            // level (games list -> drive list -> library).
+        } else if (s == S_STORAGE) {
             if (m_moveSheetOpen) {
-                // item 33: while a move runs the sheet owns the pad — A/B set
-                // the cancel flag (the worker removes the partial copy and
-                // keeps the source); everything else is ignored.
-                if (has(edge, GamepadButtons::A) || has(edge, GamepadButtons::B)) {
-                    m_move.cancel = true;
-                    logf("storage: move cancel requested (%s)", source);
-                }
+                if (screen_input::storage_move_sheet_cancels(e)) { m_move.cancel = true; logf("storage: move cancel requested (%s)", source); }
                 return;
             }
             if (m_stActionOpen) {
-                // item 33: the action sheet owns the pad. Up/down walk all
-                // rows (disabled ones stay focusable); A activates an enabled
-                // row; B closes.
-                int n = (int)m_stActionLabels.size();
+                const int n = (int)m_stActionLabels.size();
                 if (!n) { m_stActionOpen = false; return; }
-                if (has(edge, GamepadButtons::DPadUp)) { m_stActionSel = list_nav::wrap_step(m_stActionSel, n, false); logf("storage: action option %d/%d (%s)", m_stActionSel + 1, n, source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { m_stActionSel = list_nav::wrap_step(m_stActionSel, n, true); logf("storage: action option %d/%d (%s)", m_stActionSel + 1, n, source); }
-                else if (has(edge, GamepadButtons::B)) { m_stActionOpen = false; logf("storage: action sheet closed (%s)", source); }
-                else if (has(edge, GamepadButtons::A) && m_stActionSel >= 0 && m_stActionSel < n) {
+                const auto act = screen_input::step_list_popup(e);
+                if (act == screen_input::ListPopupAct::move_up || act == screen_input::ListPopupAct::move_down) {
+                    m_stActionSel = list_nav::wrap_step(m_stActionSel, n, act == screen_input::ListPopupAct::move_down);
+                    logf("storage: action option %d/%d (%s)", m_stActionSel + 1, n, source);
+                } else if (act == screen_input::ListPopupAct::close) { m_stActionOpen = false; logf("storage: action sheet closed (%s)", source); }
+                else if (act == screen_input::ListPopupAct::activate && m_stActionSel >= 0 && m_stActionSel < n) {
                     const list_nav::SheetChoice choice = list_nav::storage_sheet_choice(m_stActionLabels, m_stActionReasons, m_actionDst, m_stActionSel);
-                    if (choice.pick == list_nav::SheetPick::refused) {
-                        logf("storage: action refused (disabled): %s", m_stActionReasons[(size_t)m_stActionSel].c_str());
-                    } else if (choice.pick == list_nav::SheetPick::move) {
-                        m_stActionOpen = false;
-                        storage_start_move((size_t)choice.dst, source);
-                    } else if (choice.pick == list_nav::SheetPick::remove) {
-                        m_stActionOpen = false;
-                        m_stConfirmApp = m_stActionApp;
-                        m_stDelYes = false;   // the delete confirm's focus starts on Cancel
-                        m_confirmDelete = true;
-                        logf("storage: delete asked from action sheet appid=%u (%s)", m_stActionApp, source);
-                    } else {   // Cancel
-                        m_stActionOpen = false;
-                        logf("storage: action sheet cancelled (%s)", source);
-                    }
+                    if (choice.pick == list_nav::SheetPick::refused) logf("storage: action refused (disabled): %s", m_stActionReasons[(size_t)m_stActionSel].c_str());
+                    else if (choice.pick == list_nav::SheetPick::move) { m_stActionOpen = false; storage_start_move((size_t)choice.dst, source); }
+                    else if (choice.pick == list_nav::SheetPick::remove) { m_stActionOpen = false; m_stConfirmApp = m_stActionApp; m_stDelYes = false; m_confirmDelete = true; logf("storage: delete asked from action sheet appid=%u (%s)", m_stActionApp, source); }
+                    else { m_stActionOpen = false; logf("storage: action sheet cancelled (%s)", source); }
                 }
                 return;
             }
-            if (m_confirmDelete) {   // item 14: focus starts on Cancel; left/right toggles; A on 'Yes, delete' uninstalls
-                if (has(edge, GamepadButtons::DPadLeft) || has(edge, GamepadButtons::DPadRight)) { m_stDelYes = !m_stDelYes; logf("storage: delete sheet focus -> %s (%s)", m_stDelYes ? "Delete" : "Cancel", source); }
-                else if (has(edge, GamepadButtons::A)) { if (m_stDelYes) storage_delete_confirm(source); else { m_confirmDelete = false; logf("storage: delete cancelled (%s)", source); } }
-                else if (has(edge, GamepadButtons::B)) { m_confirmDelete = false; logf("storage: delete cancelled (%s)", source); }
+            if (m_confirmDelete) {
+                handle_confirm_sheet(e, m_confirmDelete, m_stDelYes, "storage: delete sheet", "Delete", source, [&] { storage_delete_confirm(source); });
                 return;
             }
             if (m_focus == ui_nav::Focus::sidebar) {
-                // item D19: B leaves the screen from EITHER focus (same dead key as the queue).
-                if (has(edge, GamepadButtons::B)) { g_screen = S_LIBRARY; logf("storage: back to the library (%s)", source); }
-                else if (has(edge, GamepadButtons::DPadUp)) { ui_nav::sidebar_move(m_sidebar, false); logf("sidebar: entry %d (%s)", m_sidebar, source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { ui_nav::sidebar_move(m_sidebar, true); logf("sidebar: entry %d (%s)", m_sidebar, source); }
-                else if (has(edge, GamepadButtons::DPadRight) && ui_nav::lateral(m_focus, 0, false)) { logf("storage: focus -> roots (%s)", source); }
-                else if (has(edge, GamepadButtons::A)) sidebar_activate(t, source);
+                handle_sidebar_edge(e, t, "storage", source, true, false, false);
             } else if (m_stOpen) {
-                size_t ngames = storage_game_list().size();
-                m_stGameSel = list_nav::clamp_game_sel(m_stGameSel, ngames);   // the list may have shrunk (a delete finished)
-                if (has(edge, GamepadButtons::B)) { m_stOpen = false; m_stGameSel = 0; logf("storage: back to the drive list (%s)", source); }
-                else if (has(edge, GamepadButtons::DPadDown) && ngames) { m_stGameSel = list_nav::step_game_sel(m_stGameSel, ngames, true); m_stGameScroll = m_stGameSel; logf("storage: game row %d/%zu (%s)", m_stGameSel, ngames, source); }
-                else if (has(edge, GamepadButtons::DPadUp) && ngames) { m_stGameSel = list_nav::step_game_sel(m_stGameSel, ngames, false); m_stGameScroll = m_stGameSel; logf("storage: game row %d/%zu (%s)", m_stGameSel, ngames, source); }
-                else if (has(edge, GamepadButtons::A)) {
-                    if (m_stGameSel == 0) { m_rootSel = (size_t)m_stSel; m_stOpen = false; logf("storage: new installs -> %s (%s)", m_roots[m_stSel].name.c_str(), source); }
-                    else {
-                        auto rows = storage_game_list();
-                        if (m_stGameSel <= (int)rows.size()) {
-                            const auto& g = rows[(size_t)m_stGameSel - 1];
-                            storage_open_action(g.appid, g.bytes, source);   // item 33: action sheet (move/delete/cancel)
-                        }
-                    }
+                const auto rows = storage_game_list();
+                const auto gs = screen_input::step_storage_games(e, m_stGameSel, rows.size());
+                m_stGameSel = gs.sel;
+                if (gs.act == screen_input::StorageGameAct::back) { m_stOpen = false; logf("storage: back to the drive list (%s)", source); }
+                else if (gs.act == screen_input::StorageGameAct::move) { m_stGameScroll = m_stGameSel; logf("storage: game row %d/%zu (%s)", m_stGameSel, rows.size(), source); }
+                else if (gs.act == screen_input::StorageGameAct::set_install_root) { m_rootSel = (size_t)m_stSel; m_stOpen = false; logf("storage: new installs -> %s (%s)", m_roots[m_stSel].name.c_str(), source); }
+                else if (gs.act == screen_input::StorageGameAct::open_action && m_stGameSel <= (int)rows.size()) {
+                    const auto& g = rows[(size_t)m_stGameSel - 1];
+                    storage_open_action(g.appid, g.bytes, source);
                 }
             } else {
-                int nroots = (int)m_roots.size();
-                m_stSel = list_nav::clamp_drive_sel(m_stSel, nroots);
-                if (has(edge, GamepadButtons::B)) { g_screen = S_LIBRARY; logf("storage: back to the library (%s)", source); }
-                else if (has(edge, GamepadButtons::DPadLeft)) { ui_nav::lateral(m_focus, 0, true); logf("storage: focus -> sidebar (%s)", source); }
-                else if (has(edge, GamepadButtons::DPadDown) && nroots) { ui_nav::storage_drive_move(m_stSel, nroots, true); logf("storage: root %d/%d (%s)", m_stSel, nroots, source); }
-                else if (has(edge, GamepadButtons::DPadUp) && nroots) { ui_nav::storage_drive_move(m_stSel, nroots, false); logf("storage: root %d/%d (%s)", m_stSel, nroots, source); }
-                else if (has(edge, GamepadButtons::A) && nroots) { m_stOpen = true; m_stGameSel = 0; logf("storage: drive %s games list open (%s)", m_roots[m_stSel].name.c_str(), source); }
+                const int nroots = (int)m_roots.size();
+                const auto ds = screen_input::step_storage_drives(e, m_stSel, nroots);
+                m_stSel = ds.sel;
+                switch (ds.act) {
+                case screen_input::StorageDriveAct::back: g_screen = S_LIBRARY; logf("storage: back to the library (%s)", source); break;
+                case screen_input::StorageDriveAct::to_sidebar: ui_nav::lateral(m_focus, 0, true); logf("storage: focus -> sidebar (%s)", source); break;
+                case screen_input::StorageDriveAct::move_down:
+                case screen_input::StorageDriveAct::move_up: logf("storage: root %d/%d (%s)", m_stSel, nroots, source); break;
+                case screen_input::StorageDriveAct::open_drive: m_stOpen = true; m_stGameSel = 0; logf("storage: drive %s games list open (%s)", m_roots[m_stSel].name.c_str(), source); break;
+                default: break;
+                }
             }
         }
     }
