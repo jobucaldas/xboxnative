@@ -59,6 +59,40 @@ int main() {
     host.nls_call = {};
     g.set_last_error(0);CHECK(call("localenametolcid", {en_us, 0}) == 0);CHECK(g.last_error() == 120);
     CHECK(call("isvalidlocalename", {en_us}) == 0);
+    // LCIDToLocaleName: UTF-16 output, size query, argument errors and a guard against malformed host responses.
+    auto name_it = reg.map.find({"kernel32.dll", "lcidtolocalename"}); CHECK(name_it != reg.map.end());
+    if (name_it != reg.map.end()) { CHECK(name_it->second.conv == Conv::Stdcall); CHECK(name_it->second.argc == 4); }
+    const std::vector<uint8_t> en_us_utf16{'e',0,'n',0,'-',0,'U',0,'S',0,0,0};
+    unsigned name_calls = 0;
+    host.nls_call = [&](const Host::NlsRequest& q) {
+        ++name_calls; Host::NlsResponse r{};
+        CHECK(q.operation == Host::NlsOperation::LCIDToLocaleName); CHECK(q.locale == 0x409); CHECK(q.flags == 0x08000000u);
+        r.result = 6; r.last_error = 999;
+        if (q.output_capacity) { CHECK(q.output_capacity == 85); CHECK(!q.output_null); r.output = en_us_utf16; }
+        return r; };
+    mem.w(0x3400 + 12, 0xAAAA, 2);
+    g.set_last_error(55); CHECK(call("lcidtolocalename", {0x409, 0x3400, 85, 0x08000000u}) == 6); CHECK(g.last_error() == 55);
+    for (uint32_t i = 0; i < 12; ++i) CHECK(mem.r8(0x3400 + i) == en_us_utf16[i]);
+    CHECK(mem.r(0x3400 + 12, 2) == 0xAAAA);
+    mem.w(0x3420, 0xAAAA, 2);
+    CHECK(call("lcidtolocalename", {0x409, 0x3420, 0, 0x08000000u}) == 6); CHECK(mem.r(0x3420, 2) == 0xAAAA); CHECK(g.last_error() == 55);
+    CHECK(name_calls == 2);
+    CHECK(call("lcidtolocalename", {0x409, 0x3420, 0xFFFFFFFFu, 0}) == 0); CHECK(g.last_error() == 87);
+    g.set_last_error(0); CHECK(call("lcidtolocalename", {0x409, 0, 85, 0}) == 0); CHECK(g.last_error() == 87);
+    CHECK(name_calls == 2); CHECK(mem.r(0x3420, 2) == 0xAAAA);
+    host.nls_call = [&](const Host::NlsRequest&) { Host::NlsResponse r{}; r.last_error = 122; return r; };
+    CHECK(call("lcidtolocalename", {0x409, 0x3420, 2, 0}) == 0); CHECK(g.last_error() == 122); CHECK(mem.r(0x3420, 2) == 0xAAAA);
+    host.nls_call = {};
+    g.set_last_error(0); CHECK(call("lcidtolocalename", {0x409, 0x3420, 85, 0}) == 0); CHECK(g.last_error() == 120);
+    // Wrong byte count, missing output, and a result larger than the guest buffer.
+    const struct { uint32_t result, capacity; std::vector<uint8_t> output; } bad[] = {
+        {6, 85, {'e',0}}, {6, 85, {}}, {6, 5, en_us_utf16} };
+    for (const auto& b : bad) {
+        host.nls_call = [&](const Host::NlsRequest&) { Host::NlsResponse r{}; r.result = b.result; r.output = b.output; return r; };
+        g.set_last_error(0); CHECK(call("lcidtolocalename", {0x409, 0x3420, b.capacity, 0}) == 0);
+        CHECK(g.last_error() == 87); CHECK(mem.r(0x3420, 2) == 0xAAAA);
+    }
+    host.nls_call = {};
     // LCMapStringA: one byte per output character (unit 1), copied back from the host's bytes.
     host.nls_call = [&](const Host::NlsRequest& q) {
         Host::NlsResponse r{};

@@ -3208,6 +3208,18 @@ inline void Guest::register_all() {
         Host::NlsResponse response = host.nls_call(request); if (!response.result) set_last_error(response.last_error);
         return response.result;
     });
+    reg.add("kernel32.dll", "LCIDToLocaleName", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
+        const uint32_t output = c.arg(1), capacity = c.arg(2);
+        if (int32_t(capacity) < 0 || (capacity && !output)) { set_last_error(87); return 0; }
+        if (!host.nls_call) { set_last_error(120); return 0; }
+        Host::NlsRequest request{}; request.operation = Host::NlsOperation::LCIDToLocaleName; request.locale = c.arg(0);
+        request.output_null = output == 0; request.output_capacity = capacity; request.flags = c.arg(3);
+        Host::NlsResponse response = host.nls_call(request); if (!response.result) { set_last_error(response.last_error); return 0; }
+        if (!capacity) return response.result;
+        if (response.output.empty() || response.result > capacity || response.output.size() != size_t(response.result) * 2) { set_last_error(87); return 0; }
+        copy_out(output, response.output.data(), uint32_t(response.output.size()));
+        return response.result;
+    });
     reg.add("kernel32.dll", "IsValidLocaleName", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         if (!host.nls_call) { set_last_error(120); return 0; }
         Host::NlsRequest request{}; request.operation = Host::NlsOperation::IsValidLocaleName;
