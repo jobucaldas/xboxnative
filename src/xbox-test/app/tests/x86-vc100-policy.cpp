@@ -28,17 +28,23 @@ int main() {
         logged.push_back(name + "@" + origin);
     };
     const std::vector<uint8_t> gameBytes = {1}, runtimeBytes = {2, 2};
+    int gameCalls = 0, runtimeCalls = 0;
     DllReader game = [&](const std::string& name) {
+        ++gameCalls;
         return name == "msvcr100.dll" ? gameBytes : std::vector<uint8_t>{};
     };
     DllReader runtime = [&](const std::string& name) {
+        ++runtimeCalls;
         return name == "msvcr100.dll" || name == "msvcp100.dll" ? runtimeBytes : std::vector<uint8_t>{};
     };
     DllSource source = make_vc110_vc120_source(game, runtime, log);
 
     CHECK(source("msvcr100.dll") == gameBytes);      // game dir wins
+    CHECK(gameCalls == 1 && runtimeCalls == 0);
     CHECK(source("msvcp100.dll") == runtimeBytes);   // runtime/x86 fallback
+    CHECK(gameCalls == 2 && runtimeCalls == 1);
     CHECK(source("msvcr90.dll").empty());            // not a donor, never read
+    CHECK(gameCalls == 2 && runtimeCalls == 1);
     CHECK(logged.size() == 2);
     if (logged.size() == 2) {
         CHECK(logged[0] == "msvcr100.dll@game dir");
