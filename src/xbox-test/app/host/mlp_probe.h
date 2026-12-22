@@ -11,6 +11,8 @@
 #include "../../uwph/sysx/native.h"
 #include "../../uwph/sysx/mcf_ntdll.h"
 #include "../../uwph/dwmapi/route.h"
+#include "../../uwph/usp10/route.h"
+#include "../../uwph/comctl32/route.h"
 #include <map>
 #include <set>
 #include <mutex>
@@ -157,6 +159,15 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     if(auto core=user32_core::resolve(dll,name)) { address=core; outcome=gap_summary::Outcome::routed; }
     if(!address) address=imm32_core::resolve(dll,name, reinterpret_cast<imm32_core::IsWindow>(
         user32_core::resolve("user32.dll","IsWindow")));
+    // Uniscribe and window subclassing take guest HDCs and record HWNDs, so the system DLLs
+    // must never answer them (both are in default_system_dll's UI exclusions). Names the
+    // routes do not own stay missing, as before.
+    if(!address) address=usp10_core::resolve(dll,name);
+    if(!address && key=="comctl32.dll") address=comctl32_core::resolve(dll,name,ordinal,
+        reinterpret_cast<comctl32_core::IsWindowFn>(user32_core::resolve("user32.dll","IsWindow")),
+        reinterpret_cast<comctl32_core::GetWindowLongFn>(user32_core::resolve("user32.dll","GetWindowLongPtrW")),
+        reinterpret_cast<comctl32_core::SetWindowLongFn>(user32_core::resolve("user32.dll","SetWindowLongPtrW")),
+        reinterpret_cast<comctl32_core::CallWindowProcFn>(user32_core::resolve("user32.dll","CallWindowProcW")));
     if(address && outcome==gap_summary::Outcome::missing) outcome=gap_summary::Outcome::routed;
     // Override system DWM before a guest record HWND can reach desktop DWM.
     if(key=="dwmapi.dll" && name && !dwmapi_core::native_safe(name)) {
