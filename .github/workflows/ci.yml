@@ -616,4 +616,6 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-spec-thunks.sh
       - name: "x86 owned-game ws2_32, wsock32, oleaut32, kernel32, user32 and shell route contracts"
         run: bash src/xbox-test/app/tests/x86-owned-routes.sh
+      - name: "x86 dsound ordinal table and d3d9 D3DPERF route contracts"
+        run: bash src/xbox-test/app/tests/x86-dx-dsound-routes.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.
