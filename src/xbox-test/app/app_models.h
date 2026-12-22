@@ -242,7 +242,7 @@ inline StorageDriveView build_storage_drive_view(const storage_roots::Choice& r,
     StorageDriveView d;
     d.title = r.name;
     if (r.space.ok && r.space.total) {
-        d.usedPct = static_cast<int>(100 - 100.0 * r.space.freeTotal / static_cast<double>(r.space.total));
+        d.usedPct = static_cast<int>(100 - 100.0 * static_cast<double>(r.space.freeTotal) / static_cast<double>(r.space.total));
     }
     d.detail = d.usedPct >= 0
         ? std::to_string(d.usedPct) + "% used of " + storage_roots::size_text(r.space.total)

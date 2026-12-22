@@ -94,7 +94,8 @@ inline RelPathStatus sanitize_rel_path(std::string line, std::string& out) {
     for (char& c : line) if (c == '/') c = '\\';
     bool bad = line.size() > 240 || line[0] == '\\' ||
                line.find(':') != std::string::npos || line.find("..") != std::string::npos;
-    for (unsigned char c : line) {
+    for (char ch : line) {
+        const unsigned char c = static_cast<unsigned char>(ch);
         if (c < 32 || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') {
             bad = true;
             break;
