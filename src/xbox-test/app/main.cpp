@@ -25,6 +25,8 @@ extern "C" unsigned ZSTD_isError(size_t code);
 #include "app_helpers.h"
 #include "app_models.h"
 #include "queue_view.h"
+#include "list_nav.h"
+#include "detail_view.h"
 #include "host/d3d12_diag.h"   // set_trace_requested: the LocalState\d3d12trace.txt probe
 #include "host/d3d12_sm_cap.h"
 #include "../uwph/display/gamepad.h"
@@ -1823,21 +1825,15 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     std::vector<app_models::MoveTarget> collect_move_targets(const std::string& srcRoot, int skipIndex, const std::string& dirName, uint64_t bytes) {
         bool busy = false;
         { std::lock_guard<std::mutex> l(g_dqm); busy = g_fsDownloading || g_fsDeleting || !g_dq.empty(); }
-        std::vector<app_models::MoveTarget> moves;
-        for (size_t i = 0; i < m_roots.size(); ++i) {
-            if (skipIndex >= 0 && i == (size_t)skipIndex) continue;
-            const storage_roots::Choice& dst = m_roots[i];
-            if (skipIndex < 0 && dst.root == srcRoot) continue;
-            std::wstring dstDir = (dst.root.empty() ? g_dir : installs::ascii(dst.root)) + L"\\" + installs::ascii(dirName);
-            const bool dstExists = !dirName.empty() && GetFileAttributesW(dstDir.c_str()) != INVALID_FILE_ATTRIBUTES;
-            const auto ref = move_game::plan_check(busy, srcRoot, dst.root, bytes, dstExists, dst.freeBytes);
-            app_models::MoveTarget mt;
-            mt.dstIndex = (int)i;
-            mt.driveName = dst.name;
-            mt.refusalReason = ref == move_game::Refusal::none ? std::string() : move_game::refusal_text(ref);
-            moves.push_back(std::move(mt));
-        }
-        return moves;
+        return list_nav::move_targets(m_roots, skipIndex, srcRoot, dirName,
+            [&](const storage_roots::Choice& dst) {
+                std::wstring dstDir = (dst.root.empty() ? g_dir : installs::ascii(dst.root)) + L"\\" + installs::ascii(dirName);
+                return GetFileAttributesW(dstDir.c_str()) != INVALID_FILE_ATTRIBUTES;
+            },
+            [&](const storage_roots::Choice& dst, bool dstExists) {
+                const auto ref = move_game::plan_check(busy, srcRoot, dst.root, bytes, dstExists, dst.freeBytes);
+                return ref == move_game::Refusal::none ? std::string() : std::string(move_game::refusal_text(ref));
+            });
     }
     void storage_open_action(uint32_t appid, uint64_t bytes, const char* via) {
         m_stConfirmApp = 0;
@@ -2138,8 +2134,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     }
     int m_dInstDel = -1;   // g_del.gen seen by m_dInst: a finished delete refreshes it at once
     void refresh_install(double t) { if (t - m_dInstT > 0.5 || m_dInstDel != g_del.gen) { m_dInstDel = g_del.gen; m_dInst = read_install(m_dApp); m_dInstT = t; m_dBroken = false; } }
-    bool dl_is_mine() { return g_dl.appid == m_dApp && g_dl.state == 1; }
-    bool deleting_mine() { return g_del.appid == m_dApp && g_del.state == 1; }
+    bool dl_is_mine() { return detail_view::job_running_here(g_dl.appid.load(), g_dl.state.load(), m_dApp); }
+    bool deleting_mine() { return detail_view::job_running_here(g_del.appid.load(), g_del.state.load(), m_dApp); }
     void refresh_roots(const char* via) {   // internal + every usable extra drive; keeps the pick when its drive is still there
         std::string keep = !m_rootKeep.empty() ? m_rootKeep : m_rootSel < m_roots.size() ? m_roots[m_rootSel].root : chosen_install_root(m_dApp);
         m_rootKeep = keep;
@@ -2356,7 +2352,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
     void detail_delete(const char* via) {     // X: ask to delete an installed game
         m_dInst = read_install(m_dApp); m_dInstT = now_s();
         if (!m_dInst.installed || deleting_mine()) return;
-        if (g_launch.phase == 1 || g_launch.phase == 3 || play_runtime::observed.load(std::memory_order_acquire) != nullptr) { m_dNote = "A game was started: reopen the app to delete."; return; }
+        if (detail_view::launch_active(g_launch.phase.load()) || play_runtime::observed.load(std::memory_order_acquire) != nullptr) { m_dNote = "A game was started: reopen the app to delete."; return; }
         m_delKind = delete_kind_for(m_dApp, m_dInst.dir, m_dInst.root); m_dNote.clear(); m_confirmDelete = true; logf("detail: delete asked appid=%u (%s)", m_dApp, via);
     }
     void detail_delete_confirm(const char* via) {
@@ -2373,7 +2369,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         cloud_async(m_dApp, m_dInst.folder, true, prefer);
     }
     void detail_action(const char* via) {   // A: Install, Play, or cancel a download at once
-        if (g_launch.phase == 1 || g_launch.phase == 3) { logf("detail: A ignored, launch attempt running"); return; }
+        if (detail_view::launch_active(g_launch.phase.load())) { logf("detail: A ignored, launch attempt running"); return; }
         m_dInst = read_install(m_dApp);
         if (deleting_mine()) { logf("detail: A ignored, delete running"); return; }
         // a running or queued download is cancelled first, broken install or
@@ -2852,12 +2848,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         auto si = m_dSi; int st = si ? (int)si->state : 2;
         bool installing = si && st == 1;
         apib::Result gfx = apib::combine(apib::lookup(m_dApp), si && st == 1 ? si->dxKind : 0, si && st == 1 ? si->dxNote : std::string());   // store fields are read only once published
-        std::string title = (installing && !si->name.empty()) ? si->name : m_dName;
+        std::string title = detail_view::page_title(installing, installing ? si->name : std::string(), m_dName);
         int dl = g_dl.state; bool mine = g_dl.appid == m_dApp, down = mine && dl == 1, queued = !down && is_queued(m_dApp);
-        bool launching = (g_launch.phase == 1 || g_launch.phase == 3) && g_launch.appid == m_dApp;
+        bool launching = detail_view::launching_here(g_launch.phase.load(), g_launch.appid.load(), m_dApp);
         bool retained = play_runtime::observed.load(std::memory_order_acquire) != nullptr;
-        bool deleting = deleting_mine(), delDone = g_del.appid == m_dApp && (g_del.state == 2 || g_del.state == 3);
-        double pct = down && g_dl.total ? std::min(1.0, (double)g_dl.done / (double)g_dl.total) : 0.0;
+        bool deleting = deleting_mine(), delDone = detail_view::delete_finished_here(g_del.appid.load(), g_del.state.load(), m_dApp);
+        double pct = detail_view::install_fraction(down, g_dl.done.load(), g_dl.total.load());
 
         // ---- view model (statics keep the c_str()s alive while drawing) ----
         static std::string vTitle, vSub, vTime, vAch, vLast, vStatus, vSize, vLoc, vUpdated, vCloud, vAbout, vPlayers, vLang, vNote;
@@ -2874,9 +2870,9 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             const std::string ach = steam_achievements::count_from_files(
                 std::filesystem::path(provider_dir(m_dApp)) / "steam_settings" / "achievements.json",
                 std::filesystem::path(provider_dir(m_dApp)) / "saves" / std::to_string(m_dApp) / "achievements.json");
-            vAch = ach.empty() ? "Not tracked yet" : ach;
+            vAch = detail_view::achievements_text(ach);
         }
-        if (gm && gm->lastPlayed > 0) { time_t lt = (time_t)gm->lastPlayed; char b[32]; struct tm tmv{}; localtime_s(&tmv, &lt); strftime(b, sizeof b, "%d %b %Y", &tmv); vLast = b; } else vLast = "Never";
+        vLast = detail_view::last_played_text(gm ? gm->lastPlayed : 0, [](time_t t, struct tm& out) { localtime_s(&out, &t); });
         {
             const installs::Health h = (!deleting && !down && !queued && m_dInst.installed)
                 ? installs::health_of(g_dir, m_dInst) : installs::Health::ok;
@@ -2904,7 +2900,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // REINSTALL and takes A's reinstall path instead of a launch
         pv.installed = m_dInst.installed;
         pv.broken = m_dBroken;
-        pv.download = down ? detail_input::Download::running : queued ? detail_input::Download::queued : detail_input::Download::none;
+        pv.download = detail_view::download_state(down, queued);
         pv.launching = launching; pv.deleting = deleting; pv.restart_required = retained;
         pv.install_pct = float(pct);
 
@@ -2940,7 +2936,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         // transient note: refusals, cloud warnings, launch panel (one line, newlines flattened)
         {
             std::string dlMsg;
-            if (mine && (dl == 3 || dl == 4) && !m_dInst.installed) { std::lock_guard<std::mutex> l(g_dl.m); dlMsg = g_dl.msg; }
+            if (detail_view::download_ended_here(mine, dl, m_dInst.installed)) { std::lock_guard<std::mutex> l(g_dl.m); dlMsg = g_dl.msg; }
             vNote = app_models::detail_note_text(
                 m_dNote, m_dBroken, m_dInst.installed, launching, g_launch.phase,
                 launching && g_launch.phase != 3 ? now_s() - g_launch.started : 0.0,
@@ -3811,11 +3807,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
               isStore, isSteam, storeGamesCount, allGamesCount,
               g_steamRestore.load(), isStore && !isSteam ? store_rt(vk).state.load() : 0);
           if (!list.empty() && m_sel >= (int)list.size()) { int ns = game_library::clamp_selection(m_sel, list.size()); grid_position(ns, std::min(m_top, ns / COLS), "shown list shrank"); }
-          int lo = std::max(0, (m_top - 1) * COLS), hi = (int)std::min<size_t>(list.size(), (size_t)(m_top + 3) * COLS);
-          auto evict = [](Game& g) { int cc = g.cover; if (cc == 1 || cc == 2) { g.cover = 0; std::vector<uint32_t>().swap(g.pix); } };
+          const list_nav::CoverWindow win = list_nav::cover_window(m_top, COLS, list.size());
+          const int lo = win.lo, hi = win.hi;
+          auto evict = [](Game& g) { int cc = g.cover; if (list_nav::cover_evictable(cc)) { g.cover = 0; std::vector<uint32_t>().swap(g.pix); } };
           for (int i = 0; i < (int)list.size(); i++) {
               Game& g = *list[i];
-              if (i >= lo && i < hi) { int z = 0; if (g.cover.compare_exchange_strong(z, 3)) { std::lock_guard<std::mutex> ql(g_qm); g_q.push_back(list[i]); g_qcv.notify_one(); } }
+              if (list_nav::in_window(win, i)) { int z = 0; if (g.cover.compare_exchange_strong(z, 3)) { std::lock_guard<std::mutex> ql(g_qm); g_q.push_back(list[i]); g_qcv.notify_one(); } }
               else evict(g);
           }
           // every cover outside the visible window goes, whichever store tab it belongs to (the
@@ -4001,7 +3998,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
         st.n_drives = (int)drives.size();
         st.open_drive = m_stOpen ? m_stSel : -1;
         static std::string driveTitle;
-        driveTitle = m_stOpen && m_stSel < (int)roots.size() ? roots[m_stSel].name : std::string("Drive");
+        driveTitle = list_nav::drive_title(m_stOpen, m_stSel, roots);
         st.drive_title = driveTitle.c_str();
 
         static std::vector<ui_launcher::StorageGameVM> gameRows;
@@ -4150,8 +4147,8 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             // walks the same three slots, and A (or Menu) only says that install is not there yet.
             if (m_dStoreGame) {
                 if (has(edge, GamepadButtons::B)) detail_back(source);
-                else if (has(edge, GamepadButtons::DPadRight)) m_dFocus = std::min(2, m_dFocus + 1);
-                else if (has(edge, GamepadButtons::DPadLeft)) m_dFocus = std::max(0, m_dFocus - 1);
+                else if (has(edge, GamepadButtons::DPadRight)) m_dFocus = detail_view::focus_right(m_dFocus, detail_view::kStoreSlots);
+                else if (has(edge, GamepadButtons::DPadLeft)) m_dFocus = detail_view::focus_left(m_dFocus);
                 else if (has(edge, GamepadButtons::A) || has(edge, GamepadButtons::Menu)) {
                     m_dNote = std::string("Install support for ") + store::store_label(m_dStoreGame->store) + " games is coming next";
                     logf("detail: %s game action ignored, no install support yet (%s)", store::store_id(m_dStoreGame->store), source);
@@ -4175,9 +4172,9 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             }
             if (m_cloudOpen) {   // cloud sheet over the dimmed page: A activates, B closes
                 CloudStatus cs = cloud_status(m_dApp);
-                bool conflict = cs.text.find("LB: use cloud") != std::string::npos;
-                if (has(edge, GamepadButtons::DPadUp)) { if (m_cloudFocus > 0) m_cloudFocus--; }
-                else if (has(edge, GamepadButtons::DPadDown)) { if (m_cloudFocus < 2) m_cloudFocus++; }
+                bool conflict = detail_view::cloud_conflict(cs.text);
+                if (has(edge, GamepadButtons::DPadUp)) m_cloudFocus = detail_view::cloud_focus_move(m_cloudFocus, false);
+                else if (has(edge, GamepadButtons::DPadDown)) m_cloudFocus = detail_view::cloud_focus_move(m_cloudFocus, true);
                 else if (has(edge, GamepadButtons::A)) {
                     if (m_cloudFocus == 0) detail_cloud("cloud sheet sync");
                     else if (m_cloudFocus == 1 && conflict) detail_cloud("cloud sheet use cloud", steam_cloud::Prefer::Cloud);
@@ -4190,11 +4187,11 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             // focus ring: 0 primary, 1 trash, 2 cloud, 3 cog (ui_nav slots)
             bool installed = m_dInst.installed;
             int slots = ui_nav::focus_count(installed);
-            if (has(edge, GamepadButtons::DPadRight)) { m_dFocus = std::min(slots - 1, m_dFocus + 1); logf("detail: focus slot %d (%s)", m_dFocus, source); }
-            if (has(edge, GamepadButtons::DPadLeft)) { m_dFocus = std::max(0, m_dFocus - 1); logf("detail: focus slot %d (%s)", m_dFocus, source); }
-            if (has(edge, GamepadButtons::DPadDown)) m_dScroll += 3;   // d-pad never cancels: it scrolls the description
-            if (has(edge, GamepadButtons::DPadUp)) m_dScroll = std::max(0, m_dScroll - 3);
-            if (cloud_status(m_dApp).text.find("LB: use cloud") != std::string::npos) {
+            if (has(edge, GamepadButtons::DPadRight)) { m_dFocus = detail_view::focus_right(m_dFocus, slots); logf("detail: focus slot %d (%s)", m_dFocus, source); }
+            if (has(edge, GamepadButtons::DPadLeft)) { m_dFocus = detail_view::focus_left(m_dFocus); logf("detail: focus slot %d (%s)", m_dFocus, source); }
+            if (has(edge, GamepadButtons::DPadDown)) m_dScroll = detail_view::scroll_down(m_dScroll);   // d-pad never cancels: it scrolls the description
+            if (has(edge, GamepadButtons::DPadUp)) m_dScroll = detail_view::scroll_up(m_dScroll);
+            if (detail_view::cloud_conflict(cloud_status(m_dApp).text)) {
                 if (has(edge, GamepadButtons::LeftShoulder)) { detail_cloud("LB use cloud", steam_cloud::Prefer::Cloud); return; }
                 if (has(edge, GamepadButtons::RightShoulder)) { detail_cloud("RB keep Xbox", steam_cloud::Prefer::Local); return; }
             }
@@ -4331,15 +4328,12 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             // Grid focus. The grid draws kGridCols columns (ui_launcher.h geometry);
             // movement uses the same constant so the ring never lies.
             const int COLS = ui_launcher::kGridCols;
-            int sel = m_sel;
-            if (has(edge, GamepadButtons::DPadRight) && sel + 1 < (int)n) sel++;
-            if (has(edge, GamepadButtons::DPadLeft)) { if (!ui_nav::lateral(m_focus, sel % COLS, true)) { if (sel > 0) sel--; } else { logf("grid: focus -> sidebar (%s)", source); } }
-            if (has(edge, GamepadButtons::DPadDown) && (sel / COLS + 1) * COLS < (int)n) sel = std::min((int)n - 1, sel + COLS);
-            if (has(edge, GamepadButtons::DPadUp)) { if (sel - COLS >= 0) sel -= COLS; else { m_hdrFocus = 0; logf("grid: focus -> header Sort (%s)", source); } }
-            if (n == 0) sel = 0;
-            sel = std::max(0, std::min(sel, (int)n - 1));
-            int top = m_top, r = sel / COLS; if (r < top) top = r; if (r > top + 1) top = r - 1;
-            grid_position(sel, top, source);
+            const list_nav::GridStep step = list_nav::step_grid(m_sel, m_top, n, COLS,
+                {has(edge, GamepadButtons::DPadUp), has(edge, GamepadButtons::DPadDown),
+                 has(edge, GamepadButtons::DPadLeft), has(edge, GamepadButtons::DPadRight)});
+            if (step.toSidebar) { ui_nav::lateral(m_focus, 0, true); logf("grid: focus -> sidebar (%s)", source); }
+            if (step.toHeader) { m_hdrFocus = 0; logf("grid: focus -> header Sort (%s)", source); }
+            grid_position(step.sel, step.top, source);
             if (has(edge, GamepadButtons::A) && !n && run_empty_action(source)) return;   // multi-store: the signed-out tab's Sign in / Retry
             if (has(edge, GamepadButtons::A) && n) {
                 // a store game (appid 0) opens its read-only page; only a Steam game reaches the Steam detail path
@@ -4367,7 +4361,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
             // B back to the library. Pause has no backend and is not offered.
             std::deque<uint32_t> dq; { std::lock_guard<std::mutex> l(g_dqm); dq = g_dq; }
             uint32_t dlApp = g_dl.appid.load(); int dlState = g_dl.state.load();
-            bool activeRow = dlState == 1 || (dlState != 0 && dlApp);   // the same row draw_queue puts first
+            bool activeRow = queue_view::has_active_row(dlState, dlApp);   // the same row draw_queue puts first
             int nrows = ui_nav::queue_row_total((activeRow ? 1 : 0) + (int)dq.size(), 0);   // row 0 Auto-update, then downloads, then the queue (0 updates)
             if (m_focus == ui_nav::Focus::sidebar) {
                 // item D19: B leaves the queue from EITHER focus — with the
@@ -4417,17 +4411,17 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 // row; B closes.
                 int n = (int)m_stActionLabels.size();
                 if (!n) { m_stActionOpen = false; return; }
-                if (has(edge, GamepadButtons::DPadUp)) { m_stActionSel = (m_stActionSel + n - 1) % n; logf("storage: action option %d/%d (%s)", m_stActionSel + 1, n, source); }
-                else if (has(edge, GamepadButtons::DPadDown)) { m_stActionSel = (m_stActionSel + 1) % n; logf("storage: action option %d/%d (%s)", m_stActionSel + 1, n, source); }
+                if (has(edge, GamepadButtons::DPadUp)) { m_stActionSel = list_nav::wrap_step(m_stActionSel, n, false); logf("storage: action option %d/%d (%s)", m_stActionSel + 1, n, source); }
+                else if (has(edge, GamepadButtons::DPadDown)) { m_stActionSel = list_nav::wrap_step(m_stActionSel, n, true); logf("storage: action option %d/%d (%s)", m_stActionSel + 1, n, source); }
                 else if (has(edge, GamepadButtons::B)) { m_stActionOpen = false; logf("storage: action sheet closed (%s)", source); }
                 else if (has(edge, GamepadButtons::A) && m_stActionSel >= 0 && m_stActionSel < n) {
-                    if (!m_stActionReasons[(size_t)m_stActionSel].empty()) {
+                    const list_nav::SheetChoice choice = list_nav::storage_sheet_choice(m_stActionLabels, m_stActionReasons, m_actionDst, m_stActionSel);
+                    if (choice.pick == list_nav::SheetPick::refused) {
                         logf("storage: action refused (disabled): %s", m_stActionReasons[(size_t)m_stActionSel].c_str());
-                    } else if (m_stActionSel < (int)m_actionDst.size() && m_actionDst[(size_t)m_stActionSel] >= 0) {
-                        int dsti = m_actionDst[(size_t)m_stActionSel];
+                    } else if (choice.pick == list_nav::SheetPick::move) {
                         m_stActionOpen = false;
-                        storage_start_move((size_t)dsti, source);
-                    } else if (m_stActionLabels[(size_t)m_stActionSel] == "Delete") {
+                        storage_start_move((size_t)choice.dst, source);
+                    } else if (choice.pick == list_nav::SheetPick::remove) {
                         m_stActionOpen = false;
                         m_stConfirmApp = m_stActionApp;
                         m_stDelYes = false;   // the delete confirm's focus starts on Cancel
@@ -4455,10 +4449,10 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 else if (has(edge, GamepadButtons::A)) sidebar_activate(t, source);
             } else if (m_stOpen) {
                 size_t ngames = storage_game_list().size();
-                if ((size_t)m_stGameSel > ngames) m_stGameSel = (int)ngames;   // the list may have shrunk (a delete finished)
+                m_stGameSel = list_nav::clamp_game_sel(m_stGameSel, ngames);   // the list may have shrunk (a delete finished)
                 if (has(edge, GamepadButtons::B)) { m_stOpen = false; m_stGameSel = 0; logf("storage: back to the drive list (%s)", source); }
-                else if (has(edge, GamepadButtons::DPadDown) && ngames) { m_stGameSel = (m_stGameSel + 1) % (int)(ngames + 1); m_stGameScroll = m_stGameSel; logf("storage: game row %d/%zu (%s)", m_stGameSel, ngames, source); }
-                else if (has(edge, GamepadButtons::DPadUp) && ngames) { m_stGameSel = (m_stGameSel + (int)ngames) % (int)(ngames + 1); m_stGameScroll = m_stGameSel; logf("storage: game row %d/%zu (%s)", m_stGameSel, ngames, source); }
+                else if (has(edge, GamepadButtons::DPadDown) && ngames) { m_stGameSel = list_nav::step_game_sel(m_stGameSel, ngames, true); m_stGameScroll = m_stGameSel; logf("storage: game row %d/%zu (%s)", m_stGameSel, ngames, source); }
+                else if (has(edge, GamepadButtons::DPadUp) && ngames) { m_stGameSel = list_nav::step_game_sel(m_stGameSel, ngames, false); m_stGameScroll = m_stGameSel; logf("storage: game row %d/%zu (%s)", m_stGameSel, ngames, source); }
                 else if (has(edge, GamepadButtons::A)) {
                     if (m_stGameSel == 0) { m_rootSel = (size_t)m_stSel; m_stOpen = false; logf("storage: new installs -> %s (%s)", m_roots[m_stSel].name.c_str(), source); }
                     else {
@@ -4471,7 +4465,7 @@ struct App : implements<App, IFrameworkViewSource, IFrameworkView> {
                 }
             } else {
                 int nroots = (int)m_roots.size();
-                if (m_stSel >= nroots) m_stSel = nroots ? nroots - 1 : 0;
+                m_stSel = list_nav::clamp_drive_sel(m_stSel, nroots);
                 if (has(edge, GamepadButtons::B)) { g_screen = S_LIBRARY; logf("storage: back to the library (%s)", source); }
                 else if (has(edge, GamepadButtons::DPadLeft)) { ui_nav::lateral(m_focus, 0, true); logf("storage: focus -> sidebar (%s)", source); }
                 else if (has(edge, GamepadButtons::DPadDown) && nroots) { ui_nav::storage_drive_move(m_stSel, nroots, true); logf("storage: root %d/%d (%s)", m_stSel, nroots, source); }

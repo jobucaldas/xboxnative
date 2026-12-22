@@ -20,6 +20,12 @@ inline double download_fraction(uint64_t done, uint64_t total) {
     return total ? static_cast<double>(done) / static_cast<double>(total) : 0.0;
 }
 
+// Whether the queue screen leads with the active job's row: while it runs, or
+// once finished for a known app. The input handler counts rows with this too.
+inline bool has_active_row(int dlState, uint32_t dlApp) {
+    return dlState == 1 || (dlState != 0 && dlApp);
+}
+
 struct QueueRow {
     uint32_t appid = 0;
     std::string name;
@@ -37,7 +43,7 @@ inline std::vector<QueueRow> build_queue_rows(uint32_t dlApp, int dlState, doubl
                                               const std::vector<uint32_t>& waiting, NameOf&& nameOf) {
     std::vector<QueueRow> rows;
     rows.reserve(1 + waiting.size());
-    if (dlState == 1 || (dlState != 0 && dlApp)) {
+    if (has_active_row(dlState, dlApp)) {
         QueueRow r;
         r.appid = dlApp;
         r.name = app_models::display_title(dlApp, dlName);
