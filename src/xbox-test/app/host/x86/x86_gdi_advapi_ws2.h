@@ -1275,22 +1275,28 @@ inline void register_gdi_advapi_ws2(GuestT& g) {
             fh = fi->second.height ? fi->second.height : 16u;
             fw = fi->second.width ? fi->second.width : std::max(1u, fh / 2u);
         }
+        fh = std::min<uint32_t>(fh, 256u);
+        fw = std::min<uint32_t>(fw, 256u);
+        const int64_t clip_y0 = eto_clipped ? std::max<int64_t>(0, opt_rect.top) : 0;
+        const int64_t clip_y1 = eto_clipped ? std::min<int64_t>(b->height, opt_rect.bottom) : int64_t(b->height);
+        const int64_t clip_x0 = eto_clipped ? std::max<int64_t>(0, opt_rect.left) : 0;
+        const int64_t clip_x1 = eto_clipped ? std::min<int64_t>(b->width, opt_rect.right) : int64_t(b->width);
         const bool opaque = di->second.bk_mode == 2;
         int64_t cur_x = x;
         for (int32_t i = 0; i < count; ++i) {
             const uint16_t ch = uint16_t(c.mem.r(text + uint32_t(i) * 2u, 2));
             const int glyph = ch < 0x20 ? -1 : (ch <= 0x7e ? int(ch - 0x20) : int('?' - 0x20));
             const int64_t adv = lpdx ? int32_t(c.mem.r32(lpdx + uint32_t(i) * 4u)) : int64_t(fw);
-            for (uint32_t cy = 0; cy < fh; ++cy) {
-                const int64_t py = y + int64_t(cy);
-                if (py < 0 || py >= int64_t(b->height)) continue;
-                if (eto_clipped && (py < opt_rect.top || py >= opt_rect.bottom)) continue;
-                for (uint32_t cx = 0; cx < fw; ++cx) {
-                    const int64_t px = cur_x + int64_t(cx);
-                    if (px < 0 || px >= int64_t(b->width)) continue;
-                    if (eto_clipped && (px < opt_rect.left || px >= opt_rect.right)) continue;
+            const int64_t py0 = std::max<int64_t>(y, clip_y0);
+            const int64_t py1 = std::min<int64_t>(int64_t(y) + int64_t(fh), clip_y1);
+            const int64_t px0 = std::max<int64_t>(cur_x, clip_x0);
+            const int64_t px1 = std::min<int64_t>(cur_x + int64_t(fw), clip_x1);
+            for (int64_t py = py0; py < py1; ++py) {
+                const uint64_t cy = uint64_t(py - y);
+                for (int64_t px = px0; px < px1; ++px) {
+                    const uint64_t cx = uint64_t(px - cur_x);
                     if (!point_in_rects(clips, int32_t(px), int32_t(py))) continue;
-                    if (glyph >= 0 && ((kAscii8x8[glyph][uint64_t(cy) * 8u / fh] >> (uint64_t(cx) * 8u / fw)) & 1u))
+                    if (glyph >= 0 && ((kAscii8x8[glyph][cy * 8u / fh] >> (cx * 8u / fw)) & 1u))
                         put_pixel(c, *b, px, py, fg);
                     else if (opaque)
                         put_pixel(c, *b, px, py, bg);
@@ -1435,7 +1441,7 @@ inline void register_gdi_advapi_ws2(GuestT& g) {
 
     g.reg.add("advapi32.dll", "RegEnumKeyW", Conv::Stdcall, 4, [&g, call_route](Cpu& c) -> uint32_t {
         const uint32_t key = c.arg(0), idx = c.arg(1), name = c.arg(2), cch = c.arg(3);
-        if (cch && !check_range(c, name, cch * 2u, PROT_W)) return 87;
+        if (cch && (cch > 0x7fffffffu || !check_range(c, name, uint64_t(cch) * 2u, PROT_W))) return 87;
         const uint32_t slot = g.heap.alloc(4);
         c.mem.w32(slot, cch);
         const uint32_t status = call_route(c, "advapi32.dll", "RegEnumKeyExW", {key, idx, name, slot, 0, 0, 0, 0});
@@ -1692,6 +1698,7 @@ inline void register_gdi_advapi_ws2(GuestT& g) {
         const uint32_t ptr = c.arg(1), len = c.arg(2);
         if (len > 0) {
             if (len > (1u << 24) || !check_range(c, ptr, len, PROT_R)) return fail_err(c, 87);
+            if (it->second.data.size() + len > (64u << 20)) return fail_err(c, 8); // ERROR_NOT_ENOUGH_MEMORY
             const auto bytes = c.mem.read_bytes(ptr, len);
             it->second.data.insert(it->second.data.end(), bytes.begin(), bytes.end());
         }
@@ -1808,7 +1815,7 @@ inline void register_gdi_advapi_ws2(GuestT& g) {
 
     // SID routes
     g.reg.add("advapi32.dll", "AllocateAndInitializeSid", Conv::Stdcall, 11, [&g, st, fail_err](Cpu& c) -> uint32_t {
-        const uint32_t auth_ptr = c.arg(0), count = c.arg(1), out = c.arg(10);
+        const uint32_t auth_ptr = c.arg(0), count = c.arg(1) & 0xffu, out = c.arg(10);
         if (!check_range(c, auth_ptr, 6, PROT_R) || !check_range(c, out, 4, PROT_W) || count > 8)
             return fail_err(c, 87);
         const uint32_t total = 8u + 4u * count;
