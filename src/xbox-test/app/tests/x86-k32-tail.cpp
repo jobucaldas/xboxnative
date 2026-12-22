@@ -177,17 +177,21 @@ int main() {
         CHECK(call("ReleaseActCtx", {ctx}) == 0);
         CHECK(call("ActivateActCtx", {ctx, cookie_p}) == 0 && err() == 6);
         CHECK(call("ReleaseActCtx", {0}) == 0);
+        // CloseHandle cleans up activation-context handles tracked by K32TailState.
+        mem.w32(scratch, 32);
+        const uint32_t ctx2 = call("CreateActCtxW", {scratch});
+        CHECK(ctx2 != 0 && ctx2 != 0xFFFFFFFFu);
+        CHECK(call("CloseHandle", {ctx2}) == 1 && err() == 0);
+        CHECK(call("ActivateActCtx", {ctx2, cookie_p}) == 0 && err() == 6);
     }
 
-    // 2. Vectored exception handlers
+    // 2. Vectored exception handlers (honest refusal)
     {
-        CHECK(call("AddVectoredExceptionHandler", {1, 0}) == 0);
-        const uint32_t h1 = call("AddVectoredExceptionHandler", {0, 0x00401000u});
-        const uint32_t h2 = call("AddVectoredExceptionHandler", {1, 0x00402000u});
-        CHECK(h1 != 0 && h2 != 0 && h1 != h2);
-        CHECK(call("RemoveVectoredExceptionHandler", {h1}) == 1);
-        CHECK(call("RemoveVectoredExceptionHandler", {h1}) == 0);
-        CHECK(call("RemoveVectoredExceptionHandler", {h2}) == 1);
+        CHECK(call("AddVectoredExceptionHandler", {1, 0}) == 0 && err() == 120);
+        CHECK(call("AddVectoredExceptionHandler", {0, 0x00401000u}) == 0 && err() == 120);
+        CHECK(call("AddVectoredExceptionHandler", {1, 0x00402000u}) == 0 && err() == 120);
+        CHECK(call("RemoveVectoredExceptionHandler", {0x7A100001u}) == 0 && err() == 6);
+        CHECK(call("RemoveVectoredExceptionHandler", {0}) == 0 && err() == 6);
     }
 
     // 3. Job objects
@@ -210,6 +214,13 @@ int main() {
         CHECK(call("SetInformationJobObject", {j1, 9, 0, 4}) == 0 && err() == 87);
         CHECK(call("SetInformationJobObject", {j1, 9, scratch, 0}) == 0 && err() == 87);
         CHECK(call("SetInformationJobObject", {j1, 9, scratch, 8192}) == 0 && err() == 87);
+        // CloseHandle removes the job handle, clears assignment, and unregisters its name.
+        CHECK(call("CloseHandle", {j1}) == 1 && err() == 0);
+        const uint32_t j1_new = call("CreateJobObjectW", {0, jname});
+        CHECK(j1_new != 0 && j1_new != j1 && err() == 0);
+        CHECK(call("AssignProcessToJobObject", {j1_new, 0xFFFFFFFFu}) == 1 && err() == 0);
+        CHECK(call("CloseHandle", {j1_new}) == 1 && err() == 0);
+        CHECK(call("CloseHandle", {j2}) == 1 && err() == 0);
     }
 
     // 4. InitOnceBeginInitialize / InitOnceComplete
@@ -221,12 +232,19 @@ int main() {
         CHECK(call("InitOnceBeginInitialize", {once, 1, pending, ctx_out}) == 0 && err() == 31);  // CHECK_ONLY
         CHECK(call("InitOnceBeginInitialize", {once, 0, pending, ctx_out}) == 1 && mem.r32(pending) == 1);
         CHECK(call("InitOnceBeginInitialize", {once, 0, pending, ctx_out}) == 0 && err() == 87);  // re-entrant sync
+        CHECK(call("InitOnceComplete", {once, 4, 0x1234u}) == 0 && err() == 87);  // INIT_FAILED rejects non-null context
         CHECK(call("InitOnceComplete", {once, 4, 0}) == 1 && mem.r32(once) == 0);  // INIT_FAILED resets
         CHECK(call("InitOnceBeginInitialize", {once, 0, pending, ctx_out}) == 1 && mem.r32(pending) == 1);
         CHECK(call("InitOnceComplete", {once, 0, 0x12345679u}) == 0 && err() == 87);  // unaligned ctx
         CHECK(call("InitOnceComplete", {once, 0, 0x12345678u}) == 1 && err() == 0);
         mem.w32(pending, 9); mem.w32(ctx_out, 0);
         CHECK(call("InitOnceBeginInitialize", {once, 1, pending, ctx_out}) == 1 && mem.r32(pending) == 0 && mem.r32(ctx_out) == 0x12345678u);
+        // Guest zeroes an InitOnce word completed by InitOnceComplete: must re-run fresh.
+        mem.w32(once, 0);
+        CHECK(call("InitOnceBeginInitialize", {once, 1, pending, ctx_out}) == 0 && err() == 31);
+        CHECK(call("InitOnceBeginInitialize", {once, 0, pending, ctx_out}) == 1 && mem.r32(pending) == 1);
+        CHECK(call("InitOnceComplete", {once, 0, 0x22334450u}) == 1 && err() == 0);
+        CHECK(call("InitOnceBeginInitialize", {once, 1, pending, ctx_out}) == 1 && mem.r32(pending) == 0 && mem.r32(ctx_out) == 0x22334450u);
         // Async flow
         const uint32_t once2 = scratch + 0x110;
         mem.w32(once2, 0);
@@ -248,6 +266,10 @@ int main() {
         CHECK(call("GlobalAddAtomW", {0}) == 0 && err() == 87);
         CHECK(call("GlobalAddAtomW", {42}) == 42 && err() == 0);
         CHECK(call("GlobalFindAtomW", {42}) == 42 && err() == 0);
+        CHECK(call("GlobalAddAtomW", {0xC000u}) == 0 && err() == 87);
+        CHECK(call("GlobalAddAtomW", {0xFFFFu}) == 0 && err() == 87);
+        CHECK(call("GlobalFindAtomW", {0xC000u}) == 0 && err() == 87);
+        CHECK(call("GlobalFindAtomW", {0xFFFFu}) == 0 && err() == 87);
         CHECK(call("GlobalDeleteAtom", {42}) == 0 && err() == 0);
         CHECK(call("GlobalAddAtomW", {g.put_wstr(u"#123")}) == 123);
         CHECK(call("GlobalFindAtomW", {g.put_wstr(u"#123")}) == 123);
@@ -264,6 +286,13 @@ int main() {
         CHECK(call("GlobalDeleteAtom", {a1}) == 0);
         CHECK(call("GlobalFindAtomW", {name1}) == 0 && err() == 2);
         CHECK(call("GlobalDeleteAtom", {a1}) == a1 && err() == 2);
+        // Non-ASCII case folding for atoms (Latin-1, Latin Ext-A, Greek, Cyrillic).
+        const uint32_t ul = g.put_wstr(u"\u00e9\u010d\u03b1\u044f");
+        const uint32_t uu = g.put_wstr(u"\u00c9\u010c\u0391\u042f");
+        const uint16_t au = uint16_t(call("GlobalAddAtomW", {ul}));
+        CHECK(au >= 0xC000u && err() == 0);
+        CHECK(call("GlobalFindAtomW", {uu}) == au && err() == 0);
+        CHECK(call("GlobalDeleteAtom", {au}) == 0);
     }
 
     // 6. GlobalHandle / GlobalSize / GlobalReAlloc / LocalReAlloc / HeapLock / HeapUnlock / IsBadWritePtr
@@ -298,6 +327,13 @@ int main() {
         CHECK(f1g == f1 && mem.r32(f1g) == 0x13579BDFu && mem.r32(f1g + 272) == 0 && call("GlobalSize", {f1g}) == 288);
         CHECK(call("LocalReAlloc", {l2, 0, 0x0002u}) == 0 && err() == 0);  // MOVEABLE size 0 frees
         CHECK(call("GlobalSize", {l2}) == 0 && err() == 6);
+        // Shrink must zero released tail so a later GMEM_ZEROINIT grow exposes no stale bytes.
+        const uint32_t sh = call("GlobalAlloc", {0, 64});
+        for (uint32_t off = 0; off < 64; off += 4) mem.w32(sh + off, 0xDEADBEEFu);
+        CHECK(call("GlobalReAlloc", {sh, 16, 0}) == sh && err() == 0);
+        CHECK(call("GlobalReAlloc", {sh, 48, 0x0040u}) == sh && err() == 0);
+        CHECK(mem.r32(sh + 12) == 0xDEADBEEFu && mem.r32(sh + 16) == 0 && mem.r32(sh + 44) == 0);
+        call("GlobalFree", {sh});
         call("GlobalFree", {f1g});
         call("GlobalFree", {f3});
         call("GlobalFree", {b2});
@@ -326,13 +362,27 @@ int main() {
     // 7. lstrcmpA / lstrcpyA / lstrlenA
     {
         const uint32_t a = g.put_str("abc"), b = g.put_str("abd"), hi = g.put_str("\x80");
+        const uint32_t sa = g.put_str("a"), sB = g.put_str("B"), sA = g.put_str("A");
         CHECK(call("lstrcmpA", {0, 0}) == 0);
         CHECK(call("lstrcmpA", {0, a}) == 0xFFFFFFFFu);
         CHECK(call("lstrcmpA", {a, 0}) == 1u);
         CHECK(call("lstrcmpA", {a, a}) == 0);
         CHECK(call("lstrcmpA", {a, b}) == 0xFFFFFFFFu);
         CHECK(call("lstrcmpA", {b, a}) == 1u);
-        CHECK(call("lstrcmpA", {hi, a}) == 1u);  // unsigned byte comparison
+        CHECK(call("lstrcmpA", {sa, sB}) == 0xFFFFFFFFu);  // linguistic: "a" < "B"
+        CHECK(call("lstrcmpA", {sB, sa}) == 1u);
+        CHECK(call("lstrcmpA", {sa, sA}) == 0xFFFFFFFFu);  // lowercase before uppercase
+        CHECK(call("lstrcmpA", {hi, a}) == 1u);
+        // Routes through host.nls_call when attached.
+        bool saw_nls = false;
+        host.nls_call = [&](const Host::NlsRequest& req) -> Host::NlsResponse {
+            saw_nls = (req.operation == Host::NlsOperation::CompareStringA &&
+                       req.locale == 0x400u && req.flags == 0u &&
+                       req.input_length == -1 && req.input2_length == -1);
+            return Host::NlsResponse{1u, 0u, false, {}};  // CSTR_LESS_THAN -> -1
+        };
+        CHECK(call("lstrcmpA", {sa, sB}) == 0xFFFFFFFFu && saw_nls);
+        host.nls_call = nullptr;
         CHECK(call("lstrlenA", {0}) == 0);
         CHECK(call("lstrlenA", {a}) == 3);
         const uint32_t dst = scratch + 0x200;
@@ -363,6 +413,78 @@ int main() {
         mem.w(st_in + 2, 13, 2);  // invalid month
         CHECK(call("TzSpecificLocalTimeToSystemTime", {tz, st_in, st_out}) == 0 && err() == 87);
 
+        // DST transition rules: US Eastern (Bias=300, StdBias=0, DstBias=-60).
+        const uint32_t tz_us = scratch + 0x240;
+        for (uint32_t off = 0; off < 172; off += 4) mem.w32(tz_us + off, 0);
+        mem.w32(tz_us + 0, 300);  // Bias
+        const uint16_t std_us[8] = {0, 11, 0, 1, 2, 0, 0, 0};  // 1st Sunday in Nov at 02:00
+        const uint16_t dst_us[8] = {0, 3, 0, 2, 2, 0, 0, 0};   // 2nd Sunday in Mar at 02:00
+        for (uint32_t i = 0; i < 8; ++i) {
+            mem.w(tz_us + 68 + i * 2, std_us[i], 2);
+            mem.w(tz_us + 152 + i * 2, dst_us[i], 2);
+        }
+        mem.w32(tz_us + 84, 0);                              // StandardBias
+        mem.w32(tz_us + 168, uint32_t(int32_t(-60)));        // DaylightBias
+        auto set_st = [&](const uint16_t v[8]) { for (uint32_t i = 0; i < 8; ++i) mem.w(st_in + i * 2, v[i], 2); };
+        const uint16_t jan_est[8] = {2026, 1, 0, 15, 12, 0, 0, 0};
+        set_st(jan_est);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_us, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 17);
+        const uint16_t jul_edt[8] = {2026, 7, 0, 15, 12, 0, 0, 0};
+        set_st(jul_edt);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_us, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 16);
+        const uint16_t pre_spring[8] = {2026, 3, 0, 8, 1, 30, 0, 0};
+        set_st(pre_spring);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_us, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 6 && mem.r(st_out + 10, 2) == 30);
+        const uint16_t post_spring[8] = {2026, 3, 0, 8, 3, 0, 0, 0};
+        set_st(post_spring);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_us, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 7);
+        const uint16_t ambig_fall[8] = {2026, 11, 0, 1, 1, 30, 0, 0};
+        set_st(ambig_fall);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_us, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 6 && mem.r(st_out + 10, 2) == 30);
+        // Absolute year format.
+        const uint32_t tz_abs = scratch + 0x180;
+        for (uint32_t off = 0; off < 172; off += 4) mem.w32(tz_abs + off, 0);
+        mem.w32(tz_abs + 0, uint32_t(int32_t(-60)));  // UTC+1
+        const uint16_t dst_abs[8] = {2026, 3, 0, 29, 2, 0, 0, 0};
+        const uint16_t std_abs[8] = {2026, 10, 0, 25, 3, 0, 0, 0};
+        for (uint32_t i = 0; i < 8; ++i) {
+            mem.w(tz_abs + 68 + i * 2, std_abs[i], 2);
+            mem.w(tz_abs + 152 + i * 2, dst_abs[i], 2);
+        }
+        mem.w32(tz_abs + 168, uint32_t(int32_t(-60)));
+        const uint16_t mar_summer[8] = {2026, 3, 0, 29, 12, 0, 0, 0};
+        set_st(mar_summer);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_abs, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 10);
+        // Relative wDay=5 (last Sunday of month) format: EU CET/CEST 2026 (Mar 29 / Oct 25).
+        const uint16_t dst_last[8] = {0, 3, 0, 5, 2, 0, 0, 0};
+        const uint16_t std_last[8] = {0, 10, 0, 5, 3, 0, 0, 0};
+        for (uint32_t i = 0; i < 8; ++i) {
+            mem.w(tz_abs + 68 + i * 2, std_last[i], 2);
+            mem.w(tz_abs + 152 + i * 2, dst_last[i], 2);
+        }
+        const uint16_t mar_pre_eu[8] = {2026, 3, 0, 28, 12, 0, 0, 0};
+        set_st(mar_pre_eu);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_abs, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 11);
+        set_st(mar_summer);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_abs, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 10);
+        // Southern hemisphere relative rule (DST spans New Year).
+        const uint32_t tz_sh = scratch + 0x600;
+        for (uint32_t off = 0; off < 172; off += 4) mem.w32(tz_sh + off, 0);
+        mem.w32(tz_sh + 0, uint32_t(int32_t(-600)));  // UTC+10
+        const uint16_t dst_sh[8] = {0, 10, 0, 1, 2, 0, 0, 0};
+        const uint16_t std_sh[8] = {0, 4, 0, 1, 3, 0, 0, 0};
+        for (uint32_t i = 0; i < 8; ++i) {
+            mem.w(tz_sh + 68 + i * 2, std_sh[i], 2);
+            mem.w(tz_sh + 152 + i * 2, dst_sh[i], 2);
+        }
+        mem.w32(tz_sh + 168, uint32_t(int32_t(-60)));
+        const uint16_t jan_sh[8] = {2026, 1, 0, 15, 12, 0, 0, 0};
+        set_st(jan_sh);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_sh, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 1);
+        const uint16_t jul_sh[8] = {2026, 7, 0, 15, 12, 0, 0, 0};
+        set_st(jul_sh);
+        CHECK(call("TzSpecificLocalTimeToSystemTime", {tz_sh, st_in, st_out}) == 1 && mem.r(st_out + 8, 2) == 2);
+
         fake_tick = 1250;
         const uint32_t t0 = scratch + 0x400, t1 = scratch + 0x408, t2 = scratch + 0x410, t3 = scratch + 0x418;
         CHECK(call("GetProcessTimes", {0x1234, t0, t1, t2, t3}) == 0 && err() == 6);
@@ -380,6 +502,9 @@ int main() {
         CHECK(call("CompareStringOrdinal", {w1, 2, w2, 2, 1}) == 2);
         CHECK(call("CompareStringOrdinal", {w1, 3, w2, 2, 1}) == 3);
         CHECK(call("CompareStringOrdinal", {w2, 1, wu, 1, 1}) == 1);  // uppercase 'H' (0x48) < '_' (0x5F)
+        CHECK(call("CompareStringOrdinal", {g.put_wstr(u"\u00e9\u010d\u03b1\u03c2\u0451\u044f"), 0xFFFFFFFFu,
+                                            g.put_wstr(u"\u00c9\u010c\u0391\u03a3\u0401\u042f"), 0xFFFFFFFFu, 1}) == 2);
+        CHECK(call("CompareStringOrdinal", {g.put_wstr(u"\u00e9"), 1, g.put_wstr(u"\u00c9"), 1, 0}) == 3);
         CHECK(call("CompareStringOrdinal", {0, 0xFFFFFFFFu, w2, 0xFFFFFFFFu, 0}) == 0 && err() == 87);
         CHECK(call("CompareStringOrdinal", {w1, 0xFFFFFFFEu, w2, 0xFFFFFFFFu, 0}) == 0 && err() == 87);
 
@@ -412,6 +537,13 @@ int main() {
         CHECK(call("GetCurrencyFormatW", {0x0409, 0, g.put_wstr(u"123456.5"), fmt, cur_out, 32}) > 0 &&
               g.wstr(cur_out) == u"1.23.456,50 EUR");
         CHECK(call("GetCurrencyFormatW", {0x0409, 0, g.put_wstr(u"bad"), 0, cur_out, 32}) == 0 && err() == 87);
+        CHECK(call("GetCurrencyFormatW", {0x0409, 0, g.put_wstr(std::u16string(1025, u'1')), 0, cur_out, 32}) == 0 && err() == 87);
+        mem.w32(fmt + 20, 16);
+        CHECK(call("GetCurrencyFormatW", {0x0409, 0, val_pos, fmt, cur_out, 32}) == 0 && err() == 87);
+        mem.w32(fmt + 20, 1); mem.w32(fmt + 24, 4);
+        CHECK(call("GetCurrencyFormatW", {0x0409, 0, val_pos, fmt, cur_out, 32}) == 0 && err() == 87);
+        mem.w32(fmt + 24, 3); mem.w32(fmt + 28, g.put_wstr(std::u16string(65, u'$')));
+        CHECK(call("GetCurrencyFormatW", {0x0409, 0, val_pos, fmt, cur_out, 32}) == 0 && err() == 87);
 
         const uint32_t geo_out = scratch + 0x800;
         CHECK(call("GetGeoInfoW", {244, 4, 0, 0, 0}) == 3);
@@ -446,6 +578,8 @@ int main() {
         g.image_base = 0x00400000u; g.image_size = 0x20000u; g.image_entry = 0x00401000u;
         g.os_modules["kernel32.dll"] = 0x68000000u;
         CHECK(call("K32GetModuleInformation", {0xFFFFFFFFu, 0, out, 8}) == 0 && err() == 122);
+        CHECK(call("K32GetModuleInformation", {0xFFFFFFFFu, 0, 0x40000, 12}) == 0 && err() == 998);
+        CHECK(call("K32GetModuleInformation", {0xFFFFFFFFu, 0, 0x50000, 12}) == 0 && err() == 998);
         CHECK(call("K32GetModuleInformation", {0xFFFFFFFFu, 0, out, 12}) == 1 &&
               mem.r32(out) == 0x00400000u && mem.r32(out + 4) == 0x20000u && mem.r32(out + 8) == 0x00401000u);
         CHECK(call("K32GetModuleInformation", {0xFFFFFFFFu, 0x68000000u, out, 12}) == 1 &&
@@ -502,11 +636,16 @@ int main() {
         g.close_sync(mh);
         g.close_sync(mh2);
 
-        const uint32_t th = 0x71000001u;
+        const uint32_t th = 0x71000001u, cur_th = 0x71000002u;
+        mem.w32(TEB_ADDR + 0x24, 42);
         g.thread_ids[th] = 99;
+        g.thread_ids[cur_th] = 42;
         g.pending_threads.push_back({th, 0x00401234u, 0});
         CHECK(call("TerminateThread", {0x1234, 77}) == 0 && err() == 6);
+        CHECK(call("TerminateThread", {0xFFFFFFFEu, 55}) == 0 && err() == 50);
+        CHECK(call("TerminateThread", {cur_th, 55}) == 0 && err() == 50);
         CHECK(call("TerminateThread", {th, 77}) == 1 && g.thread_exit_codes[th] == 77 && g.pending_threads.empty());
+        CHECK(call("TerminateThread", {th, 88}) == 0 && err() == 6 && g.thread_exit_codes[th] == 77);
         CHECK(call("QueueUserAPC", {0, 0xFFFFFFFEu, 0}) == 0 && err() == 87);
         CHECK(call("QueueUserAPC", {0x00401234u, 0x1234, 0}) == 0 && err() == 6);
         CHECK(call("QueueUserAPC", {0x00401234u, 0xFFFFFFFEu, 0}) == 0 && err() == 120);

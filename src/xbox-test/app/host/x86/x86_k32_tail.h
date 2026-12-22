@@ -9,6 +9,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 #include "x86_guest.h"
@@ -23,9 +24,7 @@ struct K32TailState {
     std::map<uint32_t, uint32_t> actctx_cookies;
     uint32_t actctx_cookie_serial = 0;
 
-    struct VehEntry { uint32_t handle = 0; uint32_t handler = 0; };
-    std::vector<VehEntry> veh_handlers;
-    uint32_t veh_serial = 0;
+    std::set<uint32_t> init_once_owned;
 
     struct JobObject {
         std::u16string name;
@@ -71,6 +70,7 @@ constexpr uint32_t kErrCallNotImplemented = 120u;
 constexpr uint32_t kErrInsufficientBuffer = 122u;
 constexpr uint32_t kErrNotLocked = 158u;
 constexpr uint32_t kErrAlreadyExists = 183u;
+constexpr uint32_t kErrNoAccess = 998u;
 constexpr uint32_t kErrInvalidFlags = 1004u;
 constexpr uint32_t kErrInvalidFunction = 1u;
 
@@ -138,7 +138,11 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
 
     const uint32_t old_size = g.heap.blocks[idx].size;
     const uint32_t need = (bytes + 7u) & ~7u;
-    if (need <= old_size) { g.set_last_error(0); return h; }
+    if (need <= old_size) {
+        if (bytes < old_size) zero_guest(g.mem, h + bytes, old_size - bytes);
+        g.set_last_error(0);
+        return h;
+    }
 
     const uint32_t extra = need - old_size;
     // Try in-place expansion into a following free block.
@@ -187,11 +191,55 @@ inline char16_t ascii_upper16(char16_t ch) {
     return (ch >= u'a' && ch <= u'z') ? char16_t(ch - (u'a' - u'A')) : ch;
 }
 
+inline char16_t fold_upper16(char16_t ch) {
+    // ASCII
+    if (ch >= 0x0061u && ch <= 0x007Au) return char16_t(ch - 0x0020u);
+    // Latin-1 Supplement (skip division sign 0x00F7)
+    if (ch >= 0x00E0u && ch <= 0x00F6u) return char16_t(ch - 0x0020u);
+    if (ch >= 0x00F8u && ch <= 0x00FEu) return char16_t(ch - 0x0020u);
+    if (ch == 0x00FFu) return 0x0178u;
+    // Latin Extended-A
+    if (ch >= 0x0101u && ch <= 0x012Fu && (ch & 1u)) return char16_t(ch - 1u);
+    if (ch >= 0x0133u && ch <= 0x0137u && (ch & 1u)) return char16_t(ch - 1u);
+    if (ch >= 0x013Au && ch <= 0x0148u && !(ch & 1u)) return char16_t(ch - 1u);
+    if (ch >= 0x014Bu && ch <= 0x0177u && (ch & 1u)) return char16_t(ch - 1u);
+    if (ch >= 0x017Au && ch <= 0x017Eu && !(ch & 1u)) return char16_t(ch - 1u);
+    if (ch == 0x017Fu) return 0x0053u;
+    // Greek and Coptic
+    if (ch == 0x03ACu) return 0x0386u;
+    if (ch >= 0x03ADu && ch <= 0x03AFu) return char16_t(ch - 0x0025u);
+    if (ch >= 0x03B1u && ch <= 0x03C1u) return char16_t(ch - 0x0020u);
+    if (ch == 0x03C2u) return 0x03A3u;
+    if (ch >= 0x03C3u && ch <= 0x03CBu) return char16_t(ch - 0x0020u);
+    if (ch == 0x03CCu) return 0x038Cu;
+    if (ch == 0x03CDu) return 0x038Eu;
+    if (ch == 0x03CEu) return 0x038Fu;
+    // Cyrillic
+    if (ch >= 0x0430u && ch <= 0x044Fu) return char16_t(ch - 0x0020u);
+    if (ch >= 0x0450u && ch <= 0x045Fu) return char16_t(ch - 0x0050u);
+    if (ch >= 0x0461u && ch <= 0x0481u && (ch & 1u)) return char16_t(ch - 1u);
+    if (ch >= 0x048Bu && ch <= 0x04BFu && (ch & 1u)) return char16_t(ch - 1u);
+    if (ch >= 0x04C2u && ch <= 0x04CEu && !(ch & 1u)) return char16_t(ch - 1u);
+    if (ch >= 0x04D1u && ch <= 0x04FFu && (ch & 1u)) return char16_t(ch - 1u);
+    return ch;
+}
+
 inline std::u16string fold_atom_key(const std::u16string& s) {
     std::u16string out;
     out.reserve(s.size());
-    for (char16_t ch : s) out.push_back(ascii_upper16(ch));
+    for (char16_t ch : s) out.push_back(fold_upper16(ch));
     return out;
+}
+
+inline bool read_wstr_bounded(Memory& mem, uint32_t p, size_t max_chars, std::u16string& out) {
+    out.clear();
+    for (size_t i = 0; i <= max_chars; ++i) {
+        const uint16_t w = uint16_t(mem.r(p + uint32_t(i * 2), 2));
+        if (!w) return true;
+        if (i == max_chars) return false;
+        out.push_back(char16_t(w));
+    }
+    return false;
 }
 
 inline bool parse_int_atom_string(const std::u16string& s, uint16_t& atom_out) {
@@ -272,12 +320,45 @@ inline void civil_from_days(int64_t z, int64_t& y, unsigned& m, unsigned& d) {
     y += (m <= 2u);
 }
 
+inline bool tz_transition_minutes(const uint16_t rule[8], int64_t year, int64_t& out_min) {
+    const uint16_t month = rule[1];
+    if (month < 1 || month > 12 || rule[4] > 23 || rule[5] > 59 || rule[6] > 59 || rule[7] > 999) {
+        return false;
+    }
+    int64_t ty = year;
+    uint16_t day = 0;
+    if (rule[0] != 0) {
+        ty = rule[0];
+        if (ty < 1601 || ty > 30827) return false;
+        day = rule[3];
+        if (day < 1 || day > days_in_month(ty, month)) return false;
+    } else {
+        const uint16_t nth = rule[3];
+        const uint16_t target_dow = rule[2];
+        if (nth < 1 || nth > 5 || target_dow > 6) return false;
+        const int64_t first_z = days_from_civil(year, month, 1);
+        int64_t first_dow = (first_z + 4) % 7;
+        if (first_dow < 0) first_dow += 7;
+        const int64_t delta = (int64_t(target_dow) - first_dow + 7) % 7;
+        int64_t d = 1 + delta + int64_t(nth - 1) * 7;
+        const int64_t dim = days_in_month(year, month);
+        if (nth == 5) {
+            while (d > dim) d -= 7;
+        } else if (d > dim) {
+            return false;
+        }
+        day = uint16_t(d);
+    }
+    out_min = days_from_civil(ty, month, day) * 1440 + int64_t(rule[4]) * 60 + int64_t(rule[5]);
+    return true;
+}
+
 inline bool format_currency_w(const std::u16string& value, uint32_t num_digits, bool leading_zero,
                               uint32_t grouping, const std::u16string& dec_sep,
                               const std::u16string& thou_sep, uint32_t neg_order,
                               uint32_t pos_order, const std::u16string& symbol,
                               std::u16string& out) {
-    if (value.empty() || num_digits > 9u) return false;
+    if (value.empty() || num_digits > 9u || neg_order > 15u || pos_order > 3u) return false;
     size_t i = 0;
     bool neg = false;
     if (value[i] == u'-') { neg = true; ++i; }
@@ -439,21 +520,13 @@ inline void register_k32_tail(Guest& g) {
         return 0;
     });
 
-    // --- Vectored exception handlers ---
-    reg.add("kernel32.dll", "AddVectoredExceptionHandler", Conv::Stdcall, 2, [state](Cpu& c) -> uint32_t {
-        const uint32_t first = c.arg(0), handler = c.arg(1);
-        if (!handler) return 0;
-        const uint32_t h = 0x7A100000u + (++state->veh_serial);
-        K32TailState::VehEntry entry{h, handler};
-        if (first) state->veh_handlers.insert(state->veh_handlers.begin(), entry);
-        else state->veh_handlers.push_back(entry);
-        return h;
+    // --- Vectored exception handlers (unsupported, fail closed) ---
+    reg.add("kernel32.dll", "AddVectoredExceptionHandler", Conv::Stdcall, 2, [&g](Cpu&) -> uint32_t {
+        g.set_last_error(kErrCallNotImplemented);
+        return 0;
     });
-    reg.add("kernel32.dll", "RemoveVectoredExceptionHandler", Conv::Stdcall, 1, [state](Cpu& c) -> uint32_t {
-        const uint32_t h = c.arg(0);
-        for (auto it = state->veh_handlers.begin(); it != state->veh_handlers.end(); ++it) {
-            if (it->handle == h) { state->veh_handlers.erase(it); return 1; }
-        }
+    reg.add("kernel32.dll", "RemoveVectoredExceptionHandler", Conv::Stdcall, 1, [&g](Cpu&) -> uint32_t {
+        g.set_last_error(kErrInvalidHandle);
         return 0;
     });
 
@@ -500,7 +573,7 @@ inline void register_k32_tail(Guest& g) {
     });
 
     // --- InitOnce state machine (interoperates with Guest's init_once_context) ---
-    reg.add("kernel32.dll", "InitOnceBeginInitialize", Conv::Stdcall, 4, [&g](Cpu& c) -> uint32_t {
+    reg.add("kernel32.dll", "InitOnceBeginInitialize", Conv::Stdcall, 4, [&g, state](Cpu& c) -> uint32_t {
         constexpr uint32_t kCheckOnly = 0x1u;
         constexpr uint32_t kAsync = 0x2u;
         const uint32_t once = c.arg(0), flags = c.arg(1), pending_out = c.arg(2), ctx_out = c.arg(3);
@@ -510,6 +583,9 @@ inline void register_k32_tail(Guest& g) {
             return 0;
         }
         const uint32_t word = g.mem.r32(once);
+        if (word == 0u && state->init_once_owned.erase(once)) {
+            g.init_once_context.erase(once);
+        }
         auto done = g.init_once_context.find(once);
         if (done != g.init_once_context.end() || (word & 3u) == 2u) {
             g.mem.w32(pending_out, 0u);
@@ -537,7 +613,7 @@ inline void register_k32_tail(Guest& g) {
         g.set_last_error(0);
         return 1;
     });
-    reg.add("kernel32.dll", "InitOnceComplete", Conv::Stdcall, 3, [&g](Cpu& c) -> uint32_t {
+    reg.add("kernel32.dll", "InitOnceComplete", Conv::Stdcall, 3, [&g, state](Cpu& c) -> uint32_t {
         constexpr uint32_t kAsync = 0x2u;
         constexpr uint32_t kInitFailed = 0x4u;
         const uint32_t once = c.arg(0), flags = c.arg(1), ctx = c.arg(2);
@@ -548,7 +624,7 @@ inline void register_k32_tail(Guest& g) {
         }
         const uint32_t word = g.mem.r32(once);
         if (flags & kInitFailed) {
-            if (word != 1u) { g.set_last_error(kErrInvalidParameter); return 0; }
+            if (word != 1u || ctx != 0u) { g.set_last_error(kErrInvalidParameter); return 0; }
             g.mem.w32(once, 0u);
             g.set_last_error(0);
             return 1;
@@ -565,6 +641,7 @@ inline void register_k32_tail(Guest& g) {
         }
         g.mem.w32(once, (ctx & ~3u) | 2u);
         g.init_once_context[once] = ctx;
+        state->init_once_owned.insert(once);
         g.set_last_error(0);
         return 1;
     });
@@ -573,7 +650,11 @@ inline void register_k32_tail(Guest& g) {
     reg.add("kernel32.dll", "GlobalAddAtomW", Conv::Stdcall, 1, [&g, state](Cpu& c) -> uint32_t {
         const uint32_t p = c.arg(0);
         if (!p) { g.set_last_error(kErrInvalidParameter); return 0; }
-        if ((p & 0xFFFF0000u) == 0u) { g.set_last_error(0); return p & 0xFFFFu; }
+        if ((p & 0xFFFF0000u) == 0u) {
+            if (p >= 0xC000u) { g.set_last_error(kErrInvalidParameter); return 0; }
+            g.set_last_error(0);
+            return p & 0xFFFFu;
+        }
         const std::u16string s = g.wstr(p);
         if (s.empty() || s.size() > 255u) { g.set_last_error(kErrInvalidParameter); return 0; }
         uint16_t int_atom = 0;
@@ -599,7 +680,11 @@ inline void register_k32_tail(Guest& g) {
     reg.add("kernel32.dll", "GlobalFindAtomW", Conv::Stdcall, 1, [&g, state](Cpu& c) -> uint32_t {
         const uint32_t p = c.arg(0);
         if (!p) { g.set_last_error(kErrFileNotFound); return 0; }
-        if ((p & 0xFFFF0000u) == 0u) { g.set_last_error(0); return p & 0xFFFFu; }
+        if ((p & 0xFFFF0000u) == 0u) {
+            if (p >= 0xC000u) { g.set_last_error(kErrInvalidParameter); return 0; }
+            g.set_last_error(0);
+            return p & 0xFFFFu;
+        }
         const std::u16string s = g.wstr(p);
         if (s.empty() || s.size() > 255u) { g.set_last_error(kErrInvalidParameter); return 0; }
         uint16_t int_atom = 0;
@@ -674,18 +759,51 @@ inline void register_k32_tail(Guest& g) {
     // --- ANSI string helpers ---
     reg.add("kernel32.dll", "lstrcmpA", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t {
         const uint32_t p1 = c.arg(0), p2 = c.arg(1);
+        if (g.host.nls_call) {
+            Host::NlsRequest req{};
+            req.operation = Host::NlsOperation::CompareStringA;
+            req.locale = 0x400u;
+            req.flags = 0u;
+            req.input_null = (p1 == 0);
+            req.input_length = -1;
+            if (p1) {
+                const std::string s1 = g.str(p1);
+                req.input.assign(s1.begin(), s1.end());
+                req.input.push_back(0);
+            }
+            req.input2_null = (p2 == 0);
+            req.input2_length = -1;
+            if (p2) {
+                const std::string s2 = g.str(p2);
+                req.input2.assign(s2.begin(), s2.end());
+                req.input2.push_back(0);
+            }
+            const Host::NlsResponse resp = g.host.nls_call(req);
+            if (!resp.result) { g.set_last_error(resp.last_error); return 0; }
+            return uint32_t(int32_t(resp.result) - 2);
+        }
         if (!p1 && !p2) return 0;
         if (!p1) return 0xFFFFFFFFu;
         if (!p2) return 1u;
         const std::string s1 = g.str(p1), s2 = g.str(p2);
         const size_t n = std::min(s1.size(), s2.size());
+        // Linguistic fallback: primary folded comparison first, then length, then case tie-break.
+        for (size_t i = 0; i < n; ++i) {
+            const char16_t a = fold_upper16(static_cast<unsigned char>(s1[i]));
+            const char16_t b = fold_upper16(static_cast<unsigned char>(s2[i]));
+            if (a != b) return a < b ? 0xFFFFFFFFu : 1u;
+        }
+        if (s1.size() != s2.size()) return s1.size() < s2.size() ? 0xFFFFFFFFu : 1u;
         for (size_t i = 0; i < n; ++i) {
             const unsigned char a = static_cast<unsigned char>(s1[i]);
             const unsigned char b = static_cast<unsigned char>(s2[i]);
-            if (a != b) return a < b ? 0xFFFFFFFFu : 1u;
+            if (a == b) continue;
+            const bool a_upper = (a >= 'A' && a <= 'Z');
+            const bool b_upper = (b >= 'A' && b <= 'Z');
+            if (a_upper != b_upper) return a_upper ? 1u : 0xFFFFFFFFu;
+            return a < b ? 0xFFFFFFFFu : 1u;
         }
-        if (s1.size() == s2.size()) return 0;
-        return s1.size() < s2.size() ? 0xFFFFFFFFu : 1u;
+        return 0;
     });
     reg.add("kernel32.dll", "lstrcpyA", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t {
         const uint32_t dst = c.arg(0), src = c.arg(1);
@@ -731,10 +849,39 @@ inline void register_k32_tail(Guest& g) {
             g.set_last_error(kErrInvalidParameter);
             return 0;
         }
-        int64_t bias = 0;
-        if (tz_ptr) bias = int32_t(g.mem.r32(tz_ptr));
         const int64_t days = days_from_civil(year, st[1], st[3]);
-        const int64_t total_min = days * 1440 + int64_t(st[4]) * 60 + int64_t(st[5]) + bias;
+        const int64_t local_min = days * 1440 + int64_t(st[4]) * 60 + int64_t(st[5]);
+        int64_t bias = 0;
+        if (tz_ptr) {
+            const int64_t base_bias = int32_t(g.mem.r32(tz_ptr + 0));
+            uint16_t std_date[8]{}, dst_date[8]{};
+            for (uint32_t i = 0; i < 8; ++i) {
+                std_date[i] = uint16_t(g.mem.r(tz_ptr + 68 + i * 2, 2));
+                dst_date[i] = uint16_t(g.mem.r(tz_ptr + 152 + i * 2, 2));
+            }
+            const int64_t std_bias = int32_t(g.mem.r32(tz_ptr + 84));
+            const int64_t dst_bias = int32_t(g.mem.r32(tz_ptr + 168));
+            if (std_date[1] == 0 || dst_date[1] == 0) {
+                bias = base_bias;
+            } else {
+                int64_t std_start = 0, dst_start = 0;
+                if (!tz_transition_minutes(std_date, year, std_start) ||
+                    !tz_transition_minutes(dst_date, year, dst_start)) {
+                    g.set_last_error(kErrInvalidParameter);
+                    return 0;
+                }
+                // Match Win32 ambiguous fall-back rule: assume standard time during the overlap.
+                const int64_t std_eff = std_start + (dst_bias - std_bias);
+                bool is_dst = false;
+                if (dst_start < std_start) {
+                    is_dst = (local_min >= dst_start && local_min < std_eff);
+                } else {
+                    is_dst = (local_min >= dst_start || local_min < std_eff);
+                }
+                bias = base_bias + (is_dst ? dst_bias : std_bias);
+            }
+        }
+        const int64_t total_min = local_min + bias;
         int64_t utc_days = total_min / 1440;
         int64_t mod_min = total_min % 1440;
         if (mod_min < 0) { mod_min += 1440; --utc_days; }
@@ -786,8 +933,8 @@ inline void register_k32_tail(Guest& g) {
         }
         const size_t min_len = std::min(s1.size(), s2.size());
         for (size_t i = 0; i < min_len; ++i) {
-            const char16_t a = ignore_case ? ascii_upper16(s1[i]) : s1[i];
-            const char16_t b = ignore_case ? ascii_upper16(s2[i]) : s2[i];
+            const char16_t a = ignore_case ? fold_upper16(s1[i]) : s1[i];
+            const char16_t b = ignore_case ? fold_upper16(s2[i]) : s2[i];
             if (a != b) { g.set_last_error(0); return a < b ? 1u : 3u; }
         }
         g.set_last_error(0);
@@ -849,9 +996,11 @@ inline void register_k32_tail(Guest& g) {
             return 0;
         }
         if (fmt_ptr && flags) { g.set_last_error(kErrInvalidFlags); return 0; }
+        constexpr size_t kMaxCurrencySepLen = 64u;
+        constexpr size_t kMaxCurrencyValueLen = 1024u;
         uint32_t num_digits = 2u, grouping = 3u, neg_order = 0u, pos_order = 0u;
         bool leading_zero = true;
-        std::u16string dec_sep = u".", thou_sep = u",", symbol = u"$";
+        std::u16string dec_sep = u".", thou_sep = u",", symbol = u"$", value;
         if (fmt_ptr) {
             num_digits = g.mem.r32(fmt_ptr + 0);
             leading_zero = g.mem.r32(fmt_ptr + 4) != 0;
@@ -861,13 +1010,23 @@ inline void register_k32_tail(Guest& g) {
             neg_order = g.mem.r32(fmt_ptr + 20);
             pos_order = g.mem.r32(fmt_ptr + 24);
             const uint32_t sym_p = g.mem.r32(fmt_ptr + 28);
-            if (!dec_p || !thou_p || !sym_p) { g.set_last_error(kErrInvalidParameter); return 0; }
-            dec_sep = g.wstr(dec_p);
-            thou_sep = g.wstr(thou_p);
-            symbol = g.wstr(sym_p);
+            if (!dec_p || !thou_p || !sym_p || neg_order > 15u || pos_order > 3u) {
+                g.set_last_error(kErrInvalidParameter);
+                return 0;
+            }
+            if (!read_wstr_bounded(g.mem, dec_p, kMaxCurrencySepLen, dec_sep) ||
+                !read_wstr_bounded(g.mem, thou_p, kMaxCurrencySepLen, thou_sep) ||
+                !read_wstr_bounded(g.mem, sym_p, kMaxCurrencySepLen, symbol)) {
+                g.set_last_error(kErrInvalidParameter);
+                return 0;
+            }
+        }
+        if (!read_wstr_bounded(g.mem, val_ptr, kMaxCurrencyValueLen, value)) {
+            g.set_last_error(kErrInvalidParameter);
+            return 0;
         }
         std::u16string formatted;
-        if (!format_currency_w(g.wstr(val_ptr), num_digits, leading_zero, grouping,
+        if (!format_currency_w(value, num_digits, leading_zero, grouping,
                                dec_sep, thou_sep, neg_order, pos_order, symbol, formatted)) {
             g.set_last_error(kErrInvalidParameter);
             return 0;
@@ -966,6 +1125,7 @@ inline void register_k32_tail(Guest& g) {
         if (!is_valid_process(g, proc)) { g.set_last_error(kErrInvalidHandle); return 0; }
         if (!out) { g.set_last_error(kErrInvalidParameter); return 0; }
         if (cb < 12u) { g.set_last_error(kErrInsufficientBuffer); return 0; }
+        if (!g.mem.range_accessible(out, 12u, PROT_W)) { g.set_last_error(kErrNoAccess); return 0; }
         uint32_t base = 0, size = 0, entry = 0;
         bool found = false;
         if (!mod || mod == g.image_base) {
@@ -1137,7 +1297,16 @@ inline void register_k32_tail(Guest& g) {
     });
     reg.add("kernel32.dll", "TerminateThread", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t {
         const uint32_t h = c.arg(0), code = c.arg(1);
-        if (!is_valid_thread(g, h)) { g.set_last_error(kErrInvalidHandle); return 0; }
+        const uint32_t cur_tid = c.fs_base ? g.mem.r32(c.fs_base + 0x24) : 0u;
+        auto id_it = g.thread_ids.find(h);
+        if (h == kCurrentThread || (cur_tid != 0u && id_it != g.thread_ids.end() && id_it->second == cur_tid)) {
+            g.set_last_error(kErrNotSupported);
+            return 0;
+        }
+        if (!is_valid_thread(g, h) || g.thread_exit_codes.count(h) != 0) {
+            g.set_last_error(kErrInvalidHandle);
+            return 0;
+        }
         g.thread_exit_codes[h] = code;
         g.pending_threads.erase(
             std::remove_if(g.pending_threads.begin(), g.pending_threads.end(),
@@ -1278,6 +1447,37 @@ inline void register_k32_tail(Guest& g) {
         g.set_last_error(kErrFileNotFound);
         return 0;
     });
+
+    // Wrap CloseHandle so job and activation-context handles owned by K32TailState are cleaned up.
+    const auto close_key = std::make_pair(std::string("kernel32.dll"), Registry::key_sym("CloseHandle"));
+    auto close_it = reg.map.find(close_key);
+    if (close_it != reg.map.end()) {
+        auto prev_close = close_it->second.fn;
+        close_it->second.fn = [&g, state, prev_close](Cpu& c) -> uint32_t {
+            const uint32_t h = c.arg(0);
+            auto jit = state->jobs.find(h);
+            if (jit != state->jobs.end()) {
+                if (!jit->second.name.empty()) {
+                    auto nit = state->job_names.find(jit->second.name);
+                    if (nit != state->job_names.end() && nit->second == h) {
+                        state->job_names.erase(nit);
+                    }
+                }
+                if (state->assigned_job == h) state->assigned_job = 0u;
+                state->jobs.erase(jit);
+                g.set_last_error(0);
+                return 1;
+            }
+            auto ait = state->actctx.find(h);
+            if (ait != state->actctx.end()) {
+                if (state->active_actctx == h) state->active_actctx = 0u;
+                state->actctx.erase(ait);
+                g.set_last_error(0);
+                return 1;
+            }
+            return prev_close(c);
+        };
+    }
 }
 
 }  // namespace x86
