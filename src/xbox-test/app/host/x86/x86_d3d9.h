@@ -5,6 +5,16 @@
 #include <cmath>
 #include <cstring>
 #include "x86com.h"
+namespace x86 {
+// PIX instrumentation exports. A release runtime answers without recording, as the console d3d9 shim does:
+// events and markers return 0, the repeat-frame query answers FALSE, and the status word is 0 (no profiler attached).
+inline void register_d3d9_perf(Registry& r) {
+    struct Perf {const char* name;unsigned argc;};
+    static constexpr Perf table[]={{"D3DPERF_BeginEvent",2},{"D3DPERF_EndEvent",0},{"D3DPERF_SetMarker",2},{"D3DPERF_SetRegion",2},
+        {"D3DPERF_QueryRepeatFrame",0},{"D3DPERF_SetOptions",1},{"D3DPERF_GetStatus",0}};
+    for(const auto& entry:table)r.add("d3d9.dll",entry.name,Conv::Stdcall,entry.argc,[](Cpu&)->uint32_t{return 0;});
+}
+}
 #if defined(_WIN32)
 #include <windows.h>
 #pragma push_macro("WINAPI_FAMILY")
@@ -404,10 +414,11 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
 }
 inline void register_d3d9(Registry& r, Host& h) {
     register_d3d9_com(h.com,h);
+    register_d3d9_perf(r);
     r.add("d3d9.dll","Direct3DCreate9",Conv::Stdcall,1,[&h](Cpu& c)->uint32_t {if(!h.d3d9_factory)return 0;uintptr_t result=0;h.d3d9_factory(false,c.arg(0)==0x80000020u?0x20u:c.arg(0),&result);return result?d3d9_wrap(h.com,c,"IDirect3D9",reinterpret_cast<IUnknown*>(result)):0;});
     r.add("d3d9.dll","Direct3DCreate9Ex",Conv::Stdcall,2,[&h](Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;if(!h.d3d9_factory){c.mem.w32(c.arg(1),0);return E_NOTIMPL;}uintptr_t result=0;HRESULT hr=HRESULT(h.d3d9_factory(true,c.arg(0)==0x80000020u?0x20u:c.arg(0),&result));c.mem.w32(c.arg(1),result?d3d9_wrap(h.com,c,"IDirect3D9Ex",reinterpret_cast<IUnknown*>(result)):0);return uint32_t(hr);});
 }
 } // namespace x86
 #else
-namespace x86 { inline void register_d3d9(Registry&, Host&) {} }
+namespace x86 { inline void register_d3d9(Registry& r, Host&) { register_d3d9_perf(r); } }
 #endif
