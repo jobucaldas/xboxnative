@@ -13,6 +13,8 @@
 #include "../../uwph/dwmapi/route.h"
 #include "../../uwph/usp10/route.h"
 #include "../../uwph/comctl32/route.h"
+#include "../../uwph/x3daudio/route.h"
+#include "../../uwph/xapofx/route.h"
 #include <map>
 #include <set>
 #include <mutex>
@@ -168,6 +170,8 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
         reinterpret_cast<comctl32_core::GetWindowLongFn>(user32_core::resolve("user32.dll","GetWindowLongPtrW")),
         reinterpret_cast<comctl32_core::SetWindowLongFn>(user32_core::resolve("user32.dll","SetWindowLongPtrW")),
         reinterpret_cast<comctl32_core::CallWindowProcFn>(user32_core::resolve("user32.dll","CallWindowProcW")));
+    if(!address) address=x3daudio_core::resolve(dll,name);
+    if(!address) address=xapofx_core::resolve(dll,name);
     if(address && outcome==gap_summary::Outcome::missing) outcome=gap_summary::Outcome::routed;
     // Override system DWM before a guest record HWND can reach desktop DWM.
     if(key=="dwmapi.dll" && name && !dwmapi_core::native_safe(name)) {
