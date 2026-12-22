@@ -96,10 +96,13 @@ inline bool usable(const Curve* curve) { return !curve || (curve->points && curv
 
 // Piecewise linear, held at the last point
 inline float evaluate(const Curve& curve, float distance) {
+    if (!(distance > curve.points[0].distance)) return curve.points[0].setting;
     for (uint32_t i = 1; i < curve.count; ++i) {
         const Point a = curve.points[i - 1], b = curve.points[i];
         if (distance >= b.distance) continue;
-        const float t = clamp((distance - a.distance) / (b.distance - a.distance), 0.0f, 1.0f);
+        const float span = b.distance - a.distance;
+        if (!(span > 0.0f)) return a.setting;
+        const float t = clamp((distance - a.distance) / span, 0.0f, 1.0f);
         return a.setting + (b.setting - a.setting) * t;
     }
     return curve.points[curve.count - 1].setting;
@@ -185,8 +188,10 @@ inline bool calculate(const void* handle, const Listener* listener, const Emitte
     std::memcpy(&h, handle, sizeof(h));
     const uint32_t sources = emitter->channels;
     // The handle lives in guest memory: the mask sizes every speaker array below
-    if (h.magic != handle_magic || !known_layout(h.mask) || !sources || sources > max_channels) return false;
-    if (!(emitter->curve_scaler >= FLT_MIN)) return false;
+    if (h.magic != handle_magic || !known_layout(h.mask) ||
+        !std::isfinite(h.speed_of_sound) || !(h.speed_of_sound >= FLT_MIN) ||
+        !sources || sources > max_channels) return false;
+    if (!std::isfinite(emitter->curve_scaler) || !(emitter->curve_scaler >= FLT_MIN)) return false;
 
     const bool want_matrix = flags & calculate_matrix, want_direct = flags & calculate_lpf_direct;
     const bool want_reverb_lpf = flags & calculate_lpf_reverb, want_reverb = flags & calculate_reverb;
@@ -269,8 +274,8 @@ inline bool calculate(const void* handle, const Listener* listener, const Emitte
                 const float limit = c / scaler;
                 const float up = c - scaler * clamp(listener_speed, -limit, limit);
                 const float down = c - scaler * clamp(emitter_speed, -limit, limit);
-                factor = (up > 0 ? up : 0) / (down > 0 ? down : 0);
-                factor = std::isnan(factor) ? 1 : clamp(factor, 0.5f, 4.0f);
+                if (down > 0.0f) factor = clamp((up > 0.0f ? up : 0.0f) / down, 0.5f, 4.0f);
+                else factor = up > 0.0f ? 4.0f : 1.0f;
             }
         }
         settings->doppler = factor;

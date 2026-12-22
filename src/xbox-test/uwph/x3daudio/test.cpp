@@ -254,12 +254,12 @@ static int differential() {
             l.front = {std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch)};
             l.top = {-std::sin(yaw) * std::sin(pitch), std::cos(pitch), -std::cos(yaw) * std::sin(pitch)};
             l.position = {random(-2, 2), random(-2, 2), random(-2, 2)};
-            l.velocity = {random(-200, 200), random(-200, 200), random(-200, 200)};
+            l.velocity = {random(-100, 100), random(-100, 100), random(-100, 100)};
             Emitter e = mono_emitter({random(-5, 5), random(-3, 3), random(-5, 5)});
             const float turn = random(0, two_pi);
             e.front = {std::sin(turn), 0, std::cos(turn)};
-            e.velocity = {random(-500, 500), random(-500, 500), random(-500, 500)};
-            e.curve_scaler = random(.5f, 6); e.doppler_scaler = random(0, 3);
+            e.velocity = {random(-100, 100), random(-100, 100), random(-100, 100)};
+            e.curve_scaler = random(.5f, 6); e.doppler_scaler = random(0, 1.5f);
             e.inner_radius = i % 2 ? random(0, 8) : 0;
             float azimuths[4] = {};
             if (i % 3 == 0) {

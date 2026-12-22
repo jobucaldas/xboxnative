@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <limits>
 #include "../host/x86/x86_guest.h"
 #include "../host/x86/x86_x3daudio.h"
 using namespace x86;
@@ -152,6 +153,29 @@ int main() {
         CHECK(initialize(0x3f) == 0);
         mem.w32(handle + 4, mask);
         mono(); reset(1); calculate(core::calculate_matrix); CHECK(untouched());
+    }
+    // Forged speed_of_sound, non-finite curve_scaler, and step curves
+    for (float bad_speed : {0.0f, -1.0f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        CHECK(initialize(0x3f) == 0);
+        mem.w32(handle + 8, bits(bad_speed));
+        mono(); reset(1); calculate(core::calculate_doppler); CHECK(untouched());
+    }
+    {
+        uint8_t bad_handle[core::handle_size] = {};
+        CHECK(core::initialize(0x3f, 343.5f, bad_handle) == 0);
+        core::Listener l{}; l.front = {0, 0, 1}; l.top = {0, 1, 0};
+        core::Emitter e{}; e.front = {0, 0, 1}; e.top = {0, 1, 0}; e.position = {0, 0, 1};
+        e.channels = 1; e.curve_scaler = std::numeric_limits<float>::infinity();
+        core::Settings s{};
+        CHECK(!core::calculate(bad_handle, &l, &e, core::calculate_doppler, &s));
+        e.curve_scaler = 2.0f;
+        const core::Point step[] = {{0.5f, 0.2f}, {0.5f, 0.9f}, {1.0f, 0.4f}};
+        const core::Curve step_curve{step, 3};
+        e.volume = &step_curve;
+        float out[6] = {};
+        s.matrix = out; s.src_channels = 1; s.dst_channels = 6;
+        CHECK(core::calculate(bad_handle, &l, &e, core::calculate_matrix, &s));
+        for (float v : out) CHECK(std::isfinite(v));
     }
     CHECK(initialize(0x3f) == 0);
     for (unsigned missing : {0u, 1u, 2u, 4u}) {

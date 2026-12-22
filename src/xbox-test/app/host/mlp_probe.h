@@ -124,6 +124,8 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     // GameInput is Play's bridge over the same pads plus the hardware keyboard
     // and mouse; the console runs no GameInput service for a system DLL to reach.
     if(!address) address=gameinput_core::route(dll,name);
+    if(!address) address=x3daudio_core::resolve(dll,name);
+    if(!address) address=xapofx_core::resolve(dll,name);
     if(address) outcome=gap_summary::Outcome::routed;
     // The console refuses HKCU writes (ERROR_ACCESS_DENIED): Unity PlayerPrefs and
     // other guests use the uwph registry (LocalState\registry.sqlite) instead.
@@ -170,8 +172,6 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
         reinterpret_cast<comctl32_core::GetWindowLongFn>(user32_core::resolve("user32.dll","GetWindowLongPtrW")),
         reinterpret_cast<comctl32_core::SetWindowLongFn>(user32_core::resolve("user32.dll","SetWindowLongPtrW")),
         reinterpret_cast<comctl32_core::CallWindowProcFn>(user32_core::resolve("user32.dll","CallWindowProcW")));
-    if(!address) address=x3daudio_core::resolve(dll,name);
-    if(!address) address=xapofx_core::resolve(dll,name);
     if(address && outcome==gap_summary::Outcome::missing) outcome=gap_summary::Outcome::routed;
     // Override system DWM before a guest record HWND can reach desktop DWM.
     if(key=="dwmapi.dll" && name && !dwmapi_core::native_safe(name)) {
