@@ -181,6 +181,13 @@ int main() {
         CHECK(call("OpenClipboard", {0}) == 1 && call("GetClipboardData", {13}) == 0x5555);  // data outlives the session
         CHECK(call("EmptyClipboard", {}) == 1 && call("GetClipboardData", {13}) == 0);
         CHECK(call("CloseClipboard", {}) == 1);
+        // The clipboard frees the live guest heap blocks it holds when the data is replaced or emptied; sentinels are left alone.
+        auto live = [&](uint32_t p) { for (const auto& b : guest.heap.blocks) if (b.addr == p && !b.free) return true; return false; };
+        const uint32_t h1 = guest.heap.alloc(16), h2 = guest.heap.alloc(16);
+        CHECK(call("OpenClipboard", {MAIN}) == 1 && call("EmptyClipboard", {}) == 1);
+        CHECK(call("SetClipboardData", {13, h1}) == h1 && live(h1) && call("SetClipboardData", {13, h2}) == h2 && !live(h1) && live(h2));
+        CHECK(call("SetClipboardData", {13, h2}) == h2 && live(h2) && call("SetClipboardData", {1, 0x7777}) == 0x7777);  // same handle again: kept
+        CHECK(call("EmptyClipboard", {}) == 1 && !live(h2) && call("CloseClipboard", {}) == 1);
     }
 
     // ---- menus ----
@@ -215,6 +222,16 @@ int main() {
         CHECK(call("RemoveMenu", {menu, 999, 0x400}) == 0 && error() == 1456 && call("RemoveMenu", {0xdead, 0, 0}) == 0 && error() == 1401);
         const uint32_t loop_a = call("CreatePopupMenu", {}), loop_b = call("CreatePopupMenu", {});
         CHECK(call("AppendMenuW", {loop_a, 0x10, loop_b, W(u"b")}) == 1 && call("AppendMenuW", {loop_b, 0x10, loop_a, W(u"a")}) == 0 && error() == 87);
+        // A shared submenu must not let a later item close a cycle: A->B, D->B, then B->A is refused, so deleting from A is safe.
+        const uint32_t cyc_a = call("CreatePopupMenu", {}), cyc_b = call("CreatePopupMenu", {}), cyc_d = call("CreatePopupMenu", {});
+        CHECK(call("AppendMenuW", {cyc_a, 0x10, cyc_b, W(u"b")}) == 1 && call("AppendMenuW", {cyc_d, 0x10, cyc_b, W(u"b")}) == 1);
+        CHECK(call("AppendMenuW", {cyc_b, 0x10, cyc_a, W(u"a")}) == 0 && error() == 87 && call("GetMenuItemCount", {cyc_b}) == 0);
+        CHECK(call("DeleteMenu", {cyc_a, 999, 0}) == 0 && error() == 1456 && guest.menus.count(cyc_a) == 1 && guest.menus.count(cyc_b) == 1);
+        CHECK(call("AppendMenuW", {cyc_b, 0, 5, W(u"x")}) == 1);
+        CHECK(call("InsertMenuW", {cyc_b, 0, 0x400 | 0x10, cyc_a, W(u"a")}) == 0 && error() == 87);
+        CHECK(call("InsertMenuW", {cyc_a, 5, 0x10, cyc_d, W(u"d")}) == 0 && error() == 87);  // lands inside B through the id lookup, and D reaches B
+        CHECK(call("ModifyMenuW", {cyc_b, 0, 0x400 | 0x10, cyc_a, W(u"a")}) == 0 && error() == 87 && guest.menus[cyc_b].items[0].id == 5);
+        CHECK(call("DeleteMenu", {cyc_a, cyc_b, 0}) == 1 && !guest.menus.count(cyc_b) && call("DeleteMenu", {cyc_d, 0, 0x400}) == 1 && !guest.menus.count(cyc_b));  // a destroyed handle is not recreated
         CHECK(call("AppendMenuW", {0xdead, 0, 1, W(u"x")}) == 0 && error() == 1401 && call("GetMenuItemCount", {0xdead}) == 0xffffffffu && error() == 1401);
         CHECK(call("GetMenuItemID", {0xdead, 0}) == 0xffffffffu && error() == 1401);
         const uint32_t bmp = gcall("gdi32.dll", "CreateBitmap", {8, 8, 1, 1, 0}); CHECK(bmp != 0);
@@ -251,9 +268,9 @@ int main() {
         CHECK(call("GetClassLongA", {MAIN, uint32_t(-24)}) == 0x20000 && call("GetClassLongA", {MAIN, uint32_t(-32)}) == 0xC001 && call("GetClassLongA", {MAIN, uint32_t(-26)}) == 0);
         CHECK(call("GetClassLongA", {MAIN, uint32_t(-99)}) == 0 && error() == 1413 && call("GetClassLongA", {MAIN, 4}) == 0 && error() == 1413 && call("GetClassLongA", {0xD0009999u, uint32_t(-24)}) == 0 && error() == 1400);
         CHECK(call("SetClassLongW", {MAIN, uint32_t(-26), 3}) == 0 && call("GetClassLongA", {MAIN, uint32_t(-26)}) == 3 && call("SetClassLongW", {MAIN, uint32_t(-26), 5}) == 3);
-        CHECK(call("SetClassLongW", {MAIN, uint32_t(-24), 0x20100}) == 0x20000 && host.window_class_procs[u"MainWnd"] == 0x20100 && host.window_procs[MAIN] == 0x20100 && host.window_longs[MAIN][-4] == 0x20100);
+        CHECK(call("SetClassLongW", {MAIN, uint32_t(-24), 0x20100}) == 0x20000 && host.window_class_procs[u"MainWnd"] == 0x20100 && host.window_procs[MAIN] == 0x20000 && host.window_longs[MAIN].count(-4) == 0);  // live windows keep their procedure
         CHECK(call("SetClassLongW", {MAIN, uint32_t(-32), 1}) == 0 && error() == 1413 && call("SetClassLongW", {MAIN, 8, 1}) == 0 && error() == 1413);
-        host.window_class_procs[u"MainWnd"] = 0x20000; host.window_procs[MAIN] = 0x20000;
+        host.window_class_procs[u"MainWnd"] = 0x20000;
         // GetWindowPlacement: WINDOWPLACEMENT is 44 bytes; the normal rectangle is the host's window rectangle.
         mem.w32(B1, 44); CHECK(call("GetWindowPlacement", {ZOOM, B1}) == 1 && mem.r32(B1 + 8) == 3 && int32_t(mem.r32(B1 + 12)) == -1 && mem.r32(B1 + 28) == 10 && mem.r32(B1 + 36) == 110 && mem.r32(B1 + 40) == 220);
         CHECK(call("GetWindowPlacement", {ICON, B1}) == 1 && mem.r32(B1 + 8) == 2 && call("GetWindowPlacement", {MAIN, B1}) == 1 && mem.r32(B1 + 8) == 1);
@@ -263,7 +280,9 @@ int main() {
         const uint32_t memdc = gcall("gdi32.dll", "CreateCompatibleDC", {0}); CHECK(call("WindowFromDC", {memdc}) == 0 && call("WindowFromDC", {0x1234}) == 0);
         const uint32_t white = call("GetSysColorBrush", {5}), face = call("GetSysColorBrush", {13});
         CHECK(white == 0x73002005u && guest.gdi_objects[white].kind == 2 && guest.gdi_objects[white].color == 0x00ffffffu && guest.gdi_objects[white].stock);
-        CHECK(guest.gdi_objects[face].color == 0x00ff9933u && call("GetSysColorBrush", {5}) == white && call("GetSysColorBrush", {31}) == 0 && call("GetSysColorBrush", {uint32_t(-1)}) == 0);
+        CHECK(guest.gdi_objects[face].color == 0x00D77800u && call("GetSysColorBrush", {5}) == white && call("GetSysColorBrush", {31}) == 0 && error() == 87 && call("GetSysColorBrush", {uint32_t(-1)}) == 0);
+        const uint32_t cap = call("GetSysColorBrush", {19}); CHECK(cap != 0 && guest.gdi_objects[cap].color == 0);  // same palette as GetSysColor
+        CHECK(call("GetSysColorBrush", {25}) == 0 && error() == 87 && !guest.gdi_objects.count(0x73002000u + 25));
         CHECK(gcall("gdi32.dll", "DeleteObject", {white}) == 1 && guest.gdi_objects.count(white) == 1);  // a system brush cannot be deleted
         seen.clear(); mem.w32(B2, 1); mem.w32(B2 + 4, 2); mem.w32(B2 + 8, 3); mem.w32(B2 + 12, 4);
         CHECK(call("RedrawWindow", {MAIN, B2, 0, 0x85}) == 1 && seen.size() == 1 && seen[0].name == "RedrawWindow" && seen[0].args[0] == 0x2002 && seen[0].args[1] == 1 && seen[0].args[2] == 0x85 && seen[0].input.size() == 16);
@@ -401,13 +420,18 @@ int main() {
         mem.w32(params + 4, 2); set_rect(0, 0, 100, 100); CHECK(call("DrawTextExW", {dc, W(u"a\tb"), 3, rect, 0x400 | 0x40 | 0x80, params}) == 16 && edge(2) == 4 + 6 + 8 * 3);  // "a" pads to the 2-cell stop, then "b"
         mem.w32(params, 16); CHECK(call("DrawTextExW", {dc, W(u"x"), 1, rect, 0, params}) == 0 && error() == 87); mem.w32(params, 20);
         CHECK(call("DrawTextExW", {dc, W(u"x"), 1, rect, 0x400, 0}) == 16);
+        // A hostile iTabLength is clamped to 256 cells and the expanded text is capped at 32768 characters (no std::bad_alloc).
+        mem.w32(params + 4, 0xfffffff0u); mem.w32(params + 8, 0); mem.w32(params + 12, 0);
+        set_rect(0, 0, 100, 100); CHECK(call("DrawTextExW", {dc, W(u"a\tb"), 3, rect, 0x400 | 0x40 | 0x80, params}) == 16 && edge(2) == 8 * 257);
+        set_rect(0, 0, 100, 100); CHECK(call("DrawTextExW", {dc, guest.put_wstr(std::u16string(200, u'\t')), 200, rect, 0x400 | 0x40 | 0x80, params}) == 16 && edge(2) == 8 * 32768);
+        mem.w32(params + 4, 2); mem.w32(params + 8, 4); mem.w32(params + 12, 6);
         // Drawing: right alignment and vertical centering land where the rectangle says.
         int x0, y0, x1, y1; set_rect(0, 0, 64, 32);
         CHECK(call("DrawTextW", {dc, W(u"AB"), 0xffffffffu, rect, 0x2 | 0x20}) == 16 && red_box(dc, x0, y0, x1, y1) && x0 >= 48 && x1 < 64 && y1 < 16);
         const uint32_t dc2 = fresh(64, 32); set_rect(0, 0, 64, 32);
-        CHECK(call("DrawTextW", {dc2, W(u"A"), 1, rect, 0x1 | 0x4 | 0x20}) == 16 && red_box(dc2, x0, y0, x1, y1) && x0 >= 28 && x1 < 36 && y0 >= 8 && y1 < 24);
+        CHECK(call("DrawTextW", {dc2, W(u"A"), 1, rect, 0x1 | 0x4 | 0x20}) == 24 && red_box(dc2, x0, y0, x1, y1) && x0 >= 28 && x1 < 36 && y0 >= 8 && y1 < 24);
         const uint32_t dc3 = fresh(64, 32); set_rect(0, 0, 64, 32);
-        CHECK(call("DrawTextW", {dc3, W(u"A"), 1, rect, 0x8 | 0x20}) == 16 && red_box(dc3, x0, y0, x1, y1) && y0 >= 16 && y1 < 32 && x0 < 8);
+        CHECK(call("DrawTextW", {dc3, W(u"A"), 1, rect, 0x8 | 0x20}) == 32 && red_box(dc3, x0, y0, x1, y1) && y0 >= 16 && y1 < 32 && x0 < 8);
         const uint32_t dc4 = fresh(128, 32); set_rect(0, 0, 40, 32);
         CHECK(call("DrawTextW", {dc4, W(u"abcdefghijkl"), 0xffffffffu, rect, 0x8000 | 0x20}) == 16 && red_box(dc4, x0, y0, x1, y1) && x1 < 40);  // end ellipsis keeps the text inside
         const uint32_t dc5 = fresh(64, 32); set_rect(0, 0, 64, 16);
@@ -425,6 +449,7 @@ int main() {
         CHECK(call("TabbedTextOutW", {tb3, 0, 0, W(u"a\tb\tc"), 5, 2, tabs, 0}) == ((16u << 16) | 58u));  // stops 20 and 50, then the 8-cell default after the last one
         mem.w32(tabs, uint32_t(-30)); CHECK(call("TabbedTextOutW", {fresh(128, 32), 0, 0, W(u"a\tb"), 3, 1, tabs, 0}) == ((16u << 16) | 38u));
         mem.w32(tabs, 40); CHECK(call("TabbedTextOutW", {fresh(128, 32), 2, 0, W(u"a\tb"), 3, 1, tabs, 10}) == ((16u << 16) | 56u));  // the stop is 40 right of the origin at 10, so "b" ends at 58
+        mem.w32(tabs, 0x80000000u); CHECK(call("TabbedTextOutW", {fresh(128, 32), 0, 0, W(u"a\tb"), 3, 1, tabs, 0}) == ((16u << 16) | 8u));  // |INT_MIN| must not overflow
         CHECK(call("TabbedTextOutW", {0x1234, 0, 0, W(u"a"), 1, 0, 0, 0}) == 0 && error() == 6 && call("TabbedTextOutW", {tb, 0, 0, W(u"a"), uint32_t(-1), 0, 0, 0}) == 0 && error() == 87);
         CHECK(call("TabbedTextOutW", {tb, 0, 0, W(u"a"), 1, 2, 0, 0}) == 0 && error() == 87 && call("TabbedTextOutW", {screen, 0, 0, W(u"a"), 1, 0, 0, 0}) == 0 && error() == 120);
         // GrayStringW: gray text without a callback, the callback's answer with one.
@@ -457,12 +482,25 @@ int main() {
         const auto im = guest.gdi_objects[mem.r32(B1 + 12)], ic = guest.gdi_objects[mem.r32(B1 + 16)];
         CHECK(im.width == 8 && im.height == 8 && im.bpp == 1 && ic.kind == 1 && ic.width == 8 && ic.height == 8 && ic.bpp == 32 && mem.r8(ic.bits + 255) == 255 && mem.r8(ic.bits + 1) == 1 && mem.r8(im.bits + 2) == 0x22);
         gcall("gdi32.dll", "DeleteObject", {mem.r32(B1 + 12)}); gcall("gdi32.dll", "DeleteObject", {mem.r32(B1 + 16)});
+        // cPlanes and cBitsPixel are BYTEs: only the low byte counts, whatever the upper 24 bits of the stack slot hold.
+        const uint32_t masked = call("CreateIcon", {0, 8, 8, 0xffffff01u, 0xabcd0020u, icon_and, icon_xor}); CHECK(masked != 0);
+        CHECK(call("GetIconInfo", {masked, B1}) == 1 && guest.gdi_objects[mem.r32(B1 + 16)].bpp == 32);
+        gcall("gdi32.dll", "DeleteObject", {mem.r32(B1 + 12)}); gcall("gdi32.dll", "DeleteObject", {mem.r32(B1 + 16)});
+        CHECK(call("DestroyCursor", {masked}) == 1);
+        CHECK(call("CreateIcon", {0, 8, 8, 0x102, 32, icon_and, icon_xor}) == 0 && error() == 87 && call("CreateIcon", {0, 8, 8, 1, 0x1007, icon_and, icon_xor}) == 0 && error() == 87);
         CHECK(call("CreateIcon", {0, 8, 8, 2, 32, icon_and, icon_xor}) == 0 && error() == 87 && call("CreateIcon", {0, 8, 8, 1, 7, icon_and, icon_xor}) == 0 && error() == 87 && call("CreateIcon", {0, 0, 8, 1, 32, icon_and, icon_xor}) == 0);
         CHECK(call("GetIconInfo", {0x77999999u, B1}) == 0 && error() == 1402 && call("GetIconInfo", {icon, 0}) == 0 && error() == 87);
         CHECK(call("DestroyCursor", {cursor}) == 1 && call("DestroyCursor", {cursor}) == 0 && error() == 1402 && call("GetIconInfo", {cursor, B1}) == 0 && error() == 1402);
         CHECK(gcall("user32.dll", "DestroyIcon", {icon}) == 1 && call("GetIconInfo", {icon, B1}) == 0 && error() == 1402);  // DestroyIcon frees them too
         CHECK(gcall("user32.dll", "DestroyIcon", {0x74000001u}) == 1 && gcall("user32.dll", "DestroyIcon", {0}) == 0);  // stock handles still take the old route
         CHECK(call("DestroyCursor", {0}) == 0 && error() == 1402 && call("DestroyCursor", {0x74000001u}) == 1);  // a shared handle has nothing to free
+        // A guest cannot hold more than 256 live icons and cursors; destroying one frees a slot.
+        std::vector<uint32_t> held;
+        for (int i = 0; i < 256; ++i) { const uint32_t h = call("CreateCursor", {0, 0, 0, 16, 16, and_bits, xor_bits}); if (!h) break; held.push_back(h); }
+        CHECK(held.size() == 256 && call("CreateCursor", {0, 0, 0, 16, 16, and_bits, xor_bits}) == 0 && error() == 8 && call("CreateIcon", {0, 8, 8, 1, 32, icon_and, icon_xor}) == 0 && error() == 8);
+        CHECK(!held.empty() && call("DestroyCursor", {held.back()}) == 1); if (!held.empty()) held.pop_back();
+        const uint32_t again = call("CreateCursor", {0, 0, 0, 16, 16, and_bits, xor_bits}); CHECK(again != 0); held.push_back(again);
+        for (uint32_t h : held) call("DestroyCursor", {h});
         // LoadImageW and LoadBitmapW report what LoadImageA reports for the same request.
         const uint32_t a1 = gcall("user32.dll", "LoadImageA", {0, 100, 0, 0, 0, 0}), e1 = error();
         CHECK(call("LoadImageW", {0, 100, 0, 0, 0, 0}) == a1 && error() == e1 && a1 == 0);
@@ -511,12 +549,9 @@ int main() {
         CHECK(call("CreateDialogParamW", {0x400000, 101, MAIN, 0x20000, 0}) == 0 && error() == 120 && host.err.find("CreateDialogParamW template=#101") != std::string::npos);
         CHECK(call("CreateDialogParamW", {0x400000, W(u"DLG"), MAIN, 0x20000, 0}) == 0 && error() == 120);
         CHECK(call("CreateDialogIndirectParamW", {0x400000, B1, MAIN, 0x20000, 0}) == 0 && error() == 120 && host.err.find("CreateDialogIndirectParamW template=<memory>") != std::string::npos);
-        // Hooks are recorded and validated; none is dispatched.
-        const uint32_t k1 = call("SetWindowsHookExA", {2, 0x20000, 0x400000, 0}); CHECK(k1 >= 0x79000001u);
-        const uint32_t k2 = call("SetWindowsHookExA", {13, 0x20000, 0, 0}); CHECK(k2 != 0 && k2 != k1 && call("SetWindowsHookExA", {5, 0x20000, 0, 1234}) != 0 && call("SetWindowsHookExA", {uint32_t(-1), 0x20000, 0, 1234}) != 0);
-        CHECK(call("SetWindowsHookExA", {2, 0x20000, 0, 0}) == 0 && error() == 1428 && call("SetWindowsHookExA", {13, 0x20000, 0, 1234}) == 0 && error() == 1429 && call("SetWindowsHookExA", {99, 0x20000, 0, 0}) == 0 && error() == 1426);
-        CHECK(call("SetWindowsHookExA", {8, 0x20000, 0x400000, 0}) == 0 && error() == 1426 && call("SetWindowsHookExA", {2, 0, 0x400000, 0}) == 0 && error() == 1427 && call("SetWindowsHookExA", {0, 0x20000, 0x400000, 0}) == 0 && error() == 5);
-        CHECK(call("SetWindowsHookExA", {2, 0x20000, 0, 4242}) == 0 && error() == 1444);
+        // Hooks cannot be dispatched, so none is installed: every request fails closed with ERROR_CALL_NOT_IMPLEMENTED.
+        CHECK(call("SetWindowsHookExA", {2, 0x20000, 0x400000, 0}) == 0 && error() == 120 && call("SetWindowsHookExA", {13, 0x20000, 0, 0}) == 0 && error() == 120);
+        CHECK(call("SetWindowsHookExA", {5, 0x20000, 0, 1234}) == 0 && error() == 120 && call("SetWindowsHookExA", {99, 0x20000, 0, 0}) == 0 && error() == 120 && call("SetWindowsHookExA", {2, 0, 0x400000, 0}) == 0 && error() == 120);
         CHECK(call("WinHelpW", {MAIN, W(u"x.hlp"), 1, 0}) == 0 && error() == 120 && call("WinHelpW", {MAIN, 0, 2, 0}) == 1 && call("WinHelpW", {0, 0, 2, 0}) == 1 && call("WinHelpW", {0xD0009999u, 0, 2, 0}) == 0 && error() == 1400);
     }
 

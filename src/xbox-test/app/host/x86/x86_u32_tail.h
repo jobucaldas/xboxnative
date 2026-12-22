@@ -8,7 +8,7 @@
 // x86_win32.h: without a host record they fail with ERROR_CALL_NOT_IMPLEMENTED instead of faking a result.
 // Routes that an existing route already implements forward to it, so the behaviour stays in one place.
 //
-// Honest limits, all documented at the route: hooks are recorded and validated but never dispatched, TrackPopupMenu
+// Honest limits, all documented at the route: hooks are never installed (SetWindowsHookExA fails closed), TrackPopupMenu
 // shows nothing and reports a dismissed menu, dialog templates are not instantiated, the keyboard layout is a
 // US-English model, text is measured and drawn with the fixed-cell rasterizer, and IsWindowUnicode is always true
 // because every host window is a native Unicode window.
@@ -20,6 +20,7 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 #include "x86_guest.h"
@@ -29,11 +30,11 @@ namespace u32_tail {
 constexpr uint32_t kErrAccessDenied = 5, kErrInvalidHandle = 6, kErrNoMemory = 8, kErrInvalidParameter = 87,
     kErrNotImplemented = 120, kErrInsufficientBuffer = 122, kErrInvalidWindow = 1400, kErrInvalidMenu = 1401,
     kErrInvalidCursor = 1402, kErrClassNotFound = 1407, kErrInvalidIndex = 1413, kErrClipboardNotOpen = 1418,
-    kErrControlNotFound = 1421, kErrInvalidKeyboard = 1398, kErrInvalidHook = 1426, kErrInvalidHookProc = 1427,
-    kErrHookNeedsModule = 1428, kErrGlobalOnlyHook = 1429, kErrInvalidThread = 1444, kErrMenuItemNotFound = 1456;
+    kErrControlNotFound = 1421, kErrInvalidKeyboard = 1398, kErrInvalidThread = 1444, kErrMenuItemNotFound = 1456;
 
-constexpr uint32_t kMenuBase = 0x75000000u, kMenuMax = 0x00ffffffu, kIconBase = 0x77000000u, kHookBase = 0x79000000u,
+constexpr uint32_t kMenuBase = 0x75000000u, kMenuMax = 0x00ffffffu, kIconBase = 0x77000000u,
     kSysBrushBase = 0x73002000u, kDefaultLayout = 0x04090409u;
+constexpr size_t kMaxIcons = 256;  // live icons and cursors a guest may hold at once
 constexpr uint32_t kMfGrayed = 0x1, kMfDisabled = 0x2, kMfBitmap = 0x4, kMfChecked = 0x8, kMfPopup = 0x10,
     kMfBarBreak = 0x20, kMfBreak = 0x40, kMfOwnerDraw = 0x100, kMfByPosition = 0x400, kMfSeparator = 0x800;
 constexpr uint32_t kDtCenter = 0x1, kDtRight = 0x2, kDtVCenter = 0x4, kDtBottom = 0x8, kDtWordBreak = 0x10, kDtSingleLine = 0x20,
@@ -59,18 +60,16 @@ constexpr char kLatinFit[65] = "AAAAAAACEEEEIIIIDNOOOOOxOUUUUYTsaaaaaaaceeeeiiii
 // Windows 10 default colors, 0xRRGGBB, indexed by COLOR_*.
 constexpr uint32_t kSysColors[31] = {
     0xC8C8C8, 0x000000, 0x99B4D1, 0xBFCDDB, 0xF0F0F0, 0xFFFFFF, 0x646464, 0x000000, 0x000000, 0x000000, 0xB4B4B4,
-    0xF4F7FC, 0xABABAB, 0x3399FF, 0xFFFFFF, 0xF0F0F0, 0xA0A0A0, 0x6D6D6D, 0x000000, 0x434E54, 0xFFFFFF, 0x696969,
+    0xF4F7FC, 0xABABAB, 0x0078D7, 0xFFFFFF, 0xF0F0F0, 0xA0A0A0, 0x6D6D6D, 0x000000, 0x000000, 0xFFFFFF, 0x696969,
     0xE3E3E3, 0x000000, 0xFFFFE1, 0xB9D1EA, 0x0066CC, 0xB9D1EA, 0xD7E4F2, 0x3399FF, 0xF0F0F0};
 
 struct IconRec { bool cursor = false; uint32_t width = 0, height = 0, planes = 1, bpp = 1, xhot = 0, yhot = 0; std::vector<uint8_t> and_bits, xor_bits; };
-struct HookRec { int32_t id = 0; uint32_t proc = 0, module = 0, thread = 0; };
 struct State {
     bool clip_open = false, clip_emptied = false; uint32_t clip_window = 0, clip_owner = 0;
     std::map<uint32_t, uint32_t> clip_data;                      // format -> guest handle
     std::vector<uint32_t> layouts{kDefaultLayout}; std::map<uint32_t, std::string> klids{{kDefaultLayout, "00000409"}};
     uint32_t active_layout = kDefaultLayout, last_input_tick = 0;
     bool dpi_aware = false;
-    std::map<uint32_t, HookRec> hooks; uint32_t hook_serial = 0;
     std::map<std::u16string, std::map<int32_t, uint32_t>> class_longs;
     std::map<uint32_t, IconRec> icons; uint32_t icon_serial = 0;
 };
@@ -236,13 +235,21 @@ struct Ctx {
         st.clip_open = true; st.clip_window = w; return 1;
     }
     uint32_t CloseClipboard(Cpu&) { if (!st.clip_open) return fail(kErrClipboardNotOpen); st.clip_open = false; st.clip_emptied = false; st.clip_window = 0; return 1; }
+    // The clipboard owns the handles it holds: a live guest heap block is freed when its data goes away. Any other value
+    // (a sentinel, a handle this heap did not hand out, a block already freed) is left alone.
+    void free_clip_handle(uint32_t handle) {
+        for (const auto& b : g.heap.blocks) if (b.addr == handle && !b.free) { g.heap.release(handle); return; }
+    }
     uint32_t EmptyClipboard(Cpu&) {
         if (!st.clip_open) return fail(kErrClipboardNotOpen);
+        for (const auto& kv : st.clip_data) free_clip_handle(kv.second);
         st.clip_data.clear(); st.clip_owner = st.clip_window; st.clip_emptied = true; return 1;
     }
     uint32_t SetClipboardData(Cpu& c) {
         if (!st.clip_open || !st.clip_emptied) return fail(kErrClipboardNotOpen);
         if (!c.arg(0)) return fail(kErrInvalidParameter);
+        auto it = st.clip_data.find(c.arg(0));
+        if (it != st.clip_data.end() && it->second != c.arg(1)) free_clip_handle(it->second);
         st.clip_data[c.arg(0)] = c.arg(1); return c.arg(1);
     }
     uint32_t GetClipboardData(Cpu& c) {
@@ -260,13 +267,32 @@ struct Ctx {
         if (g.menu_serial >= kMenuMax) return fail(kErrNoMemory);
         const uint32_t h = kMenuBase + (++g.menu_serial); g.menus[h]; return h;
     }
+    // True when `target` is `from` or hangs below it. Attaching `from` under `target` would then close a cycle.
+    bool reaches(uint32_t from, uint32_t target) {
+        std::set<uint32_t> seen; std::vector<uint32_t> todo{from};
+        while (!todo.empty()) {
+            const uint32_t m = todo.back(); todo.pop_back();
+            if (m == target) return true;
+            if (!seen.insert(m).second) continue;
+            auto it = g.menus.find(m); if (it == g.menus.end()) continue;
+            for (const auto& item : it->second.items) if (item.submenu) todo.push_back(item.submenu);
+        }
+        return false;
+    }
+    // After an item that held `sub` is gone: the parent is whichever menu still lists it, or none.
+    void relink_parent(uint32_t sub) {
+        auto it = g.menus.find(sub); if (it == g.menus.end()) return;
+        uint32_t parent = 0;
+        for (const auto& kv : g.menus) { for (const auto& item : kv.second.items) if (item.submenu == sub) { parent = kv.first; break; } if (parent) break; }
+        it->second.parent = parent;
+    }
     // Builds an item from MF_* flags, the id (or submenu handle with MF_POPUP) and the text argument.
     bool make_item(Cpu& c, uint32_t menu, uint32_t flags, uint32_t id, uint32_t text, Guest::MenuItem& item) {
         item.state = flags & (kMfGrayed | kMfDisabled | kMfChecked);
         item.type = flags & (kMfBitmap | kMfOwnerDraw | kMfSeparator | kMfBarBreak | kMfBreak | kMfPopup);
         if (flags & kMfPopup) {
             if (!g.menus.count(id)) { g.set_last_error(kErrInvalidMenu); return false; }
-            for (uint32_t up = menu; up; up = g.menus.count(up) ? g.menus[up].parent : 0) if (up == id) { g.set_last_error(kErrInvalidParameter); return false; }
+            if (reaches(id, menu)) { g.set_last_error(kErrInvalidParameter); return false; }
             item.submenu = id; return true;
         }
         item.id = id;
@@ -290,6 +316,7 @@ struct Ctx {
         Guest::MenuItem item; if (!make_item(c, menu, flags, id, text, item)) return 0;
         uint32_t owner = menu; size_t at = g.menus[menu].items.size();
         if (!append && position != 0xffffffffu) { uint32_t o = 0; size_t i = 0; if (find_item(menu, position, flags, o, i)) { owner = o; at = i; } }
+        if (item.submenu && owner != menu && reaches(item.submenu, owner)) return fail(kErrInvalidParameter);
         if (item.submenu) g.menus[item.submenu].parent = owner;
         auto& items = g.menus[owner].items; items.insert(items.begin() + long(at), std::move(item)); return 1;
     }
@@ -299,16 +326,17 @@ struct Ctx {
         if (!g.menus.count(c.arg(0))) return fail(kErrInvalidMenu);
         uint32_t owner = 0; size_t index = 0; if (!find_item(c.arg(0), c.arg(1), c.arg(2), owner, index)) return fail(kErrMenuItemNotFound);
         Guest::MenuItem item; if (!make_item(c, owner, c.arg(2), c.arg(3), c.arg(4), item)) return 0;
-        Guest::MenuItem& old = g.menus[owner].items[index];
-        if (old.submenu && old.submenu != item.submenu) g.menus[old.submenu].parent = 0;  // ModifyMenu leaves the old popup alive
+        Guest::MenuItem& old = g.menus[owner].items[index]; const uint32_t old_sub = old.submenu;
         if (item.submenu) g.menus[item.submenu].parent = owner;
-        old = std::move(item); return 1;
+        old = std::move(item);
+        if (old_sub && old_sub != old.submenu) relink_parent(old_sub);  // ModifyMenu leaves the old popup alive
+        return 1;
     }
     uint32_t remove_item(Cpu& c, bool destroy) {
         if (!g.menus.count(c.arg(0))) return fail(kErrInvalidMenu);
         uint32_t owner = 0; size_t index = 0; if (!find_item(c.arg(0), c.arg(1), c.arg(2), owner, index)) return fail(kErrMenuItemNotFound);
         auto& items = g.menus[owner].items; const uint32_t sub = items[index].submenu; items.erase(items.begin() + long(index));
-        if (sub) { if (destroy) drop_menu(sub); else if (g.menus.count(sub)) g.menus[sub].parent = 0; }
+        if (sub) { if (destroy) drop_menu(sub); else relink_parent(sub); }
         return 1;
     }
     uint32_t DeleteMenu(Cpu& c) { return remove_item(c, true); }
@@ -403,13 +431,8 @@ struct Ctx {
         if (index == -32) return fail(kErrInvalidIndex);
         g.set_last_error(0);
         const uint32_t old = class_long(c, token, index); if (g.last_error() == kErrInvalidIndex) return 0;
-        if (index == -24) {
-            g.host.window_class_procs[cls] = uint32_t(value);
-            for (const auto& kv : g.host.window_meta) {  // windows still running the class's old procedure follow it
-                auto p = g.host.window_procs.find(kv.first);
-                if (kv.second.class_name == cls && p != g.host.window_procs.end() && p->second == old) { p->second = uint32_t(value); g.host.window_longs[kv.first][-4] = uint32_t(value); }
-            }
-        } else st.class_longs[cls][index] = uint32_t(value);
+        if (index == -24) g.host.window_class_procs[cls] = uint32_t(value);  // only windows created from now on use it
+        else st.class_longs[cls][index] = uint32_t(value);
         return old;
     }
     uint32_t GetClassNameW(Cpu& c) {
@@ -453,7 +476,7 @@ struct Ctx {
     uint32_t GetWindowDC(Cpu& c) { return forward(c, "user32.dll", "GetDC", {c.arg(0)}); }
     uint32_t WindowFromDC(Cpu& c) { auto d = g.gdi_dcs.find(c.arg(0)); return d != g.gdi_dcs.end() && d->second.window ? d->second.hwnd : 0u; }
     uint32_t GetSysColorBrush(Cpu& c) {
-        const uint32_t index = c.arg(0); if (index > 30) return 0;
+        const uint32_t index = c.arg(0); if (index > 30 || index == 25) return fail(kErrInvalidParameter);  // 25 is no COLOR_* index
         const uint32_t h = kSysBrushBase + index, rgb = kSysColors[index];
         if (!g.gdi_objects.count(h)) g.gdi_objects[h] = Guest::GdiObject{2, 0, 0, 0, 0, ((rgb & 0xffu) << 16) | (rgb & 0xff00u) | (rgb >> 16), true, true};
         return h;
@@ -677,7 +700,7 @@ struct Ctx {
         uint32_t tab_chars = (fmt & kDtTabStop) ? (fmt >> 8) & 0xffu : 8u; int32_t left_margin = 0, right_margin = 0;
         if (params) {
             if (!writable(c, params, 20) || c.mem.r32(params) != 20) return fail(kErrInvalidParameter);
-            if (fmt & kDtTabStop) tab_chars = c.mem.r32(params + 4);
+            if (fmt & kDtTabStop) tab_chars = std::min<uint32_t>(c.mem.r32(params + 4), 256u);  // a hostile iTabLength must not size an allocation
             left_margin = sget(c, params + 8); right_margin = sget(c, params + 12);
         }
         if (!tab_chars) tab_chars = 8;
@@ -690,11 +713,16 @@ struct Ctx {
         }
         const bool single = (fmt & kDtSingleLine) != 0;
         std::vector<std::u16string> paragraphs(1);
+        size_t used = 0;  // expanded characters so far, capped at kMaxText
         for (char16_t ch : clean) {
             if (ch == u'\r') continue;
             if (ch == u'\n') { if (!single) paragraphs.emplace_back(); continue; }
-            if (ch == u'\t' && (fmt & kDtExpandTabs)) { std::u16string& p = paragraphs.back(); p.append(tab_chars - p.size() % tab_chars, u' '); continue; }
-            paragraphs.back().push_back(ch);
+            if (used >= kMaxText) break;
+            if (ch == u'\t' && (fmt & kDtExpandTabs)) {
+                std::u16string& p = paragraphs.back(); const size_t n = std::min<size_t>(tab_chars - p.size() % tab_chars, kMaxText - used);
+                p.append(n, u' '); used += n; continue;
+            }
+            paragraphs.back().push_back(ch); ++used;
         }
         const int32_t rl = sget(c, rect), rt = sget(c, rect + 4), rr = sget(c, rect + 8), rb = sget(c, rect + 12);
         const int64_t limit = int64_t(rr) - rl - left_margin - right_margin;
@@ -722,6 +750,7 @@ struct Ctx {
         }
         int64_t y = rt;
         if (single && (fmt & kDtVCenter)) y = rt + (int64_t(rb) - rt - total) / 2; else if (single && (fmt & kDtBottom)) y = int64_t(rb) - total;
+        const int64_t text_bottom = y + total - rt;  // with DT_VCENTER or DT_BOTTOM the result is the offset from the top to the text bottom
         for (auto& line : lines) {
             if (!(fmt & kDtNoClip) && y >= rb) break;
             if ((fmt & kDtEndEllipsis) && int64_t(line.size()) * W > limit && limit > 0) {
@@ -733,7 +762,7 @@ struct Ctx {
             y += H;
         }
         if (params) c.mem.w32(params + 16, uint32_t(raw.size()));
-        return uint32_t(total);
+        return uint32_t(single && (fmt & (kDtVCenter | kDtBottom)) ? text_bottom : total);
     }
     uint32_t DrawTextW(Cpu& c) { return draw_text(c, c.arg(0), c.arg(1), int32_t(c.arg(2)), c.arg(3), c.arg(4), 0); }
     uint32_t DrawTextExW(Cpu& c) { return draw_text(c, c.arg(0), c.arg(1), int32_t(c.arg(2)), c.arg(3), c.arg(4), c.arg(5)); }
@@ -743,11 +772,11 @@ struct Ctx {
         uint32_t W = 0, H = 0; if (!font_cell(hdc, W, H)) return 0;
         if (count < 0 || ntabs < 0 || ntabs > 1024 || (ntabs && !readable(c, tabs, uint32_t(ntabs) * 4))) return fail(kErrInvalidParameter);
         std::u16string s; if (count && !read_text(c, c.arg(3), count, s)) return 0;
-        std::vector<int32_t> stops; for (int32_t i = 0; i < ntabs; ++i) stops.push_back(std::abs(sget(c, tabs + uint32_t(i) * 4)));
+        std::vector<int64_t> stops; for (int32_t i = 0; i < ntabs; ++i) stops.push_back(std::llabs(int64_t(sget(c, tabs + uint32_t(i) * 4))));
         const int64_t default_step = int64_t(8) * W;
         auto next_stop = [&](int64_t at) -> int64_t {  // distance from the tab origin to the next stop after `at`
             if (ntabs == 1 && stops[0] > 0) return (at / stops[0] + 1) * stops[0];
-            for (int32_t s_ : stops) if (s_ > at) return s_;
+            for (int64_t s_ : stops) if (s_ > at) return s_;
             const int64_t base = stops.empty() ? 0 : stops.back();
             return base + ((at - base) / default_step + 1) * default_step;
         };
@@ -779,10 +808,10 @@ struct Ctx {
 
     // ---- icons and cursors: CreateIcon/CreateCursor keep their bits; GetIconInfo rebuilds GDI bitmaps from them ----
     uint32_t make_icon(Cpu& c, bool cursor) {
-        const uint32_t w = c.arg(cursor ? 3 : 1), h = c.arg(cursor ? 4 : 2), planes = cursor ? 1u : c.arg(3), bpp = cursor ? 1u : c.arg(4);
+        const uint32_t w = c.arg(cursor ? 3 : 1), h = c.arg(cursor ? 4 : 2), planes = cursor ? 1u : (c.arg(3) & 0xffu), bpp = cursor ? 1u : (c.arg(4) & 0xffu);  // cPlanes and cBitsPixel are BYTEs
         const uint32_t and_p = c.arg(5), xor_p = c.arg(6);
         if (!w || !h || w > 1024 || h > 1024 || planes != 1 || !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32) || !and_p || !xor_p) return fail(kErrInvalidParameter);
-        if (st.icon_serial >= 0x00ffffffu) return fail(kErrNoMemory);
+        if (st.icon_serial >= 0x00ffffffu || st.icons.size() >= kMaxIcons) return fail(kErrNoMemory);
         const uint32_t and_size = ((w + 15) / 16) * 2 * h, xor_size = ((w * bpp + 15) / 16) * 2 * h;
         IconRec rec; rec.cursor = cursor; rec.width = w; rec.height = h; rec.planes = planes; rec.bpp = bpp;
         rec.xhot = cursor ? c.arg(1) : w / 2; rec.yhot = cursor ? c.arg(2) : h / 2;
@@ -916,19 +945,8 @@ struct Ctx {
     }
     uint32_t CreateDialogParamW(Cpu& c) { return create_dialog(c, "CreateDialogParamW", false); }
     uint32_t CreateDialogIndirectParamW(Cpu& c) { return create_dialog(c, "CreateDialogIndirectParamW", true); }
-    // The hook is validated and recorded under a handle; nothing dispatches it, so the callback never runs.
-    uint32_t SetWindowsHookExA(Cpu& c) {
-        const int32_t id = int32_t(c.arg(0)); const uint32_t proc = c.arg(1), module = c.arg(2), tid = c.arg(3);
-        if (id < -1 || id > 14 || id == 8) return fail(kErrInvalidHook);
-        if (!proc) return fail(kErrInvalidHookProc);
-        if (id == 0 || id == 1) return fail(kErrAccessDenied);  // journal hooks are not supported
-        const bool global_only = id == 6 || id == 13 || id == 14;
-        if (global_only && tid) return fail(kErrGlobalOnlyHook);
-        if (!tid && id != 13 && id != 14 && !module) return fail(kErrHookNeedsModule);
-        if (tid && !known_thread(c, tid)) return fail(kErrInvalidThread);
-        if (st.hook_serial >= 0x00ffffffu) return fail(kErrNoMemory);
-        const uint32_t h = kHookBase + (++st.hook_serial); st.hooks[h] = HookRec{id, proc, module, tid}; return h;
-    }
+    // Hooks run inside the native message loop, which the guest cannot enter, so none is installed (as SetWindowsHookExW).
+    uint32_t SetWindowsHookExA(Cpu&) { return fail(kErrNotImplemented); }
     // WinHelp is gone from current Windows: closing help succeeds, anything else reports that no help engine exists.
     uint32_t WinHelpW(Cpu& c) {
         if (c.arg(0) && !need_window(c.arg(0))) return 0;
