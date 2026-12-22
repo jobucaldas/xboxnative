@@ -1699,6 +1699,8 @@ inline void Guest::do_exit(Cpu& c, uint32_t code) {
 }
 
 // ---- registration ----
+inline void register_owned_win32(Guest& g);  // x86_owned_win32.h
+
 inline void Guest::register_all() {
     reg.map.clear();
     reg.ordinals.clear();
@@ -5618,6 +5620,9 @@ inline void Guest::register_all() {
         return 0;
     });
     register_gdi_advapi_ws2(*this);
+    register_owned_win32(*this);
 }
 
 }
+
+#include "x86_owned_win32.h"
