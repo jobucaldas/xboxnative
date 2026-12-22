@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for x86_qt_and_misc_routes.h: none of the 64 exports is already bound by
+// Offline contract test for x86_qt_and_misc_routes.h: all 64 exports are bound once by
 // Guest::register_all, each has its calling convention, argument count and ordinal, and each is called.
 // The routes that change guest control flow or the FPU run as real guest code.
 #include <cstdio>
@@ -93,20 +93,16 @@ struct Asm {
 
 void test_table(Fixture& f) {
     static_assert(sizeof kExports / sizeof kExports[0] == 64, "64 exports");
-    for (const Export& e : kExports) {
-        CHECK(!f.reg.map.count({e.dll, Registry::key_sym(e.name)}));
-        CHECK(!f.reg.data.count({e.dll, Registry::key_sym(e.name)}));
-        if (e.ordinal) CHECK(!f.reg.ordinals.count({e.dll, e.ordinal}));
-    }
-    const size_t before = f.reg.map.size();
-    register_qt_and_misc_routes(f.guest);
-    CHECK(f.reg.map.size() == before + 64);
     std::map<std::string, unsigned> per_dll;
+    std::set<std::pair<std::string, std::string>> keys;
     for (const Export& e : kExports) {
         ++per_dll[e.dll];
         auto it = f.reg.map.find({e.dll, Registry::key_sym(e.name)});
         CHECK(it != f.reg.map.end());
+        CHECK(keys.insert({e.dll, Registry::key_sym(e.name)}).second);
+        CHECK(!f.reg.data.count({e.dll, Registry::key_sym(e.name)}));
         if (it == f.reg.map.end()) continue;
+        CHECK(it->second.dll == e.dll && it->second.name == e.name);
         CHECK(it->second.conv == e.conv);
         CHECK(it->second.argc == e.argc);
         if (e.ordinal) {
@@ -114,6 +110,7 @@ void test_table(Fixture& f) {
             CHECK(o != f.reg.ordinals.end() && o->second == Registry::key_sym(e.name));
         }
     }
+    CHECK(keys.size() == 64);
     for (const auto& d : per_dll) std::printf("%s %u\n", d.first.c_str(), d.second);
 }
 

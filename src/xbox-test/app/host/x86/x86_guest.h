@@ -1700,6 +1700,9 @@ inline void Guest::do_exit(Cpu& c, uint32_t code) {
 
 // ---- registration ----
 inline void register_owned_win32(Guest& g);  // x86_owned_win32.h
+inline void register_qt_and_misc_routes(Guest& g);  // x86_qt_and_misc_routes.h
+inline void register_k32_tail(Guest& g);  // x86_k32_tail.h
+inline void register_u32_tail(Guest& g);  // x86_u32_tail.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -5621,8 +5624,14 @@ inline void Guest::register_all() {
     });
     register_gdi_advapi_ws2(*this);
     register_owned_win32(*this);
+    register_qt_and_misc_routes(*this);
+    register_k32_tail(*this);
+    register_u32_tail(*this);
 }
 
 }
 
 #include "x86_owned_win32.h"
+#include "x86_qt_and_misc_routes.h"
+#include "x86_k32_tail.h"
+#include "x86_u32_tail.h"

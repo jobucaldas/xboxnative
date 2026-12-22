@@ -74,8 +74,6 @@ int main() {
     mem.w32(0x1024, 1234);  // the guest thread id (TEB +0x24)
 
     guest.register_all();
-    std::set<std::pair<std::string, std::string>> before; for (const auto& kv : reg.map) before.insert(kv.first);
-    register_u32_tail(guest);
 
     Cpu cpu(mem, table); cpu.reg[ESP] = 0x2f000; cpu.fs_base = 0x1000;
     std::set<std::string> called;
@@ -98,7 +96,7 @@ int main() {
     auto wide_at = [&](uint32_t p) { return guest.wstr(p); };
     const uint32_t B1 = 0x10000, B2 = 0x10400, B3 = 0x10800;  // scratch guest buffers
 
-    // ---- registration: 84 new, stdcall, none shadowing what register_all serves ----
+    // ---- registration: register_all serves all 84, stdcall, each listed once ----
     {
         const auto& table_routes = u32_tail::routes();
         CHECK(table_routes.size() == 84 && sizeof(expected) / sizeof(expected[0]) == 84);
@@ -106,12 +104,10 @@ int main() {
         for (const Expected& e : expected) {
             names.insert(e.name);
             auto key = std::make_pair(std::string("user32.dll"), Registry::key_sym(e.name));
-            CHECK(!before.count(key));  // not registered by register_all, so nothing is shadowed
             auto it = reg.map.find(key); CHECK(it != reg.map.end());
             if (it != reg.map.end()) CHECK(it->second.conv == Conv::Stdcall && it->second.argc == e.argc && it->second.dll == "user32.dll" && it->second.name == e.name);
         }
-        CHECK(names.size() == 84 && reg.map.size() == before.size() + 84);
-        for (const auto& key : before) CHECK(reg.map.count(key));  // every earlier route is still there
+        CHECK(names.size() == 84);
         std::set<std::string> from_header; for (const auto& r : table_routes) from_header.insert(r.name);
         CHECK(from_header == names);
         for (const auto& r : table_routes) for (const Expected& e : expected) if (!std::strcmp(e.name, r.name)) CHECK(e.argc == r.argc);

@@ -639,4 +639,10 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-gdi-advapi-ws2.sh
       - name: "x86 owned-game kernel32, user32, dbghelp and comdlg32 route contracts"
         run: bash src/xbox-test/app/tests/x86-owned-routes-2.sh
+      - name: "x86 Qt5, LDAP, WinINet, CRT, COM and media tail route contracts"
+        run: bash src/xbox-test/app/tests/x86-qt-misc-routes.sh
+      - name: "x86 kernel32 tail route contracts"
+        run: bash src/xbox-test/app/tests/x86-k32-tail.sh
+      - name: "x86 user32 tail route contracts"
+        run: bash src/xbox-test/app/tests/x86-u32-tail.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

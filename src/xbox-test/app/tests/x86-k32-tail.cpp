@@ -109,31 +109,20 @@ int main() {
     g.cur_teb = TEB_ADDR;
     g.register_all();
 
-    // Verify none of the 74 tail exports collide with Guest::register_all().
-    std::set<std::pair<std::string, std::string>> before;
-    for (const auto& kv : reg.map) before.insert(kv.first);
+    // Guest::register_all() serves all 74 tail exports, each listed once.
+    std::set<std::pair<std::string, std::string>> keys;
     for (const auto& spec : kExpected) {
         const auto key = std::make_pair(std::string("kernel32.dll"), Registry::key_sym(spec.name));
-        CHECK(before.count(key) == 0);
-    }
-
-    register_k32_tail(g);
-
-    std::set<std::pair<std::string, std::string>> added;
-    for (const auto& kv : reg.map) {
-        if (!before.count(kv.first)) added.insert(kv.first);
-    }
-    CHECK(added.size() == 74);
-    for (const auto& spec : kExpected) {
-        const auto key = std::make_pair(std::string("kernel32.dll"), Registry::key_sym(spec.name));
-        CHECK(added.count(key) == 1);
+        CHECK(keys.insert(key).second);
         auto it = reg.map.find(key);
         CHECK(it != reg.map.end());
         if (it != reg.map.end()) {
             CHECK(it->second.conv == Conv::Stdcall);
             CHECK(it->second.argc == spec.argc);
+            CHECK(it->second.dll == "kernel32.dll" && it->second.name == spec.name);
         }
     }
+    CHECK(keys.size() == 74);
 
     Cpu cpu(mem, table);
     cpu.reg[ESP] = 0x2F000;
