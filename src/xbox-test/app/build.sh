@@ -58,7 +58,7 @@ job_donors() {
   cp "$donors"/graphics/*.dll "$out/layout/donors/"
   # Wine's C++ runtime (msvcp140 family, concrt140) for games without their own copy.
   cp "$donors"/runtime/*.dll "$donors"/runtime/SHA256SUMS "$out/layout/runtime/"
-  # PE32 games use the pinned i686 VC110/VC120 CRT donors only when they do not
+  # PE32 games use the pinned i686 VC100/VC110/VC120 CRT donors only when they do not
   # ship their own copies beside the executable.
   cp "$donors"/runtime/x86/*.dll "$donors"/runtime/x86/SHA256SUMS "$out/layout/runtime/x86/"
   cp "$donors"/SOURCE.txt "$here/donors/COPYING.LIB" "$here/donors/LICENSE" "$out/layout/runtime/"

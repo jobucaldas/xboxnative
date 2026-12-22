@@ -264,6 +264,11 @@ inline bool is_vc110_vc120_dll(const std::string& name) {
     std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
     return lower=="msvcr110.dll"||lower=="msvcp110.dll"||lower=="msvcr120.dll"||lower=="msvcp120.dll";
 }
+// The VC++ 2010 runtime (msvcr100, msvcp100) as Wine's i386 donors.
+inline bool is_vc100_dll(const std::string& name) {
+    std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
+    return lower=="msvcr100.dll"||lower=="msvcp100.dll";
+}
 // The VC++ 2015+ runtime (vcruntime140, msvcp140, concrt140) as Wine's i386 donors. The
 // api-ms-win-crt-*-l1-1-0 contract names are not files; they map to ucrtbase (apiset.h).
 // vcruntime140_1 is x64-only (no i386 build in Wine 10), so it is not a donor here.
@@ -271,10 +276,10 @@ inline bool is_vc2015_dll(const std::string& name) {
     std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
     return lower=="vcruntime140.dll"||lower=="msvcp140.dll"||lower=="concrt140.dll";
 }
-// Modules served from the runtime/x86 donor directory: VC++ 110/120/2015+ and Wine's version.dll.
+// Modules served from the runtime/x86 donor directory: VC++ 100/110/120/2015+ and Wine's version.dll.
 inline bool is_x86_runtime_dll(const std::string& name) {
     std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
-    return is_vc110_vc120_dll(lower)||is_vc2015_dll(lower)||lower=="version.dll";
+    return is_vc100_dll(lower)||is_vc110_vc120_dll(lower)||is_vc2015_dll(lower)||lower=="version.dll";
 }
 inline DllSource make_vc110_vc120_source(const DllReader& game, const DllReader& runtime,
                                          const DllOriginLogger& log = nullptr) {
