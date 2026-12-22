@@ -24,15 +24,18 @@ using namespace x86;
 static int checks, failures;
 #define CHECK(x) do { ++checks; if (!(x)) { ++failures; printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #x); } } while (0)
 
-// msvcrt registrations that no UCRT header declares (checked against mingw-w64
-// 14 and its sys-include tree). They bind only from a literal msvcrt.dll import
-// and are never reachable through an api-ms-win-crt-* name: apiset::declared()
-// is false for them, so served_by() leaves the contract name in place.
+// msvcrt registrations that stay literal msvcrt.dll-only (either undeclared by
+// the mingw-w64 14 UCRT headers, or intentionally kept off api-ms-win-crt-*
+// aliasing so UCRT images use the ucrtbase.dll donor without splitting heap,
+// fd, thread, or setjmp state). apiset::declared() is false for them, so
+// served_by() leaves the contract name in place.
 // _fstat and _fstati64 are macros over _fstat32/_fstat64i32/_fstat64 in mingw.
 static const std::set<std::string> kMsvcrtOnly = {
     "_amsg_exit", "_free", "_fstat", "_fstati64", "__getmainargs", "__lc_codepage", "_lock",
     "_malloc", "__p__commode", "__p___initenv", "__p__iob", "__p___mb_cur_max", "__set_app_type",
-    "_unlock", "__wgetmainargs", "_beginthreadex"};
+    "_unlock", "__wgetmainargs", "_beginthreadex",
+    "_aligned_free", "_aligned_malloc", "_close", "_endthreadex", "_setjmp3", "_strdup",
+    "_ultoa", "longjmp", "sin"};
 
 // Served names that must stay unresolved for ABI/layout reasons, including lconv.
 static const std::set<std::string> kServedAbiSensitive = {"time", "_filelengthi64", "_lseeki64", "localeconv"};
@@ -62,6 +65,8 @@ int main(int argc, char** argv) {
     const std::string crt_runtime = "api-ms-win-crt-runtime-l1-1-0.dll";
     CHECK(apiset::served_by(crt_runtime, "_initterm") == "msvcrt.dll");
     CHECK(apiset::served_by(crt_runtime, "_c_exit") == crt_runtime);
+    CHECK(apiset::served_by(crt_runtime, "longjmp") == crt_runtime);
+    CHECK(apiset::served_by("api-ms-win-crt-heap-l1-1-0.dll", "_aligned_malloc") == "api-ms-win-crt-heap-l1-1-0.dll");
     CHECK(apiset::donor_module(crt_runtime) == "ucrtbase.dll");
     CHECK(apiset::donor_module("kernel32.dll") == "kernel32.dll");
     CHECK(is_x86_runtime_dll("msvcp140.dll") && is_x86_runtime_dll("VCRUNTIME140.DLL") && is_x86_runtime_dll("version.dll"));
