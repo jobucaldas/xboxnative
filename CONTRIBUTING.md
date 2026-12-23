@@ -18,5 +18,9 @@
   accepted under GPL-3.0-or-later.
 - **Development write-ups (plans, root-cause analyses, coverage matrices) belong in GitHub issues, not
   in the repository.** `docs/` is for how-to material for users and developers only.
+- **Keep issues, PRs, and write-ups game-agnostic.** Do not frame bug reports, issues, pull requests,
+  or commit write-ups around specific commercial game titles. Describe what happens in the code
+  (file, function, PE/API/ABI/loader behavior) and what is expected under the Windows/Win32/PE
+  contract.
 
 Build and test commands: [README.md](README.md) and [docs/BUILD-AND-TEST.md](docs/BUILD-AND-TEST.md).
