@@ -136,7 +136,7 @@ struct GuestHeap {
         return a;
     }
     uint32_t size_of(uint32_t addr) const {
-        for (const Block& b : blocks) if (b.addr == addr) return b.size;
+        for (const Block& b : blocks) if (!b.free && b.addr == addr) return b.size;
         return 0;
     }
     void release(uint32_t addr) {
@@ -1703,6 +1703,7 @@ inline void register_owned_win32(Guest& g);  // x86_owned_win32.h
 inline void register_qt_and_misc_routes(Guest& g);  // x86_qt_and_misc_routes.h
 inline void register_k32_tail(Guest& g);  // x86_k32_tail.h
 inline void register_u32_tail(Guest& g);  // x86_u32_tail.h
+inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -3369,12 +3370,38 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "GlobalFree", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
     // Virtual memory
     reg.add("kernel32.dll", "VirtualAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
-        uint32_t want = (c.arg(1) + 0xfffu) & ~0xfffu; if (!want) want = 0x1000;
-        uint32_t p = virtual_top; virtual_top += want;
-        uint32_t prot = c.arg(3);
+        uint32_t req = c.arg(0), want = (c.arg(1) + 0xfffu) & ~0xfffu, type = c.arg(2), prot = c.arg(3);
+        if (!want) want = 0x1000;
         uint8_t access = (prot & 0x01) ? 0 : PROT_R;
         if (prot & (0x04 | 0x08 | 0x40 | 0x80)) access |= PROT_W;
         if (prot & (0x10 | 0x20 | 0x40 | 0x80)) access |= PROT_X;
+        if (req) {
+            uint32_t base = req & ~0xfffu;
+            bool overlaps_tracked = false;
+            for (const auto& kv : virtual_alloc) {
+                if (base >= kv.first && base < kv.first + kv.second) { overlaps_tracked = true; break; }
+            }
+            if (overlaps_tracked || ((type & 0x3000u) == 0x1000u)) {
+                if (uint64_t(base) + want > Memory::ADDRESS_SPACE_SIZE) return 0;
+                for (uint32_t off = 0; off < want; off += 0x1000u) {
+                    if (!mem.mapped(base + off)) mem.map(base + off, 0x1000u, access);
+                    else mem.protect(base + off, 0x1000u, access);
+                }
+                if (!overlaps_tracked) virtual_alloc[base] = want;
+                return base;
+            }
+            if (type & 0x2000u) {
+                bool free = uint64_t(base) + want <= Memory::ADDRESS_SPACE_SIZE;
+                for (uint32_t off = 0; free && off < want; off += 0x1000u)
+                    if (mem.mapped(base + off)) free = false;
+                if (free) {
+                    mem.map(base, want, access);
+                    virtual_alloc[base] = want;
+                    return base;
+                }
+            }
+        }
+        uint32_t p = virtual_top; virtual_top += want;
         mem.map(p, want, access); virtual_alloc[p] = want;
         return p; });
     reg.add("kernel32.dll", "VirtualFree", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
@@ -5627,6 +5654,7 @@ inline void Guest::register_all() {
     register_qt_and_misc_routes(*this);
     register_k32_tail(*this);
     register_u32_tail(*this);
+    register_d3dx_gaps(*this);
 }
 
 }
@@ -5635,3 +5663,4 @@ inline void Guest::register_all() {
 #include "x86_qt_and_misc_routes.h"
 #include "x86_k32_tail.h"
 #include "x86_u32_tail.h"
+#include "x86_d3dx_gaps.h"

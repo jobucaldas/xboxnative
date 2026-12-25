@@ -53,11 +53,15 @@ struct Pe32 {
         else if(!file_alignment || (file_alignment&(file_alignment-1)) || file_alignment>65536 ||
                 (alignment<4096 ? file_alignment!=alignment : file_alignment<512 || file_alignment>alignment))
             snprintf(layout,sizeof layout,"PE32 image layout: invalid FileAlignment 0x%x for SectionAlignment 0x%x",file_alignment,alignment);
-        else if(size%alignment) snprintf(layout,sizeof layout,"PE32 image layout: SizeOfImage 0x%x not 0x%x-aligned",size,alignment);
         else layout[0]=0;
         if(layout[0]) throw std::runtime_error(layout);
-        uint32_t mapped_size=(size+4095u)&~4095u;
-        if(mapped_size<size) throw std::runtime_error("PE32 image layout: rounded SizeOfImage overflow");
+        // Align SizeOfImage up to SectionAlignment, matching the Windows loader.
+        if(size > UINT32_MAX - (alignment - 1)) throw std::runtime_error("PE32 image layout: aligned SizeOfImage overflow");
+        uint32_t aligned_size=(size+(alignment-1))&~(alignment-1);
+        if(aligned_size>512u*1024*1024) throw std::runtime_error("PE32 image layout: aligned SizeOfImage exceeds 0x20000000");
+        uint32_t mapped_size=(aligned_size+4095u)&~4095u;
+        if(mapped_size<aligned_size) throw std::runtime_error("PE32 image layout: rounded SizeOfImage overflow");
+        size=aligned_size;
         preferred=read(file,opt+28);
         // A stripped/fixed PE must stay at its preferred logical address.
         if(!base) base=(nd>5 && read(file,opt+96+5*8+4))?0x10000000:preferred;

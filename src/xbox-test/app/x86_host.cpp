@@ -61,7 +61,38 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         snprintf(line,sizeof line,"x86 donor: %s from %s",name.c_str(),origin); log(line);
     };
     x86::DllSource vcSource=x86::make_vc110_vc120_source(gameDlls,runtimeDlls,donorOrigin);
-    x86::DllSource d3dxSource=x86::make_d3dx9_source(gameDlls,runtimeDlls,vcSource,donorOrigin);
+    x86::DllSource siblingSource=[&](const std::string& name) {
+        std::string lower=name; for(auto& c:lower) if(c>='A'&&c<='Z') c+=32;
+        if(lower.empty()||lower.find_first_of("\\/:")!=std::string::npos||lower.find("..")!=std::string::npos)
+            return std::vector<uint8_t>{};
+        if(lower.rfind("api-ms-win-",0)==0||lower.rfind("ext-ms-win-",0)==0)
+            return std::vector<uint8_t>{};
+        if(lower=="steam_api.dll"||lower=="steamclient.dll"||lower=="steamclient64.dll")
+            return std::vector<uint8_t>{};
+        if(x86::is_x86_runtime_dll(lower)||x86::is_d3dx9_donor_dll(lower))
+            return std::vector<uint8_t>{};
+        // Never shadow host-served Windows system modules with app-local copies.
+        static const char* const kSystemDlls[]={
+            "advapi32.dll","avrt.dll","bcrypt.dll","cfgmgr32.dll","comctl32.dll","comdlg32.dll",
+            "crypt32.dll","d3d10.dll","d3d10_1.dll","d3d10core.dll","d3d11.dll","d3d12.dll",
+            "d3d9.dll","dbghelp.dll","dinput8.dll","dsound.dll","dwmapi.dll","dxgi.dll",
+            "gdi32.dll","glu32.dll","hid.dll","imm32.dll","iphlpapi.dll","kernel32.dll",
+            "kernelbase.dll","mpr.dll","msvcrt.dll","netapi32.dll","ntdll.dll","ole32.dll",
+            "oleaut32.dll","opengl32.dll","psapi.dll","rpcrt4.dll","secur32.dll","setupapi.dll",
+            "shcore.dll","shell32.dll","shlwapi.dll","ucrtbase.dll","user32.dll","usp10.dll",
+            "version.dll","winhttp.dll","wininet.dll","winmm.dll","wldap32.dll","ws2_32.dll",
+            "wsock32.dll","wtsapi32.dll","xinput1_3.dll","xinput1_4.dll","xinput9_1_0.dll",
+        };
+        for(const char* sys:kSystemDlls) if(lower==sys) return std::vector<uint8_t>{};
+        auto bytes=gameDlls(name);
+        if(!bytes.empty()) donorOrigin(name,"game dir");
+        return bytes;
+    };
+    x86::DllSource baseSource=[vcSource,siblingSource](const std::string& name) {
+        auto bytes=vcSource(name);
+        return bytes.empty()?siblingSource(name):bytes;
+    };
+    x86::DllSource d3dxSource=x86::make_d3dx9_source(gameDlls,runtimeDlls,baseSource,donorOrigin);
     auto stagedSteam=[&](const std::string& name) {
         const std::wstring p=provider_dir+L"\\"+std::wstring(name.begin(),name.end());
         return readPe32Dll(p);

@@ -42,28 +42,63 @@ struct Emitter {
 struct Executable {
 #if defined(_WIN32)
     void* address = nullptr;
+    PRUNTIME_FUNCTION unwind_table = nullptr;
 #else
     void* address = MAP_FAILED;
 #endif
     size_t size = 4096;
     explicit Executable(const std::vector<uint8_t>& code) {
+#if defined(_WIN32)
+        if (code.size() > size - 64) throw std::runtime_error("translated block exceeds one page");
+#else
         if (code.size() > size) throw std::runtime_error("translated block exceeds one page");
+#endif
 #if defined(_WIN32)
         using AllocFromApp = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
         using ProtectFromApp = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD);
-        HMODULE kernel = GetModuleHandleW(L"kernel32.dll");
-        auto alloc = kernel ? reinterpret_cast<AllocFromApp>(GetProcAddress(kernel, "VirtualAllocFromApp")) : nullptr;
-        auto protect = kernel ? reinterpret_cast<ProtectFromApp>(GetProcAddress(kernel, "VirtualProtectFromApp")) : nullptr;
-        if (!alloc || !protect) throw std::runtime_error("UWP executable-memory APIs unavailable");
+        auto find_api = [](const char* name) -> FARPROC {
+            for (const wchar_t* mod : {L"kernel32.dll", L"kernelbase.dll"}) {
+                HMODULE h = GetModuleHandleW(mod);
+                if (h) if (FARPROC p = GetProcAddress(h, name)) return p;
+            }
+            return nullptr;
+        };
+        auto alloc = reinterpret_cast<AllocFromApp>(find_api("VirtualAllocFromApp"));
+        auto protect = reinterpret_cast<ProtectFromApp>(find_api("VirtualProtectFromApp"));
+        if (!alloc || !protect) {
+            alloc = reinterpret_cast<AllocFromApp>(find_api("VirtualAlloc"));
+            protect = reinterpret_cast<ProtectFromApp>(find_api("VirtualProtect"));
+        }
+        if (!alloc || !protect) throw std::runtime_error("DBT executable-memory APIs unavailable");
         address = alloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
-        if (!address) throw std::runtime_error("VirtualAllocFromApp RW failed");
+        if (!address) throw std::runtime_error("DBT RW allocation failed");
         std::memcpy(address, code.data(), code.size());
+        // Reserve the trailing 64 bytes for Win64 SEH metadata matching the fixed 14-byte prologue.
+        auto* bytes = static_cast<uint8_t*>(address);
+        const uint32_t unwind_rva = uint32_t(size - 48);
+        const uint8_t unwind_info[20] = {
+            0x01, 14, 7, 0x00,          // Version=1, Flags=0, SizeOfProlog=14, CountOfCodes=7, FrameReg=0
+            14, 0x62,                   // sub rsp, 56 (UWOP_ALLOC_SMALL, (56-8)/8 = 6)
+            10, 0xF0,                   // push r15
+            8,  0xE0,                   // push r14
+            6,  0xD0,                   // push r13
+            4,  0xC0,                   // push r12
+            2,  0x70,                   // push rdi
+            1,  0x60,                   // push rsi
+            0,  0x00                    // padding for even slot count
+        };
+        std::memcpy(bytes + unwind_rva, unwind_info, sizeof unwind_info);
+        auto* rf = reinterpret_cast<PRUNTIME_FUNCTION>(bytes + (size - 64));
+        rf->BeginAddress = 0;
+        rf->EndAddress = uint32_t(code.size());
+        rf->UnwindData = unwind_rva;
         DWORD old_protection = 0;
         if (!protect(address, size, PAGE_EXECUTE_READ, &old_protection)) {
             VirtualFree(address, 0, MEM_RELEASE); address = nullptr;
-            throw std::runtime_error("VirtualProtectFromApp RX failed");
+            throw std::runtime_error("DBT RX protection failed");
         }
         FlushInstructionCache(GetCurrentProcess(), address, code.size());
+        if (RtlAddFunctionTable(rf, 1, reinterpret_cast<DWORD64>(address))) unwind_table = rf;
 #else
         address = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (address == MAP_FAILED) throw std::runtime_error("mmap RW failed");
@@ -77,6 +112,7 @@ struct Executable {
     }
     ~Executable() {
 #if defined(_WIN32)
+        if (unwind_table) { RtlDeleteFunctionTable(unwind_table); unwind_table = nullptr; }
         if (address) VirtualFree(address, 0, MEM_RELEASE);
 #else
         if (address != MAP_FAILED) munmap(address, size);
@@ -564,6 +600,16 @@ inline void runtime_emit_align16_check(Emitter& out, uint32_t guest_eip, uint8_t
 inline void runtime_emit_guest_stack_address(Emitter& out) {
     out.rex(11, runtime_reg(4), 12, true); out.b(0x8D); out.modrm(0, 11, 4); out.b(uint8_t(((runtime_reg(4) & 7) << 3) | (12 & 7)));
 }
+inline void runtime_emit_guest_stack_check(Emitter& out, const uint8_t* prot, bool write, int32_t delta,
+                                           uint32_t guest_eip, uint8_t state_slot, std::vector<size_t>& fallback_jumps,
+                                           unsigned base_guest_reg = 4) {
+    if (!prot) return;
+    // Compute uint32_t(guest_reg + delta) + r12 into r11 without touching flags or guest ESP.
+    uint8_t base = runtime_reg(base_guest_reg);
+    out.rex(11, 0, base); out.b(0x8D); out.modrm(2, 11, base); out.d(uint32_t(delta));
+    out.b(0x4F); out.b(0x8D); out.b(0x1C); out.b(0x1C); // lea r11, [r12 + r11]
+    runtime_emit_memory_check(out, prot, write ? runtime_prot_w : runtime_prot_r, 4, guest_eip, state_slot, fallback_jumps);
+}
 inline void runtime_emit_guest_stack_adjust(Emitter& out, bool push, uint32_t amount = 4) {
     uint8_t sp = runtime_reg(4); out.rex(sp, 0, sp); out.b(0x8D); out.modrm(2, sp, sp); out.d(push ? uint32_t(0u - amount) : amount);
 }
@@ -755,13 +801,20 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                                                const uint8_t* prot = nullptr, uint32_t* generation = nullptr) {
     Emitter out;
     const uint8_t xmm_mask = runtime_xmm_mask(guest);
+#if !defined(_WIN32)
     bool uses_xmm = xmm_mask != 0;
-#if defined(_WIN32)
-    out.b(0x48); out.b(0x89); out.b(0xCF); // Windows x64 passes State* in RCX; use RDI internally.
 #endif
+#if defined(_WIN32)
+    // Fixed 14-byte Win64 prologue saving every callee-saved GPR before using RDI/RSI.
+    out.b(0x56); out.b(0x57); out.b(0x41); out.b(0x54); out.b(0x41); out.b(0x55); out.b(0x41); out.b(0x56); out.b(0x41); out.b(0x57);
+    out.b(0x48); out.b(0x83); out.b(0xEC); out.b(0x38); // sub rsp, 56 (16-byte aligned RSP)
+    out.b(0x48); out.b(0x89); out.b(0xCF);             // mov rdi, rcx (State*)
+    out.b(0x48); out.b(0x89); out.b(0x4C); out.b(0x24); out.b(0x28); // [rsp+40] = State*
+#else
     out.b(0x57); out.b(0x41); out.b(0x54); out.b(0x41); out.b(0x55); out.b(0x41); out.b(0x56);
     if (prot) out.b(0x41), out.b(0x57); // save state*, preserve R12-R15 when metadata checks are enabled
     out.b(0x48); out.b(0x83); out.b(0xEC); out.b(uses_xmm ? 56 : 8);
+#endif
     if (prot) runtime_mov_imm64(out, 15, reinterpret_cast<uintptr_t>(prot));
     if (xmm_mask & 0x40) runtime_store_xmm_mem(out, 4, 0, 6);
     if (xmm_mask & 0x80) runtime_store_xmm_mem(out, 4, 16, 7);
@@ -772,7 +825,11 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         if (xmm_mask & (1u << i)) runtime_load_xmm_mem(out, uint8_t(i), 7, 48 + i * 16);
     for (unsigned i : {0u, 1u, 2u, 3u, 5u, 6u, 7u, 4u}) runtime_mov_reg_mem(out, runtime_reg(i), 7, uint8_t(i * 4));
     size_t p = 0;
+#if defined(_WIN32)
+    const uint8_t state_slot = 40;
+#else
     const uint8_t state_slot = uint8_t((uses_xmm ? 80 : 32) + (prot ? 8 : 0));
+#endif
     std::vector<size_t> fallback_jumps, exit_jumps;
     bool branch_terminated = false;
     while (p < guest.size()) {
@@ -885,27 +942,34 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 exit_dynamic_store(!absolute_memory, true);
             }
         } else if (op >= 0x50 && op <= 0x57) {
+            runtime_emit_guest_stack_check(out, prot, true, -4, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             runtime_emit_guest_push_reg(out, op & 7);
         } else if (op >= 0x58 && op <= 0x5F) {
+            runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             runtime_emit_guest_pop_reg(out, op & 7);
         } else if (op == 0x68 || op == 0x6A) {
             uint32_t value = op == 0x68 ? runtime_u32(guest, p) : uint32_t(int32_t(int8_t(runtime_u8(guest, p))));
+            runtime_emit_guest_stack_check(out, prot, true, -4, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             runtime_mov_imm(out, 13, value); runtime_emit_guest_stack_adjust(out, true); runtime_emit_guest_stack_address(out);
             out.rex(13, 0, 11); out.b(0x89); out.modrm(0, 13, 3);
         } else if (op == 0x8F) {
             uint8_t m = runtime_u8(guest, p); RuntimeAddress a;
             if ((m >> 3) & 7) throw std::runtime_error("unsupported pop group");
+            runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             if ((m >> 6) != 3) { a = runtime_address(guest, p, m); runtime_emit_guest_stack_address(out); out.rex(14, 0, 11); out.b(0x8B); out.modrm(0, 14, 3); runtime_emit_guest_stack_adjust(out, false); if (!runtime_fixed_absolute(a)) throw std::runtime_error("unsupported translated pop memory form"); out.rex(14, 0, 12); out.b(0x89); out.modrm(2, 14, 4); out.b(0x24); out.d(a.displacement); touch_static(a, 4); }
             else { runtime_emit_guest_pop_reg(out, m & 7); }
         } else if (op == 0xC2 || op == 0xC3) {
             uint32_t cleanup = op == 0xC2 ? runtime_u8(guest, p) | (uint32_t(runtime_u8(guest, p)) << 8) : 0;
+            runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             runtime_emit_guest_stack_address(out); out.rex(11, 0, 11); out.b(0x8B); out.modrm(0, 11, 3); runtime_emit_guest_stack_adjust(out, false, 4 + cleanup);
             branch_terminated = true; break;
         } else if (op == 0xC9) {
+            runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps, 5);
             out.rex(runtime_reg(5), 0, runtime_reg(4)); out.b(0x89); out.modrm(3, runtime_reg(5), runtime_reg(4));
             runtime_emit_guest_pop_reg(out, 5);
         } else if (op == 0xE8) {
             uint32_t return_eip = guest_pc + uint32_t(p + 4); int32_t rel = int32_t(runtime_u32(guest, p));
+            runtime_emit_guest_stack_check(out, prot, true, -4, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             runtime_mov_imm(out, 13, return_eip); runtime_emit_guest_stack_adjust(out, true); runtime_emit_guest_stack_address(out);
             out.rex(13, 0, 11); out.b(0x89); out.modrm(0, 13, 3); runtime_mov_imm(out, 11, return_eip + uint32_t(rel));
             branch_terminated = true; break;
@@ -996,6 +1060,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
             if (op == 0xFF && (group == 2 || group == 4 || group == 6)) {
                 if (memory && !runtime_fixed_absolute(a)) throw std::runtime_error("dynamic indirect control transfer needs the interpreter");
+                if (group == 2 || group == 6) runtime_emit_guest_stack_check(out, prot, true, -4, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
                 if (memory) { runtime_emit_ea(out, a); out.rex(13, 0, 11); out.b(0x8B); out.modrm(0, 13, 3); }
                 else { uint8_t src = runtime_reg(m & 7); out.rex(13, 0, src); out.b(0x8B); out.modrm(3, 13, src); }
                 if (group == 6) { runtime_emit_guest_stack_adjust(out, true); runtime_emit_guest_stack_address(out); out.rex(13, 0, 11); out.b(0x89); out.modrm(0, 13, 3); }
@@ -1054,7 +1119,11 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         out.patch32(jump, int32_t(epilogue - (jump + 4)));
     for (size_t jump : exit_jumps)
         out.patch32(jump, int32_t(epilogue - (jump + 4)));
+#if defined(_WIN32)
+    uint8_t eip_slot = 32;
+#else
     uint8_t eip_slot = uses_xmm ? 32 : 0;
+#endif
     out.b(0x44); out.b(0x89); out.b(0x5C); out.b(0x24); out.b(eip_slot);
     out.b(0x4C); out.b(0x8B); out.b(0x5C); out.b(0x24); out.b(state_slot);
     for (unsigned i = 0; i != 8; ++i) runtime_store_reg_mem(out, 11, i * 4, runtime_reg(i));
@@ -1064,10 +1133,17 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
     out.b(0xFC); out.b(0x8B); out.b(0x44); out.b(0x24); out.b(eip_slot); runtime_store_reg_mem(out, 11, 32, 0);
     if (xmm_mask & 0x40) runtime_load_xmm_mem(out, 6, 4, 0);
     if (xmm_mask & 0x80) runtime_load_xmm_mem(out, 7, 4, 16);
+#if defined(_WIN32)
+    out.b(0x41); out.b(0x8B); out.b(0x43); out.b(32); // mov eax, [r11 + 32]
+    out.b(0x48); out.b(0x83); out.b(0xC4); out.b(0x38); // add rsp, 56
+    out.b(0x41); out.b(0x5F); out.b(0x41); out.b(0x5E); out.b(0x41); out.b(0x5D); out.b(0x41); out.b(0x5C);
+    out.b(0x5F); out.b(0x5E); out.b(0xC3); // pop rdi; pop rsi; ret
+#else
     out.b(0x48); out.b(0x83); out.b(0xC4); out.b(uses_xmm ? 56 : 8);
     if (prot) { out.b(0x41); out.b(0x5F); }
     out.b(0x41); out.b(0x5E); out.b(0x41); out.b(0x5D); out.b(0x41); out.b(0x5C); out.b(0x5F);
     out.b(0x8B); out.b(0x47); out.b(32); out.b(0xC3);
+#endif
     return out.bytes;
 }
 } // namespace x86::dbt

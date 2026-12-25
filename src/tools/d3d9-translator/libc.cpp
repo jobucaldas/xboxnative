@@ -11,8 +11,14 @@
 //
 // Build with -fno-builtin -fno-tree-loop-distribute-patterns: without them the
 // compiler turns these loops back into calls to themselves.
-#include <windows.h>
+#include <stddef.h>
+constexpr unsigned long HEAP_ZERO_MEMORY = 0x00000008u;
 extern "C" {
+__declspec(dllimport) void* __stdcall GetProcessHeap(void);
+__declspec(dllimport) void* __stdcall HeapAlloc(void* heap, unsigned long flags, size_t bytes);
+__declspec(dllimport) void* __stdcall HeapReAlloc(void* heap, unsigned long flags, void* mem, size_t bytes);
+__declspec(dllimport) int __stdcall HeapFree(void* heap, unsigned long flags, void* mem);
+__declspec(dllimport) void __stdcall ExitProcess(unsigned int code);
 void* malloc(size_t n){return HeapAlloc(GetProcessHeap(),0,n?n:1);}
 void free(void* p){if(p)HeapFree(GetProcessHeap(),0,p);}
 void* calloc(size_t n,size_t s){const size_t bytes=n*s;return HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,bytes?bytes:1);}
@@ -26,12 +32,6 @@ int strcmp(const char* a,const char* b){while(*a&&*a==*b){++a;++b;}return (unsig
 void* memset(void* d,int c,size_t n){auto p=(unsigned char*)d;while(n--)*p++=(unsigned char)c;return d;}
 void* memcpy(void* d,const void* s,size_t n){auto a=(unsigned char*)d;auto b=(const unsigned char*)s;while(n--)*a++=*b++;return d;}
 int memcmp(const void* a,const void* b,size_t n){auto x=(const unsigned char*)a;auto y=(const unsigned char*)b;while(n--){if(*x!=*y)return *x<*y?-1:1;++x;++y;}return 0;}
-void* operator new(size_t n){return malloc(n);}
-void operator delete(void* p) noexcept {free(p);}
-void operator delete(void* p,size_t) noexcept {free(p);}
-void* operator new[](size_t n){return malloc(n);}
-void operator delete[](void* p) noexcept {free(p);}
-void operator delete[](void* p,size_t) noexcept {free(p);}
 void ___chkstk_ms(void) {}
 int atexit(void(*)(void)){return 0;}
 void __cxa_pure_virtual(){}
@@ -45,9 +45,8 @@ void __cxa_guard_abort(long long*) {}
 // The donor formats constant-buffer, sampler and texture names with snprintf.
 // Only %d and %s ever appear; anything else is copied through rather than
 // guessed at.
-int __mingw_snprintf(char* out,size_t size,const char* fmt,...) {
+static int format_v(char* out,size_t size,const char* fmt,__builtin_va_list args) {
     if(!out||!size)return 0;
-    __builtin_va_list args;__builtin_va_start(args,fmt);
     size_t used=0;
     for(const char* p=fmt;*p;++p) {
         if(*p!='%'){if(used+1<size)out[used]=*p;++used;continue;}
@@ -68,15 +67,35 @@ int __mingw_snprintf(char* out,size_t size,const char* fmt,...) {
             if(used+1<size)out[used]=*p,++used;
         }
     }
-    __builtin_va_end(args);
     out[used<size?used:size-1]=0;
     return int(used);
 }
+int __mingw_snprintf(char* out,size_t size,const char* fmt,...) {
+    __builtin_va_list args;__builtin_va_start(args,fmt);
+    int r=format_v(out,size,fmt,args);
+    __builtin_va_end(args);
+    return r;
 }
+int snprintf(char* out,size_t size,const char* fmt,...) {
+    __builtin_va_list args;__builtin_va_start(args,fmt);
+    int r=format_v(out,size,fmt,args);
+    __builtin_va_end(args);
+    return r;
+}
+}
+void* operator new(size_t n){return malloc(n);}
+void operator delete(void* p) noexcept {free(p);}
+void operator delete(void* p,size_t) noexcept {free(p);}
+void* operator new[](size_t n){return malloc(n);}
+void operator delete[](void* p) noexcept {free(p);}
+void operator delete[](void* p,size_t) noexcept {free(p);}
 // libstdc++'s headers call these on container size overflow. This build has no
 // exceptions, so they end the process the way an uncaught exception would;
 // nothing in the translator should reach them.
 namespace std {
+namespace __1 {
+void __libcpp_verbose_abort(const char*, ...) { ExitProcess(3); }
+}
 void __throw_length_error(const char*) { ExitProcess(3); }
 void __throw_logic_error(const char*) { ExitProcess(3); }
 void __throw_bad_alloc() { ExitProcess(3); }

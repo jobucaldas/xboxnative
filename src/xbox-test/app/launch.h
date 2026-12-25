@@ -1257,8 +1257,16 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
     regb::init(g_dir,lp_sink); // guest registry (PlayerPrefs) for the PE32 route too: LocalState\registry.sqlite
     x86::set_steam_client_registry(0,"");x86::clear_staged_module_paths();
     const bool steamstub=steamstub_wrapped(path);
-    const bool steamProvider=stage_steam_provider_x86(c.appid,path);
-    if(steamProvider) {
+    bool steamProvider=stage_steam_provider_x86(c.appid,path);
+    std::wstring providerDir=provider_dir(c.appid);
+    bool offdeviceProvider=false;
+#ifdef PLAY_RUNNER_OFFDEVICE_X86_STEAM
+    if(!steamProvider&&play_runner_stage_x86_provider(steamstub,providerDir)) {
+        steamProvider=true;
+        offdeviceProvider=true;
+    }
+#endif
+    if(steamProvider&&!offdeviceProvider) {
         try{cloud_sync(c.appid,c.root,false,0);}catch(...){lp_sink("STEAM cloud download: exception");}
         try{achievements_sync(c.appid,false);}catch(...){lp_sink("STEAM achievements: exception");}
     }
@@ -1299,7 +1307,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
     auto known=shell?(Known)GetProcAddress(shell,"SHGetKnownFolderPath"):nullptr;
     const auto stateRoot=x86_file_guard::normalize(toU16(g_dir),{});
     std::vector<std::u16string> protectedRoots{toU16(g_dir),toU16(c.installRoot),toU16(packageDir)};
-    std::vector<std::u16string> allowedRoots{toU16(provider_dir(c.appid))};
+    std::vector<std::u16string> allowedRoots{toU16(providerDir)};
     auto gameRoot=x86_file_guard::normalize(toU16(c.root),{});
     if(gameRoot!=stateRoot)allowedRoots.push_back(std::move(gameRoot));
     for(const auto& folder:{std::pair<const char*,const GUID*>{"Local",&local},{"LocalLow",&localLow}}) {
@@ -1320,7 +1328,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
         regb::RegCloseKey, play_runtime::createDevice, play_runtime::createDeviceAndSwapChain,
         play_graphics::factory, LoadPackagedLibrary, x86_mesa_map, play_runtime::openglExport,
     };
-    auto r=x86_host::run_game(path,c.cwd,cmdline,exeDir,packageDir,provider_dir(c.appid),
+    auto r=x86_host::run_game(path,c.cwd,cmdline,exeDir,packageDir,providerDir,
                              steamProvider,steamstub,traceFaultContext,dbtRequested,bindings,lp_sink,tee,loaded,
                              [&](const x86::PlayResult& mapped) {
         gap_summary::Binder imports;
@@ -1338,7 +1346,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
         snprintf(line,sizeof line,"PE32 SteamStub probe: .bind=1 x86SteamBridge=%s ActiveProcess=%s PEB.BeingDebugged=%u PEB.NtGlobalFlag=0x%08x",
                  steamProvider?"staged":"not-staged",steamProvider?"seeded":"not-seeded",unsigned(r.peb_being_debugged),r.peb_nt_global_flag);lp_sink(line);
     }
-    if(steamProvider) {
+    if(steamProvider&&!offdeviceProvider) {
         try{cloud_sync(c.appid,c.root,true,0);}catch(...){lp_sink("STEAM cloud upload: exception");}
         try{achievements_sync(c.appid,true);}catch(...){lp_sink("STEAM achievements: upload exception");}
     }

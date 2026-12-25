@@ -917,6 +917,19 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         }
         r.instructions = cpu.executed;
         r.translated_blocks = cpu.translated_blocks; r.interpreted_blocks = cpu.interpreted_blocks;
+        if (trace_fault_context && !cpu.dbt_fallbacks.empty() && host.tee) {
+            std::vector<std::pair<uint64_t, std::string>> ranked;
+            ranked.reserve(cpu.dbt_fallbacks.size());
+            for (const auto& entry : cpu.dbt_fallbacks) ranked.emplace_back(entry.second, entry.first);
+            std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            const size_t limit = std::min<size_t>(8, ranked.size());
+            for (size_t i = 0; i < limit; ++i) {
+                char fb[256];
+                snprintf(fb, sizeof fb, "x86 dbt fallback: %llux %s\n",
+                         (unsigned long long)ranked[i].first, ranked[i].second.c_str());
+                host.tee(fb);
+            }
+        }
         r.peb_being_debugged=mem.r8(PEB_ADDR+2);r.peb_nt_global_flag=mem.r32(PEB_ADDR+0x68);
     } catch (const std::exception& e) {
         r.fault = std::string("loader: ") + e.what();

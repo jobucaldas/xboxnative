@@ -188,6 +188,33 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     if(!address) address=sysx_native::resolve(dll,name);
     // Closed list: the ntdll natives mingw-w64 GCC's threading runtime (Mesa's d3d12 driver) imports; see mcf_ntdll.h.
     if(!address) address=mcf_ntdll::resolve(dll,name);
+    if(!address && key=="ntdll.dll" && name && !strcmp(name,"RtlGetDeviceFamilyInfoEnum")) {
+        struct DeviceFamily {
+            static void WINAPI fn(ULONGLONG* uapInfo,DWORD* deviceFamily,DWORD* deviceForm) {
+                if(uapInfo)*uapInfo=0;
+                if(deviceFamily)*deviceFamily=3u; // DEVICEFAMILYINFOENUM_DESKTOP
+                if(deviceForm)*deviceForm=0u;     // DEVICEFAMILYDEVICEFORM_UNKNOWN
+            }
+        };
+        address=reinterpret_cast<uintptr_t>(&DeviceFamily::fn);
+        outcome=gap_summary::Outcome::routed;
+    }
+    if(!address && key=="dbghelp.dll" && name) {
+        struct DbgHelp {
+            static DWORD& options() { static DWORD opts=0; return opts; }
+            static BOOL WINAPI sym_init(HANDLE,PCSTR,BOOL){return TRUE;}
+            static BOOL WINAPI sym_cleanup(HANDLE){return TRUE;}
+            static DWORD WINAPI sym_set_options(DWORD opts){DWORD old=options();options()=opts;return old;}
+            static BOOL WINAPI fail_unsupported(){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
+        };
+        if(!strcmp(name,"SymInitialize")) address=reinterpret_cast<uintptr_t>(&DbgHelp::sym_init);
+        else if(!strcmp(name,"SymCleanup")) address=reinterpret_cast<uintptr_t>(&DbgHelp::sym_cleanup);
+        else if(!strcmp(name,"SymSetOptions")) address=reinterpret_cast<uintptr_t>(&DbgHelp::sym_set_options);
+        else if(!strcmp(name,"SymGetSymFromAddr64")||!strcmp(name,"SymGetLineFromAddr64")||
+                !strcmp(name,"EnumerateLoadedModules64")||!strcmp(name,"MiniDumpWriteDump"))
+            address=reinterpret_cast<uintptr_t>(&DbgHelp::fail_unsupported);
+        if(address) outcome=gap_summary::Outcome::routed;
+    }
     // No guest OpenGL driver: Wine-equivalent no-context wgl answers.
     if(!address) address=opengl32_core::resolve(dll,name);
     if(!address && name && key=="gdi32.dll") {
