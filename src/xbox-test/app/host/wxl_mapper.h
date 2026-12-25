@@ -106,6 +106,7 @@ struct Image {
         return (configEnd && rva<configEnd && configStart<rva+n) ||
                msvc.protectedWrite(rva,n);
     }
+    std::vector<RUNTIME_FUNCTION> compactedUnwind;
     PRUNTIME_FUNCTION functions = nullptr;
     using DllEntry = BOOL (WINAPI*)(HINSTANCE, DWORD, LPVOID);
     DllEntry dllEntry = nullptr;
@@ -345,12 +346,17 @@ inline bool prepareUnwind(Image& image, Log log) {
         };
         if (!readableRange(xd.VirtualAddress,xd.Size)) { char name[9]; DWORD protection; sectionAt(xd.VirtualAddress,name,protection); snprintf(msg,sizeof msg,"WXL UNWIND REJECT reason=table-not-readable rva=0x%08lx size=0x%08lx imageSize=0x%zx section=%.8s protection=0x%08lx",xd.VirtualAddress,xd.Size,image.size,name,protection); return fail(msg); }
         auto table=(PRUNTIME_FUNCTION)(image.base+xd.VirtualAddress);
+        const size_t totalEntries=xd.Size/sizeof(*table);
+        const bool allowZeroPad=image.msvc.record.size!=0;
         DWORD previousBegin=0,previousEnd=0;
-        size_t duplicateCount=0;
-        for (size_t i=0; i<xd.Size/sizeof(*table); ++i) {
+        size_t duplicateCount=0,skippedZeroCount=0,validCount=0;
+        std::vector<RUNTIME_FUNCTION> compacted;
+        if(allowZeroPad) compacted.reserve(totalEntries);
+        for (size_t i=0; i<totalEntries; ++i) {
             auto r=table[i];
-            bool exactDuplicate=i && r.BeginAddress==previousBegin && r.EndAddress==previousEnd;
-            const char* reason=r.BeginAddress>=r.EndAddress?"empty-or-reversed-range":i && r.BeginAddress<previousEnd && !exactDuplicate?"begin-before-previous-end":!image.valid(r.BeginAddress,r.EndAddress-r.BeginAddress)?"function-range-outside-image":r.UnwindData%4?"unwind-not-dword-aligned":!image.valid(r.UnwindData,4)?"unwind-outside-image":!readableRange(r.UnwindData,4)?"unwind-not-readable":nullptr;
+            if(allowZeroPad && !r.BeginAddress && !r.EndAddress && !r.UnwindData) { ++skippedZeroCount; continue; }
+            bool exactDuplicate=validCount && r.BeginAddress==previousBegin && r.EndAddress==previousEnd;
+            const char* reason=r.BeginAddress>=r.EndAddress?"empty-or-reversed-range":validCount && r.BeginAddress<previousEnd && !exactDuplicate?"begin-before-previous-end":!image.valid(r.BeginAddress,r.EndAddress-r.BeginAddress)?"function-range-outside-image":r.UnwindData%4?"unwind-not-dword-aligned":!image.valid(r.UnwindData,4)?"unwind-outside-image":!readableRange(r.UnwindData,4)?"unwind-not-readable":nullptr;
             if(reason) return entryFail(i,r,previousBegin,previousEnd,reason,strncmp(reason,"unwind-",7)==0?r.UnwindData:r.BeginAddress);
             if(exactDuplicate) ++duplicateCount;
             bool executable=false, readable=false;
@@ -366,13 +372,27 @@ inline bool prepareUnwind(Image& image, Log log) {
             }
             if (!executable || !readable) return entryFail(i,r,previousBegin,previousEnd,!executable?"function-range-not-executable":"function-table-not-readable",!executable?r.BeginAddress:xd.VirtualAddress);
             previousBegin=r.BeginAddress; previousEnd=r.EndAddress;
+            if(allowZeroPad) compacted.push_back(r);
+            ++validCount;
         }
-        BOOL ok=RtlAddFunctionTable(table,xd.Size/sizeof(*table),(DWORD64)image.base);
-        if (!ok) { snprintf(msg,sizeof msg,"WXL UNWIND REJECT reason=RtlAddFunctionTable-failed count=%lu imageSize=0x%zx tableRva=0x%08lx",(unsigned long)(xd.Size/sizeof(*table)),image.size,xd.VirtualAddress); return fail(msg); }
+        if(allowZeroPad && !validCount) {
+            snprintf(msg,sizeof msg,"WXL UNWIND REJECT reason=all-zero-table count=%zu imageSize=0x%zx tableRva=0x%08lx",totalEntries,image.size,xd.VirtualAddress);
+            return fail(msg);
+        }
+        PRUNTIME_FUNCTION regTable=table;
+        DWORD regCount=DWORD(totalEntries);
+        if(skippedZeroCount) {
+            image.compactedUnwind=std::move(compacted);
+            regTable=image.compactedUnwind.data();
+            regCount=DWORD(image.compactedUnwind.size());
+        }
+        BOOL ok=RtlAddFunctionTable(regTable,regCount,(DWORD64)image.base);
+        if (!ok) { snprintf(msg,sizeof msg,"WXL UNWIND REJECT reason=RtlAddFunctionTable-failed count=%lu imageSize=0x%zx tableRva=0x%08lx",(unsigned long)regCount,image.size,xd.VirtualAddress); return fail(msg); }
         snprintf(msg,sizeof msg,"WXL RtlAddFunctionTable count=%lu ok=1",
-                 (unsigned long)(xd.Size/sizeof(*table))); log(msg);
+                 (unsigned long)regCount); log(msg);
+        if(skippedZeroCount) { snprintf(msg,sizeof msg,"WXL UNWIND ZERO-PAD skipped=%zu kept=%lu",skippedZeroCount,(unsigned long)regCount); log(msg); }
         if(duplicateCount) { snprintf(msg,sizeof msg,"WXL UNWIND DUPLICATES count=%zu",duplicateCount); log(msg); }
-        image.functions=table;
+        image.functions=regTable;
     }
     return true;
 }
@@ -441,20 +461,28 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
     // A failed explicit allocation may be retried with a different policy.
     msvc_config::Plan msvcPlan;
     size_t configStart=0, configEnd=0;
-    size_t end=pages(h.SizeOfHeaders); bool entryCode=false;
+    size_t end=pages(h.SizeOfHeaders); bool entryCode=false, anyExecSection=false;
     for (unsigned i=0;i<nt->FileHeader.NumberOfSections;i++) {
         auto s=sections[i]; size_t n=std::max(s.Misc.VirtualSize,s.SizeOfRawData); char sectionError[208];
+        // MSVC /INCREMENTAL emits an unbacked .textbss section marked RWX; in
+        // Play mode map it non-executable (preserving W^X) and never allow an
+        // entry point inside it. Backed or other RWX sections stay rejected.
+        const bool unbackedTextBss = mapped && !memcmp(s.Name,".textbss",8) && !s.SizeOfRawData && !s.PointerToRawData;
         if(!n) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' has zero virtual/raw size",i,s.Name);
         else if(s.VirtualAddress%4096) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' RVA 0x%lx not 0x1000-aligned",i,s.Name,s.VirtualAddress);
         else if(s.VirtualAddress<end) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' RVA 0x%lx < prior end 0x%zx",i,s.Name,s.VirtualAddress,end);
         else if(!range(s.VirtualAddress,pages(n),h.SizeOfImage)) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' RVA 0x%lx span 0x%zx past SizeOfImage 0x%lx",i,s.Name,s.VirtualAddress,pages(n),h.SizeOfImage);
         else if(s.SizeOfRawData && !range(s.PointerToRawData,s.SizeOfRawData,file.size())) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' raw 0x%lx+0x%lx past EOF 0x%zx",i,s.Name,s.PointerToRawData,s.SizeOfRawData,file.size());
-        else if((s.Characteristics&IMAGE_SCN_MEM_EXECUTE)&&(s.Characteristics&IMAGE_SCN_MEM_WRITE)) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' is writable and executable (characteristics 0x%lx)",i,s.Name,s.Characteristics);
+        else if(!unbackedTextBss && (s.Characteristics&IMAGE_SCN_MEM_EXECUTE)&&(s.Characteristics&IMAGE_SCN_MEM_WRITE)) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' is writable and executable (characteristics 0x%lx)",i,s.Name,s.Characteristics);
         else sectionError[0]=0;
         if(sectionError[0]) return fail(sectionError);
         end=s.VirtualAddress+pages(n);
-        if ((s.Characteristics&IMAGE_SCN_MEM_EXECUTE) && h.AddressOfEntryPoint>=s.VirtualAddress && h.AddressOfEntryPoint-s.VirtualAddress<n) entryCode=true;
+        if(!unbackedTextBss && (s.Characteristics&IMAGE_SCN_MEM_EXECUTE)) {
+            anyExecSection=true;
+            if(h.AddressOfEntryPoint>=s.VirtualAddress && h.AddressOfEntryPoint-s.VirtualAddress<n) entryCode=true;
+        }
     }
+    const bool dataOnlyDll = mapped && (nt->FileHeader.Characteristics&IMAGE_FILE_DLL) && !h.AddressOfEntryPoint && !anyExecSection;
     if(!entryCode && !(mapped && (nt->FileHeader.Characteristics&IMAGE_FILE_DLL) && !h.AddressOfEntryPoint)) {
         char why[160]; snprintf(why,sizeof why,"WXL FAIL entry outside code: AddressOfEntryPoint 0x%08lx is not inside an executable section",h.AddressOfEntryPoint); return fail(why);
     }
@@ -547,7 +575,13 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
             }
             // Keep binding after a miss so one run reports every import the
             // console lacks; the image still fails before anything runs.
-            if(!address) {++unresolved;continue;}
+            if(!address) {
+                char miss[256];
+                if(name) snprintf(miss,sizeof miss,"WXL unresolved import: %s!%s",imp.dll.c_str(),name);
+                else snprintf(miss,sizeof miss,"WXL unresolved import: %s!#%u",imp.dll.c_str(),unsigned(imp.ordinal));
+                log(miss);
+                ++unresolved;continue;
+            }
             memcpy(image.base+imp.destination,&address,8); ++imports;
         }
         if(unresolved) return fail("WXL FAIL explicit MSVC unresolved import");
@@ -555,6 +589,9 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
         log("WXL explicit MSVC cookie initialized; inactive guard slots unchanged");
     } else {
     auto rd=h.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    if (!rd.Size && !rd.VirtualAddress && dataOnlyDll) {
+        log("WXL data-only DLL has empty relocation directory; skipped");
+    } else {
     if (!rd.Size || !image.valid(rd.VirtualAddress,rd.Size)) return fail("WXL FAIL relocation directory");
     for (size_t pos=rd.VirtualAddress, stop=pos+rd.Size;pos<stop;) {
         if (!range(pos,sizeof(IMAGE_BASE_RELOCATION),stop)) return fail("WXL FAIL relocation block");
@@ -569,6 +606,7 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
             uint64_t v; memcpy(&v,image.base+target,8); v+=delta; memcpy(image.base+target,&v,8); relocations++;
         }
         pos+=b->SizeOfBlock;
+    }
     }
     auto id=h.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT]; terminated=!id.Size;
     if ((!id.Size && !mapped) || !image.valid(id.VirtualAddress,id.Size)) return fail("WXL FAIL import directory");
@@ -594,7 +632,13 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
                 if (!ordinal) for(auto& b:builtins) if(!_stricmp(dll,b.dll)&&!strcmp(name,b.name)) address=b.address;
                 if (!address && resolve) address=resolve(dll,name,ordinal ? WORD(thunk) : 0);
             }
-            if(!address) {++unresolved;continue;}   // reported by the resolver; fail after the rest
+            if(!address) {
+                char miss[256];
+                if(name) snprintf(miss,sizeof miss,"WXL unresolved import: %s!%s",dll,name);
+                else snprintf(miss,sizeof miss,"WXL unresolved import: %s!#%u",dll,unsigned(WORD(thunk)));
+                log(miss);
+                ++unresolved;continue;
+            }   // reported by the resolver; fail after the rest
             memcpy(image.base+dst,&address,8); imports++;
         }
     }
@@ -641,7 +685,12 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
     // Keep gaps inaccessible; headers and sections receive their final permissions.
     if(!image.protect(0,image.size,PAGE_NOACCESS,log) || !image.protect(0,pages(h.SizeOfHeaders),PAGE_READONLY,log)) return false;
     for(unsigned i=0;i<nt->FileHeader.NumberOfSections;i++) {
-        auto s=sections[i]; DWORD p=(s.Characteristics&IMAGE_SCN_MEM_EXECUTE)?PAGE_EXECUTE_READ:(s.Characteristics&IMAGE_SCN_MEM_WRITE)?PAGE_READWRITE:(s.Characteristics&IMAGE_SCN_MEM_READ)?PAGE_READONLY:PAGE_NOACCESS;
+        auto s=sections[i];
+        const bool unbackedTextBss = mapped && !memcmp(s.Name,".textbss",8) && !s.SizeOfRawData && !s.PointerToRawData;
+        DWORD p=unbackedTextBss ? PAGE_READWRITE
+              : (s.Characteristics&IMAGE_SCN_MEM_EXECUTE)?PAGE_EXECUTE_READ
+              : (s.Characteristics&IMAGE_SCN_MEM_WRITE)?PAGE_READWRITE
+              : (s.Characteristics&IMAGE_SCN_MEM_READ)?PAGE_READONLY:PAGE_NOACCESS;
         if(!image.protect(s.VirtualAddress,pages(std::max(s.Misc.VirtualSize,s.SizeOfRawData)),p,log)) return false;
     }
     if(!FlushInstructionCache(GetCurrentProcess(),image.base,image.size)) return fail("WXL FAIL cache flush");

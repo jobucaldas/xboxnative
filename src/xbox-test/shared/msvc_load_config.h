@@ -99,15 +99,18 @@ struct Plan {
     Tls tls;
     // Play profile only (validate(...,true)); both stay zero otherwise.
     uint32_t guardFlags=0; size_t volatileMetadata=0;
-    // Control Flow Guard function table (Play only): read-only image bytes the
+    // Control Flow Guard metadata tables (Play only): read-only image bytes the
     // loader never reads or writes, like Wine. Span is zero when absent.
     Span cfgTable; uint64_t cfgEntries=0;
+    std::vector<Span> cfgMetaTables;
     // All loader-owned locations, including read-only inactive guard slots.
     bool protectedWrite(size_t rva,size_t n) const {
         Span s{rva,n};
         if(overlaps(s,record)||overlaps(s,cookie)) return true;
         for(auto g:slots) if(overlaps(s,g)) return true;
-        return overlaps(s,cfgTable);
+        if(overlaps(s,cfgTable)) return true;
+        for(auto t:cfgMetaTables) if(overlaps(s,t)) return true;
+        return false;
     }
 };
 // play=false is the original owned cookie-only fixture contract. play=true is
@@ -185,20 +188,26 @@ inline bool validate(const File& f,Plan& result,bool play=false,std::string* fai
         bool pointer=false;
         for(auto off:offsets) if(i>=off && i-off<8) pointer=true;
         // GuardCFFunctionTable/Count and GuardFlags exist in every Play record >= 0x94.
+        // GuardAddressTakenIatEntryTable/Count (0xa0..0xaf), GuardLongJumpTargetTable/Count
+        // (0xb0..0xbf), and GuardEHContinuationTable/Count (0x108..0x117) are read-only
+        // CFG metadata tables checked below when present.
         if(play && recordSize>=0x94 && ((i>=0x80 && i<0x94) || (i>=0x100 && i<0x108))) pointer=true;
+        if(play && recordSize>=0xb0 && i>=0xa0 && i<0xb0) pointer=true;
+        if(play && recordSize>=0xc0 && i>=0xb0 && i<0xc0) pointer=true;
+        if(play && recordSize>=0x118 && i>=0x108 && i<0x118) pointer=true;
         if(!pointer && record[i]) { snprintf(detail,sizeof detail,"unsupported nonzero load-config byte at record offset 0x%zx value 0x%02x",i,unsigned(record[i])); return reject(detail); }
     }
     uint64_t cfgVa=0, cfgCount=0;
     if(play && recordSize>=0x94) {
         memcpy(&p.guardFlags,record+0x90,4);
         memcpy(&cfgVa,record+0x80,8); memcpy(&cfgCount,record+0x88,8);
-        constexpr uint32_t allowed=0x100|0x400|0x1000|0x2000|0x10000|0xf0000000u;
+        constexpr uint32_t allowed=0x100|0x400|0x1000|0x2000|0x4000|0x10000|0x400000|0x800000|0xf0000000u;
         const bool table=cfgVa||cfgCount;
         // The flag, the table, and the DLL characteristic must tell one story.
         if(p.guardFlags&~allowed) { snprintf(detail,sizeof detail,"GuardFlags 0x%x contains unsupported bits 0x%x",p.guardFlags,p.guardFlags&~allowed); return reject(detail); }
         if(table!=!!(p.guardFlags&0x400)) { snprintf(detail,sizeof detail,"CFG table presence %u disagrees with FUNCTION_TABLE_PRESENT flag 0x%x",unsigned(table),p.guardFlags); return reject(detail); }
         if(table!=!!(f.dllCharacteristics&0x4000)) { snprintf(detail,sizeof detail,"CFG table presence %u disagrees with DLL characteristics 0x%x",unsigned(table),f.dllCharacteristics); return reject(detail); }
-        if(!table && (p.guardFlags&(0x10000|0xf0000000u))) { snprintf(detail,sizeof detail,"GuardFlags 0x%x requires a CFG table",p.guardFlags); return reject(detail); }
+        if(!table && (p.guardFlags&(0x4000|0x10000|0x800000|0xf0000000u))) { snprintf(detail,sizeof detail,"GuardFlags 0x%x requires a CFG table",p.guardFlags); return reject(detail); }
         if(table && (!cfgVa || !cfgCount)) { snprintf(detail,sizeof detail,"CFG table VA 0x%llx and count 0x%llx must both be nonzero",(unsigned long long)cfgVa,(unsigned long long)cfgCount); return reject(detail); }
     } else if(play && (f.dllCharacteristics&0x4000)) { snprintf(detail,sizeof detail,"GUARD_CF DLL characteristic 0x%x requires a Play record with CFG fields",f.dllCharacteristics); return reject(detail); }
     p.record={f.config.rva,recordSize};
@@ -253,6 +262,29 @@ inline bool validate(const File& f,Plan& result,bool play=false,std::string* fai
         p.cfgTable=table; p.cfgEntries=cfgCount;
         p.pointers.push_back({p.record.rva+0x80,target,false});
         expected.push_back(p.record.rva+0x80);
+    }
+    if(play) {
+        auto checkCfgMetaTable=[&](size_t vaOff,size_t countOff,const char* label)->bool {
+            if(recordSize<countOff+8) return true;
+            uint64_t va=0, count=0;
+            memcpy(&va,record+vaOff,8); memcpy(&count,record+countOff,8);
+            if(!va && !count) return true;
+            if(!va || !count) { snprintf(detail,sizeof detail,"%s VA 0x%llx and count 0x%llx must both be nonzero",label,(unsigned long long)va,(unsigned long long)count); return reject(detail); }
+            const size_t stride=4+(p.guardFlags>>28);
+            if(count>(uint64_t(1)<<22)) { snprintf(detail,sizeof detail,"%s entry count 0x%llx exceeds 0x400000",label,(unsigned long long)count); return reject(detail); }
+            size_t target=0;
+            if(!f.va(va,size_t(count)*stride,target,read,write|execute)) { snprintf(detail,sizeof detail,"%s VA 0x%llx count 0x%llx stride %zu is not file-backed read-only data",label,(unsigned long long)va,(unsigned long long)count,stride); return reject(detail); }
+            Span table{target,size_t(count)*stride};
+            if(overlaps(table,p.record)||overlaps(table,p.cookie)) { snprintf(detail,sizeof detail,"%s RVA 0x%zx size 0x%zx overlaps load-config record/cookie",label,target,table.size); return reject(detail); }
+            for(auto slot:p.slots) if(overlaps(table,slot)) { snprintf(detail,sizeof detail,"%s RVA 0x%zx size 0x%zx overlaps guard slot RVA 0x%zx",label,target,table.size,slot.rva); return reject(detail); }
+            p.cfgMetaTables.push_back(table);
+            p.pointers.push_back({p.record.rva+vaOff,target,false});
+            expected.push_back(p.record.rva+vaOff);
+            return true;
+        };
+        if(!checkCfgMetaTable(0xa0,0xa8,"CFG IAT table") ||
+           !checkCfgMetaTable(0xb0,0xb8,"CFG longjmp table") ||
+           !checkCfgMetaTable(0x108,0x110,"CFG EH continuation table")) return false;
     }
     uint64_t volatileVa=0;
     if(play && recordSize>=0x108) memcpy(&volatileVa,record+0x100,8);

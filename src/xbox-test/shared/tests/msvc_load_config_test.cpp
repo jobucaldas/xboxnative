@@ -209,7 +209,7 @@ int main() {
         auto f=base; f.instrumented(metadata); assert(!f.valid(true));
     }
     { auto f=base; f.instrumented(); f.file.dllCharacteristics=0x4000; assert(!f.valid(true)); } // GUARD_CF
-    for(size_t field:{0x2180,0x2188,0x2198,0x21a0,0x2208}) { // GuardCF table/count, after flags, after metadata
+    for(size_t field:{0x2180,0x2188,0x2198,0x21a0,0x21b0,0x2208}) { // GuardCF table/count, after flags, IAT/LJ half-pairs, after metadata
         auto f=base; f.instrumented(); f.put<uint8_t>(field,1); assert(!f.valid(true));
     }
     // CFG present, never enforced (Wine 10 x86_64): MSVC DLLs such as concrt140.dll
@@ -220,8 +220,28 @@ int main() {
         assert(validate(f.file,plan,true) && plan.guardFlags==0x500 && plan.cfgEntries==4 &&
                plan.cfgTable.rva==0x2b00 && plan.cfgTable.size==16 && plan.protectedWrite(0x2b00,4));
         Plan strict; assert(!validate(f.file,strict));
-        for(uint32_t flags:{0x500u,0x3500u,0x13500u,0x10013500u,0xf0000500u,0x1500u}) {
+        for(uint32_t flags:{0x500u,0x3500u,0x4500u,0x13500u,0x400500u,0x417500u,0x10013500u,0x10014500u,0x10017500u,0xf0000500u,0x1500u}) {
             auto g=base; g.cfg(4,flags); assert(g.valid(true));
+        }
+        { // Read-only CFG IAT (0xa0/0xa8) and longjmp (0xb0/0xb8) tables pass in Play only.
+            auto g=base; g.cfg(4,0x10017500u);
+            g.put<uint64_t>(0x21a0,g.file.preferred+0x2b40); g.put<uint64_t>(0x21a8,2); g.reloc(0x21a0);
+            g.put<uint64_t>(0x21b0,g.file.preferred+0x2b80); g.put<uint64_t>(0x21b8,1); g.reloc(0x21b0);
+            assert(!g.valid()); assert(g.valid(true));
+            g.file.bytes=g.bytes.data(); Plan q;
+            assert(validate(g.file,q,true) && q.protectedWrite(0x2b40,10) && q.protectedWrite(0x2b80,5));
+            auto bad=g; bad.put<uint64_t>(0x21a8,0); assert(!bad.valid(true)); // VA without count
+            auto bad2=g; bad2.put<uint64_t>(0x21b0,bad2.file.preferred+0x3200); assert(!bad2.valid(true)); // writable section
+        }
+        { // GuardEHContinuationTable (0x108/0x110) and IMAGE_GUARD_XFG_ENABLED (0x800000) in Play only.
+            auto g=base; g.cfg(4,0x10c17500u);
+            g.put<uint64_t>(0x2208,g.file.preferred+0x2bc0); g.put<uint64_t>(0x2210,2); g.reloc(0x2208);
+            assert(!g.valid()); assert(g.valid(true));
+            g.file.bytes=g.bytes.data(); Plan q;
+            assert(validate(g.file,q,true) && q.protectedWrite(0x2bc0,10));
+            auto bad=g; bad.put<uint64_t>(0x2210,0); assert(!bad.valid(true)); // VA without count
+            auto bad2=g; bad2.put<uint64_t>(0x2208,bad2.file.preferred+0x3200); assert(!bad2.valid(true)); // writable section
+            auto bad3=base; bad3.instrumented(); bad3.put<uint32_t>(0x2190,0x800100u); assert(!bad3.valid(true)); // XFG requires CFG table
         }
         { auto g=base; g.cfg(5,0x10000500u); g.file.bytes=g.bytes.data(); Plan q;
           assert(validate(g.file,q,true) && q.cfgTable.size==25); } // stride nibble 1: 5 bytes each
@@ -230,7 +250,7 @@ int main() {
         { auto g=base; g.cfg(); g.put<uint32_t>(0x2190,0x100|0x400); assert(g.valid(true)); }
     }
     // Still rejected: every part of the CFG story that is not exactly the above.
-    for(uint32_t flags:{0x700u,0x4500u,0x8500u,0x20500u,0x100500u,0x400500u,0x800500u,0x1000500u,0x2000500u,
+    for(uint32_t flags:{0x700u,0x8500u,0x20500u,0x100500u,0x1000500u,0x2000500u,
                         0x900u,0x100u,0x0u,0x10100u,0x10000000u,0x500u|0x800u,0x500u|0x40000u}) {
         auto f=base; f.cfg(4,flags); assert(!f.valid(true)); // unknown bit, or flag/table mismatch
     }

@@ -455,3 +455,91 @@ extern "C" int WINAPI c_MessageBoxTimeoutW(HWND h,LPCWSTR text,LPCWSTR caption,U
  if(h){std::lock_guard<std::recursive_mutex> l(mutex);if(!window(h))return 0;}
  return c_MessageBoxW(h,text,caption,type);
 }
+// Additional Win32 routes (issue #505).
+extern "C" HHOOK WINAPI c_SetWindowsHookExA(int,void*,HINSTANCE,DWORD){SetLastError(ERROR_NOT_SUPPORTED);return nullptr;}
+extern "C" BOOL WINAPI c_RegisterHotKey(HWND h,int,UINT,UINT){
+ if(h){std::lock_guard<std::recursive_mutex> l(mutex);if(!window(h))return FALSE;}
+ SetLastError(ERROR_NOT_SUPPORTED);return FALSE;
+}
+extern "C" BOOL WINAPI c_UnregisterHotKey(HWND h,int){
+ if(h){std::lock_guard<std::recursive_mutex> l(mutex);if(!window(h))return FALSE;}
+ SetLastError(ERROR_HOTKEY_NOT_REGISTERED);return FALSE;
+}
+extern "C" BOOL WINAPI c_DrawStateW(HDC,HBRUSH,void*,LPARAM,WPARAM,int,int,int,int,UINT){
+ SetLastError(ERROR_NOT_SUPPORTED);return FALSE;
+}
+extern "C" HCURSOR WINAPI c_LoadCursorFromFileW(LPCWSTR){SetLastError(ERROR_FILE_NOT_FOUND);return nullptr;}
+extern "C" BOOL WINAPI c_PostThreadMessageA(DWORD tid,UINT msg,WPARAM w,LPARAM p){return c_PostThreadMessageW(tid,msg,w,p);}
+extern "C" int WINAPI c_GetPriorityClipboardFormat(UINT* list,int count){
+ if(!list||count<=0)return -1;
+ if(!c_EnumClipboardFormats(0))return 0;
+ for(int i=0;i<count;++i)if(c_IsClipboardFormatAvailable(list[i]))return int(list[i]);
+ return -1;
+}
+extern "C" BOOL WINAPI c_ChangeClipboardChain(HWND hRemove,HWND){
+ if(hRemove){std::lock_guard<std::recursive_mutex> l(mutex);if(!window(hRemove))return FALSE;}
+ return FALSE;
+}
+extern "C" HWND WINAPI c_SetClipboardViewer(HWND h){
+ if(h){std::lock_guard<std::recursive_mutex> l(mutex);if(!window(h))return nullptr;}
+ return nullptr;
+}
+extern "C" int WINAPI c_TranslateAcceleratorA(HWND,HACCEL,LPMSG){return 0;}
+extern "C" UINT WINAPI c_GetDlgItemTextA(HWND h,int id,LPSTR out,int maxCount){
+ HWND item=c_GetDlgItem(h,id);
+ if(!item){if(out&&maxCount>0)out[0]=0;return 0;}
+ return UINT(c_GetWindowTextA(item,out,maxCount));
+}
+extern "C" BOOL WINAPI c_SetDlgItemInt(HWND h,int id,UINT value,BOOL isSigned){
+ char buf[32]{};
+ if(isSigned) snprintf(buf,sizeof buf,"%d",int(value));
+ else snprintf(buf,sizeof buf,"%u",value);
+ return c_SetDlgItemTextA(h,id,buf);
+}
+extern "C" UINT WINAPI c_GetDlgItemInt(HWND h,int id,BOOL* translated,BOOL isSigned){
+ if(translated)*translated=FALSE;
+ char buf[64]{};
+ if(!c_GetDlgItemTextA(h,id,buf,int(sizeof buf)))return 0;
+ const char* p=buf;
+ while(*p==' '||*p=='\t')++p;
+ bool neg=false;
+ if(isSigned&&(*p=='-'||*p=='+')){neg=(*p=='-');++p;}
+ else if(!isSigned&&*p=='+'){++p;}
+ if(*p<'0'||*p>'9')return 0;
+ unsigned long long v=0;
+ while(*p>='0'&&*p<='9'){
+  v=v*10+unsigned(*p-'0');
+  if(isSigned){if(v>(neg?2147483648ULL:2147483647ULL))return 0;}
+  else if(v>4294967295ULL)return 0;
+  ++p;
+ }
+ if(*p!='\0')return 0;
+ if(translated)*translated=TRUE;
+ return isSigned?(neg?UINT(0u-uint32_t(v)):UINT(v)):UINT(v);
+}
+static void collectDescendants(HWND parent,std::vector<HWND>& out,unsigned depth=0){
+ if(depth>=64)return;
+ std::vector<HWND> children;
+ const bool rootIsDesktop=(!parent||parent==(HWND)desktop);
+ for(auto& w:windows){
+  if(!w->alive||w.get()==desktop||w->messageOnly)continue;
+  const bool match=rootIsDesktop
+   ?(!(w->style&WS_CHILD)&&(!w->parent||w->parent==(HWND)desktop))
+   :(w->parent==parent);
+  if(match)children.push_back((HWND)w.get());
+ }
+ for(HWND child:children){out.push_back(child);collectDescendants(child,out,depth+1);}
+}
+extern "C" BOOL WINAPI c_EnumChildWindows(HWND parent,EnumProc proc,LPARAM p){
+ if(!proc){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+ std::vector<HWND> snapshot;
+ {
+  std::lock_guard<std::recursive_mutex> l(mutex);
+  if(parent&&!liveWindow(parent))return TRUE;
+  collectDescendants(parent,snapshot,0);
+ }
+ for(HWND h:snapshot)if(c_IsWindow(h)&&!proc(h,p))return FALSE;
+ return TRUE;
+}
+extern "C" HWND WINAPI c_GetShellWindow(){return nullptr;}
+extern "C" int WINAPI c_DrawTextA(HDC hdc,LPCSTR,int,RECT*,UINT){(void)hdc;SetLastError(ERROR_NOT_SUPPORTED);return 0;}

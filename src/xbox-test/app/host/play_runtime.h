@@ -93,7 +93,7 @@ struct State {
     LoaderMutex loaderMutex;
     std::string last="loader not entered", result, failureReason;
     DWORD code=0;
-    std::array<wxl::Carrier,16> carriers;
+    std::array<wxl::Carrier,48> carriers;
     std::atomic<int> mappedCount{0}, moduleCount{0};
     bool success=false;
     HANDLE worker=nullptr;
@@ -2615,9 +2615,23 @@ static UINT WINAPI unsupportedWaveOut() { return 8u; } // MMSYSERR_NOTSUPPORTED
 static uintptr_t resolve(const char* dll,const char* name,WORD ordinal) {
     std::string key=lower(dll);
     if(name&&key=="winmm.dll") {
-        static HMODULE audio=LoadPackagedLibrary(L"runtime\\dsound.dll",0);
+        static HMODULE audio=[]() -> HMODULE {
+            if(!runtimeDirectory.empty()) {
+                std::wstring path=runtimeDirectory+L"\\dsound.dll";
+                if(HMODULE h=LoadPackagedLibrary(path.c_str(),0)) return h;
+            }
+            return LoadPackagedLibrary(L"runtime\\dsound.dll",0);
+        }();
         static const char* const exports[]={"waveOutGetNumDevs","waveOutGetDevCapsA","waveOutGetDevCapsW","waveOutOpen","waveOutPrepareHeader","waveOutUnprepareHeader","waveOutWrite","waveOutGetPosition","waveOutReset","waveOutClose","waveOutPause","waveOutRestart","waveOutSetVolume","waveOutGetVolume","waveInGetNumDevs","waveInGetDevCapsA","waveInGetDevCapsW","waveInGetPosition","waveInOpen","waveInClose","waveInPrepareHeader","waveInUnprepareHeader","waveInAddBuffer","waveInStart","waveInStop","waveInReset"};
-        for(const char* export_name:exports)if(!strcmp(name,export_name)){std::string implementation="Xbn";implementation+=export_name;return audio?reinterpret_cast<uintptr_t>(GetProcAddress(audio,implementation.c_str())):0;}
+        for(const char* export_name:exports)if(!strcmp(name,export_name)){
+            std::string implementation="Xbn";
+            implementation+=export_name;
+            if(implementation.size()>3 && implementation[3]=='w') implementation[3]='W';
+            uintptr_t fn=audio?reinterpret_cast<uintptr_t>(GetProcAddress(audio,implementation.c_str())):0;
+            if(!fn) return missing(dll,name,ordinal);
+            record_gap(dll,name,ordinal,gap_summary::Outcome::routed);
+            return fn;
+        }
         if(!strncmp(name,"waveOut",7))return reinterpret_cast<uintptr_t>(&unsupportedWaveOut);
     }
     if(key=="kernelbase.dll") key="kernel32.dll";

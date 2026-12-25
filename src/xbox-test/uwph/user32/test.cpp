@@ -1,6 +1,12 @@
 // Own trusted regression PE. Game images remain non-executing.
 #include <windows.h>
 #include "../gameinput/totals.h"
+// CRT-free build: Clang lowers aggregate {} zero-initialization to memset.
+extern "C" void* memset(void* d, int c, size_t n) {
+ volatile unsigned char* p = (volatile unsigned char*)d;
+ while (n--) *p++ = (unsigned char)c;
+ return d;
+}
 static const char* volatile anchor="U32C mapped regression PE";
 extern "C" __declspec(dllimport) ATOM WINAPI uwph_atom_add(LPCWSTR);
 extern "C" __declspec(dllimport) ATOM WINAPI uwph_atom_find(LPCWSTR);
@@ -238,6 +244,69 @@ static __attribute__((noinline)) void test_owned_window_routes(HMODULE u32cMod){
   check(ChangeDisplaySettingsW(&dm,CDS_TEST)==DISP_CHANGE_BADMODE);
   check(ChangeDisplaySettingsW(0,0)==DISP_CHANGE_SUCCESSFUL);
   check(ChangeDisplaySettingsExW(L"\\\\.\\NOPE",0,0,0,0)==DISP_CHANGE_BADPARAM);
+
+  // Additional Win32 routes (issue #505)
+  {
+   HWND dlgChild=CreateWindowExW(0,L"U32cOwnedChild",L"0",WS_CHILD|WS_VISIBLE,0,0,10,10,owner,(HMENU)77,0,0);
+   HWND grandChild=CreateWindowExW(0,L"U32cOwnedChild",L"gc",WS_CHILD|WS_VISIBLE,0,0,5,5,dlgChild,(HMENU)78,0,0);
+   check(dlgChild&&grandChild);
+   check(SetDlgItemInt(owner,77,UINT(-42),TRUE));
+   char dt[32]{};
+   check(GetDlgItemTextA(owner,77,dt,sizeof(dt))==3&&streq(dt,"-42"));
+   BOOL tr=FALSE;
+   check(int(GetDlgItemInt(owner,77,&tr,TRUE))==-42&&tr);
+   check(SetDlgItemInt(owner,77,UINT(-2147483648LL),TRUE));
+   check(int(GetDlgItemInt(owner,77,&tr,TRUE))==(-2147483647-1)&&tr);
+   check(SetDlgItemInt(owner,77,3000000000u,FALSE));
+   check(GetDlgItemInt(owner,77,&tr,FALSE)==3000000000u&&tr);
+   check(SetDlgItemTextA(owner,77,"42x"));
+   check(GetDlgItemInt(owner,77,&tr,FALSE)==0&&!tr);
+   check(SetDlgItemTextA(owner,77,"4294967296"));
+   check(GetDlgItemInt(owner,77,&tr,FALSE)==0&&!tr);
+   int childCount=0;
+   check(EnumChildWindows(owner,count,(LPARAM)&childCount)&&childCount==2);
+   int allCount=0;
+   check(EnumChildWindows(0,count,(LPARAM)&allCount)&&allCount>=3);
+   check(DestroyWindow(grandChild)&&DestroyWindow(dlgChild));
+
+   using ShellWinFn=HWND(WINAPI*)();
+   using HookAFn=HHOOK(WINAPI*)(int,void*,HINSTANCE,DWORD);
+   using RegHotFn=BOOL(WINAPI*)(HWND,int,UINT,UINT);
+   using UnregHotFn=BOOL(WINAPI*)(HWND,int);
+   using DrawStateFn=BOOL(WINAPI*)(HDC,HBRUSH,void*,LPARAM,WPARAM,int,int,int,int,UINT);
+   using LoadCurFileFn=HCURSOR(WINAPI*)(LPCWSTR);
+   using PostThreadAFn=BOOL(WINAPI*)(DWORD,UINT,WPARAM,LPARAM);
+   using PrioClipFn=int(WINAPI*)(UINT*,int);
+   using ChangeClipFn=BOOL(WINAPI*)(HWND,HWND);
+   using SetClipViewFn=HWND(WINAPI*)(HWND);
+   using TransAccelAFn=int(WINAPI*)(HWND,HACCEL,LPMSG);
+   using DrawTextAFn=int(WINAPI*)(HDC,LPCSTR,int,RECT*,UINT);
+   auto getShell=u32cMod?(ShellWinFn)(void*)GetProcAddress(u32cMod,"GetShellWindow"):nullptr;
+   auto setHookA=u32cMod?(HookAFn)(void*)GetProcAddress(u32cMod,"SetWindowsHookExA"):nullptr;
+   auto regHot=u32cMod?(RegHotFn)(void*)GetProcAddress(u32cMod,"RegisterHotKey"):nullptr;
+   auto unregHot=u32cMod?(UnregHotFn)(void*)GetProcAddress(u32cMod,"UnregisterHotKey"):nullptr;
+   auto drawState=u32cMod?(DrawStateFn)(void*)GetProcAddress(u32cMod,"DrawStateW"):nullptr;
+   auto loadCurFile=u32cMod?(LoadCurFileFn)(void*)GetProcAddress(u32cMod,"LoadCursorFromFileW"):nullptr;
+   auto postThreadA=u32cMod?(PostThreadAFn)(void*)GetProcAddress(u32cMod,"PostThreadMessageA"):nullptr;
+   auto prioClip=u32cMod?(PrioClipFn)(void*)GetProcAddress(u32cMod,"GetPriorityClipboardFormat"):nullptr;
+   auto changeClip=u32cMod?(ChangeClipFn)(void*)GetProcAddress(u32cMod,"ChangeClipboardChain"):nullptr;
+   auto setClipView=u32cMod?(SetClipViewFn)(void*)GetProcAddress(u32cMod,"SetClipboardViewer"):nullptr;
+   auto transAccelA=u32cMod?(TransAccelAFn)(void*)GetProcAddress(u32cMod,"TranslateAcceleratorA"):nullptr;
+   auto drawTextA=u32cMod?(DrawTextAFn)(void*)GetProcAddress(u32cMod,"DrawTextA"):nullptr;
+   check(getShell&&setHookA&&regHot&&unregHot&&drawState&&loadCurFile&&postThreadA&&prioClip&&changeClip&&setClipView&&transAccelA&&drawTextA);
+   if(getShell)check(getShell()==0);
+   SetLastError(0);if(setHookA)check(!setHookA(0,0,0,0)&&GetLastError()==ERROR_NOT_SUPPORTED);
+   SetLastError(0);if(regHot)check(!regHot(owner,1,0,'A')&&GetLastError()==ERROR_NOT_SUPPORTED);
+   SetLastError(0);if(unregHot)check(!unregHot(owner,1)&&GetLastError()==ERROR_HOTKEY_NOT_REGISTERED);
+   SetLastError(0);if(drawState)check(!drawState(0,0,0,0,0,0,0,0,0,0)&&GetLastError()==ERROR_NOT_SUPPORTED);
+   SetLastError(0);if(loadCurFile)check(!loadCurFile(L"missing.cur")&&GetLastError()==ERROR_FILE_NOT_FOUND);
+   if(postThreadA){check(postThreadA(GetCurrentThreadId(),WM_APP+9,1,2));MSG pm{};check(PeekMessageA(&pm,0,WM_APP+9,WM_APP+9,PM_REMOVE)&&pm.wParam==1&&pm.lParam==2);}
+   if(prioClip){UINT list[1]{CF_TEXT};check(prioClip(list,1)==0);check(prioClip(0,0)==-1);}
+   if(setClipView)check(setClipView(owner)==0);
+   if(changeClip)check(!changeClip(owner,0));
+   if(transAccelA){MSG tm{};check(transAccelA(owner,0,&tm)==0);}
+   SetLastError(0);if(drawTextA){RECT dr{0,0,10,10};check(drawTextA(0,"x",1,&dr,0)==0&&GetLastError()==ERROR_NOT_SUPPORTED);}
+  }
 
   check(DestroyWindow(owner));
   check(UnregisterClassW(L"U32cOwnedChild",0));

@@ -31,7 +31,7 @@ if [ "$FORCE_REBUILD" = 1 ] || [ ! -s "$out/layout/uwph-u32c.dll" ] || [ ! -s "$
     # Unwind tables stay ON: Play maps this PE and calls its entry in the launcher's
     # process, so a fault inside it must be unwindable or the launcher dies with no
     # crash record (see src/xbox-test/uwph/d3d9/build.sh).
-    x86_64-w64-mingw32-g++ -DUNICODE -D_UNICODE -c -Os -fno-stack-protector -fno-exceptions -fno-rtti test.cpp -o "$out/obj/test.obj"
+    x86_64-w64-mingw32-g++ -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -c -Os -fno-stack-protector -fno-exceptions -fno-rtti test.cpp -o "$out/obj/test.obj"
     link /nodefaultlib /entry:u32c_entry /subsystem:windows,6.02 /appcontainer /dynamicbase /nxcompat /out:"$out/layout/u32c-test.exe" "$out/obj/test.obj" /libpath:"$mingw_lib" libkernel32.a libuser32.a "$out/obj/atoms.a"
     python3 -I "$here/../d3d9/check-unwind-data.py" "$out/layout/u32c-test.exe"
   ) &

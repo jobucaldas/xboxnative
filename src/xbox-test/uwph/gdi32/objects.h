@@ -508,6 +508,16 @@ inline HGDIOBJ WINAPI get_stock_object(int index) {
     } else return nullptr;
     return table[index]=add(std::move(o));
 }
+inline HFONT WINAPI create_font_a(int h,int w,int esc,int ori,int weight,DWORD italic,DWORD underline,DWORD strike,DWORD charset,DWORD outPrec,DWORD clipPrec,DWORD quality,DWORD pitch,LPCSTR face) {
+    LOGFONTA f{};
+    f.lfHeight=h; f.lfWidth=w; f.lfEscapement=esc; f.lfOrientation=ori; f.lfWeight=weight;
+    f.lfItalic=BYTE(italic); f.lfUnderline=BYTE(underline); f.lfStrikeOut=BYTE(strike);
+    f.lfCharSet=BYTE(charset); f.lfOutPrecision=BYTE(outPrec); f.lfClipPrecision=BYTE(clipPrec);
+    f.lfQuality=BYTE(quality); f.lfPitchAndFamily=BYTE(pitch);
+    if(face) { size_t n=strnlen(face,LF_FACESIZE-1); memcpy(f.lfFaceName,face,n); f.lfFaceName[n]='\0'; }
+    return create_font_indirect_a(&f);
+}
+inline BOOL WINAPI get_text_metrics_a(HDC,void*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline BOOL WINAPI get_text_metrics_w(HDC,void*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline BOOL WINAPI get_text_extent_point_32a(HDC,LPCSTR,int,SIZE*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline BOOL WINAPI get_text_extent_point_32w(HDC,LPCWSTR,int,SIZE*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}   // no font rasterizer, as the A call

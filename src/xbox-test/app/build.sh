@@ -176,7 +176,7 @@ build_play_tls() {
   local stamp_file="$out/obj/play-tls.stamp"
   local stamp slot ok=1
   stamp=$({ sha256sum ../uwph/host/tls_carrier.cpp "$CB/scripts/build.sh" "$CB/include/msvc-compat.h"; printf '%s\n' "$clang_ver"; } | sha256sum | awk '{print $1}')
-  for slot in $(seq -w 0 15); do
+  for slot in $(seq -w 0 47); do
     if [ ! -s "$out/layout/play-tls-$slot.dll" ]; then ok=0; break; fi
   done
   if [ "$FORCE_REBUILD" != 1 ] && [ "$ok" = 1 ] && [ -f "$stamp_file" ] && [ "$(cat "$stamp_file")" = "$stamp" ]; then
@@ -185,7 +185,7 @@ build_play_tls() {
   rm -f "$stamp_file"
   UWP_OBJ_DIR="$out/carrier-00-obj" "$CB/scripts/build.sh" --uwp \
     --out "$out/layout/play-tls-00.dll" --link-arg /dll ../uwph/host/tls_carrier.cpp -- /MT /O2 /GS-
-  for slot in $(seq -w 1 15); do
+  for slot in $(seq -w 1 47); do
     cp "$out/layout/play-tls-00.dll" "$out/layout/play-tls-$slot.dll"
   done
   printf '%s\n' "$stamp" > "$stamp_file"
