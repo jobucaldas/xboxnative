@@ -36,6 +36,20 @@ int main(int argc, char** argv) {
     CHECK(!sysx_native::resolve("kernel32.dll", "_vsnprintf"));
     CHECK(!sysx_native::resolve("dbghelp.dll", "syminitialize"));
     CHECK(!sysx_native::resolve("dbghelp.dll", "SymEnumSymbols"));
+    {   // ntdll natives a guest dbghelp/wldap32 imports: the real exports, same results as ntdll.
+        struct Once { static ULONG NTAPI init(PVOID, PVOID parameter, PVOID*) { ++*static_cast<int*>(parameter); return TRUE; } };
+        auto run_once = api<LONG (NTAPI*)(PVOID, ULONG (NTAPI*)(PVOID, PVOID, PVOID*), PVOID, PVOID*)>("ntdll.dll", "RtlRunOnceExecuteOnce");
+        auto utf8 = api<LONG (NTAPI*)(PWSTR, ULONG, PULONG, const char*, ULONG)>("ntdll.dll", "RtlUTF8ToUnicodeN");
+        auto ipv4 = api<PWSTR (NTAPI*)(const void*, PWSTR)>("ntdll.dll", "RtlIpv4AddressToStringW");
+        CHECK(run_once && utf8 && ipv4);
+        PVOID once = nullptr; int runs = 0;
+        CHECK(run_once(&once, Once::init, &runs, nullptr) == 0 && run_once(&once, Once::init, &runs, nullptr) == 0 && runs == 1);
+        WCHAR text[8] = {}; ULONG bytes = 0;
+        CHECK(utf8(text, sizeof text, &bytes, "h\xC3\xA9", 3) == 0 && bytes == 4 && !wcscmp(text, L"h\u00E9"));
+        const unsigned char address[4] = {192, 168, 1, 2}; WCHAR dotted[16] = {};
+        CHECK(ipv4(address, dotted) == dotted + 11 && !wcscmp(dotted, L"192.168.1.2"));
+        CHECK(sysx_native::resolve("ntdll.dll", "EtwEventWrite") && sysx_native::resolve("ntdll.dll", "RtlIpv6AddressToStringW"));
+    }
 #ifdef SYSX_NATIVE_TEST
     sysx_native::proc_resolver = hide_one_export;
     CHECK(!sysx_native::resolve("dbghelp.dll", "SymLoadModuleEx"));

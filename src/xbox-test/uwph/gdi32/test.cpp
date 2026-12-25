@@ -278,6 +278,19 @@ int main() {
 
         CHECK(gdi32_core::delete_dc(dc) && gdi32_core::delete_dc(disp) && w_delete_dc(wdc));
     }
+    {   // SetMapMode/GetMapMode: default MM_TEXT, previous mode returned, bad mode or DC refused.
+        auto set_map_mode = reinterpret_cast<decltype(&::SetMapMode)>(gdi32_core::resolve("gdi32.dll", "SetMapMode"));
+        auto get_map_mode = reinterpret_cast<decltype(&::GetMapMode)>(gdi32_core::resolve("gdi32.dll", "GetMapMode"));
+        CHECK(set_map_mode && get_map_mode);
+        HDC dc = gdi32_core::create_compatible_dc(nullptr);
+        CHECK(dc && get_map_mode(dc) == MM_TEXT);
+        CHECK(set_map_mode(dc, MM_ANISOTROPIC) == MM_TEXT && get_map_mode(dc) == MM_ANISOTROPIC);
+        SetLastError(0); CHECK(set_map_mode(dc, 0) == 0 && GetLastError() == 0);   // Wine: bad mode fails, last error untouched
+        SetLastError(0); CHECK(set_map_mode(dc, MM_ANISOTROPIC + 1) == 0 && GetLastError() == 0);
+        CHECK(get_map_mode(dc) == MM_ANISOTROPIC);
+        SetLastError(0); CHECK(set_map_mode(nullptr, MM_TEXT) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
+        CHECK(gdi32_core::delete_dc(dc));
+    }
     {   // CreatePen + LOGPEN GetObject + SelectObject + Wine differential.
         auto create_pen = reinterpret_cast<decltype(&::CreatePen)>(gdi32_core::resolve("gdi32.dll", "CreatePen"));
         auto w_create_pen = fn_cast<decltype(&::CreatePen)>(GetProcAddress(oracle, "CreatePen"));

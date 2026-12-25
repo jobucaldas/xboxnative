@@ -28,6 +28,7 @@ constexpr UINT kGdiError = 0xFFFFFFFFu;
 constexpr UINT kGgoGlyphIndex = 0x80, kGgoUnhinted = 0x100;
 constexpr UINT kTaLeft = 0;
 constexpr int kBlackOnWhite = 1, kMaxStretchMode = 4;   // BLACKONWHITE..HALFTONE (STRETCH_* share 1..4)
+constexpr int kMmText = 1, kMmAnisotropic = 8;          // MM_TEXT (default) .. MM_ANISOTROPIC (MM_MIN..MM_MAX)
 constexpr int kPsSolid = 0, kPsNull = 5, kPsInsideFrame = 6;
 
 enum class Kind { Bitmap, Brush, Font, Region, Pen, MemoryDc, DisplayDc };
@@ -47,7 +48,8 @@ struct Object {
     COLORREF bkColor=RGB(255,255,255),textColor=RGB(0,0,0);
     UINT textAlign=kTaLeft;
     int stretchMode=kBlackOnWhite;
-    int selections=0;                 // bitmap selected into a DC
+    int mapMode=kMmText;
+    int selections=0;                // bitmap selected into a DC
 };
 inline std::recursive_mutex objectsM;
 inline std::map<void*,std::unique_ptr<Object>> objects;
@@ -236,6 +238,20 @@ inline int WINAPI set_stretch_blt_mode(HDC dc,int mode) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto d=dc_obj(dc);if(!d)return 0;
     int old=d->stretchMode;d->stretchMode=mode;return old;
+}
+// The mode is state only: drawing in this registry stays in device units (MM_TEXT), as no
+// window/viewport transform is modeled. Returns the previous mode; 0 on a bad DC (ERROR_INVALID_HANDLE)
+// or mode (Wine leaves the last error untouched for that).
+inline int WINAPI set_map_mode(HDC dc,int mode) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return 0;}
+    if(mode<kMmText||mode>kMmAnisotropic)return 0;
+    int old=d->mapMode;d->mapMode=mode;return old;
+}
+inline int WINAPI get_map_mode(HDC dc) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return 0;}
+    return d->mapMode;
 }
 inline BOOL WINAPI delete_object(HGDIOBJ h) {
     std::lock_guard<std::recursive_mutex> l(objectsM);

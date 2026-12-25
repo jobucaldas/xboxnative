@@ -105,6 +105,8 @@ inline uintptr_t resolve(const char* dll, const char* name, DeviceCaps device_ca
         {"SetPixel", reinterpret_cast<uintptr_t>(&set_pixel)},
         {"GetPixel", reinterpret_cast<uintptr_t>(&get_pixel)},
         {"SetStretchBltMode", reinterpret_cast<uintptr_t>(&set_stretch_blt_mode)},
+        {"SetMapMode", reinterpret_cast<uintptr_t>(&set_map_mode)},
+        {"GetMapMode", reinterpret_cast<uintptr_t>(&get_map_mode)},
         {"BitBlt", reinterpret_cast<uintptr_t>(&bit_blt)},
         {"StretchBlt", reinterpret_cast<uintptr_t>(&stretch_blt)},
         {"Rectangle", reinterpret_cast<uintptr_t>(&rectangle)},

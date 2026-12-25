@@ -40,6 +40,18 @@ inline constexpr struct { const char* dll; const char* symbol; } allowed[] = {
         {"ntdll.dll", "RtlGetVersion"},
         {"ntdll.dll", "RtlVerifyVersionInfo"},
         {"ntdll.dll", "VerSetConditionMask"},   // pure: builds RtlVerifyVersionInfo's mask
+        // Imports of guest-shipped dbghelp/wldap32-style DLLs: the real ntdll's own
+        // once-init, string conversion, ETW and product-type exports. None takes a guest
+        // handle; the OS validates sizes, null pointers and the NTSTATUS it returns.
+        {"ntdll.dll", "RtlRunOnceExecuteOnce"},
+        {"ntdll.dll", "RtlUTF8ToUnicodeN"},
+        {"ntdll.dll", "RtlInitUnicodeString"},
+        {"ntdll.dll", "RtlIpv4AddressToStringW"},
+        {"ntdll.dll", "RtlIpv6AddressToStringW"},
+        {"ntdll.dll", "RtlGetNtProductType"},
+        {"ntdll.dll", "EtwEventRegister"},
+        {"ntdll.dll", "EtwEventWrite"},
+        {"ntdll.dll", "EtwEventUnregister"},
         // Rust std (Fields of Mistria): file/pipe I/O through the native layer.
         {"ntdll.dll", "NtCreateNamedPipeFile"},
         {"ntdll.dll", "NtOpenFile"},

@@ -1,6 +1,6 @@
 # sysx native routes
 
-`native.h` permits only a closed list of named exports: dbghelp (six serve gbe_fork, the Steam API provider for owned games; eight more serve crash reporters), WinINet, `powrprof.dll!CallNtPowerInformation` and `normaliz.dll!IdnToAscii`, plus ntdll's C runtime subset. It loads the real
+`native.h` permits only a closed list of named exports: dbghelp (six serve gbe_fork, the Steam API provider for owned games; eight more serve crash reporters), WinINet, `powrprof.dll!CallNtPowerInformation` and `normaliz.dll!IdnToAscii`, plus ntdll's C runtime subset and a few ntdll natives (`RtlRunOnceExecuteOnce`, `RtlUTF8ToUnicodeN`, `RtlInitUnicodeString`, `RtlIpv4/6AddressToStringW`, `RtlGetNtProductType`, `EtwEventRegister/Write/Unregister`) that guest-shipped dbghelp/wldap32 copies import. It loads the real
 System32 DLL and returns its exact export. Missing libraries or exports remain
 unresolved, so Play's existing missing-import trap reports them. There is no
 manufactured success, broad DLL forwarding, relaxed TLS validation, guest DLL

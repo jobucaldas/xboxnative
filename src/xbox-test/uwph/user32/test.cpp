@@ -408,6 +408,7 @@ extern "C" DWORD WINAPI u32c_entry(){
  ATOM a=RegisterClassExW(&wc);check(a!=0);
  check(!RegisterClassExW(&wc)&&GetLastError()==ERROR_CLASS_ALREADY_EXISTS);
  WNDCLASSEXW info={};info.cbSize=sizeof(info);check(GetClassInfoExW(0,L"u32cclass",&info)&&info.cbWndExtra==16&&info.lpfnWndProc==proc);
+ {HWND edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD,0,0,8,8,0,0,0,0);check(edit&&DestroyWindow(edit));check(GetClassInfoExW(0,L"Button",&info)&&(info.style&CS_GLOBALCLASS));SetLastError(0);check(!CreateWindowExW(0,L"u32cnoclass",L"",0,0,0,1,1,0,0,0,0)&&GetLastError()==ERROR_CANNOT_FIND_WND_CLASS);} // predefined system classes exist
  HWND h=CreateWindowExW(0,MAKEINTATOM(a),L"first",WS_VISIBLE,23,47,320,240,0,0,0,(void*)0x12345678);
  check(h&&created==1);check(GetWindowLongPtrW(h,GWLP_USERDATA)==(LONG_PTR)0x1234567887654321ULL);
  check(SetWindowLongPtrW(h,GWLP_USERDATA,7)==(LONG_PTR)0x1234567887654321ULL);check(GetWindowLongPtrW(h,GWLP_USERDATA)==7);
