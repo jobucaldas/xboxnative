@@ -10,6 +10,7 @@
 // page before fetching, runs the host handler against the guest stack, then
 // performs the callee-side return.
 #pragma once
+#include <chrono>
 #include <cstdlib>
 #include <deque>
 #include <functional>
@@ -101,6 +102,31 @@ struct Cpu {
     bool unhandled_filter_active = false;
     bool in_seh_handler() const { return !seh_frames.empty() && depth > seh_frames.back().depth; }
     bool trace_fault_context = false;
+    // PE32 lifecycle heartbeat, only while trace_fault_context is set. The dispatch
+    // loop checks the clock every 1<<20 instructions and emits at most every 5 s;
+    // blocking waits of 500 ms or more check it too. Null diag = silent.
+    std::function<void(const std::string&)> diag;
+    const char* phase = "load";                    // load | dllmains | entry
+    const Thunk* last_import = nullptr;            // last host call while tracing
+    uint64_t next_heartbeat_insns = 1ull << 20;
+    bool heartbeat_seen = false;
+    std::chrono::steady_clock::time_point last_heartbeat{};
+    void heartbeat_due() {
+        auto now = std::chrono::steady_clock::now();
+        if (heartbeat_seen && now - last_heartbeat < std::chrono::seconds(5)) return;
+        heartbeat_seen = true; last_heartbeat = now;
+        if (!diag) return;
+        std::string last = last_import ? last_import->dll + "!" + last_import->name : std::string("none");
+        if (last.size() > 160) last.resize(160);
+        char b[320];
+        snprintf(b, sizeof b, "PE32 heartbeat: phase=%s insns=%llu eip=0x%08x translated=%llu interpreted=%llu last_import=%s",
+                 phase, (unsigned long long)executed, eip, (unsigned long long)translated_blocks,
+                 (unsigned long long)interpreted_blocks, last.c_str());
+        diag(b);
+    }
+    void wait_heartbeat(uint32_t timeout_ms) {
+        if (trace_fault_context && timeout_ms != 0xffffffffu && timeout_ms >= 500) heartbeat_due();
+    }
     std::function<std::string(uint32_t)> format_eip;
     std::array<uint32_t, 12> recent_eip{};
     unsigned recent_next = 0, recent_count = 0;
@@ -326,6 +352,7 @@ struct Cpu {
             fpu = state.fpu; state_live = false; state_xmm_live = false;
         };
         while (!exited && eip != stop) {
+            if (trace_fault_context && executed >= next_heartbeat_insns) { next_heartbeat_insns = executed + (1ull << 20); heartbeat_due(); }
             if (dbt_enabled && eip != thunks.sentinel() && !thunks.at(eip)) {
                 auto unsupported_it = dbt_unsupported.find(eip);
                 if (unsupported_it != dbt_unsupported.end()) {
@@ -1796,6 +1823,7 @@ struct Cpu {
     }
     void host_call(const Thunk& t) {
         mem.fault_eip = eip;
+        if (trace_fault_context) last_import = &t;
         uint32_t ret = mem.r32(reg[ESP]);
         // Copy the callable out before invoking: the handler may add thunks to
         // the table (a COM proxy created inside a guest callback builds its

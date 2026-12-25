@@ -840,6 +840,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         r.dbt_reason = !mem.base() ? "Memory::base()==nullptr" : dbt_requested ? "LocalState\\x86dbt.txt" : dbt_env_requested ? "X86_DBT=1" : "not-requested";
         cpu.limit = instruction_limit;
         cpu.trace_fault_context = trace_fault_context;
+        cpu.diag = host.diag;
         cpu.format_eip = [&guest, &img](uint32_t eip) {
             for (const auto& module : guest.modules) {
                 if (module.first == "__top__") continue;  // loader sentinel; the exe is also registered under its own name
@@ -895,6 +896,12 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         }
         // DllMain(DLL_PROCESS_ATTACH) for every loaded guest DLL, in load
         // order — after the thunk page and TEB/PEB exist, before the entry.
+        cpu.phase = "dllmains";
+        if (cpu.diag) {
+            char m[96];
+            snprintf(m, sizeof m, "PE32 phase=dllmains count=%zu", guest.dll_order.size());
+            cpu.diag(m);
+        }
         try { guest.run_dll_mains(cpu, 1); } catch (const Fault& f) {
             if (!cpu.exited) { record_fault(f); r.instructions = cpu.executed;
                 r.translated_blocks = cpu.translated_blocks; r.interpreted_blocks = cpu.interpreted_blocks;
@@ -904,6 +911,13 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         // process-attach callback, then its entry point.
         guest.sync_ldr();  // the attached DLLs now carry LDRP_PROCESS_ATTACH_CALLED
         if (on_loaded) on_loaded(r);
+        cpu.phase = "entry";
+        if (cpu.diag) {
+            char m[160];
+            snprintf(m, sizeof m, "PE32 phase=entry base=0x%08x entry=0x%08x imports=%u bound=%u relocs=%u",
+                     r.base, r.entry, r.imports, r.bound, r.relocations);
+            cpu.diag(m);
+        }
         try {
             if (guest.tls_images.empty()) run_entry(cpu, img);
             else {

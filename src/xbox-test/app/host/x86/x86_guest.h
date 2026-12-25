@@ -567,6 +567,7 @@ struct Guest {
     // XAudio/DirectSound callbacks can wake a wait; mutexes and semaphores
     // remain synchronous guest-state checks.
     uint32_t sync_wait(Cpu& c, uint32_t h, uint32_t timeout) {
+        c.wait_heartbeat(timeout);
         auto it=sync_handles.find(h); if(it==sync_handles.end())return 0xffffffffu; auto& o=sync_objects[it->second];
         uint32_t tid=c.fs_base?c.mem.r32(c.fs_base+0x24):0u; if(!tid)tid=1u;
         if(o.kind==SyncKind::Event&&o.native_event&&native_event_backend_active()){
@@ -598,7 +599,7 @@ struct Guest {
         Clock::time_point deadline{};
         if(timeout!=0xffffffffu) deadline=Clock::now()+std::chrono::milliseconds(timeout);
         if(validate_only&&!count)return 0u;
-        if(!validate_only)run_pending_threads(c);
+        if(!validate_only){run_pending_threads(c);c.wait_heartbeat(timeout);}
         if(!count){
             if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
             sleep_until(deadline);
@@ -2705,7 +2706,7 @@ inline void Guest::register_all() {
     // part of the caller's interval while it runs (Bugbot 4561794148).
     auto guest_sleep = [this](Cpu& c) -> uint32_t {
         uint32_t timeout=c.arg(0); auto deadline=Clock::now()+std::chrono::milliseconds(timeout);
-        run_pending_threads(c); if(timeout) sleep_until(deadline); run_pending_threads(c); return 0;  // the second run fires timers due during the sleep
+        run_pending_threads(c); c.wait_heartbeat(timeout); if(timeout) sleep_until(deadline); run_pending_threads(c); return 0;  // the second run fires timers due during the sleep
     };
     reg.add("kernel32.dll", "Sleep", Conv::Stdcall, 1, guest_sleep);
     reg.add("kernel32.dll", "SleepEx", Conv::Stdcall, 2, [guest_sleep](Cpu& c) -> uint32_t {
@@ -2752,6 +2753,7 @@ inline void Guest::register_all() {
     // This process is alive and never signals: a wait on it times out; an infinite one cannot complete (fail closed).
     auto wait_self=[this](Cpu& c,uint32_t timeout,Clock::time_point deadline)->uint32_t{
         if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: infinite wait on this process");
+        c.wait_heartbeat(timeout);
         if(timeout)sleep_until(deadline);
         return 258u; };
     reg.add("kernel32.dll", "WaitForSingleObject", Conv::Stdcall, 2, [this,wait_self](Cpu& c) -> uint32_t {
