@@ -681,6 +681,7 @@ grep -q 'PRUN D3D11 adapter vendor=0x' "$out/d3d11-diag.log"
 # rejects are logged once per distinct call. (Exit code 42 = every step passed.)
 grep -q 'PRUN EVENT guest D3D12CreateDevice request adapter=default minimum=0xb000 iid=189819f1-1db6-4b57-be54-1821339b85f7' "$out/d3d12-diag.log"
 grep -q 'PRUN EVENT guest D3D12CreateDevice returned hr=0x00000000 device=' "$out/d3d12-diag.log"
+grep -q 'PLAY-D3D12 ordinal exports match named routes' "$out/d3d12-diag.log"
 grep -q 'PRUN D3D12 diagnostics on: failed D3D12 create/query/submit calls are logged once' "$out/d3d12-diag.log"
 grep -q 'PRUN D3D12 CheckFeatureSupport feature=7(SHADER_MODEL) size=4 highest=0x' "$out/d3d12-diag.log"
 grep -q 'PRUN D3D12 CreateCommittedResource hr=0x[0-9a-f]* heap=default .*fmt=0(UNKNOWN) 64x64 ' "$out/d3d12-diag.log"

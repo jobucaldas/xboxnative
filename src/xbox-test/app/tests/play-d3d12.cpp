@@ -415,6 +415,12 @@ DWORD d3d12_entry() {
     HMODULE d3d12Module=GetModuleHandleW(L"d3d12.dll");
     auto getInterface=d3d12Module
         ?(PFN_D3D12GetInterface)GetProcAddress(d3d12Module,"D3D12GetInterface"):nullptr;
+    // The SDK's d3d12.lib imports D3D12CreateDevice and D3D12GetDebugInterface
+    // by ordinal (101, 102): those lookups must reach the same routes as the names.
+    OutputDebugStringA(d3d12Module&&
+        GetProcAddress(d3d12Module,MAKEINTRESOURCEA(101))==GetProcAddress(d3d12Module,"D3D12CreateDevice")&&
+        GetProcAddress(d3d12Module,MAKEINTRESOURCEA(102))==GetProcAddress(d3d12Module,"D3D12GetDebugInterface")
+        ?"PLAY-D3D12 ordinal exports match named routes\n":"PLAY-D3D12 ordinal exports differ from named routes\n");
     if(getInterface) {
         FixtureD3D12DeviceFactory* deviceFactory=nullptr;
         HRESULT fhr=getInterface(fixture_d3d12::deviceFactoryClsid,

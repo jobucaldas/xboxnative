@@ -2661,6 +2661,11 @@ static uintptr_t resolve(const char* dll,const char* name,WORD ordinal) {
     // D3D12: the device entry point and the helpers a D3D12 guest imports. Every
     // other d3d12.dll export (layered device, GetBehaviorValue) falls through to
     // the system route in mlp, which loads the console's own d3d12.dll.
+    // The SDK's d3d12.lib imports the first two by ordinal (101, 102), so a guest
+    // linked against it asks for them with no name; without this it would reach
+    // the native exports and bypass the hooks below.
+    if(key=="d3d12.dll" && !name && ordinal==101) name="D3D12CreateDevice";
+    if(key=="d3d12.dll" && !name && ordinal==102) name="D3D12GetDebugInterface";
     if(key=="d3d12.dll" && name) {
         if(!strcmp(name,"D3D12CreateDevice")) {record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return (uintptr_t)&createD3D12Device;}
         if(!strcmp(name,"D3D12GetDebugInterface")) {record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return (uintptr_t)&d3d12GetDebugInterface;}
