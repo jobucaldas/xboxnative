@@ -58,6 +58,7 @@ template<size_t... N> static auto stubs(std::index_sequence<N...>) {
 }
 static const auto stub_functions=stubs(std::make_index_sequence<2048>{});
 static uintptr_t asset_export(wxl::Image& image, const char* name, WORD ordinal) {
+    if(image.ilOnlyPe32) return 0;
     auto nt=(IMAGE_NT_HEADERS64*)(image.base+((IMAGE_DOS_HEADER*)image.base)->e_lfanew);
     auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if(!dir.Size || !image.valid(dir.VirtualAddress,dir.Size) || dir.Size<sizeof(IMAGE_EXPORT_DIRECTORY)) return 0;

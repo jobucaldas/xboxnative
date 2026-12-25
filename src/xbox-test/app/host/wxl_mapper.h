@@ -5,6 +5,7 @@
 #include <intrin.h>
 #include "../../shared/wine_load_config.h"
 #include "../../shared/msvc_load_config.h"
+#include "../../shared/pe_layout.h"
 #include <bcrypt.h>
 #ifdef _MSC_VER
 #pragma comment(lib, "bcrypt.lib")
@@ -114,6 +115,9 @@ struct Image {
     Log log = nullptr;
     DWORD entry = 0;
     bool dll = false;
+    // IL-only AnyCPU PE32 CLR assembly mapped as inert data: PE32 headers, so the
+    // PE32+ readers below must not touch it, and no x86 entry or TLS ever runs.
+    bool ilOnlyPe32 = false;
     Carrier carrier;
     DWORD carrierNativeIndex = TLS_OUT_OF_INDEXES;
     DWORD tlsKey = TLS_OUT_OF_INDEXES;
@@ -149,6 +153,7 @@ struct Image {
         }
     }
     uintptr_t symbol(const char* name) const {
+        if (ilOnlyPe32) return 0;
         auto nt=(IMAGE_NT_HEADERS64*)(base+((IMAGE_DOS_HEADER*)base)->e_lfanew);
         auto d=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
         if (!valid(d.VirtualAddress,d.Size) || d.Size<sizeof(IMAGE_EXPORT_DIRECTORY)) return 0;
@@ -396,6 +401,28 @@ inline bool prepareUnwind(Image& image, Log log) {
     }
     return true;
 }
+// Maps an IL-only AnyCPU PE32 CLR assembly (pe_layout::parseIlOnlyPe32 validates
+// it) as inert, never-executable data for CoreCLR to read. Imports, relocations,
+// TLS, unwind and the x86 entry stub are deliberately not processed.
+inline bool loadIlOnlyPe32(Image& image, const std::vector<BYTE>& file, Log log) {
+    auto fail=[&](const std::string& why) { log(("WXL FAIL PE32 CLR assembly: "+why).c_str()); return false; };
+    pe_layout::IlOnlyPe32 plan;
+    if(auto why=pe_layout::parseIlOnlyPe32(file.data(),file.size(),512u*1024*1024,plan); !why.empty()) return fail(why);
+    if(image.base) return fail("Image already allocated");
+    auto& h=plan.header;
+    auto base=(BYTE*)VirtualAllocFromApp(nullptr,h.imageSize,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE);
+    if(!base) return fail("RW allocation");
+    image.base=base; image.log=log; image.size=h.imageSize;
+    image.entry=0; image.dll=true; image.ilOnlyPe32=true;
+    memcpy(base,file.data(),h.headers);
+    for(auto& s:plan.sections) if(s.rawSize) memcpy(base+s.rva,file.data()+s.rawPointer,s.rawSize);
+    if(!image.protect(0,image.size,PAGE_NOACCESS,log) || !image.protect(0,pages(h.headers),PAGE_READONLY,log)) return false;
+    static const DWORD access[]={PAGE_NOACCESS,PAGE_READONLY,PAGE_READWRITE};
+    for(auto& s:plan.sections)
+        if(!image.protect(s.rva,pages(std::max(s.virtualSize,s.rawSize)),access[pe_layout::ilOnlyAccess(s.characteristics)],log)) return false;
+    log("MLP mapped: IL-only PE32 CLR assembly as inert non-executable data; imports, relocations, TLS and entry NOT processed");
+    return true;
+}
 inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={}, Resolver resolve=nullptr, bool mapped=false, LoadConfig config=LoadConfig::reject) {
     logger = log;
     auto fail = [&](const char* why) { log(why); return false; };
@@ -404,6 +431,7 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
     if (len < sizeof(IMAGE_DOS_HEADER) || len > (mapped ? 256 : 16)*1024*1024) { fclose(f); return fail("WXL FAIL file size"); }
     std::vector<BYTE> file(len); bool read = fread(file.data(),1,len,f)==size_t(len); fclose(f);
     if (!read) return fail("WXL FAIL read");
+    if (mapped && pe_layout::isPe32(file.data(),file.size())) return loadIlOnlyPe32(image,file,log);
     auto dos = (const IMAGE_DOS_HEADER*)file.data();
     if (dos->e_magic!=IMAGE_DOS_SIGNATURE || dos->e_lfanew<0 || !range(dos->e_lfanew,sizeof(IMAGE_NT_HEADERS64),file.size())) return fail("WXL FAIL DOS header");
     auto nt = (const IMAGE_NT_HEADERS64*)(file.data()+dos->e_lfanew);
@@ -411,15 +439,10 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
     size_t secOff = size_t(dos->e_lfanew)+offsetof(IMAGE_NT_HEADERS64,OptionalHeader)+nt->FileHeader.SizeOfOptionalHeader;
     if (nt->Signature!=IMAGE_NT_SIGNATURE || nt->FileHeader.Machine!=IMAGE_FILE_MACHINE_AMD64 || h.Magic!=IMAGE_NT_OPTIONAL_HDR64_MAGIC || nt->FileHeader.SizeOfOptionalHeader!=sizeof h || h.NumberOfRvaAndSizes!=IMAGE_NUMBEROF_DIRECTORY_ENTRIES || !nt->FileHeader.NumberOfSections || !range(secOff,nt->FileHeader.NumberOfSections*sizeof(IMAGE_SECTION_HEADER),file.size())) return fail("WXL FAIL NT header");
     char layout[192];
-    if(h.SectionAlignment!=4096) snprintf(layout,sizeof layout,"WXL FAIL image layout: SectionAlignment 0x%lx != 0x1000",h.SectionAlignment);
-    else if(!h.SizeOfImage) snprintf(layout,sizeof layout,"WXL FAIL image layout: SizeOfImage is zero");
-    else if(h.SizeOfImage>(mapped?512u:32u)*1024*1024) snprintf(layout,sizeof layout,"WXL FAIL image layout: SizeOfImage 0x%lx exceeds limit 0x%x",h.SizeOfImage,(mapped?512u:32u)*1024*1024);
-    else if(h.SizeOfImage%4096) snprintf(layout,sizeof layout,"WXL FAIL image layout: SizeOfImage 0x%lx not 0x1000-aligned",h.SizeOfImage);
-    else if(h.SizeOfHeaders<secOff+nt->FileHeader.NumberOfSections*sizeof(IMAGE_SECTION_HEADER)) snprintf(layout,sizeof layout,"WXL FAIL image layout: SizeOfHeaders 0x%lx < section table end 0x%zx",h.SizeOfHeaders,secOff+nt->FileHeader.NumberOfSections*sizeof(IMAGE_SECTION_HEADER));
-    else if(h.SizeOfHeaders>file.size()) snprintf(layout,sizeof layout,"WXL FAIL image layout: SizeOfHeaders 0x%lx > file size 0x%zx",h.SizeOfHeaders,file.size());
-    else if(pages(h.SizeOfHeaders)>h.SizeOfImage) snprintf(layout,sizeof layout,"WXL FAIL image layout: headers pages 0x%zx > SizeOfImage 0x%lx",pages(h.SizeOfHeaders),h.SizeOfImage);
-    else layout[0]=0;
-    if(layout[0]) return fail(layout);
+    // SectionAlignment may be any power of two >= 0x1000 (managed images use 0x2000).
+    const pe_layout::Header layoutHeader{h.SectionAlignment,h.SizeOfImage,h.SizeOfHeaders,(mapped?512u:32u)*1024*1024,
+        secOff+nt->FileHeader.NumberOfSections*sizeof(IMAGE_SECTION_HEADER),file.size()};
+    if(auto why=pe_layout::checkHeader(layoutHeader); !why.empty()) return fail(("WXL FAIL image layout: "+why).c_str());
     for (unsigned d : {IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT, IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR})
         if(!mapped && h.DataDirectory[d].Size &&
            (d!=IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT || config!=LoadConfig::inert_wine)) {
@@ -461,29 +484,32 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
     // A failed explicit allocation may be retried with a different policy.
     msvc_config::Plan msvcPlan;
     size_t configStart=0, configEnd=0;
-    size_t end=pages(h.SizeOfHeaders); bool entryCode=false, anyExecSection=false;
+    uint64_t end=pe_layout::firstSectionEnd(layoutHeader); bool entryCode=false, anyExecSection=false;
+    std::vector<pe_layout::Section> layoutSections;
     for (unsigned i=0;i<nt->FileHeader.NumberOfSections;i++) {
-        auto s=sections[i]; size_t n=std::max(s.Misc.VirtualSize,s.SizeOfRawData); char sectionError[208];
+        auto s=sections[i]; size_t n=std::max(s.Misc.VirtualSize,s.SizeOfRawData);
         // MSVC /INCREMENTAL emits an unbacked .textbss section marked RWX; in
         // Play mode map it non-executable (preserving W^X) and never allow an
         // entry point inside it. Backed or other RWX sections stay rejected.
         const bool unbackedTextBss = mapped && !memcmp(s.Name,".textbss",8) && !s.SizeOfRawData && !s.PointerToRawData;
-        if(!n) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' has zero virtual/raw size",i,s.Name);
-        else if(s.VirtualAddress%4096) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' RVA 0x%lx not 0x1000-aligned",i,s.Name,s.VirtualAddress);
-        else if(s.VirtualAddress<end) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' RVA 0x%lx < prior end 0x%zx",i,s.Name,s.VirtualAddress,end);
-        else if(!range(s.VirtualAddress,pages(n),h.SizeOfImage)) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' RVA 0x%lx span 0x%zx past SizeOfImage 0x%lx",i,s.Name,s.VirtualAddress,pages(n),h.SizeOfImage);
-        else if(s.SizeOfRawData && !range(s.PointerToRawData,s.SizeOfRawData,file.size())) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' raw 0x%lx+0x%lx past EOF 0x%zx",i,s.Name,s.PointerToRawData,s.SizeOfRawData,file.size());
-        else if(!unbackedTextBss && (s.Characteristics&IMAGE_SCN_MEM_EXECUTE)&&(s.Characteristics&IMAGE_SCN_MEM_WRITE)) snprintf(sectionError,sizeof sectionError,"WXL FAIL section layout/permissions: section %u '%.8s' is writable and executable (characteristics 0x%lx)",i,s.Name,s.Characteristics);
-        else sectionError[0]=0;
-        if(sectionError[0]) return fail(sectionError);
-        end=s.VirtualAddress+pages(n);
+        pe_layout::Section checked{s.VirtualAddress,s.Misc.VirtualSize,s.PointerToRawData,s.SizeOfRawData,s.Characteristics};
+        memcpy(checked.name,s.Name,8);
+        if(auto why=pe_layout::checkSection(layoutHeader,checked,i,end,unbackedTextBss); !why.empty()) return fail(("WXL FAIL section layout/permissions: "+why).c_str());
+        layoutSections.push_back(checked);
         if(!unbackedTextBss && (s.Characteristics&IMAGE_SCN_MEM_EXECUTE)) {
             anyExecSection=true;
             if(h.AddressOfEntryPoint>=s.VirtualAddress && h.AddressOfEntryPoint-s.VirtualAddress<n) entryCode=true;
         }
     }
-    const bool dataOnlyDll = mapped && (nt->FileHeader.Characteristics&IMAGE_FILE_DLL) && !h.AddressOfEntryPoint && !anyExecSection;
-    if(!entryCode && !(mapped && (nt->FileHeader.Characteristics&IMAGE_FILE_DLL) && !h.AddressOfEntryPoint)) {
+    // An IL-only managed image has no native code: as the Windows loader does, the
+    // mapper needs neither an entry point nor relocations for it, DLL flag or not.
+    uint32_t corFlags=0;
+    auto com=h.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR];
+    const bool ilOnlyManaged = mapped && com.VirtualAddress && com.Size &&
+        pe_layout::readCorFlags(file.data(),file.size(),layoutSections,com.VirtualAddress,com.Size,corFlags).empty() &&
+        pe_layout::ilOnlyError(corFlags).empty();
+    const bool dataOnlyDll = mapped && (((nt->FileHeader.Characteristics&IMAGE_FILE_DLL) && !anyExecSection) || ilOnlyManaged) && !h.AddressOfEntryPoint;
+    if(!entryCode && !(mapped && ((nt->FileHeader.Characteristics&IMAGE_FILE_DLL) || ilOnlyManaged) && !h.AddressOfEntryPoint)) {
         char why[160]; snprintf(why,sizeof why,"WXL FAIL entry outside code: AddressOfEntryPoint 0x%08lx is not inside an executable section",h.AddressOfEntryPoint); return fail(why);
     }
     if (explicitMsvc) {
