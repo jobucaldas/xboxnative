@@ -13,6 +13,7 @@ static HMODULE WINAPI hostPackaged(LPCWSTR name,DWORD) {
 #define VirtualProtectFromApp hostProtect
 #define LoadPackagedLibrary hostPackaged
 #define PLAY_SLOT0_PROVIDER
+#define PLAY_RUNNER_OFFDEVICE_X86_STEAM
 #include "../main.cpp"
 
 extern "C" int play_runner_pe32(const wchar_t* stateRoot,const wchar_t* gameRoot,const wchar_t* exe,unsigned long* exitCode) {
@@ -24,6 +25,8 @@ extern "C" int play_runner_pe32(const wchar_t* stateRoot,const wchar_t* gameRoot
     regb::init(g_dir,lp_sink);
     LpCtx context;
     context.root=gameRoot;context.installRoot=gameRoot;context.cwd=gameRoot;
+    wchar_t cwd[1024];DWORD cwdLength=GetEnvironmentVariableW(L"PRUN_GAME_CWD",cwd,1024);
+    if(cwdLength&&cwdLength<1024)context.cwd.assign(cwd,cwdLength);
     wchar_t appid[32];DWORD appidLength=GetEnvironmentVariableW(L"PRUN_GAME_APPID",appid,32);
     if(appidLength&&appidLength<32)context.appid=uint32_t(_wtoi(appid));
     context.names.push_back(exe);context.gen=1;

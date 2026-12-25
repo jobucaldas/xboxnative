@@ -60,6 +60,7 @@ if donors_cached; then
   exit 0
 fi
 mkdir -p "$work" "$out" "$out/runtime" "$out/runtime/x86" "$out/graphics"
+out=$(cd "$out" && pwd)
 rm -f "$out"/.stamp "$out"/*.dll "$out"/SHA256SUMS "$out"/SOURCE.txt "$out"/runtime/*.dll "$out"/runtime/SHA256SUMS "$out"/runtime/x86/*.dll "$out"/runtime/x86/SHA256SUMS "$out"/graphics/*.dll "$out"/graphics/SHA256SUMS   # never leave DLLs from an older pin next to new labels
 if [[ ! -f $tar ]]; then curl -fsSL -o "$tar.part" "$url"; mv "$tar.part" "$tar"; fi
 echo "$sha  $tar" | sha256sum -c - >/dev/null || { echo "SHA-256 mismatch for $tar; deleting" >&2; rm -f "$tar"; exit 1; }
