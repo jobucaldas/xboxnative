@@ -64,17 +64,16 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
     x86::DllSource siblingSource=[&](const std::string& name) {
         const std::string rel=x86::app_local_dll_path(name);
         if(rel.empty())return std::vector<uint8_t>{};
-        // Confine to the app root: no component of a nested path may be a reparse point.
+        // Confine to the app root: no component of the path (a bare name is one component) may be a reparse point.
         std::wstring path=exe_dir;
-        const bool nested=rel.find('/')!=std::string::npos;
-        for(size_t at=0;nested&&at<=rel.size();) {
+        for(size_t at=0;at<=rel.size();) {
             size_t end=rel.find('/',at); if(end==std::string::npos)end=rel.size();
             path+=L"\\"+std::wstring(rel.begin()+at,rel.begin()+end); at=end+1;
             WIN32_FILE_ATTRIBUTE_DATA attributes{};
             if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&attributes)||(attributes.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
                 return std::vector<uint8_t>{};
         }
-        auto bytes=nested?readPe32Dll(path):gameDlls(rel);
+        auto bytes=readPe32Dll(path);
         if(!bytes.empty()) donorOrigin(rel.c_str(),"game dir");
         return bytes;
     };
@@ -107,7 +106,9 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         log(summary.c_str());
     };
     auto configure=[&bindings,&exe_dir](x86::Host& host) {
-        for(wchar_t c:exe_dir)host.app_root+=char(c&0xff);
+        // UTF-8, as the guest-side path matching and utf8_to_utf16 expect; a char(c & 0xff) cast would corrupt non-ASCII directories.
+        const int utf8Bytes=WideCharToMultiByte(CP_UTF8,0,exe_dir.c_str(),int(exe_dir.size()),nullptr,0,nullptr,nullptr);
+        if(utf8Bytes>0){std::string root(size_t(utf8Bytes),'\0');WideCharToMultiByte(CP_UTF8,0,exe_dir.c_str(),int(exe_dir.size()),root.data(),utf8Bytes,nullptr,nullptr);host.app_root+=root;}
         while(!host.app_root.empty()&&(host.app_root.back()=='\\'||host.app_root.back()=='/'))host.app_root.pop_back();
         host.registry_call=[a=bindings.ansi,w=bindings.wide,close=bindings.close_key](x86::Host::RegistryCall& q) {
             auto key=reinterpret_cast<HKEY>(q.handle);

@@ -325,6 +325,20 @@ inline bool is_app_local_dll_blocked(const std::string& leaf) {
            lower.rfind("steamclient",0)==0||is_x86_runtime_dll(lower)||is_d3dx9_donor_dll(lower)||
            is_host_served_system_dll(lower);
 }
+// One file or directory name the Windows loader keeps as written: no trailing dot or
+// space (the loader strips them, so "x.dll " would name "x.dll"), no forbidden or
+// non-ASCII character, and no reserved device name. The device test drops trailing
+// spaces before the first dot, so "nul .dll" is NUL too.
+inline bool is_safe_dll_component(const std::string& part) {
+    if (part.empty()||part==".."||part.back()=='.'||part.back()==' ') return false;
+    for (unsigned char c:part) if (c<0x20||c>=0x7f||std::string("<>\"|?*:").find(char(c))!=std::string::npos) return false;
+    std::string stem=part.substr(0,part.find('.'));
+    while (!stem.empty()&&stem.back()==' ') stem.pop_back();
+    for (auto& c:stem) if (c>='A'&&c<='Z') c+=32;
+    if (stem=="con"||stem=="prn"||stem=="aux"||stem=="nul"||stem=="conin$"||stem=="conout$"||
+        ((stem.rfind("com",0)==0||stem.rfind("lpt",0)==0)&&stem.size()==4&&stem[3]>='1'&&stem[3]<='9')) return false;
+    return true;
+}
 // How a guest LoadLibrary/GetModuleHandle name relates to the app root.
 //   Bare     a plain file name (or a path whose only part is the file): looked up by file name.
 //   Nested   a path under the app root; `key` is its lowercase '/'-separated relative form ("platforms/qwindows.dll").
@@ -333,7 +347,11 @@ inline bool is_app_local_dll_blocked(const std::string& leaf) {
 struct DllPath { enum Kind { Bare, Nested, External, Rejected } kind; std::string key; };
 inline DllPath classify_dll_path(const std::string& requested, const std::string& app_root) {
     const DllPath rejected{DllPath::Rejected,{}};
-    if (requested.find_first_of("\\/")==std::string::npos) return {requested.find(':')==std::string::npos?DllPath::Bare:DllPath::Rejected,{}};
+    if (requested.find_first_of("\\/")==std::string::npos) {
+        if (requested.find(':')!=std::string::npos) return rejected;
+        if (!requested.empty()&&!is_safe_dll_component(requested)) return rejected;  // "" stays a plain not-found
+        return {DllPath::Bare,{}};
+    }
     auto norm=[](std::string s){ for(auto& c:s){ if(c=='/')c='\\'; else if(c>='A'&&c<='Z')c+=32; } return s; };
     std::string s=norm(requested), rest=s;
     if (s.rfind("\\\\",0)==0) return rejected;  // UNC and \\?\ device paths
@@ -350,11 +368,7 @@ inline DllPath classify_dll_path(const std::string& requested, const std::string
         size_t end=rest.find('\\',at); if(end==std::string::npos)end=rest.size();
         std::string part=rest.substr(at,end-at); at=end+1;
         if (part.empty()||part==".") continue;
-        if (part==".."||part.back()=='.'||part.back()==' ') return rejected;
-        for (unsigned char c:part) if (c<0x20||c>=0x7f||std::string("<>\"|?*:").find(char(c))!=std::string::npos) return rejected;
-        std::string stem=part.substr(0,part.find('.'));
-        if (stem=="con"||stem=="prn"||stem=="aux"||stem=="nul"||
-            ((stem.rfind("com",0)==0||stem.rfind("lpt",0)==0)&&stem.size()==4&&stem[3]>='1'&&stem[3]<='9')) return rejected;
+        if (!is_safe_dll_component(part)) return rejected;
         parts.push_back(part);
     }
     if (parts.empty()) return rejected;

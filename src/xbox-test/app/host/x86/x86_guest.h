@@ -1290,6 +1290,18 @@ struct Guest {
         if (path.kind == DllPath::Rejected) return {};
         return path.kind == DllPath::Nested ? path.key : module_key(requested);
     }
+    // The loaded nested module a bare file name answers to: the earliest loaded
+    // one whose file name is `name`, or dlls.end(). The loader hands a bare name
+    // to the first module that carries it, so a freed alias passes to the next.
+    std::map<std::string, Dll>::iterator nested_with_basename(const std::string& name) {
+        auto best = dlls.end();
+        for (auto d = dlls.begin(); d != dlls.end(); ++d) {
+            const size_t slash = d->first.rfind('/');
+            if (slash == std::string::npos || d->first.compare(slash + 1, std::string::npos, name) != 0) continue;
+            if (best == dlls.end() || d->second.map_index < best->second.map_index) best = d;
+        }
+        return best;
+    }
     uint32_t module_by_name(const std::string& name, ThunkTable& table) {
         std::string n = dll_key(name);
         if (n.empty()) { set_last_error(126); return 0; }
@@ -1297,6 +1309,10 @@ struct Guest {
         if (it != modules.end()) return it->second;
         auto d = dlls.find(n);
         if (d != dlls.end()) return d->second.image.base;
+        if (n.find('/') == std::string::npos) {
+            auto nested = nested_with_basename(n);
+            if (nested != dlls.end()) return nested->second.image.base;
+        }
         if (os_served(n)) return os_module_handle(n, table);
         set_last_error(126);  // ERROR_MOD_NOT_FOUND
         return 0;
@@ -1334,6 +1350,9 @@ struct Guest {
         if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         if (host.route_trace) host.route_trace("LoadLibrary " + lower);
         auto it = dlls.find(lower);
+        // A bare name answers to a loaded nested module of that file name, as on Windows:
+        // same base, one more reference, no second read from the host.
+        if (it == dlls.end() && lower.find('/') == std::string::npos) it = nested_with_basename(lower);
         if (it != dlls.end()) { it->second.refs++; sync_ldr(); return it->second.image.base; }
         if (os_served(lower)) return os_module_handle(lower, table);
         if (!dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
@@ -1460,13 +1479,22 @@ struct Guest {
             mem.unmap(base, size);
             // Keep slot indices stable; a NULL entry means the DLL is gone.
             std::replace(tls_images.begin(), tls_images.end(), &it->second.image, static_cast<Image*>(nullptr));
+            std::vector<std::string> bare_names;  // bare names this module answered to (its file name, or a nested basename)
             for (auto module = modules.begin(); module != modules.end();) {
-                if (module->second == base) module = modules.erase(module); else ++module;
+                if (module->second == base) {
+                    if (module->first.find('/') == std::string::npos) bare_names.push_back(module->first);
+                    module = modules.erase(module);
+                } else ++module;
             }
             dll_entries.erase(it->first);
             attached.erase(it->first);
             dll_order.erase(std::remove(dll_order.begin(), dll_order.end(), it->first), dll_order.end());
             dlls.erase(it);
+            // A bare name the freed module carried passes to the next loaded module of that file name.
+            for (const auto& name : bare_names) {
+                auto heir = nested_with_basename(name);
+                if (heir != dlls.end()) modules[name] = heir->second.image.base;
+            }
             sync_ldr();
             return true;
         }

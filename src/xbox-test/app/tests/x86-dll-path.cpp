@@ -52,6 +52,12 @@ int main() {
                             "sub\\foo.dll.", "sub\\foo.dll ", "con\\foo.dll", "sub\\NUL.dll", "sub\\com1.dll", "sub\\a*.dll",
                             "sub\\a?.dll", "sub\\a|b.dll", "sub\\caf\xc3\xa9.dll", "sub\\a\x01.dll", "sub\\", "C:\\Game\\"})
         CHECK(kind(bad) == DllPath::Rejected);
+    // Bare names get the same component rules: a trailing dot or space is stripped by Windows, reserved devices stay devices.
+    for (const char* bad : {"steam_api.dll ", "kernel32.dll. ", "ucrtbase.dll ", "kernel32.dll.", "con.dll", "nul.dll", "com1.dll",
+                            "LPT9.dll", "conin$.dll", "sub\\nul .dll"})
+        CHECK(kind(bad) == DllPath::Rejected);
+    CHECK(kind("nul") == DllPath::Rejected && kind("con") == DllPath::Rejected);
+    CHECK(kind("console.dll") == DllPath::Bare && kind("com10.dll") == DllPath::Bare && kind("nul2.dll") == DllPath::Bare);
     CHECK(kind("") == DllPath::Bare);  // an empty name keeps the old "not found" path
 
     // Host-side gate: only a nested or bare, allowed file name yields a path to read.
@@ -63,6 +69,11 @@ int main() {
     for (const char* bad : {"", "..\\foo.dll", "sub\\..\\..\\foo.dll", "a..dll", "C:\\Game\\foo.dll", "C:foo.dll", "foo.dll:s",
                             "\\\\srv\\share\\foo.dll", "sub\\foo.dll:s", ".\\foo.dll", "sub\\"})
         CHECK(app_local_dll_path(bad).empty());
+    // Trailing dot or space cannot slip past the blocked-name gate, and device names never reach a read.
+    for (const char* bad : {"steam_api.dll ", "kernel32.dll. ", "ucrtbase.dll ", "kernel32.dll.", "con.dll", "nul.dll", "com1.dll",
+                            "sub\\nul .dll", "platforms\\kernel32.dll "})
+        CHECK(app_local_dll_path(bad).empty());
+    CHECK(app_local_dll_path("platforms\\qwindows.dll.").empty());
     // Never shadow API sets, Steam, donors or host-served system modules, bare or nested.
     for (const char* leaf : {"api-ms-win-core-file-l1-1-0.dll", "ext-ms-win-ntuser-window-l1-1-0.dll", "steam_api.dll",
                              "steamclient.dll", "SteamClient64.dll", "steamclient_x.dll", "msvcr110.dll", "vcruntime140.dll",
@@ -81,7 +92,9 @@ int main() {
     std::vector<std::string> asked;
     guest.dll_source = [&](const std::string& name) {
         asked.push_back(name);
-        return name == "platforms/plug.dll" ? tiny_dll(0x30000000u) : std::vector<uint8_t>{};
+        if (name == "platforms/plug.dll") return tiny_dll(0x30000000u);
+        if (name == "other/plug.dll") return tiny_dll(0x30010000u);
+        return std::vector<uint8_t>{};
     };
     Cpu cpu(mem, table); cpu.reg[ESP] = 0x2f000; cpu.fs_base = 0x1000;
 
@@ -89,6 +102,8 @@ int main() {
     CHECK(guest.load_guest_dll(&cpu, "platforms\\..\\plug.dll", table) == 0 && guest.last_error() == 126);
     CHECK(guest.load_guest_dll(&cpu, "\\\\srv\\share\\plug.dll", table) == 0 && guest.last_error() == 126);
     CHECK(guest.load_guest_dll(&cpu, "platforms\\plug.dll:s", table) == 0 && guest.last_error() == 126);
+    for (const char* bad : {"steam_api.dll ", "kernel32.dll. ", "con.dll", "sub\\nul .dll"})
+        CHECK(guest.load_guest_dll(&cpu, bad, table) == 0 && guest.last_error() == 126);
     CHECK(asked.empty());                                                  // rejected before any source lookup
 
     const uint32_t base = guest.load_guest_dll(&cpu, "Platforms\\Plug.DLL", table);
@@ -103,12 +118,26 @@ int main() {
     CHECK(guest.load_guest_dll(&cpu, "C:\\Game\\platforms\\plug.dll", table) == base);  // same key: refcount, no second read
     CHECK(asked.size() == 1 && guest.dlls.at("platforms/plug.dll").refs == 2);
     CHECK(guest.module_paths.at("platforms/plug.dll") == "C:\\Game\\platforms\\plug.dll");
+    // A bare name answers to the nested module it names: same base, one more reference, no second read.
+    CHECK(guest.load_guest_dll(&cpu, "plug.dll", table) == base && asked.size() == 1 && guest.dlls.at("platforms/plug.dll").refs == 3);
 
-    CHECK(guest.free_library(cpu, base) && guest.module_by_name("platforms\\plug.dll", table) == base);  // 2 -> 1
+    CHECK(guest.free_library(cpu, base) && guest.module_by_name("platforms\\plug.dll", table) == base);  // 3 -> 2
+    CHECK(guest.free_library(cpu, base) && guest.module_by_name("plug.dll", table) == base);            // 2 -> 1
     CHECK(guest.free_library(cpu, base));                                                              // 1 -> unloaded
     CHECK(guest.module_by_name("platforms\\plug.dll", table) == 0);
     CHECK(guest.module_by_name("plug.dll", table) == 0);
     CHECK(guest.dlls.empty());
+
+    // Two nested modules share a file name: the bare name answers to the first loaded, and to the second once the first is freed.
+    const uint32_t first = guest.load_guest_dll(&cpu, "platforms\\plug.dll", table);
+    const uint32_t second = guest.load_guest_dll(&cpu, "other\\plug.dll", table);
+    CHECK(first == 0x30000000u && second == 0x30010000u);
+    CHECK(guest.module_by_name("plug.dll", table) == first);
+    CHECK(guest.free_library(cpu, first));
+    CHECK(guest.module_by_name("plug.dll", table) == second && guest.module_by_name("other\\plug.dll", table) == second);
+    CHECK(guest.load_guest_dll(&cpu, "plug.dll", table) == second && guest.dlls.at("other/plug.dll").refs == 2);
+    CHECK(guest.free_library(cpu, second) && guest.free_library(cpu, second));
+    CHECK(guest.dlls.empty() && guest.module_by_name("plug.dll", table) == 0);
 
     if (failures == 0) std::printf("X86-DLL-PATH PASS\n");
     return failures ? 1 : 0;
