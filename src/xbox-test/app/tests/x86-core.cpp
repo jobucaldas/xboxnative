@@ -250,6 +250,17 @@ static void test_programs() {
     { Machine m;  // fs: override reads through fs_base
         m.mem.w32(0x20100, 0xCAFEF00Du); m.cpu.fs_base = 0x20100;
         m.load({0x64, 0xA1, 0, 0, 0, 0}); EXPECT(m.run_to_end(6) && m.cpu.reg[EAX] == 0xCAFEF00Du, "fs:[0] must read fs_base"); }
+    { Machine m;  // xlatb (0xD7): AL = [EBX + AL], upper 24 bits of EAX and EFLAGS untouched, fs: override works
+        m.mem.w8(0x20000 + 5, 0xAB);
+        m.mem.w8(0x20100 + 5, 0xCD);
+        m.cpu.reg[EBX] = 0x20000; m.cpu.reg[EAX] = 0x12345605u; m.cpu.eflags = 2u | CF | ZF | OF;
+        m.load({0xD7}); m.cpu.reg[EBX] = 0x20000; m.cpu.reg[EAX] = 0x12345605u; m.cpu.eflags = 2u | CF | ZF | OF;
+        EXPECT(m.run_to_end(1) && m.cpu.reg[EAX] == 0x123456ABu && m.cpu.eflags == (2u | CF | ZF | OF),
+               "xlatb: eax=%08x eflags=%08x", m.cpu.reg[EAX], m.cpu.eflags);
+        m.cpu.fs_base = 0x20100;
+        m.load({0x64, 0xD7}); m.cpu.reg[EBX] = 0; m.cpu.reg[EAX] = 0x87654305u; m.cpu.eflags = 2u | SF | PF;
+        EXPECT(m.run_to_end(2) && m.cpu.reg[EAX] == 0x876543CDu && m.cpu.eflags == (2u | SF | PF),
+               "fs:xlatb: eax=%08x eflags=%08x", m.cpu.reg[EAX], m.cpu.eflags); }
     { Machine m;  // scalar accesses crossing a page retain bytewise permission semantics
         m.mem.map(Machine::DATA + Memory::PAGE, Memory::PAGE, PROT_R | PROT_W);
         const uint32_t cross = Machine::DATA + Memory::PAGE - 2;
@@ -1977,7 +1988,11 @@ static void test_pe32_layout_rejections() {
     f=valid; put(f,opt+60,0x500); expect(f,"SizeOfHeaders 0x500 > file size 0x400");
     f=valid; put(f,opt+60,0x100); expect(f,"SizeOfHeaders 0x100 < section table end 0x1a0");
     f=valid; put(f,opt+32,0x300); expect(f,"SectionAlignment 0x300 is not a power of two");
-    f=valid; put(f,opt+56,0x2001); expect(f,"SizeOfImage 0x2001 not 0x1000-aligned");
+    {
+        auto unaligned=valid; put(unaligned,opt+56,0x2001);
+        wxl::Pe32 rounded; rounded.map(unaligned);
+        EXPECT(rounded.bytes.size()==0x3000,"unaligned SizeOfImage 0x2001 should round up to 0x3000");
+    }
     f=valid; put(f,sec+12,0x1001); expect(f,"section 0 VA 0x1001 not aligned");
     f=valid; put(f,sec+8,0x2000); expect(f,"section 0 VA 0x1000 length 0x2000 past SizeOfImage 0x2000");
 }

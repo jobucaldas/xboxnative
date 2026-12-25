@@ -414,6 +414,10 @@ struct Cpu {
                             try { len = dbt::runtime_instruction(bytes, pc, ea, memory, absolute_memory, memory_write, memory_size); }
                             catch (const std::runtime_error&) { if (!pc) throw; interpreter_boundary = true; break; }
                             if (memory && !absolute_memory) needs_prot = true;
+                            if ((opcode >= 0x50 && opcode <= 0x5F) || opcode == 0x68 || opcode == 0x6A ||
+                                opcode == 0x8F || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xC9 || opcode == 0xE8 ||
+                                (opcode == 0xFF && (((bytes[pc + 1] >> 3) & 7) == 2 || ((bytes[pc + 1] >> 3) & 7) == 6)))
+                                needs_prot = true;
                             if (memory && memory_write) needs_generation = true;
                             if (memory && absolute_memory) may_fault = true;
                             if (memory && absolute_memory) {
@@ -694,6 +698,7 @@ struct Cpu {
         case 0xCD: unsupported("int imm8");
         case 0xCE: unsupported("into");
         case 0xCF: unsupported("iret");
+        case 0xD7: setreg(EAX, 1, mem.r8((reg[EBX] + (reg[EAX] & 0xffu)) + seg)); return;  // xlatb
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF:
             x87(op); return;
         case 0xE0: case 0xE1: case 0xE2: {  // loopne/loope/loop rel8
