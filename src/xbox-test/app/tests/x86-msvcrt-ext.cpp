@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the msvcrt.dll extension routes (x86_msvcrt_ext.h): the 49 exports must be absent from
-// Guest::register_all() and present afterwards as cdecl routes, registration must be idempotent and must leave an
-// already-bound name alone, then every route is driven through the registry with its guest-memory edge cases.
+// Offline contract test for the msvcrt.dll extension routes (x86_msvcrt_ext.h): all 49 exports must be bound by
+// Guest::register_all() as cdecl routes, registration must be idempotent and must leave an already-bound name alone,
+// then every route is driven through the registry with its guest-memory edge cases.
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -129,13 +129,11 @@ int main() {
     // ---- registration ----
     CHECK(sizeof expected_routes / sizeof expected_routes[0] == 47 && sizeof expected_data / sizeof expected_data[0] == 2);
     std::set<std::string> names;
-    for (const Expected& x : expected_routes) { CHECK(names.insert(x.name).second); CHECK(!registered(e, x.name)); }
-    for (const char* x : expected_data) { CHECK(names.insert(x).second); CHECK(!registered(e, x)); }
+    for (const Expected& x : expected_routes) { CHECK(names.insert(x.name).second); CHECK(registered(e, x.name)); }
+    for (const char* x : expected_data) { CHECK(names.insert(x).second); CHECK(registered(e, x)); }
     CHECK(names.size() == 49);
 
     // rand starts from seed 1 whatever ran before: checked on the first call of the process.
-    ext::Report first = ext::register_routes(*e.guest);
-    CHECK(first.added == 49 && first.skipped == 0);
     for (const Expected& x : expected_routes) {
         auto it = e.reg.map.find({"msvcrt.dll", Registry::key_sym(x.name)});
         CHECK(it != e.reg.map.end());
@@ -152,7 +150,6 @@ int main() {
 
     {   // An already-bound name, route or data, is skipped and keeps its binding.
         Env other;
-        other.guest->register_all();
         other.reg.add("msvcrt.dll", "floor", Conv::Cdecl, 2, [](Cpu&) -> uint32_t { return 0x77u; });
         other.reg.add_data("msvcrt.dll", "__badioinfo", 0x1234u);
         const ext::Report r = ext::register_routes(*other.guest);

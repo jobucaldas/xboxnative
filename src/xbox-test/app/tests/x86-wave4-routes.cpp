@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the Sweep #4 batch 1 routes (x86_wave4_routes.h). The 57 exports must be absent from
-// Guest::register_all(), present after register_wave4_routes() with their stdcall slot counts, and unchanged by a second
-// call. Each route then runs through the registry with a 0xdeadbeef sentinel just past its arguments, and is checked
+// Offline contract test for the Sweep #4 batch 1 routes (x86_wave4_routes.h). All 58 exports must be bound by
+// Guest::register_all() with their stdcall slot counts, and unchanged by a second call to register_wave4_routes().
+// Each route then runs through the registry with a 0xdeadbeef sentinel just past its arguments, and is checked
 // against its Win32 result, its last error, or the bound route it forwards to.
 #include <cstdio>
 #include <cstring>
@@ -29,7 +29,7 @@ static const Expected expected[] = {
     {"user32.dll", "DestroyCaret", 0}, {"user32.dll", "FillRect", 3}, {"user32.dll", "FlashWindowEx", 1},
     {"user32.dll", "GetCursor", 0}, {"user32.dll", "HideCaret", 1}, {"user32.dll", "OpenIcon", 1},
     {"user32.dll", "SetCaretPos", 2}, {"user32.dll", "ShowCaret", 1}, {"user32.dll", "WindowFromPoint", 2},
-    {"user32.dll", "FindWindowExA", 4}, {"user32.dll", "WaitForInputIdle", 2},
+    {"user32.dll", "FindWindowExA", 4}, {"user32.dll", "WaitForInputIdle", 2}, {"user32.dll", "GetKeyboardLayoutList", 2},
     {"gdi32.dll", "GetCharABCWidthsA", 4}, {"gdi32.dll", "IntersectClipRect", 5}, {"gdi32.dll", "SelectClipRgn", 2},
     {"gdi32.dll", "ExtTextOutA", 8}, {"gdi32.dll", "GetCharacterPlacementA", 6}, {"gdi32.dll", "GetFontLanguageInfo", 1},
     {"gdi32.dll", "GetOutlineTextMetricsA", 3}, {"gdi32.dll", "MoveToEx", 4}, {"gdi32.dll", "SetTextAlign", 2},
@@ -45,7 +45,7 @@ static const Expected expected[] = {
     {"avifil32.dll", "AVIFileExit", 0}, {"avifil32.dll", "AVIStreamRelease", 1},
     {"msvfw32.dll", "ICClose", 1},
 };
-static_assert(sizeof expected / sizeof expected[0] == 57, "batch 1 is 57 exports");
+static_assert(sizeof expected / sizeof expected[0] == 58, "batch 1 is 58 exports");
 
 // Guest addresses: the stack sits at kStack and grows down, and every buffer comes from the guest heap.
 constexpr uint32_t kStack = 0x2f000;
@@ -81,12 +81,9 @@ int main() {
     cpu.reg[ESP] = kStack;
     cpu.fs_base = 0x1000;
 
-    // Registration: none of the 57 keys is bound before the batch, all are bound after it, and a second call changes nothing.
+    // Registration: Guest::register_all() binds all 58 keys, and calling register_wave4_routes() again changes nothing.
     guest.register_all();
-    for (const Expected& e : expected) CHECK(reg.map.count({e.dll, Registry::key_sym(e.name)}) == 0);
     const size_t base = reg.map.size();
-    register_wave4_routes(guest);
-    CHECK(reg.map.size() == base + 57);
     for (const Expected& e : expected) {
         auto it = reg.map.find({e.dll, Registry::key_sym(e.name)});
         CHECK(it != reg.map.end());
@@ -95,7 +92,7 @@ int main() {
     auto ordinal = reg.ordinals.find({std::string(kOleaut32), uint16_t(150)});
     CHECK(ordinal != reg.ordinals.end() && ordinal->second == "sysallocstringbytelen");
     register_wave4_routes(guest);
-    CHECK(reg.map.size() == base + 57);
+    CHECK(reg.map.size() == base);
 
     // Calls dll!name with args in the stack slots. The dword just past the route's argc holds a sentinel that must survive.
     auto call = [&](const char* dll, const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
@@ -324,6 +321,11 @@ int main() {
         CHECK(icon.ret == show_ok);
 
         CHECK(call(kUser32, "WindowFromPoint", {10u, 10u}) == 0u);
+        CHECK(call(kUser32, "GetKeyboardLayoutList", {0u, 0u}) == 1u);
+        const uint32_t layouts = buf(4);
+        CHECK(call(kUser32, "GetKeyboardLayoutList", {2u, layouts}) == 1u && mem.r32(layouts) == 0x04090409u);
+        const Result layout_bad = run(kUser32, "GetKeyboardLayoutList", {1u, kUnmapped});
+        CHECK(layout_bad.ret == 0u && layout_bad.err == 998u);
 
         // FindWindowExA with a parent is not implemented; a top-level search matches FindWindowW.
         const Result nested = run(kUser32, "FindWindowExA", {kHwnd, 0u, 0u, 0u});

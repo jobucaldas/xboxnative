@@ -656,4 +656,12 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-sweep3-routes.sh
       - name: "x86 d3dx9 donor ole32 and gdi32 route contracts"
         run: bash src/xbox-test/app/tests/x86-d3dx-gaps.sh
+      - name: "PE layout and IL-only CLR alignment rules"
+        run: bash src/xbox-test/app/tests/pe-layout.sh
+      - name: "x86 Qt5 plugin discovery and module path contracts"
+        run: bash src/xbox-test/app/tests/x86-qt-discovery.sh
+      - name: "x86 sweep 4 batch 1 Win32 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave4-routes.sh
+      - name: "x86 msvcrt extension and x87 intrinsic route contracts"
+        run: bash src/xbox-test/app/tests/x86-msvcrt-ext.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

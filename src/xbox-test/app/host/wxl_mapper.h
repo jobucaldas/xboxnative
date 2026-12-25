@@ -252,6 +252,7 @@ inline bool prepareMsvcTls(Image& image, Log log, Carrier carrier) {
 // Runtime preparation is separate from mapping: all sibling exports must exist
 // before any TLS callback or DllMain can execute.
 inline bool prepareTls(Image& image, Log log, Carrier carrier) {
+    if(image.ilOnlyPe32) return true;
     if(image.msvc.record.size) return prepareMsvcTls(image,log,carrier);
     auto fail=[&](const char* why){log(why);return false;};
     auto nt=(IMAGE_NT_HEADERS64*)(image.base+((IMAGE_DOS_HEADER*)image.base)->e_lfanew);
@@ -313,6 +314,7 @@ inline bool prepareTls(Image& image, Log log, Carrier carrier) {
     return true;
 }
 inline bool prepareUnwind(Image& image, Log log) {
+    if(image.ilOnlyPe32) return true;
     auto fail=[&](const char* why){log(why);return false;};
     if(image.msvc.record.size && (image.trustedHeaders.empty() ||
         memcmp(image.base,image.trustedHeaders.data(),image.trustedHeaders.size())))

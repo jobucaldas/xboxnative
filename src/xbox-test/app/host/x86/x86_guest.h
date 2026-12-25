@@ -10,6 +10,7 @@
 // instead of being silently stubbed. That is deliberate: a milestone subset is
 // never mistaken for general Win32 support.
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -117,6 +118,7 @@ struct GuestHeap {
         mapped_end = a + want;
     }
     uint32_t alloc(uint32_t n) {
+        if (n > 0x7ffffff0u) throw std::runtime_error("PE32 heap allocation exceeds limit");
         if (!n) n = 1;
         n = (n + 7u) & ~7u;
         for (size_t i = 0; i < blocks.size(); ++i) {
@@ -1770,6 +1772,8 @@ inline void register_k32_tail(Guest& g);  // x86_k32_tail.h
 inline void register_u32_tail(Guest& g);  // x86_u32_tail.h
 inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
 inline void register_sweep3_routes(Guest& g);  // x86_sweep3_routes.h
+inline void register_wave4_routes(Guest& g);  // x86_wave4_routes.h
+inline void register_msvcrt_ext_routes(Guest& g);  // x86_msvcrt_ext.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -2627,7 +2631,19 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "GetModuleFileNameA", Conv::Stdcall, 3, [this,module_file_name](Cpu& c) -> uint32_t {
         uint32_t buf = c.arg(1), n = c.arg(2); if (!buf) return 0;
         if (!n) { set_last_error(122); return 0; }  // ERROR_INSUFFICIENT_BUFFER
-        const std::string& file = module_file_name(c.arg(0));
+        static const uint16_t hi[32] = {
+            0x20AC,0x0081,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,
+            0x02C6,0x2030,0x0160,0x2039,0x0152,0x008D,0x017D,0x008F,
+            0x0090,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,
+            0x02DC,0x2122,0x0161,0x203A,0x0153,0x009D,0x017E,0x0178};
+        const std::u16string w = utf8_to_utf16(module_file_name(c.arg(0)));
+        std::string file; file.reserve(w.size());
+        for (char16_t ch : w) {
+            if (ch < 0x80 || (ch >= 0xA0 && ch <= 0xFF)) { file.push_back(char(ch)); continue; }
+            char mapped = '?';
+            for (int i = 0; i < 32; ++i) if (hi[i] == uint16_t(ch)) { mapped = char(0x80 + i); break; }
+            file.push_back(mapped);
+        }
         bool fits = uint32_t(file.size()) < n;
         uint32_t put = fits ? uint32_t(file.size()) : n - 1;
         mem.write_bytes(buf, file.data(), put); mem.w8(buf + put, 0);
@@ -5746,6 +5762,8 @@ inline void Guest::register_all() {
     // Keep all route registration inside register_all() so preseed_os_modules
     // snapshots the complete kernel32 export table.
     register_sweep3_routes(*this);
+    register_wave4_routes(*this);
+    register_msvcrt_ext_routes(*this);
 }
 
 }
@@ -5756,3 +5774,5 @@ inline void Guest::register_all() {
 #include "x86_u32_tail.h"
 #include "x86_d3dx_gaps.h"
 #include "x86_sweep3_routes.h"
+#include "x86_wave4_routes.h"
+#include "x86_msvcrt_ext.h"

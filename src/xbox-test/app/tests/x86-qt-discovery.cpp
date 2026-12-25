@@ -78,8 +78,14 @@ int main(int argc, char** argv) {
     CHECK(call("GetModuleFileNameW", {helper, buf, 260}) == top.size() && wide(buf) == top);
     CHECK(call("GetModuleFileNameA", {helper, buf, 260}) == top.size() && narrow(buf) == top);
     CHECK(call("GetModuleFileNameW", {plug, buf, 260}) == nested.size() && wide(buf) == nested);
-    // A short buffer truncates and terminates, as before.
+    // Short buffer truncates and terminates, as before.
     CHECK(call("GetModuleFileNameW", {helper, buf, 8}) == 8 && wide(buf) == top.substr(0, 7) && guest.last_error() == 122);
+
+    // Non-ASCII UTF-8 app_root encodes to cp1252 for GetModuleFileNameA and UTF-16 for GetModuleFileNameW.
+    guest.exe_path = "C:\\Caf\xC3\xA9\\app.exe";
+    CHECK(call("GetModuleFileNameA", {0, buf, 260}) == 15 && narrow(buf) == "C:\\Caf\xE9\\app.exe");
+    CHECK(call("GetModuleFileNameW", {0, buf, 260}) == 15 && mem.r(buf + 12, 2) == 0x00E9u);
+    guest.exe_path = guest_exe_path(host.app_root, "app.exe");
 
     // Contract: each resolve_file("kernel32.dll", "Name") the host's file calls make is provided by the file route.
     const std::string play = slurp(argv[1]), route = slurp(argv[2]);

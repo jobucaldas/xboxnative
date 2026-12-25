@@ -11,6 +11,7 @@
 //  - No caret exists: CreateCaret is not implemented, and the other caret calls fail with ERROR_INVALID_HANDLE.
 //    Clip regions, text alignment, move-to positions and outline fonts are not implemented (ERROR_CALL_NOT_IMPLEMENTED).
 //  - No window has a point hit-test or a flash state. WindowFromPoint finds nothing and FlashWindowEx reports no flash.
+//  - WaitForInputIdle returns 0 for the current process pseudo-handle; GetKeyboardLayoutList exposes the fixed US layout.
 //  - No network exists. Any non-null handle fails to connect with ERROR_INTERNET_CANNOT_CONNECT; a null handle is invalid.
 //  - No IME, mixer device, multimedia file, AVI stream or video compressor exists. Each reports its "no such handle".
 //  - GDI+ is not implemented. GdiplusStartup returns GdiplusStatus NotImplemented.
@@ -423,6 +424,17 @@ inline uint32_t open_icon(Guest& g, Cpu& c) {
 }
 
 // There is no hit-test over the host's windows, so no window is ever found at a point.
+// Single fixed US English keyboard layout (matches the x64 user32 route).
+inline uint32_t get_keyboard_layout_list(Guest& g, Cpu& c) {
+    const int32_t count = int32_t(c.arg(0));
+    const uint32_t list = c.arg(1);
+    if (count > 0 && list) {
+        if (!writable(g.mem, list, 4u)) return fail(g, kErrNoAccess);
+        g.mem.w32(list, 0x04090409u);
+    }
+    return 1u;
+}
+
 inline uint32_t window_from_point(Guest&, Cpu&) { return 0u; }
 
 // Only a search of the top-level windows (no parent and no child) is forwarded to FindWindowW.
@@ -712,7 +724,7 @@ inline uint32_t ic_close(Guest&, Cpu&) { return kIcErrBadHandle; }
 
 }  // namespace wave4
 
-// Registers the 57 exports above. Idempotent: the marker route is bound by the first call, and later calls return.
+// Registers the 58 exports above. Idempotent: the marker route is bound by the first call, and later calls return.
 inline void register_wave4_routes(Guest& g) {
     if (g.reg.map.count({"gdiplus.dll", Registry::key_sym("GdiplusShutdown")})) return;
     auto st = std::make_shared<wave4::Allocator>();
@@ -735,8 +747,9 @@ inline void register_wave4_routes(Guest& g) {
     g.reg.add("kernel32.dll", "FatalAppExitA", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::fatal_app_exit_a(g, c); });
     g.reg.add("kernel32.dll", "IsBadCodePtr", Conv::Stdcall, 1, [&g](Cpu& c) -> uint32_t { return wave4::is_bad_code_ptr(g, c); });
 
-    // user32.dll (14)
+    // user32.dll (15)
     g.reg.add("user32.dll", "AppendMenuA", Conv::Stdcall, 4, [&g](Cpu& c) -> uint32_t { return wave4::append_menu_a(g, c); });
+    g.reg.add("user32.dll", "GetKeyboardLayoutList", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::get_keyboard_layout_list(g, c); });
     g.reg.add("user32.dll", "BringWindowToTop", Conv::Stdcall, 1, [&g](Cpu& c) -> uint32_t { return wave4::bring_window_to_top(g, c); });
     g.reg.add("user32.dll", "CreateCaret", Conv::Stdcall, 4, [&g](Cpu&) -> uint32_t { return wave4::not_implemented(g); });
     g.reg.add("user32.dll", "DestroyCaret", Conv::Stdcall, 0, [&g](Cpu& c) -> uint32_t { return wave4::no_handle(g, c); });
