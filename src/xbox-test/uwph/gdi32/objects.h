@@ -49,7 +49,7 @@ struct Object {
     UINT textAlign=kTaLeft;
     int stretchMode=kBlackOnWhite;
     int mapMode=kMmText;
-    int selections=0;                // bitmap selected into a DC
+    int selections=0;                 // bitmap selected into a DC
 };
 inline std::recursive_mutex objectsM;
 inline std::map<void*,std::unique_ptr<Object>> objects;

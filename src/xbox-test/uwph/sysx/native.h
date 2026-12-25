@@ -41,8 +41,10 @@ inline constexpr struct { const char* dll; const char* symbol; } allowed[] = {
         {"ntdll.dll", "RtlVerifyVersionInfo"},
         {"ntdll.dll", "VerSetConditionMask"},   // pure: builds RtlVerifyVersionInfo's mask
         // Imports of guest-shipped dbghelp/wldap32-style DLLs: the real ntdll's own
-        // once-init, string conversion, ETW and product-type exports. None takes a guest
-        // handle; the OS validates sizes, null pointers and the NTSTATUS it returns.
+        // once-init, string conversion, ETW and product-type exports. RtlRunOnceExecuteOnce
+        // and EtwEventRegister take callbacks, and the others dereference caller pointers.
+        // All run in-process (the same address space as x64 guest code), so the guest
+        // supplies those pointers and no boundary validates them.
         {"ntdll.dll", "RtlRunOnceExecuteOnce"},
         {"ntdll.dll", "RtlUTF8ToUnicodeN"},
         {"ntdll.dll", "RtlInitUnicodeString"},

@@ -409,6 +409,10 @@ extern "C" DWORD WINAPI u32c_entry(){
  check(!RegisterClassExW(&wc)&&GetLastError()==ERROR_CLASS_ALREADY_EXISTS);
  WNDCLASSEXW info={};info.cbSize=sizeof(info);check(GetClassInfoExW(0,L"u32cclass",&info)&&info.cbWndExtra==16&&info.lpfnWndProc==proc);
  {HWND edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD,0,0,8,8,0,0,0,0);check(edit&&DestroyWindow(edit));check(GetClassInfoExW(0,L"Button",&info)&&(info.style&CS_GLOBALCLASS));SetLastError(0);check(!CreateWindowExW(0,L"u32cnoclass",L"",0,0,0,1,1,0,0,0,0)&&GetLastError()==ERROR_CANNOT_FIND_WND_CLASS);} // predefined system classes exist
+ {HWND lower=CreateWindowExW(0,L"edit",L"",WS_CHILD,0,0,8,8,0,0,0,0),upper=CreateWindowExW(0,L"BUTTON",L"",WS_CHILD,0,0,8,8,0,0,0,0);check(lower&&DestroyWindow(lower));check(upper&&DestroyWindow(upper));} // class names are case-insensitive
+ {HWND dlg=CreateWindowExW(0,MAKEINTATOM(0x8002),L"",WS_CHILD,0,0,8,8,0,0,0,0),menu=CreateWindowExW(0,MAKEINTATOM(0x8000),L"",WS_CHILD,0,0,8,8,0,0,0,0);check(dlg&&DestroyWindow(dlg));check(menu&&DestroyWindow(menu));} // #32770 and #32768 by fixed atom
+ {WNDCLASSEXW dup={};dup.cbSize=sizeof(dup);dup.lpfnWndProc=proc;dup.lpszClassName=L"Edit";SetLastError(0);check(!RegisterClassExW(&dup)&&GetLastError()==ERROR_CLASS_ALREADY_EXISTS);}
+ {SetLastError(0);check(!UnregisterClassW(L"Edit",0)&&GetLastError()==ERROR_CLASS_DOES_NOT_EXIST);HWND again=CreateWindowExW(0,L"Edit",L"",WS_CHILD,0,0,8,8,0,0,0,0);check(again&&DestroyWindow(again));} // predefined classes cannot be unregistered
  HWND h=CreateWindowExW(0,MAKEINTATOM(a),L"first",WS_VISIBLE,23,47,320,240,0,0,0,(void*)0x12345678);
  check(h&&created==1);check(GetWindowLongPtrW(h,GWLP_USERDATA)==(LONG_PTR)0x1234567887654321ULL);
  check(SetWindowLongPtrW(h,GWLP_USERDATA,7)==(LONG_PTR)0x1234567887654321ULL);check(GetWindowLongPtrW(h,GWLP_USERDATA)==7);
