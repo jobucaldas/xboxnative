@@ -29,6 +29,7 @@ EXPORTS
  GetWindowRect=c_GetWindowRect
  SendMessageW=c_SendMessageW
  CallWindowProcW=c_CallWindowProcW
+ CallWindowProcA=c_CallWindowProcA
  SetPropW=c_SetPropW
  GetPropW=c_GetPropW
  RemovePropW=c_RemovePropW

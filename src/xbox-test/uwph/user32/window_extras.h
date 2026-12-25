@@ -51,6 +51,13 @@ extern "C" LRESULT WINAPI c_DefWindowProcA(HWND h,UINT m,WPARAM w,LPARAM p){retu
 extern "C" LRESULT WINAPI c_SendMessageA(HWND h,UINT m,WPARAM w,LPARAM p){
  return ansiWindow(h)?sendRaw(h,m,w,p):ansiText(c_SendMessageW,h,m,w,p);
 }
+// CallWindowProcA: an ANSI procedure (c_DefWindowProcA) or any procedure of an ANSI
+// window takes ANSI text as is; another procedure of a Unicode window receives it
+// converted, as SendMessageA does. A null procedure returns 0, as CallWindowProcW.
+extern "C" LRESULT WINAPI c_CallWindowProcA(Proc proc,HWND h,UINT m,WPARAM w,LPARAM p){
+ if(!proc)return 0;
+ return (proc==c_DefWindowProcA||ansiWindow(h))?proc(h,m,w,p):ansiText(proc,h,m,w,p);
+}
 extern "C" BOOL WINAPI c_PostMessageA(HWND h,UINT m,WPARAM w,LPARAM p){return c_PostMessageW(h,m,w,p);} // posted payloads are scalar; WM_CHAR > 127 is refused by the W path
 extern "C" BOOL WINAPI c_GetKeyboardLayoutNameA(LPSTR name){if(!name)return FALSE;strcpy(name,"00000409");return TRUE;} // fixed en-US layout, as the W form
 extern "C" HANDLE WINAPI c_RegisterDeviceNotificationA(HANDLE recipient,void* filter,DWORD flags){return c_RegisterDeviceNotificationW(recipient,filter,flags);} // same validation; the A filter types differ only in name fields

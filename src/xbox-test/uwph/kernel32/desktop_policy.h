@@ -45,7 +45,12 @@ inline UINT WINAPI drag_query_file_w(HANDLE,UINT,LPWSTR out,UINT size) {
     if(out&&size)out[0]=0;
     SetLastError(ERROR_INVALID_HANDLE);return 0;   // no HDROP is ever issued
 }
+inline UINT WINAPI drag_query_file_a(HANDLE,UINT,LPSTR out,UINT size) {
+    if(out&&size)out[0]=0;
+    SetLastError(ERROR_INVALID_HANDLE);return 0;   // no HDROP is ever issued
+}
 inline void* WINAPI browse_for_folder_w(void*) {return nullptr;}   // as if cancelled
+inline HRESULT WINAPI open_folder_and_select_items(const void*,UINT,const void*,DWORD) {return E_NOTIMPL;}   // no shell window to show the selection in
 inline BOOL WINAPI notify_icon_w(DWORD,void*) {SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline uintptr_t resolve(const char* dll,const char* name) {
     if(!dll||!name)return 0;
@@ -61,7 +66,9 @@ inline uintptr_t resolve(const char* dll,const char* name) {
         if(!strcmp(name,"DragAcceptFiles"))return (uintptr_t)&drag_accept_files;
         if(!strcmp(name,"DragFinish"))return (uintptr_t)&drag_finish;
         if(!strcmp(name,"DragQueryFileW"))return (uintptr_t)&drag_query_file_w;
+        if(!strcmp(name,"DragQueryFileA"))return (uintptr_t)&drag_query_file_a;
         if(!strcmp(name,"SHBrowseForFolderW"))return (uintptr_t)&browse_for_folder_w;
+        if(!strcmp(name,"SHOpenFolderAndSelectItems"))return (uintptr_t)&open_folder_and_select_items;
         if(!strcmp(name,"Shell_NotifyIconW"))return (uintptr_t)&notify_icon_w;
         return shell_folder::resolvePidl(name);
     }

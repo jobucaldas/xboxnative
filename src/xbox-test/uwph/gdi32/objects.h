@@ -26,12 +26,13 @@ constexpr int kTransparent = 1, kOpaque = 2;
 constexpr COLORREF kClrInvalid = 0xFFFFFFFFu;
 constexpr UINT kGdiError = 0xFFFFFFFFu;
 constexpr UINT kGgoGlyphIndex = 0x80, kGgoUnhinted = 0x100;
+constexpr UINT kEtoOpaque = 0x0002;
 constexpr UINT kTaLeft = 0;
 constexpr int kBlackOnWhite = 1, kMaxStretchMode = 4;   // BLACKONWHITE..HALFTONE (STRETCH_* share 1..4)
 constexpr int kMmText = 1, kMmAnisotropic = 8;          // MM_TEXT (default) .. MM_ANISOTROPIC (MM_MIN..MM_MAX)
 constexpr int kPsSolid = 0, kPsNull = 5, kPsInsideFrame = 6;
 
-enum class Kind { Bitmap, Brush, Font, Region, Pen, MemoryDc, DisplayDc };
+enum class Kind { Bitmap, Brush, Font, Region, Pen, MemoryDc, DisplayDc, Palette };
 struct Object {
     Kind kind;
     bool stock=false;                 // default DC objects: shared, never freed
@@ -44,6 +45,7 @@ struct Object {
     std::vector<RECT> rects;          // region: disjoint rectangles
     Object* selectedBitmap=nullptr;   // memory DC
     HGDIOBJ selectedBrush=nullptr,selectedFont=nullptr,selectedPen=nullptr;
+    HPALETTE selectedPalette=nullptr; // DC: palette chosen by SelectPalette (none until then)
     int bkMode=kOpaque;
     COLORREF bkColor=RGB(255,255,255),textColor=RGB(0,0,0);
     UINT textAlign=kTaLeft;
@@ -399,6 +401,38 @@ inline BOOL WINAPI text_out_w(HDC dc,int,int,LPCWSTR text,int count) {
     return TRUE;
 }
 
+// No font rasterizer exists, so ExtTextOutW draws no glyphs (as TextOutW). ETO_OPAQUE
+// fills lprect with the DC's background colour, clipped to the bitmap, as Windows does.
+inline BOOL WINAPI ext_text_out_w(HDC dc,int,int,UINT options,const RECT* rect,LPCWSTR text,UINT count,const INT*) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto o=any(dc);if(!dc||(o&&o->kind!=Kind::MemoryDc&&o->kind!=Kind::DisplayDc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
+    if(count>0&&!text){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    auto d=find(dc,Kind::MemoryDc);auto b=d?d->selectedBitmap:nullptr;
+    if(!b){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
+    if((options&kEtoOpaque)&&rect) {
+        const DWORD fill=color_to_bgra(d->bkColor);
+        const int64_t fx0=std::max<int64_t>(0,rect->left),fx1=std::min<int64_t>(b->width,rect->right);
+        const int64_t fy0=std::max<int64_t>(0,rect->top),fy1=std::min<int64_t>(b->height,rect->bottom);
+        for(int64_t py=fy0;py<fy1;++py)for(int64_t px=fx0;px<fx1;++px)draw_pixel(b,int(px),int(py),fill);
+    }
+    return TRUE;
+}
+
+// ---- Palettes. CreatePalette is not routed, so no palette can be created by a guest and
+// every handle is an unknown palette. A DC has no palette until SelectPalette chooses one
+// (GetStockObject(DEFAULT_PALETTE) is NULL here). With no device palette, RealizePalette maps 0 entries.
+inline HPALETTE WINAPI select_palette(HDC dc,HPALETTE pal,BOOL) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return nullptr;}
+    if(!find((HGDIOBJ)pal,Kind::Palette)){SetLastError(ERROR_INVALID_HANDLE);return nullptr;}
+    auto old=d->selectedPalette;d->selectedPalette=pal;return old;
+}
+inline UINT WINAPI realize_palette(HDC dc) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    if(!dc_obj(dc)){SetLastError(ERROR_INVALID_HANDLE);return kGdiError;}
+    return 0;
+}
+
 // The UWP SDK hides DIBSECTION and LOGPEN: their documented Win64 layouts
 struct DibSection { BITMAP dsBm; BITMAPINFOHEADER dsBmih; DWORD dsBitfields[3]; HANDLE dshSection; DWORD dsOffset; };
 static_assert(sizeof(DibSection)==104,"DIBSECTION layout");
@@ -532,6 +566,16 @@ inline HFONT WINAPI create_font_a(int h,int w,int esc,int ori,int weight,DWORD i
     f.lfQuality=BYTE(quality); f.lfPitchAndFamily=BYTE(pitch);
     if(face) { size_t n=strnlen(face,LF_FACESIZE-1); memcpy(f.lfFaceName,face,n); f.lfFaceName[n]='\0'; }
     return create_font_indirect_a(&f);
+}
+// CreateFontW: the 14 CreateFont arguments with a wide face name (LOGFONTW copy, as CreateFontA).
+inline HFONT WINAPI create_font_w(int h,int w,int esc,int ori,int weight,DWORD italic,DWORD underline,DWORD strike,DWORD charset,DWORD outPrec,DWORD clipPrec,DWORD quality,DWORD pitch,LPCWSTR face) {
+    LOGFONTW f{};
+    f.lfHeight=h; f.lfWidth=w; f.lfEscapement=esc; f.lfOrientation=ori; f.lfWeight=weight;
+    f.lfItalic=BYTE(italic); f.lfUnderline=BYTE(underline); f.lfStrikeOut=BYTE(strike);
+    f.lfCharSet=BYTE(charset); f.lfOutPrecision=BYTE(outPrec); f.lfClipPrecision=BYTE(clipPrec);
+    f.lfQuality=BYTE(quality); f.lfPitchAndFamily=BYTE(pitch);
+    if(face) { size_t n=wcsnlen(face,LF_FACESIZE-1); memcpy(f.lfFaceName,face,n*sizeof(wchar_t)); f.lfFaceName[n]=L'\0'; }
+    return create_font_indirect_w(&f);
 }
 inline BOOL WINAPI get_text_metrics_a(HDC,void*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline BOOL WINAPI get_text_metrics_w(HDC,void*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}

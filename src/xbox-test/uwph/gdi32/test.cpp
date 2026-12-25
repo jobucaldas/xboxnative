@@ -28,6 +28,10 @@ static_assert(std::is_same<decltype(&gdi32_core::polyline), decltype(&::Polyline
 static_assert(std::is_same<decltype(&gdi32_core::create_round_rect_rgn), decltype(&::CreateRoundRectRgn)>::value, "CreateRoundRectRgn");
 static_assert(std::is_same<decltype(&gdi32_core::pt_in_region), decltype(&::PtInRegion)>::value, "PtInRegion");
 static_assert(std::is_same<decltype(&gdi32_core::text_out_w), decltype(&::TextOutW)>::value, "TextOutW");
+static_assert(std::is_same<decltype(&gdi32_core::ext_text_out_w), decltype(&::ExtTextOutW)>::value, "ExtTextOutW");
+static_assert(std::is_same<decltype(&gdi32_core::select_palette), decltype(&::SelectPalette)>::value, "SelectPalette");
+static_assert(std::is_same<decltype(&gdi32_core::realize_palette), decltype(&::RealizePalette)>::value, "RealizePalette");
+static_assert(std::is_same<decltype(&gdi32_core::create_font_w), decltype(&::CreateFontW)>::value, "CreateFontW");
 static_assert(std::is_same<decltype(&gdi32_core::create_font_indirect_a), decltype(&::CreateFontIndirectA)>::value, "CreateFontIndirectA");
 namespace {
 // Stands in for a mapped OpenGL implementation's exports (Mesa's opengl32.dll under Play).
@@ -508,6 +512,87 @@ int main() {
         CHECK(got_ansi.lfFaceName[0] == 'B' && got_ansi.lfFaceName[LF_FACESIZE - 2] == 'B');
         CHECK(gdi32_core::delete_object(ours) && gdi32_core::delete_object(bounded) &&
               gdi32_core::delete_object(w_capped) && w_del_obj(theirs) && w_del_obj(w_bounded));
+    }
+    {   // CreateFontW matches Wine's CreateFontW/GetObjectW; the face name is capped at LF_FACESIZE - 1.
+        auto create_w = reinterpret_cast<decltype(&::CreateFontW)>(gdi32_core::resolve("gdi32.dll", "CreateFontW"));
+        auto w_create_w = fn_cast<decltype(&::CreateFontW)>(GetProcAddress(oracle, "CreateFontW"));
+        auto w_get_obj_w = fn_cast<int (WINAPI*)(HGDIOBJ, int, void*)>(GetProcAddress(oracle, "GetObjectW"));
+        auto w_del_obj = fn_cast<decltype(&::DeleteObject)>(GetProcAddress(oracle, "DeleteObject"));
+        CHECK(create_w && w_create_w && w_get_obj_w && w_del_obj);
+
+        HFONT ours = create_w(-18, 0, 0, 0, 700, 1, 0, 0, ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Tahoma");
+        HFONT theirs = w_create_w(-18, 0, 0, 0, 700, 1, 0, 0, ANSI_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH, L"Tahoma");
+        CHECK(ours && theirs);
+        LOGFONTW got_ours{}, got_theirs{};
+        CHECK(gdi32_core::get_object_w(ours, sizeof(LOGFONTW), &got_ours) == sizeof(LOGFONTW));
+        CHECK(w_get_obj_w(theirs, sizeof(LOGFONTW), &got_theirs) == sizeof(LOGFONTW));
+        CHECK(got_ours.lfHeight == got_theirs.lfHeight && got_ours.lfWeight == got_theirs.lfWeight &&
+              got_ours.lfItalic == got_theirs.lfItalic && got_ours.lfCharSet == got_theirs.lfCharSet &&
+              !wcscmp(got_ours.lfFaceName, got_theirs.lfFaceName));
+        std::wstring long_face(LF_FACESIZE + 8, L'C');
+        HFONT capped = create_w(-12, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, 0, 0, 0, 0, long_face.c_str());
+        LOGFONTW got_capped{};
+        CHECK(capped && gdi32_core::get_object_w(capped, sizeof(LOGFONTW), &got_capped) == sizeof(LOGFONTW));
+        CHECK(wcsnlen(got_capped.lfFaceName, LF_FACESIZE) == size_t(LF_FACESIZE - 1) && got_capped.lfFaceName[LF_FACESIZE - 2] == L'C');
+        CHECK(gdi32_core::delete_object(ours) && gdi32_core::delete_object(capped) && w_del_obj(theirs));
+        std::puts("GDI32 OFFDEVICE PASS CreateFontW: 14 arguments, wide face name, Wine GetObjectW parity, face cap");
+    }
+    {   // ExtTextOutW validates the DC as TextOutW does and draws no glyphs; ETO_OPAQUE fills the
+        // clipped rectangle with the background colour. SelectPalette/RealizePalette validate the DC.
+        auto ext_fn = reinterpret_cast<decltype(&::ExtTextOutW)>(gdi32_core::resolve("gdi32.dll", "ExtTextOutW"));
+        auto select_pal = reinterpret_cast<decltype(&::SelectPalette)>(gdi32_core::resolve("gdi32.dll", "SelectPalette"));
+        auto realize_pal = reinterpret_cast<decltype(&::RealizePalette)>(gdi32_core::resolve("gdi32.dll", "RealizePalette"));
+        CHECK(ext_fn && select_pal && realize_pal);
+
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = 8; info.bmiHeader.biHeight = -8;
+        info.bmiHeader.biPlanes = 1; info.bmiHeader.biBitCount = 32; info.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HBITMAP bm = gdi32_core::create_dib_section(nullptr, &info, 0, &bits, nullptr, 0);
+        HDC dc = gdi32_core::create_compatible_dc(nullptr);
+        HDC other = gdi32_core::create_compatible_dc(nullptr);
+        HDC disp = gdi32_core::create_dc_w(L"DISPLAY", nullptr, nullptr, nullptr);
+        CHECK(bm && bits && dc && other && disp && gdi32_core::select_object(dc, bm));
+        DWORD* px = static_cast<DWORD*>(bits);
+        HDC win_dc = reinterpret_cast<HDC>(UINT_PTR(0x1234));
+
+        gdi32_core::set_bk_color(dc, RGB(0x11, 0x22, 0x33));
+        RECT fill{-2, 1, 3, 3};   // clipped to x 0..2, y 1..2
+        CHECK(ext_fn(dc, 0, 0, ETO_OPAQUE, &fill, L"Hi", 2, nullptr));
+        CHECK(px[1 * 8 + 0] == 0x00112233u && px[2 * 8 + 2] == 0x00112233u);
+        CHECK(px[1 * 8 + 3] == 0u && px[0] == 0u && px[3 * 8 + 0] == 0u);
+        RECT away{5, 5, 7, 7};   // without ETO_OPAQUE nothing is filled
+        CHECK(ext_fn(dc, 0, 0, 0, &away, L"Hi", 2, nullptr) && px[5 * 8 + 5] == 0u && px[6 * 8 + 6] == 0u);
+        CHECK(ext_fn(dc, 0, 0, 0, nullptr, nullptr, 0, nullptr));
+        SetLastError(0); CHECK(!ext_fn(dc, 0, 0, 0, nullptr, nullptr, 1, nullptr) && GetLastError() == ERROR_INVALID_PARAMETER);
+        for (HDC bad_surface : {disp, win_dc}) {
+            SetLastError(0); CHECK(!ext_fn(bad_surface, 0, 0, ETO_OPAQUE, &fill, L"x", 1, nullptr) && GetLastError() == ERROR_NOT_SUPPORTED);
+        }
+        SetLastError(0); CHECK(!ext_fn(nullptr, 0, 0, 0, nullptr, L"x", 1, nullptr) && GetLastError() == ERROR_INVALID_HANDLE);
+
+        // SelectPalette: a bad DC or a handle that is not a palette is NULL with ERROR_INVALID_HANDLE.
+        HBRUSH not_palette = gdi32_core::create_solid_brush(RGB(1, 2, 3));
+        SetLastError(0); CHECK(!select_pal(nullptr, nullptr, FALSE) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(!select_pal(dc, nullptr, FALSE) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(!select_pal(dc, reinterpret_cast<HPALETTE>(not_palette), FALSE) && GetLastError() == ERROR_INVALID_HANDLE);
+        // CreatePalette is not routed, so the palette is a registry object made here to test the per-DC choice.
+        auto palette = std::make_unique<gdi32_core::Object>();
+        palette->kind = gdi32_core::Kind::Palette;
+        HPALETTE pal = reinterpret_cast<HPALETTE>(gdi32_core::add(std::move(palette)));
+        CHECK(pal);
+        CHECK(select_pal(dc, pal, FALSE) == nullptr);   // no palette is selected by default
+        CHECK(select_pal(dc, pal, TRUE) == pal);        // the previous palette is returned
+        CHECK(select_pal(other, pal, FALSE) == nullptr);   // the choice is per DC
+
+        // RealizePalette: a valid DC maps no entries; a bad DC is GDI_ERROR with ERROR_INVALID_HANDLE.
+        CHECK(realize_pal(dc) == 0 && realize_pal(disp) == 0);
+        SetLastError(0); CHECK(realize_pal(nullptr) == gdi32_core::kGdiError && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(realize_pal(win_dc) == gdi32_core::kGdiError && GetLastError() == ERROR_INVALID_HANDLE);
+
+        CHECK(gdi32_core::delete_dc(dc) && gdi32_core::delete_dc(other) && gdi32_core::delete_dc(disp));
+        CHECK(gdi32_core::delete_object(bm) && gdi32_core::delete_object(not_palette) && gdi32_core::delete_object(pal));
+        std::puts("GDI32 OFFDEVICE PASS ExtTextOutW: DC validation, ETO_OPAQUE clipped fill; SelectPalette/RealizePalette per-DC choice and DC validation");
     }
     {   // ExtEscape and glyph queries: no driver or rasterizer, so every valid call
         // fails cleanly and no output is written. Wine is compared on return values
