@@ -152,6 +152,57 @@ static void test_milestones(bool trace) {
     for (const auto& line : lines) EXPECT(!is_heartbeat(line), "a 2-instruction image emitted a heartbeat: %s", line.c_str());
 }
 
+// Mapped dwords are labelled or hex, the scan stops at the first unmapped or straddling
+// dword, the 4 GiB end stops it too, and at most 8 dwords are listed.
+static void test_stack_context() {
+    Memory mem; ThunkTable thunks; Cpu cpu{mem, thunks};
+    constexpr uint32_t STACK = 0x30000;
+    mem.map(STACK, 4096, PROT_R | PROT_W);
+    mem.w32(STACK + 4088, 0x10010); mem.w32(STACK + 4092, 0xdeadbeefu);
+    cpu.format_eip = [](uint32_t eip) { return eip == 0x10010u ? std::string("app.exe+0x00000010") : std::string(); };
+    cpu.reg[ESP] = STACK + 4096 - 8;
+    EXPECT(cpu.stack_context() == "app.exe+0x00000010 0xdeadbeef", "stack dump: '%s'", cpu.stack_context().c_str());
+    cpu.reg[ESP] = STACK + 4096 - 2;
+    EXPECT(cpu.stack_context().empty(), "straddling dword past the page end dumped: '%s'", cpu.stack_context().c_str());
+    cpu.reg[ESP] = 0xfffffffcu;
+    EXPECT(cpu.stack_context().empty(), "unmapped ESP at the top of the address space dumped: '%s'", cpu.stack_context().c_str());
+    cpu.reg[ESP] = 0xfffffffeu;
+    EXPECT(cpu.stack_context().empty(), "ESP with no whole dword left dumped: '%s'", cpu.stack_context().c_str());
+    for (uint32_t i = 0; i < 1024; ++i) mem.w32(STACK + 4 * i, 0x100 + i);
+    cpu.reg[ESP] = STACK;
+    std::string want;
+    for (uint32_t i = 0; i < 8; ++i) { char b[16]; snprintf(b, sizeof b, "%s0x%08x", i ? " " : "", 0x100 + i); want += b; }
+    EXPECT(cpu.stack_context() == want, "8-dword cap: '%s'", cpu.stack_context().c_str());
+}
+
+// Block collection stops at the 4 GiB boundary. The 16 NOPs at the top run as one block,
+// then eip wraps to 0, where run(0) returns. The page range used to wrap and never finish.
+static void test_block_stops_at_4gib() {
+    Memory mem; ThunkTable thunks; Cpu cpu{mem, thunks, true};
+    constexpr uint32_t TOP = 0xfffff000u, STACK = 0x30000;
+    EXPECT(cpu.dbt_enabled, "DBT did not come up for the block-range check");
+    mem.map(TOP, 4096, PROT_R | PROT_W); mem.map(STACK, 4096, PROT_R | PROT_W);
+    const std::vector<uint8_t> nops(16, 0x90);
+    mem.write_bytes(0xfffffff0u, nops.data(), uint32_t(nops.size()));
+    mem.protect(TOP, 4096, PROT_R | PROT_X);
+    cpu.eip = 0xfffffff0u; cpu.reg[ESP] = STACK + 4096 - 16;
+    bool faulted = false;
+    try { cpu.run(0); } catch (const Fault&) { faulted = true; }
+    EXPECT(!faulted && cpu.eip == 0, "block did not stop at 4 GiB (faulted=%d eip=0x%08x)", faulted, cpu.eip);
+    EXPECT(cpu.executed >= 16, "only %llu instructions ran before the 4 GiB stop", (unsigned long long)cpu.executed);
+}
+
+// The minimal image with its first instruction replaced by mov eax, [0x12345678], which faults.
+static void test_fault_stack_gate(bool trace) {
+    auto file = minimal_pe32();
+    const uint8_t load[] = {0xA1, 0x78, 0x56, 0x34, 0x12};
+    std::memcpy(&file[0x200], load, sizeof load);
+    PlayResult r = run_image(file, "fault.exe", "", nullptr, nullptr, 1000000, nullptr, trace, nullptr, nullptr);
+    EXPECT(r.fault_kind == "AccessViolation", "fault kind %s, want AccessViolation (trace=%d)", r.fault_kind.c_str(), trace);
+    if (trace) EXPECT(r.fault.find("; stack: 0x") != std::string::npos, "traced fault line lacks the stack dump: %s", r.fault.c_str());
+    else EXPECT(r.fault.find("; stack:") == std::string::npos, "untraced fault line has a stack dump: %s", r.fault.c_str());
+}
+
 int main() {
     test_periodic_heartbeat();
     test_trace_off_is_silent();
@@ -159,6 +210,10 @@ int main() {
     test_truncated_thunk_fallback();
     test_milestones(false);
     test_milestones(true);
+    test_stack_context();
+    test_block_stops_at_4gib();
+    test_fault_stack_gate(true);
+    test_fault_stack_gate(false);
     if (failures) { printf("X86-HEARTBEAT FAIL: %d check(s)\n", failures); return 1; }
     printf("X86-HEARTBEAT PASS: PE32 dllmains and entry milestones fire with tracing on and off; the periodic heartbeat fires past 1<<20 instructions with phase, counters and last_import; trace off stays silent; waits of 500 ms or more emit one rate-limited heartbeat\n");
     return 0;

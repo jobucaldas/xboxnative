@@ -145,6 +145,23 @@ struct Cpu {
     std::string fault_text(const Fault& fault) const {
         return trace_fault_context && recent_count ? std::string(fault.what()) + "; " + fault_context() : fault.what();
     }
+    // Up to 8 dwords at ESP, labelled by format_eip where it knows them. Stops at the first
+    // dword that is unmapped or unreadable and never reads past the 4 GiB address space.
+    std::string stack_context() {
+        std::string s;
+        uint64_t at = reg[ESP];
+        for (unsigned i = 0; i < 8 && at + 4 <= Memory::ADDRESS_SPACE_SIZE; ++i, at += 4) {
+            uint32_t a = uint32_t(at);
+            if (!mem.mapped(a) || !mem.mapped(a + 3)) break;
+            uint32_t value;
+            try { value = mem.r32(a); } catch (const Fault&) { break; }
+            std::string label = format_eip ? format_eip(value) : std::string();
+            if (i) s += ' ';
+            if (label.empty()) { char b[16]; snprintf(b, sizeof b, "0x%08x", value); s += b; }
+            else s += label;
+        }
+        return s;
+    }
     Fpu fpu; Sse xmm; uint32_t mxcsr = 0x1f80;
     // MXCSR_MASK (fxsave +28) is CPU-specific silicon state, not an architectural
     // constant: e.g. this dev machine's CPU reads 0x0000ffff while a Zen runner
@@ -433,10 +450,10 @@ struct Cpu {
                         std::vector<uint32_t> store_pages;
                         size_t pc = 0; uint8_t last_opcode = 0; bool interpreter_boundary = false, may_fault = false;
                         bool needs_prot = false, needs_generation = false;
-                        while (pc < 64) {
+                        while (pc < 64 && uint64_t(eip) + pc < Memory::ADDRESS_SPACE_SIZE) {
                             // Prefetch the 15-byte architectural maximum: 0x83 /r with SIB+disp32+imm8 is 8 bytes.
                             // A fault past the instruction's own bytes only ends the prefetch.
-                            while (bytes.size() < pc + 15) {
+                            while (bytes.size() < pc + 15 && uint64_t(eip) + bytes.size() < Memory::ADDRESS_SPACE_SIZE) {
                                 try { bytes.push_back(mem.fetch8(eip + uint32_t(bytes.size()))); }
                                 catch (const Fault&) { if (bytes.size() <= pc) throw; break; }
                             }
@@ -474,7 +491,7 @@ struct Cpu {
                             if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
-                        uint32_t code_first_page = eip >> 12, code_last_page = (eip + uint32_t(pc) - 1) >> 12;
+                        uint32_t code_first_page = eip >> 12, code_last_page = uint32_t((uint64_t(eip) + pc - 1) >> 12);
                         for (uint32_t page : store_pages)
                             if (page >= code_first_page && page <= code_last_page)
                                 throw std::runtime_error("DBT store targets translated code");
@@ -484,7 +501,8 @@ struct Cpu {
                         block.may_fault = may_fault;
                         block.memory_generations = memory_generations;
                         block.store_pages = std::move(store_pages);
-                        uint32_t first_page = eip >> 12, last_page = (eip + uint32_t(pc) - 1) >> 12;
+                        uint32_t first_page = eip >> 12, last_page = uint32_t((uint64_t(eip) + pc - 1) >> 12);
+                        if (last_page < first_page) throw std::runtime_error("DBT block page range wraps");
                         for (uint32_t page = first_page;; ++page) {
                             block.page_generations.emplace_back(page, mem.page_generation(page << 12));
                             if (page == last_page) break;
