@@ -37,7 +37,7 @@ static const Expected expected[] = {
     {"user32.dll", "LoadAcceleratorsW", 2}, {"user32.dll", "RegisterHotKey", 4}, {"user32.dll", "SetWindowPlacement", 2},
     {"user32.dll", "TranslateAcceleratorA", 3}, {"user32.dll", "TranslateAcceleratorW", 3}, {"user32.dll", "UnregisterHotKey", 2},
     {"user32.dll", "RegisterPowerSettingNotification", 3},
-    {"wininet.dll", "HttpEndRequestW", 3}, {"wininet.dll", "InternetCanonicalizeUrlA", 4}, {"wininet.dll", "InternetCrackUrlA", 4},
+    {"wininet.dll", "HttpEndRequestW", 4}, {"wininet.dll", "InternetCanonicalizeUrlA", 4}, {"wininet.dll", "InternetCrackUrlA", 4},
     {"wininet.dll", "InternetGetConnectedState", 2},
     {"winmm.dll", "mciGetErrorStringA", 3}, {"winmm.dll", "mciSendCommandA", 4}, {"winmm.dll", "mciSendStringA", 4},
     {"winmm.dll", "midiOutClose", 1}, {"winmm.dll", "midiOutGetDevCapsA", 3}, {"winmm.dll", "midiOutGetNumDevs", 0},
@@ -208,20 +208,34 @@ int main() {
         const uint32_t dst = buf(8), src = put_ansi("hello");
         CHECK(call(kKernel, "lstrcpynA", {dst, src, 4u}) == dst);
         CHECK(mem.read_cstr(dst) == "hel");
+        // n == 0 returns dst and leaves the buffer alone.
+        mem.w8(dst, uint8_t('Z'));
         const Result zero = run(kKernel, "lstrcpynA", {dst, src, 0u});
-        CHECK(zero.ret == 0u && zero.err == kErrInvalidParameter);
+        CHECK(zero.ret == dst && zero.err == 0u && mem.r(dst, 1) == uint32_t('Z'));
+        // A short source needs only its own bytes and NUL, so a 3 byte destination takes n = 16.
+        const uint32_t small = buf(3), short_src = put_ansi("hi");
+        CHECK(run(kKernel, "lstrcpynA", {small, short_src, 16u}).ret == small);
+        CHECK(mem.read_cstr(small) == "hi");
         const Result unmapped = run(kKernel, "lstrcpynA", {kUnmapped, src, 4u});
         CHECK(unmapped.ret == 0u && unmapped.err == kErrInvalidParameter);
     }
 
-    // ---- kernel32.dll: ReadProcessMemory refuses every process, and the count is cleared ----
+    // ---- kernel32.dll: ReadProcessMemory copies within the current process only ----
     {
         const uint32_t read = buf(4);
+        // The current process copies within guest memory, and the count is the copied size.
+        const uint32_t source = put_ansi("abcdefg"), target = buf(8);
+        const Result self = run(kKernel, "ReadProcessMemory", {kInvalid, source, target, 8u, read});
+        CHECK(self.ret == 1u && self.err == 0u && mem.r32(read) == 8u);
+        CHECK(mem.read_cstr(target) == "abcdefg");
+        // An unreadable source fails with ERROR_PARTIAL_COPY and clears the count.
         mem.w32(read, 7u);
-        const Result self = run(kKernel, "ReadProcessMemory", {kInvalid, 0x1000u, buf(8), 8u, read});
-        CHECK(self.ret == 0u && self.err == kErrPartialCopy && mem.r32(read) == 0u);
-        const Result bad = run(kKernel, "ReadProcessMemory", {kHandle, 0x1000u, buf(8), 8u, read});
-        CHECK(bad.ret == 0u && bad.err == kErrInvalidHandle);
+        const Result unreadable = run(kKernel, "ReadProcessMemory", {kInvalid, kUnmapped, target, 8u, read});
+        CHECK(unreadable.ret == 0u && unreadable.err == kErrPartialCopy && mem.r32(read) == 0u);
+        // A handle that is not the current process fails with ERROR_PARTIAL_COPY as well.
+        mem.w32(read, 7u);
+        const Result foreign = run(kKernel, "ReadProcessMemory", {kHandle, source, target, 8u, read});
+        CHECK(foreign.ret == 0u && foreign.err == kErrPartialCopy && mem.r32(read) == 0u);
     }
 
     // ---- user32.dll ----
@@ -302,9 +316,9 @@ int main() {
         const uint32_t flags = buf(4);
         const Result online = run(kWininet, "InternetGetConnectedState", {flags, 0u});
         CHECK(online.ret == 0u && mem.r32(flags) == 0x20u);
-        const Result request = run(kWininet, "HttpEndRequestW", {kHandle, 0u, 0u});
+        const Result request = run(kWininet, "HttpEndRequestW", {kHandle, 0u, 0u, 0u});
         CHECK(request.ret == 0u && request.err == kErrInternetCannotConnect);
-        const Result no_request = run(kWininet, "HttpEndRequestW", {0u, 0u, 0u});
+        const Result no_request = run(kWininet, "HttpEndRequestW", {0u, 0u, 0u, 0u});
         CHECK(no_request.ret == 0u && no_request.err == kErrInvalidHandle);
         const Result crack = run(kWininet, "InternetCrackUrlA", {put_ansi("http://x/"), 0u, 0u, buf(64)});
         CHECK(crack.ret == 0u && crack.err == kErrInternetInternalError);
@@ -350,6 +364,7 @@ int main() {
         const Result none = run(kWs2, "getprotobyname", {put_ansi("nosuchproto")});
         CHECK(none.ret == 0u && none.err == kWsaNoData);
         CHECK(run(kWs2, "getprotobyname", {kUnmapped}).err == kWsaEfault);
+        CHECK(run(kWs2, "getprotobyname", {put_ansi(std::string(100, 'a'))}).err == kWsaNoData);
 
         // A sockaddr_in for 10.1.2.3:80 formats as "10.1.2.3:80" with its NUL, which is 12 bytes.
         const uint32_t addr = buf(16), out = buf(32), out_len = buf(4);

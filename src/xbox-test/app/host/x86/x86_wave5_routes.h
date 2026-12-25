@@ -14,7 +14,7 @@
 //  - No MIDI device or MCI device is installed. Each call reports the MMSYSERR or MCIERR code for a missing device.
 //  - No network, URL parser or hotkey table exists. Connections fail as wave4 does. Hotkeys are never registered.
 //  - No power notification is ever delivered, so RegisterPowerSettingNotification returns NULL as not implemented.
-//  - Cross-process memory reads are not modeled. ReadProcessMemory fails with ERROR_PARTIAL_COPY for every process.
+//  - ReadProcessMemory copies within the current process only. Any other handle fails with ERROR_PARTIAL_COPY.
 //  - No clipboard format is modeled, so IsClipboardFormatAvailable is not implemented.
 //  - Winsock addresses format IPv4 only. Other families fail with WSAEAFNOSUPPORT.
 //  - ANSI text widens one byte per character, and wide characters above 0xFF narrow to '?', as in wave4.
@@ -149,14 +149,6 @@ inline uint32_t guest_alloc(Guest& g, uint32_t bytes) {
     }
 }
 
-// Copies a NUL-terminated string into a guest block that lives on. Returns 0 when the heap is full.
-inline uint32_t put_cstr(Guest& g, const char* text) {
-    const uint32_t len = uint32_t(std::strlen(text));
-    const uint32_t p = guest_alloc(g, len + 1u);
-    if (p) g.mem.write_bytes(p, text, len + 1u);
-    return p;
-}
-
 // Widens the ANSI string at p into a temp block. NULL stays NULL. False when the string is unreadable or too long.
 inline bool widen_arg(Guest& g, Temps& temps, uint32_t p, uint32_t& out) {
     out = 0u;
@@ -271,25 +263,32 @@ inline uint32_t create_rect_rgn(Guest& g, Cpu&) { return not_implemented(g); }
 // No printer device context exists. Document and page calls fail with SP_ERROR.
 inline uint32_t print_call_fail(Guest& g) { return fail(g, kErrInvalidHandle, kSpError); }
 
-// The widths come from the wide form. An unbound wide route fails as not implemented.
+// Forwards to GetCharWidth32W. No route in this set binds that name, so the forward fails with ERROR_CALL_NOT_IMPLEMENTED
+// unless an earlier registration binds the wide route. The ANSI code page is not modeled, as in the other ANSI routes.
 inline uint32_t get_char_width32_a(Guest& g, Cpu& c) {
     return forward_route(g, c, "gdi32.dll", "GetCharWidth32W", {c.arg(0), c.arg(1), c.arg(2), c.arg(3)});
 }
 
 // ---- kernel32.dll ----
 
-// lstrcpynA copies at most n - 1 bytes and always ends the copy with a NUL. It returns dst.
+// lstrcpynA copies at most n - 1 bytes and always ends the copy with a NUL. It returns dst. A zero n returns dst and touches
+// no memory. Only the source bytes up to the NUL are read, so a short source needs only its own length in dst.
 inline uint32_t lstrcpyn_a(Guest& g, Cpu& c) {
     const uint32_t dst = c.arg(0), src = c.arg(1), n = c.arg(2);
-    if (!dst || !src || n == 0u || n > kMaxText || !writable(g.mem, dst, n)) return fail(g, kErrInvalidParameter);
-    uint32_t i = 0u;
-    for (; i + 1u < n; ++i) {
-        if (uint64_t(src) + i > 0xffffffffull || !readable(g.mem, src + i, 1)) return fail(g, kErrNoAccess);
-        const uint32_t byte = g.mem.r(src + i, 1);
-        g.mem.w8(dst + i, static_cast<uint8_t>(byte));
-        if (byte == 0u) return dst;
+    if (n == 0u) return dst;
+    if (!dst || !src || n > kMaxText) return fail(g, kErrInvalidParameter);
+    std::vector<uint8_t> text;
+    while (text.size() + 1u < n) {
+        const uint64_t at = uint64_t(src) + text.size();
+        if (at > 0xffffffffull || !readable(g.mem, uint32_t(at), 1)) return fail(g, kErrNoAccess);
+        const uint8_t byte = static_cast<uint8_t>(g.mem.r(uint32_t(at), 1));
+        if (byte == 0u) break;
+        text.push_back(byte);
     }
-    g.mem.w8(dst + i, uint8_t(0));
+    const uint32_t copied = uint32_t(text.size());
+    if (!writable(g.mem, dst, copied + 1u)) return fail(g, kErrInvalidParameter);
+    if (copied != 0u) g.mem.write_bytes(dst, text.data(), copied);
+    g.mem.w8(dst + copied, uint8_t(0));
     return dst;
 }
 
@@ -299,13 +298,25 @@ inline uint32_t fatal_exit(Guest& g, Cpu& c) {
     return 0u;
 }
 
-// Cross-process reads are not modeled, so every call fails. A handle that is not a process handle is ERROR_INVALID_HANDLE.
-// The bytes-read count is cleared when it is writable.
+// Only the current process pseudo handle is readable. Its bytes are copied within guest memory once both ranges pass the
+// bounds and permission checks, and a size of zero copies nothing. Any other handle, a size above the cap, or a range that
+// is unreadable or unwritable fails with ERROR_PARTIAL_COPY. The bytes-read count is written when it is non-null: the copied
+// size on success, zero on failure.
 inline uint32_t read_process_memory(Guest& g, Cpu& c) {
-    const uint32_t process = c.arg(0), read = c.arg(4);
-    if (process != kCurrentProcess && !g.process_handles.count(process)) return fail(g, kErrInvalidHandle);
-    if (writable(g.mem, read, 4)) g.mem.w32(read, 0u);
-    return fail(g, kErrPartialCopy);
+    constexpr uint32_t kCopyCap = 0x100000u;  // largest same-process copy in one call
+    const uint32_t process = c.arg(0), base = c.arg(1), buf = c.arg(2), size = c.arg(3), read = c.arg(4);
+    const bool self = process == kCurrentProcess;
+    const bool ranges_ok = size == 0u || (size <= kCopyCap && readable(g.mem, base, size) && writable(g.mem, buf, size));
+    if (!self || !ranges_ok) {
+        if (writable(g.mem, read, 4)) g.mem.w32(read, 0u);
+        return fail(g, kErrPartialCopy);
+    }
+    if (size != 0u) {
+        const std::vector<uint8_t> bytes = g.mem.read_bytes(base, size);
+        g.mem.write_bytes(buf, bytes.data(), size);
+    }
+    if (writable(g.mem, read, 4)) g.mem.w32(read, size);
+    return 1u;
 }
 
 // ---- shell32.dll ----
@@ -483,12 +494,14 @@ struct ProtoState {
     std::map<std::string, uint32_t> entries;  // lowercase name -> PROTOENT address
 };
 
-// getprotobyname returns a PROTOENT: a name pointer, an alias array and the protocol number. An unknown name fails with
-// WSANO_DATA.
+// getprotobyname returns a PROTOENT: a name pointer, an alias array and the protocol number. An unknown or overlong name
+// fails with WSANO_DATA, and an unreadable name pointer fails with WSAEFAULT. Blocks already allocated are released when a
+// later allocation fails, so a failed lookup leaves no guest heap behind.
 inline uint32_t getprotobyname_route(Guest& g, const std::shared_ptr<ProtoState>& st, Cpu& c) {
     if (!g.host.wsa_startup_count) return fail(g, kWsaNotInitialised);
     std::string name;
-    if (!read_ansi(g.mem, c.arg(0), kMaxName, name)) return fail(g, kWsaEfault);
+    if (!readable(g.mem, c.arg(0), 1)) return fail(g, kWsaEfault);
+    if (!read_ansi(g.mem, c.arg(0), kMaxName, name)) return fail(g, kWsaNoData);
     for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
     const Protocol* hit = nullptr;
     for (const Protocol& p : kProtocols) {
@@ -497,9 +510,17 @@ inline uint32_t getprotobyname_route(Guest& g, const std::shared_ptr<ProtoState>
     if (!hit) return fail(g, kWsaNoData);
     const auto found = st->entries.find(name);
     if (found != st->entries.end()) return found->second;
+    const uint32_t name_len = uint32_t(std::strlen(hit->name)) + 1u, alias_len = uint32_t(std::strlen(hit->alias)) + 1u;
     const uint32_t entry = guest_alloc(g, 12u), aliases = guest_alloc(g, 8u);
-    const uint32_t name_p = put_cstr(g, hit->name), alias_p = put_cstr(g, hit->alias);
-    if (!entry || !aliases || !name_p || !alias_p) return fail(g, kWsaEnoBufs);
+    const uint32_t name_p = guest_alloc(g, name_len), alias_p = guest_alloc(g, alias_len);
+    if (!entry || !aliases || !name_p || !alias_p) {
+        for (uint32_t block : {entry, aliases, name_p, alias_p}) {
+            if (block) g.heap.release(block);
+        }
+        return fail(g, kWsaEnoBufs);
+    }
+    g.mem.write_bytes(name_p, hit->name, name_len);
+    g.mem.write_bytes(alias_p, hit->alias, alias_len);
     g.mem.w32(aliases, alias_p);
     g.mem.w32(aliases + 4, 0u);
     g.mem.w32(entry, name_p);
@@ -615,7 +636,7 @@ inline void register_wave5_routes(Guest& g) {
     wave5::bind_route(g, "user32.dll", "RegisterPowerSettingNotification", 3, [&g](Cpu& c) -> uint32_t { return wave5::register_power_setting_notification(g, c); });
 
     // wininet.dll (4)
-    wave5::bind_route(g, "wininet.dll", "HttpEndRequestW", 3, [&g](Cpu& c) -> uint32_t { return wave5::no_network(g, c.arg(0)); });
+    wave5::bind_route(g, "wininet.dll", "HttpEndRequestW", 4, [&g](Cpu& c) -> uint32_t { return wave5::no_network(g, c.arg(0)); });
     wave5::bind_route(g, "wininet.dll", "InternetCanonicalizeUrlA", 4, [&g](Cpu& c) -> uint32_t { return wave5::internet_url_unsupported(g, c); });
     wave5::bind_route(g, "wininet.dll", "InternetCrackUrlA", 4, [&g](Cpu& c) -> uint32_t { return wave5::internet_url_unsupported(g, c); });
     wave5::bind_route(g, "wininet.dll", "InternetGetConnectedState", 2, [&g](Cpu& c) -> uint32_t { return wave5::internet_get_connected_state(g, c); });
