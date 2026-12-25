@@ -665,6 +665,12 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         return p - start;
     }
     if (op >= 0x50 && op <= 0x5F) return p - start;
+    if (op == 0x90) return p - start;
+    if (op <= 0x3D && (op & 7) == 5) { runtime_u32(b, p); return p - start; } // ADD..CMP eAX, imm32
+    if (op == 0xA1 || op == 0xA3) { // MOV eAX, moffs32 / MOV moffs32, eAX
+        memory_ea = runtime_u32(b, p); memory_operand = true; absolute_memory = true; memory_size = 4;
+        memory_write = op == 0xA3; return p - start;
+    }
     if (op == 0x68) { runtime_u32(b, p); return p - start; }
     if (op == 0x6A) { runtime_u8(b, p); return p - start; }
     if (op == 0xC2) { runtime_u8(b, p); runtime_u8(b, p); return p - start; }
@@ -729,28 +735,32 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         }
         throw std::runtime_error("unsupported DBT 0F opcode");
     }
-    if (op == 0x74 || op == 0x75) { runtime_u8(b, p); return p - start; }
+    if (op >= 0x70 && op <= 0x7F) { runtime_u8(b, p); return p - start; }
     bool modrm_op = op == 0x8B || op == 0x89 || op == 0x8D ||
         op == 0x00 || op == 0x01 || op == 0x08 || op == 0x09 || op == 0x10 || op == 0x11 ||
         op == 0x18 || op == 0x19 || op == 0x20 || op == 0x21 || op == 0x28 || op == 0x29 ||
         op == 0x30 || op == 0x31 || op == 0x38 || op == 0x39 || op == 0x03 || op == 0x0B ||
         op == 0x13 || op == 0x1B || op == 0x23 || op == 0x2B || op == 0x33 || op == 0x3B ||
         op == 0x84 || op == 0x85 || op == 0x81 || op == 0x83 || op == 0xF6 || op == 0xF7 ||
+        op == 0x88 || op == 0x8A || op == 0xC7 ||
         op == 0xFE || op == 0xFF;
     if (modrm_op) {
         uint8_t m = runtime_u8(b, p); unsigned group = (m >> 3) & 7;
+        if ((op == 0x88 || op == 0x8A) && (group >= 4 || ((m >> 6) == 3 && (m & 7) >= 4)))
+            throw std::runtime_error("high-byte register needs the interpreter");
+        if (op == 0xC7 && group != 0) throw std::runtime_error("unsupported mov immediate group");
         bool unary = op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF;
         if ((m >> 6) != 3) {
             RuntimeAddress a = runtime_address(b, p, m); memory_operand = op != 0x8d;
             if (runtime_fixed_absolute(a)) { memory_ea = a.displacement; absolute_memory = true; }
-            memory_size = ((op <= 0x3b && !(op & 1)) || op == 0x84 || op == 0xf6 || op == 0xfe) ? 1 : 4;
-            memory_write = op == 0x89 ||
+            memory_size = ((op <= 0x3b && !(op & 1)) || op == 0x84 || op == 0x88 || op == 0x8A || op == 0xf6 || op == 0xfe) ? 1 : 4;
+            memory_write = op == 0x88 || op == 0x89 || op == 0xC7 ||
                 ((op <= 0x3b) && ((op & 7) == 1) && op != 0x39) ||
                 ((op == 0x81 || op == 0x83) && group != 7) ||
                 ((op == 0xf6 || op == 0xf7) && (group == 2 || group == 3)) ||
                 ((op == 0xfe || op == 0xff) && group < 2);
         }
-        if (op == 0x81 || (op == 0xF7 && group == 0)) runtime_u32(b, p);
+        if (op == 0x81 || (op == 0xF7 && group == 0) || (op == 0xC7 && group == 0)) runtime_u32(b, p);
         else if (op == 0x83 || (op == 0xF6 && group == 0)) runtime_u8(b, p);
         if (unary && group > 3 && !(op == 0xFF && (group == 4 || group == 6))) throw std::runtime_error("unsupported unary DBT group");
         if (op == 0xFE && group > 1) throw std::runtime_error("unsupported byte unary DBT group");
@@ -1009,6 +1019,53 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 if (!memory && !high_byte && (op2 == 0xB6 || op2 == 0xBE) && src >= 4 && src < 8 && dst < 8) out.b(0x40);
                 out.rex(dst, 0, src); out.b(0x0F); out.b(op2); out.modrm(memory ? 0 : 3, dst, memory || high_byte ? 3 : src);
             }
+        } else if (op == 0x90) {
+            // NOP: nothing to emit.
+        } else if (op <= 0x3D && (op & 7) == 5) {
+            // ADD/OR/ADC/SBB/AND/SUB/XOR/CMP eAX, imm32 as the group-81 form on EAX.
+            const uint8_t group = uint8_t(op >> 3), eax = runtime_reg(0);
+            out.rex(0, 0, eax); out.b(0x81); out.modrm(3, group, eax); out.d(runtime_u32(guest, p));
+            if (group == 1 || group == 4 || group == 6) {
+                out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
+            }
+        } else if (op == 0xA1 || op == 0xA3) {
+            // MOV eAX, [moffs32] / MOV [moffs32], eAX: the ModRM disp32 form, mod 00 rm 101.
+            RuntimeAddress a; a.modrm = 0x05; a.absolute = true; a.displacement = runtime_u32(guest, p);
+            const uint8_t eax = runtime_reg(0);
+            runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), op == 0xA3, 4); mark_memory(op == 0xA3, 4);
+            out.rex(eax, 0, 11); out.b(op == 0xA1 ? 0x8B : 0x89); out.modrm(0, eax, 3);
+            if (op == 0xA3) {
+                if (runtime_fixed_absolute(a)) touch_static(a, 4);
+                exit_dynamic_store(!runtime_fixed_absolute(a), true);
+            }
+        } else if (op == 0x88 || op == 0x8A) {
+            // MOV r/m8, r8 / MOV r8, r/m8 on the low bytes only; the decoder sends AH..BH to the interpreter.
+            uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
+            RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
+            uint8_t reg = runtime_reg((m >> 3) & 7), rm = memory ? 11 : runtime_reg(m & 7);
+            if (memory) {
+                runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), op == 0x88, 1); mark_memory(op == 0x88, 1);
+            }
+            // Always emit REX: host regs 4-7 mean SPL..DIL with it, not AH..BH; guest BL lives in host RSI.
+            out.b(uint8_t(0x40 | ((reg >> 3) << 2) | (rm >> 3)));
+            out.b(op); out.modrm(memory ? 0 : 3, reg, rm);
+            if (memory && op == 0x88) {
+                if (runtime_fixed_absolute(a)) touch_static(a, 1);
+                exit_dynamic_store(!runtime_fixed_absolute(a), true);
+            }
+        } else if (op == 0xC7) {
+            // MOV r/m32, imm32 (group 0 only; the decoder rejects the other groups).
+            uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
+            RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
+            uint8_t rm = memory ? 11 : runtime_reg(m & 7);
+            if (memory) {
+                runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), true, 4); mark_memory(true, 4);
+            }
+            out.rex(0, 0, rm); out.b(0xC7); out.modrm(memory ? 0 : 3, 0, rm); out.d(runtime_u32(guest, p));
+            if (memory) {
+                if (runtime_fixed_absolute(a)) touch_static(a, 4);
+                exit_dynamic_store(!runtime_fixed_absolute(a), true);
+            }
         } else if (op == 0x8B || op == 0x89 || op == 0x8D ||
                    (op <= 0x3B && (op & 7) == 1) ||
                    (op <= 0x3B && (op & 7) == 3) || op == 0x84 || op == 0x85) {
@@ -1095,11 +1152,11 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             uint8_t m = runtime_u8(guest, p), group = (m >> 3) & 7, r = runtime_reg(m & 7);
             out.rex(0, 0, r); out.b(op); out.modrm(3, group, r);
             if (op == 0xC1) out.b(runtime_u8(guest, p));
-        } else if (op == 0x74 || op == 0x75) {
+        } else if (op >= 0x70 && op <= 0x7F) {
             int8_t rel = int8_t(runtime_u8(guest, p));
             uint32_t target = guest_pc + uint32_t(p) + uint32_t(int32_t(rel));
             uint32_t fallthrough = guest_pc + uint32_t(p);
-            out.b(0x0F); out.b(op == 0x74 ? 0x84 : 0x85); size_t branch = out.bytes.size(); out.d(0);
+            out.b(0x0F); out.b(uint8_t(0x80 | (op & 0x0F))); size_t branch = out.bytes.size(); out.d(0);
             runtime_mov_imm(out, 11, fallthrough); out.b(0xE9); size_t skip = out.bytes.size(); out.d(0);
             size_t taken = out.bytes.size(); runtime_mov_imm(out, 11, target); size_t end = out.bytes.size();
             out.patch32(branch, int32_t(taken - (branch + 4))); out.patch32(skip, int32_t(end - (skip + 4)));
