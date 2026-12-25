@@ -322,6 +322,7 @@ struct Host {
     struct GlMap { uint32_t address = 0, size = 0, buffer = 0; uintptr_t offset = 0; bool writable = false; };
     std::string out, err;                         // captured stdout/stderr bytes
     std::function<void(const std::string&)> tee;  // optional live sink
+    std::string app_root;  // the app's directory as the guest sees it ("C:\Game", no trailing slash); empty = unknown
     std::function<NlsResponse(const NlsRequest&)> nls_call;
     std::function<void(FileCall&)> file_call;     // Play's native kernel32 file layer
     std::function<void(RegistryCall&)> registry_call; // Play's persistent guest registry

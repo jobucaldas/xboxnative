@@ -1241,7 +1241,7 @@ struct Guest {
             auto path = module_paths.find(name);
             LdrModule m;
             m.init_rank = rank++;
-            m.base_name = utf8_to_utf16(name);
+            m.base_name = utf8_to_utf16(base_of(name));
             m.full_name = utf8_to_utf16(path != module_paths.end() ? path->second : dir + name);
             m.base = dll->second.image.base; m.size = dll->second.image.size;
             m.entry = dll->second.image.entry_rva ? dll->second.image.entry : 0;
@@ -1282,8 +1282,17 @@ struct Guest {
         else if (n.find('.') == std::string::npos) n += ".dll";
         return n;
     }
+    // A path under the app root ("platforms\qwindows.dll", or that path made
+    // absolute with the app root) keeps its sub-directory in the key
+    // ("platforms/qwindows.dll"); the host sees the same key. Empty = rejected.
+    std::string dll_key(const std::string& requested) const {
+        DllPath path = classify_dll_path(requested, host.app_root);
+        if (path.kind == DllPath::Rejected) return {};
+        return path.kind == DllPath::Nested ? path.key : module_key(requested);
+    }
     uint32_t module_by_name(const std::string& name, ThunkTable& table) {
-        std::string n = module_key(name);
+        std::string n = dll_key(name);
+        if (n.empty()) { set_last_error(126); return 0; }
         auto it = modules.find(n);
         if (it != modules.end()) return it->second;
         auto d = dlls.find(n);
@@ -1321,7 +1330,8 @@ struct Guest {
         return 0;
     }
     uint32_t load_guest_dll(Cpu* cpu, const std::string& requested, ThunkTable& table) {
-        std::string lower = module_key(requested);
+        std::string lower = dll_key(requested);
+        if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         if (host.route_trace) host.route_trace("LoadLibrary " + lower);
         auto it = dlls.find(lower);
         if (it != dlls.end()) { it->second.refs++; sync_ldr(); return it->second.image.base; }
@@ -1347,6 +1357,15 @@ struct Guest {
         uint32_t base = dlls[lower].image.base;
         dll_order.push_back(lower);
         add_module(lower, base);  // GetModuleHandleW must find LoadLibrary'd DLLs
+        size_t slash = lower.rfind('/');
+        if (slash != std::string::npos) {  // a nested module also answers to its file name, as on Windows
+            modules.emplace(lower.substr(slash + 1), base);
+            if (!host.app_root.empty()) {
+                std::string full = host.app_root + "\\" + lower;
+                std::replace(full.begin(), full.end(), '/', '\\');
+                module_paths[lower] = full;
+            }
+        }
         // AddressOfEntryPoint == 0 means no entry point (a resource-only or
         // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
         // the decision tests the RVA (Bugbot 4559749424).
