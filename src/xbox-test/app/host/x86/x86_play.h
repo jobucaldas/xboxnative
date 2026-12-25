@@ -422,7 +422,9 @@ inline void play_file_call(Host::FileCall& q) {
         if(q.operation==Host::FileCall::Operation::CreateDirectoryA){SetLastError(ERROR_SUCCESS);q.succeeded=CreateDirectoryA(q.path_a.c_str(),nullptr)!=FALSE;if(!q.succeeded)failed();}
         else if(q.operation==Host::FileCall::Operation::DeleteA){SetLastError(ERROR_SUCCESS);q.succeeded=DeleteFileA(q.path_a.c_str())!=FALSE;if(!q.succeeded)failed();}
         else if(q.operation==Host::FileCall::Operation::DeleteW){std::wstring p(q.path_w.begin(),q.path_w.end());SetLastError(ERROR_SUCCESS);q.succeeded=DeleteFileW(p.c_str())!=FALSE;if(!q.succeeded)failed();}
-        else if(q.args[1]){using Fn=BOOL(WINAPI*)(LPCSTR,GET_FILEEX_INFO_LEVELS,LPVOID);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","GetFileAttributesExA");WIN32_FILE_ATTRIBUTE_DATA d{};SetLastError(ERROR_SUCCESS);q.succeeded=fn&&fn(q.path_a.c_str(),GET_FILEEX_INFO_LEVELS(q.args[0]),&d);q.data.resize(sizeof(d));memcpy(q.data.data(),&d,sizeof(d));if(!q.succeeded)failed();}
+        else if(q.args[1]){using Fn=BOOL(WINAPI*)(LPCWSTR,GET_FILEEX_INFO_LEVELS,LPVOID);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","GetFileAttributesExW");  // the file route has no GetFileAttributesExA, so widen the ACP path
+        std::wstring wide(size_t(MultiByteToWideChar(CP_ACP,0,q.path_a.c_str(),-1,nullptr,0)),L'\0');if(!wide.empty())MultiByteToWideChar(CP_ACP,0,q.path_a.c_str(),-1,wide.data(),int(wide.size()));
+        WIN32_FILE_ATTRIBUTE_DATA d{};SetLastError(ERROR_SUCCESS);q.succeeded=fn&&!wide.empty()&&fn(wide.c_str(),GET_FILEEX_INFO_LEVELS(q.args[0]),&d);q.data.resize(sizeof(d));memcpy(q.data.data(),&d,sizeof(d));if(!q.succeeded)failed();}
         else {using Fn=DWORD(WINAPI*)(LPCSTR);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","GetFileAttributesA");SetLastError(ERROR_SUCCESS);q.value=fn?fn(q.path_a.c_str()):INVALID_FILE_ATTRIBUTES;q.succeeded=q.value!=INVALID_FILE_ATTRIBUTES;if(!q.succeeded)failed();}break;}
     case Host::FileCall::Kind::Seek:{using Fn=DWORD(WINAPI*)(HANDLE,LONG,PLONG,DWORD);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","SetFilePointer");LONG high=LONG(q.args[1]);SetLastError(ERROR_SUCCESS);DWORD low=fn?fn((HANDLE)(uintptr_t)q.handle,LONG(q.args[0]),q.args[3]?&high:nullptr,q.args[2]):INVALID_SET_FILE_POINTER;q.value=low;q.args[1]=DWORD(high);q.error=GetLastError();q.succeeded=low!=INVALID_SET_FILE_POINTER||q.error==ERROR_SUCCESS;break;}
     case Host::FileCall::Kind::SeekEx:{using Fn=BOOL(WINAPI*)(HANDLE,LARGE_INTEGER,PLARGE_INTEGER,DWORD);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","SetFilePointerEx");LARGE_INTEGER distance{},position{};distance.QuadPart=q.distance;SetLastError(ERROR_SUCCESS);q.succeeded=fn&&fn((HANDLE)(uintptr_t)q.handle,distance,q.args[0]?&position:nullptr,q.method)!=FALSE;q.error=fn?GetLastError():ERROR_PROC_NOT_FOUND;if(q.succeeded)q.position=position.QuadPart;break;}
@@ -741,6 +743,11 @@ inline void install_nls_host(Host& host) {
     };
 }
 #endif
+// GetModuleFileName(NULL) names the full path: a bare file name would leave the guest's application
+// directory (Qt's plugin and qt.conf lookups) to resolve against whatever the working directory is.
+inline std::string guest_exe_path(const std::string& app_root, const std::string& name) {
+    return app_root.empty() || name.find_first_of("\\/") != std::string::npos ? name : app_root + "\\" + name;
+}
 inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string& name, const std::string& cmdline,
                             const std::function<void(const std::string&)>& tee = nullptr,
                             const std::function<void(const PlayResult&)>& on_loaded = nullptr,
@@ -780,7 +787,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         install_nls_host(host);
 #endif
         Guest guest(mem, host, reg);
-        guest.exe_path = name;
+        guest.exe_path = guest_exe_path(host.app_root, name);
         guest.cmdline = cmdline.empty() ? name : cmdline;
         guest.dll_source = dll_source;
         guest.register_all();

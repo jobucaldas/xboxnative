@@ -2606,14 +2606,22 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "IsDBCSLeadByte", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0; });
     // (hModule, lpFilename, nSize): arg(0) is the module handle, not the buffer.
     // The main module (NULL or the exe base) is the exe name; a staged Steam DLL
-    // reports its full staged path. Any other module keeps the exe answer.
-    auto module_file_name = [this](uint32_t module) -> const std::string& {
-        if (module && module != image_base)
+    // reports its full staged path; a guest DLL reports its file under the exe's directory (the rule the
+    // loader list uses). Any other module keeps the exe answer.
+    auto module_file_name = [this](uint32_t module) -> std::string {
+        if (module && module != image_base) {
             for (const auto& kv : modules) {
                 if (kv.second != module) continue;
                 auto path = module_paths.find(kv.first);
                 if (path != module_paths.end()) return path->second;
             }
+            for (const auto& d : dlls)
+                if (d.second.image.base == module) {
+                    std::string full = exe_path.substr(0, exe_path.find_last_of("\\/") + 1) + d.first;
+                    std::replace(full.begin(), full.end(), '/', '\\');
+                    return full;
+                }
+        }
         return exe_path;
     };
     reg.add("kernel32.dll", "GetModuleFileNameA", Conv::Stdcall, 3, [this,module_file_name](Cpu& c) -> uint32_t {
