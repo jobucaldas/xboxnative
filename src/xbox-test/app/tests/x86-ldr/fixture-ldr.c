@@ -117,12 +117,13 @@ int fixture_main(void) {
      * dependencies before importers in initialization order. */
     u32 load[MAX_NODES], memo[MAX_NODES], init[MAX_NODES], n_init;
     u32 n = load_lists(g_ldr, load, memo, init, &n_init);
-    ok(n == 4);                                            /* exe, dll-a, dll-b, dll-self */
-    ok(n_init == 3);                                       /* the exe is not initialized by the loader */
+    ok(n == 6);                                            /* exe, ntdll, kernel32, dll-a, dll-b, dll-self */
+    ok(n_init == 5);                                       /* the exe is not initialized by the loader */
+    ok(name_is(load[1], "ntdll.dll") && name_is(load[2], "kernel32.dll"));  /* preseeded before any DLL maps */
     ok(rd32(load[0] + E_BASE) == rd32(g_peb + 0x08));      /* PEB.ImageBaseAddress */
     ok(name_is(load[0], "fixture-ldr.exe"));
     u32 a = index_of_name(load, n, "dll-a.dll"), b = index_of_name(load, n, "dll-b.dll"), s = index_of_name(load, n, "dll-self.dll");
-    ok(a != 0xFFFF && b != 0xFFFF && s != 0xFFFF && a > 0 && b > 0 && s > 0);
+    ok(a != 0xFFFF && b != 0xFFFF && s != 0xFFFF && a > 2 && b > 2 && s > 2);
     ok(a < b);                                             /* dll-a is mapped first and pulls dll-b in */
     ok(index_of_base(init, n_init, rd32(load[0] + E_BASE)) == 0xFFFF);
     u32 ia = index_of_name(init, n_init, "dll-a.dll"), ib = index_of_name(init, n_init, "dll-b.dll");
@@ -142,35 +143,36 @@ int fixture_main(void) {
     u32 h = LoadLibraryA("dll-self2.dll");
     ok(h != 0);
     n = load_lists(g_ldr, load, memo, init, &n_init);
-    ok(n == 5 && n_init == 4);
-    ok(index_of_base(load, n, h) == 4 && index_of_base(init, n_init, h) == 3);
-    ok(name_is(load[4], "dll-self2.dll") && rd16(load[4] + E_LOADCOUNT) == 1);
-    ok((rd32(load[4] + E_FLAGS) & 0x80000) != 0);
+    ok(n == 7 && n_init == 6);
+    ok(index_of_base(load, n, h) == 6 && index_of_base(init, n_init, h) == 5);
+    ok(name_is(load[6], "dll-self2.dll") && rd16(load[6] + E_LOADCOUNT) == 1);
+    ok((rd32(load[6] + E_FLAGS) & 0x80000) != 0);
     u32 seen2 = GetProcAddress(h, "self_seen");
     ok(seen2 != 0 && ((u32(__stdcall *)(void))seen2)() == 1);  /* DllMain found itself during LoadLibrary */
     ok(LoadLibraryA("dll-self2.dll") == h);
     n = load_lists(g_ldr, load, memo, init, &n_init);
-    ok(n == 5 && rd16(load[4] + E_LOADCOUNT) == 2);        /* LoadCount follows the reference count */
-    u32 entry_before = load[4];
+    ok(n == 7 && rd16(load[6] + E_LOADCOUNT) == 2);        /* LoadCount follows the reference count */
+    u32 entry_before = load[6];
     ok(FreeLibrary(h) && FreeLibrary(h));
     n = load_lists(g_ldr, load, memo, init, &n_init);
-    ok(n == 4 && n_init == 3 && index_of_base(load, n, h) == 0xFFFF && index_of_base(init, n_init, h) == 0xFFFF);
+    ok(n == 6 && n_init == 5 && index_of_base(load, n, h) == 0xFFFF && index_of_base(init, n_init, h) == 0xFFFF);
     ok(index_of_name(load, n, "dll-self2.dll") == 0xFFFF);
     /* A second load/free cycle reuses the freed slot: no growth, no stale links. */
     h = LoadLibraryA("dll-self2.dll");
     n = load_lists(g_ldr, load, memo, init, &n_init);
-    ok(h != 0 && n == 5 && load[4] == entry_before);
+    ok(h != 0 && n == 7 && load[6] == entry_before);
     ok(FreeLibrary(h));
     n = load_lists(g_ldr, load, memo, init, &n_init);
-    ok(n == 4);
+    ok(n == 6);
 
-    /* An OS-served module is listed once the guest asks for it: right after the exe. */
+    /* OS-served modules are listed from the start: ntdll then kernel32, right after the exe. */
     u32 k32 = GetModuleHandleA("kernel32.dll");
     ok(k32 != 0);
     n = load_lists(g_ldr, load, memo, init, &n_init);
-    ok(n == 5 && n_init == 4);
-    ok(index_of_name(load, n, "kernel32.dll") == 1 && rd32(load[1] + E_BASE) == k32);
-    ok(index_of_name(init, n_init, "kernel32.dll") == 0);  /* initialized before the guest DLLs */
+    ok(n == 6 && n_init == 5);
+    ok(index_of_name(load, n, "kernel32.dll") == 2 && rd32(load[2] + E_BASE) == k32);
+    ok(index_of_name(load, n, "ntdll.dll") == 1 && GetModuleHandleA("ntdll.dll") == rd32(load[1] + E_BASE));
+    ok(index_of_name(init, n_init, "kernel32.dll") == 1);  /* initialized before the guest DLLs */
     ok(index_of_name(load, n, "dll-a.dll") != 0xFFFF);     /* and the guest DLLs are still listed */
 
     /* Per-thread TEB32 and TLS slots. */

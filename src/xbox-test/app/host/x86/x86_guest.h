@@ -1261,11 +1261,24 @@ struct Guest {
         auto it = os_modules.find(dll);
         if (it != os_modules.end()) return it->second;
         uint32_t h = kOsModuleBase + uint32_t(os_modules.size()) * kOsModuleStride;
+        // A guest DLL that preferred this slot keeps it; the pseudo-module
+        // takes the next free one instead of colliding with the image.
+        while (!mem.free_range(h, kOsModuleStride)) h += kOsModuleStride;
         map_os_module_image(dll, h, table);
         os_modules[dll] = h;
         add_module(dll, h);  // GetModuleHandleA("ntdll.dll") answers it too
         sync_ldr();
         return h;
+    }
+    // Windows lists ntdll.dll and kernel32.dll right after the executable
+    // (InLoadOrder indices 1 and 2) before any imported DLL maps. Startup
+    // code walks the list and reads kernel32's export directory at index 2,
+    // so the runner calls this before mapping the statically imported DLLs:
+    // both pseudo-images then hold their bases, and a DLL preferring one of
+    // those bases relocates.
+    void preseed_os_modules(ThunkTable& table) {
+        os_module_handle("ntdll.dll", table);
+        os_module_handle("kernel32.dll", table);
     }
     // The GetModuleHandleA/W/ExW lookup (MSDN GetModuleHandleA): case-insensitive;
     // a name without an extension gets ".dll" appended, and a trailing "." means

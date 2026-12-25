@@ -645,4 +645,6 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-k32-tail.sh
       - name: "x86 user32 tail route contracts"
         run: bash src/xbox-test/app/tests/x86-u32-tail.sh
+      - name: "x86 PEB.Ldr ntdll and kernel32 preseed"
+        run: bash src/xbox-test/app/tests/x86-ldr-preseed.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.
