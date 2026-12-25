@@ -274,6 +274,9 @@ struct Guest {
     // (the main thread) ExitThread only records its code: the process keeps
     // going (Bugbot 4559267305). ExitProcess/do_exit ends the process.
     struct ThreadExit {};
+    // A worker body parked by park_unsatisfiable_worker: unwound to run_pending_threads
+    // like ExitThread, but it never finished, so no exit code is recorded for it.
+    struct ThreadPark {};
     bool in_thread_body = false;
     uint32_t thread_exit_code = 0;
     std::map<uint32_t, uint32_t> thread_exit_codes;  // handle -> exit code
@@ -581,23 +584,26 @@ struct Guest {
         auto it=sync_handles.find(h); if(it==sync_handles.end())return 0xffffffffu; auto& o=sync_objects[it->second];
         uint32_t tid=c.fs_base?c.mem.r32(c.fs_base+0x24):0u; if(!tid)tid=1u;
         if(o.kind==SyncKind::Event&&o.native_event&&native_event_backend_active()){
+            // A worker's INFINITE wait polls first and parks if still unsignaled; it never blocks the creator it runs under.
+            const bool park=in_thread_body&&timeout==0xffffffffu;
+            const uint32_t wait_ms=park?0u:timeout;
             if(!host.native_events.wait_multiple&&host.dsound_wait){
-                uint32_t waited=host.dsound_wait(c,h,timeout);
+                uint32_t waited=host.dsound_wait(c,h,wait_ms);
                 if(waited!=Host::DSOUND_WAIT_UNHANDLED){
                     if(waited==0u){o.signaled=o.manual;return 0;}
-                    if(waited==258u)return 258u;
+                    if(waited==258u){if(park)park_unsatisfiable_worker("WaitForSingleObject");return 258u;}
                     return 0xffffffffu;
                 }
             }
-            uint32_t waited=native_event_wait_multiple(&o.native_event,1,false,timeout);
+            uint32_t waited=native_event_wait_multiple(&o.native_event,1,false,wait_ms);
             if(waited==0u){o.signaled=o.manual;return 0;}
-            if(waited==258u)return 258u;
+            if(waited==258u){if(park)park_unsatisfiable_worker("WaitForSingleObject");return 258u;}
             return 0xffffffffu;
         }
         if(o.kind==SyncKind::Event&&o.signaled){if(!o.manual)o.signaled=false;return 0;}
         if(o.kind==SyncKind::Semaphore&&o.count){--o.count;return 0;}
         if(o.kind==SyncKind::Mutex&&(!o.owner||o.owner==tid)){uint32_t r=o.abandoned?0x80u:0u;o.abandoned=false;o.owner=tid;++o.recursion;return r;}
-        if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h));
+        if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForSingleObject");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h));}
         if(timeout) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
         return 258u;
     }
@@ -611,7 +617,7 @@ struct Guest {
         if(validate_only&&!count)return 0u;
         if(!validate_only){run_pending_threads(c);c.wait_heartbeat(timeout);}
         if(!count){
-            if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
+            if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
             sleep_until(deadline);
             return 258u;
         }
@@ -712,13 +718,14 @@ struct Guest {
             for(uint32_t i=0;i<count;++i)if(entries[i].native_event)push_native(entries[i].native_event,i,false);
             for(uint32_t i=0;i<count;++i)if(entries[i].aux_event)push_native(entries[i].aux_event,i,true);
             if(!native_count){
-                if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
+                if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
                 sleep_until(deadline);
                 return 258u;
             }
             uint32_t rem=remaining_timeout(deadline,timeout);
             if(!rem)return 258u;
-            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,rem);
+            const bool park=in_thread_body&&timeout==0xffffffffu;  // poll first; park if still unsignaled
+            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,park?0u:rem);
             if(waited<native_count){
                 uint32_t guest_idx=native_to_guest[waited];
                 if(native_is_aux[waited]&&host.dsound_aux_process){
@@ -729,7 +736,7 @@ struct Guest {
                 o.signaled=o.manual;
                 return guest_idx;
             }
-            if(waited==258u)return 258u;
+            if(waited==258u){if(park)park_unsatisfiable_worker("WaitForMultipleObjects");return 258u;}
             set_last_error(6);
             return 0xffffffffu;
         }
@@ -739,7 +746,7 @@ struct Guest {
         // guest-only object is unready, no native event is touched or consumed.
         for(uint32_t i=0;i<count;++i){
             if(!entries[i].native_event&&!guest_ready(entries[i])){
-                if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
+                if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
                 sleep_until(deadline);
                 return 258u;
             }
@@ -763,12 +770,14 @@ struct Guest {
         }
         if(native_count){
             uint32_t waited=258u;
+            const bool park=in_thread_body&&timeout==0xffffffffu;  // poll first; park if still unsignaled
             if(!aux_count){
-                waited=native_event_wait_multiple(native_handles,native_count,true,remaining_timeout(deadline,timeout));
+                waited=native_event_wait_multiple(native_handles,native_count,true,park?0u:remaining_timeout(deadline,timeout));
             } else {
                 for(;;){
                     waited=native_event_wait_multiple(native_handles,native_count,true,0);
                     if(waited!=258u)break;
+                    if(park)park_unsatisfiable_worker("WaitForMultipleObjects");  // an INFINITE slice loop never ends under a creator
                     uint32_t rem=remaining_timeout(deadline,timeout);
                     if(!rem)break;
                     uint32_t slice=(rem==0xffffffffu||rem>10u)?10u:rem;
@@ -778,7 +787,7 @@ struct Guest {
                     else if(aux_w!=258u){waited=0xffffffffu;break;}
                 }
             }
-            if(waited==258u)return 258u;
+            if(waited==258u){if(park)park_unsatisfiable_worker("WaitForMultipleObjects");return 258u;}
             if(waited>=native_count){set_last_error(6);return 0xffffffffu;}
             for(uint32_t k=0;k<native_count;++k){
                 auto& o=sync_objects[entries[native_entries[k]].object_id];
@@ -987,6 +996,18 @@ struct Guest {
             }
         }
     }
+    // A worker body runs inside the wait of the thread that created it, and nothing
+    // below the body's frames can signal an object while that creator waits. So an
+    // INFINITE wait the body cannot satisfy would spin or hang the process. Such a
+    // body is parked instead: run_pending_threads unwinds it (as ExitThread does) and
+    // the creator's wait re-checks its own object. Outside a body this returns and
+    // the caller keeps its own wait.
+    void park_unsatisfiable_worker(const char* what) {
+        if (!in_thread_body) return;
+        emit(2, std::string("x86: worker thread parked in ") + what +
+                ": an INFINITE wait cannot be satisfied while its creator waits; the thread body is abandoned\n");
+        throw ThreadPark{};
+    }
     // Order per thread: TLS callbacks and DllMain DLL_THREAD_ATTACH, the body,
     // then reverse-order DllMain and TLS DLL_THREAD_DETACH on the same TEB. The
     // TEB and all blocks in its mapping are unmapped after notifications.
@@ -1000,6 +1021,7 @@ struct Guest {
             ThreadScope scope(*this, c, th.base, kThreadBudget);
             uint32_t saved_regs[8]; std::memcpy(saved_regs, c.reg, sizeof saved_regs);
             uint32_t saved_eip = c.eip, code = 0;
+            bool parked = false;
             try {
                 tls_callbacks_call(c, 2);  // DLL_THREAD_ATTACH
                 dll_thread_mains(c, 2);
@@ -1012,6 +1034,11 @@ struct Guest {
                 std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip;
                 code = thread_exit_code;
             }
+            catch (const ThreadPark&) {
+                // Parked: restore the scheduler's registers so the creator's wait continues.
+                std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip;
+                parked = true;
+            }
             catch (...) {
                 if (scope.main_limit > c.limit && c.executed > c.limit) {
                     emit(2, "x86: thread body did not return within its instruction budget\n");
@@ -1022,7 +1049,7 @@ struct Guest {
             // The exit code is the body's return value (EAX) or the ExitThread code:
             // a returned body is finished too, so GetExitCodeThread answers it, not
             // STILL_ACTIVE (MSDN GetExitCodeThread). Recorded under the HANDLE.
-            thread_exit_codes[std::get<0>(t)] = code;
+            if (!parked) thread_exit_codes[std::get<0>(t)] = code;
             // DLL_THREAD_DETACH on the thread's own TEB, before its memory goes.
             std::memcpy(saved_regs, c.reg, sizeof saved_regs); saved_eip = c.eip;
             try {
@@ -1801,6 +1828,7 @@ inline void Guest::register_all() {
     host.sync_wait_multiple_fn = [this](Cpu& c, uint32_t count, uint32_t handles, bool wait_all, uint32_t timeout, bool allow_empty) {
         return sync_wait_multiple(c, count, handles, wait_all, timeout, allow_empty);
     };
+    host.park_worker_fn = [this](const char* what) { park_unsatisfiable_worker(what); };
     host.sync_validate_handles_fn = [this](Cpu& c, uint32_t count, uint32_t handles, bool wait_all) {
         return sync_wait_multiple(c, count, handles, wait_all, 0, true, true);
     };

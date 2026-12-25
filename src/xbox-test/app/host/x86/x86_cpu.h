@@ -10,6 +10,7 @@
 // page before fetching, runs the host handler against the guest stack, then
 // performs the callee-side return.
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <deque>
@@ -111,10 +112,23 @@ struct Cpu {
     uint64_t next_heartbeat_insns = 1ull << 20;
     bool heartbeat_seen = false;
     std::chrono::steady_clock::time_point last_heartbeat{};
+    // Snapshot the PE32 watchdog thread reads (x86_play.h). Written only while tracing, at each
+    // heartbeat tick and at each host call entry, so it can lag the live fields by one checkpoint.
+    struct WatchSnapshot {
+        std::atomic<uint32_t> eip{0}, import_eip{0};
+        std::atomic<uint64_t> executed{0};
+        std::atomic<const char*> phase{"load"};
+        std::atomic<int64_t> heartbeat_ns{0};  // steady clock of the last emitted heartbeat (0 = none yet)
+        std::atomic<int64_t> host_call_ns{0};  // steady clock when the innermost host call began (0 = none)
+    } watch;
+    static int64_t steady_ns(std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    }
     void heartbeat_due() {
         auto now = std::chrono::steady_clock::now();
         if (heartbeat_seen && now - last_heartbeat < std::chrono::seconds(5)) return;
         heartbeat_seen = true; last_heartbeat = now;
+        watch.eip = eip; watch.executed = executed; watch.phase = phase; watch.heartbeat_ns = steady_ns(now);
         if (!diag) return;
         const Thunk* import = thunks.at(last_import_eip);  // nullptr once the stub was truncated away
         std::string last = import ? import->dll + "!" + import->name : std::string("none");
@@ -1851,6 +1865,16 @@ struct Cpu {
     void host_call(const Thunk& t) {
         mem.fault_eip = eip;
         if (trace_fault_context) last_import_eip = eip;  // host_call runs at the stub address
+        // While tracing, the watchdog sees this call as running until it returns or throws. The
+        // previous start is restored on exit, so a host call nested in guest code keeps the outer one.
+        struct WatchCall {
+            Cpu& c; int64_t saved; bool on;
+            ~WatchCall() { if (on) c.watch.host_call_ns.store(saved); }
+        } watch_call{*this, 0, trace_fault_context};
+        if (trace_fault_context) {
+            watch_call.saved = watch.host_call_ns.exchange(steady_ns(std::chrono::steady_clock::now()));
+            watch.import_eip = eip; watch.eip = eip; watch.executed = executed; watch.phase = phase;
+        }
         uint32_t ret = mem.r32(reg[ESP]);
         // Copy the callable out before invoking: the handler may add thunks to
         // the table (a COM proxy created inside a guest callback builds its
