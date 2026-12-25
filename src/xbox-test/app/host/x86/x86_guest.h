@@ -5376,6 +5376,12 @@ inline void Guest::register_all() {
         if (c.arg(0)) { mem.w32(c.arg(0), 0x00A8B800u); mem.w32(c.arg(0) + 4, 0x01DC0000u); } return 0; });
     reg.add("ntdll.dll", "NtQueryInformationFile", Conv::Stdcall, 5, [](Cpu&) -> uint32_t { return 0xC0000008u; });  // invalid handle
     reg.add("ntdll.dll", "NtRaiseHardError", Conv::Stdcall, 6, [this](Cpu& c) -> uint32_t { do_exit(c, 3); return 0; });
+    // NtSetInformationThread(handle, class, info, length). ThreadHideFromDebugger (0x11) takes no buffer:
+    // NULL/0 succeeds (no debugger here, so nothing to hide from), anything else is STATUS_INFO_LENGTH_MISMATCH.
+    // Other classes have no thread state behind them here: STATUS_NOT_IMPLEMENTED, never a silent success.
+    reg.add("ntdll.dll", "NtSetInformationThread", Conv::Stdcall, 4, [](Cpu& c) -> uint32_t {
+        if (c.arg(1) != 0x11) return 0xC0000002u;
+        return c.arg(2) || c.arg(3) ? 0xC0000004u : 0u; });
     reg.add("ntdll.dll", "RtlDllShutdownInProgress", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 0; });
     // RtlWaitOnAddress(address, compare, size, timeout): STATUS_SUCCESS once the bytes differ from compare or a
     // wake arrives, STATUS_TIMEOUT (0x102) when the timeout passes first. size is 1, 2, 4 or 8; timeout is a
