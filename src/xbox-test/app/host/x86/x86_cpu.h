@@ -443,7 +443,7 @@ struct Cpu {
                                 }
                             }
                             pc += len;
-                            if ((opcode >= 0x70 && opcode <= 0x7F) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
+                            if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
                         uint32_t code_first_page = eip >> 12, code_last_page = (eip + uint32_t(pc) - 1) >> 12;

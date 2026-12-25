@@ -1187,6 +1187,194 @@ static void readonly_store_faults_like_interpreter() {
     std::printf("X86-DBT PASS: translated stores to read-only memory and high-address moffs32 matched the interpreter\n");
 }
 
+// Jcc condition table, used only to steer cases toward taken and not taken.
+static bool jcc_taken(unsigned cc, uint32_t f) {
+    const bool cf = (f & CF) != 0, pf = (f & PF) != 0, zf = (f & ZF) != 0, sf = (f & SF) != 0, of = (f & OF) != 0;
+    switch (cc) {
+    case 0: return of;
+    case 1: return !of;
+    case 2: return cf;
+    case 3: return !cf;
+    case 4: return zf;
+    case 5: return !zf;
+    case 6: return cf || zf;
+    case 7: return !cf && !zf;
+    case 8: return sf;
+    case 9: return !sf;
+    case 10: return pf;
+    case 11: return !pf;
+    case 12: return sf != of;
+    case 13: return sf == of;
+    case 14: return zf || sf != of;
+    default: return !zf && sf == of;
+    }
+}
+
+static void randomized_incdec_differential() {
+    std::mt19937 rng(0x494E4344u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    const uint32_t edges[4] = {0u, 0x7FFFFFFFu, 0x80000000u, 0xFFFFFFFFu};
+    for (unsigned n = 0; n != 5000; ++n) {
+        const unsigned reg = n & 7, carry = (n >> 3) & 1, dec = (n >> 4) & 1;
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = rng();
+        if (n & 0x20) regs[reg] = edges[(n >> 6) & 3];
+        for (uint8_t& b : data) b = uint8_t(rng());
+        const uint32_t flags = 2u | (carry ? uint32_t(CF) : 0u) | (rng() & FLAG_MASK & ~uint32_t(CF));
+        runtime_compare({uint8_t(0x40 | (dec << 3) | reg)}, 1, rng, regs, flags, data, cases);
+    }
+    std::printf("X86-DBT PASS: INC/DEC r32 kept CF=0 and CF=1 and matched the interpreter (5000 cases)\n");
+}
+
+static void randomized_jcc_differential() {
+    std::mt19937 rng(0x4A43434Cu); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    for (unsigned n = 0; n != 5000; ++n) {
+        const unsigned cc = n & 15, taken = (n >> 4) & 1, forward = (n >> 5) & 1;
+        uint32_t flags = 0;
+        do flags = 2u | (rng() & FLAG_MASK); while (jcc_taken(cc, flags) != (taken != 0));
+        const uint32_t rel = forward ? (rng() & 0x7FFu) : uint32_t(-int32_t((rng() & 0x7FFu) + 1));
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = rng();
+        for (uint8_t& b : data) b = uint8_t(rng());
+        runtime_compare({0x0F, uint8_t(0x80 | cc), uint8_t(rel), uint8_t(rel >> 8), uint8_t(rel >> 16), uint8_t(rel >> 24)},
+                        1, rng, regs, flags, data, cases);
+    }
+    std::printf("X86-DBT PASS: all 16 near Jcc rel32 conditions, taken and not taken, forward and backward, matched the interpreter (5000 cases)\n");
+}
+
+static void randomized_byte_alu_differential() {
+    std::mt19937 rng(0x42414C55u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    for (unsigned group = 0; group != 8; ++group) {
+        for (unsigned n = 0; n != 5000; ++n) {
+            uint32_t regs[8];
+            for (uint32_t& r : regs) r = rng();
+            for (uint8_t& b : data) b = uint8_t(rng());
+            const uint8_t imm = uint8_t(rng());
+            const uint32_t flags = 2u | (rng() & FLAG_MASK);
+            std::vector<uint8_t> code;
+            switch (n % 3) {
+            case 0:  // low-byte register: AL, CL, DL, BL (BL lives in host RSI)
+                code = {0x80, uint8_t(0xC0 | (group << 3) | (rng() & 3)), imm};
+                break;
+            case 1: {  // absolute DATA address, mod 00 rm 101
+                const uint32_t address = DATA + (rng() % (3 * PAGE));
+                code = {0x80, uint8_t((group << 3) | 5), uint8_t(address), uint8_t(address >> 8),
+                        uint8_t(address >> 16), uint8_t(address >> 24), imm};
+                break;
+            }
+            default:  // [eax + disp8] inside DATA
+                regs[EAX] = DATA + (rng() % (2 * PAGE));
+                code = {0x80, uint8_t(0x40 | (group << 3)), uint8_t(rng() & 0x7F), imm};
+                break;
+            }
+            runtime_compare(code, 1, rng, regs, flags, data, cases);
+        }
+    }
+    for (unsigned rm = 4; rm != 8; ++rm) {
+        bool rejected = false;
+        try { (void)dbt::runtime_translate({0x80, uint8_t(0xC0 | rm), 0x01}, CODE); }
+        catch (const std::runtime_error&) { rejected = true; }
+        if (!rejected) throw std::runtime_error("AH..BH byte ALU form was translated instead of falling back");
+    }
+    std::printf("X86-DBT PASS: all 8 0x80 byte ALU ops on low-byte registers and memory matched the interpreter (5000 cases per op), AH..BH fell back\n");
+}
+
+static void byte_alu_readonly_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x524F4D42u);
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 5000; ++n) {
+        const unsigned group = n & 7;
+        const std::vector<uint8_t> code = {0x80, uint8_t((group << 3) | 3), uint8_t(rng()), 0xF4};  // [ebx] byte ALU
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = rng();
+        regs[EBX] = DATA + PAGE + (rng() % PAGE);
+        const uint32_t flags = 2u | (rng() & FLAG_MASK);
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->memory.protect(DATA + PAGE, PAGE, PROT_R);
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        bool translated_faulted = false, interpreted_faulted = false;
+        uint32_t translated_addr = 0, interpreted_addr = 0;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        try { translated.cpu.run(stop); } catch (const Fault& f) { translated_faulted = true; translated_addr = f.addr; }
+        try { interpreted.cpu.run(stop); } catch (const Fault& f) { interpreted_faulted = true; interpreted_addr = f.addr; }
+        const bool store = group != 7;
+        if (translated_faulted != store || interpreted_faulted != store ||
+            (store && (translated_addr != regs[EBX] || interpreted_addr != regs[EBX])))
+            throw std::runtime_error("byte ALU store to a read-only page did not fault like the interpreter");
+        if (!store && (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof regs) ||
+                       ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK) ||
+                       translated.cpu.eip != interpreted.cpu.eip))
+            throw std::runtime_error("byte ALU CMP against a read-only page differed from the interpreter");
+    }
+    std::printf("X86-DBT PASS: 0x80 non-CMP stores faulted on a read-only page and CMP matched the interpreter (5000 cases)\n");
+}
+
+static void byte_alu_high_address_differential() {
+    static RuntimeMachine translated, interpreted;
+    static const bool mapped = [] {
+        translated.memory.map(0x80000000u, PAGE, PROT_R | PROT_W);
+        interpreted.memory.map(0x80000000u, PAGE, PROT_R | PROT_W);
+        return true;
+    }();
+    (void)mapped;
+    std::mt19937 rng(0x48494748u); uint8_t data[PAGE];
+    for (unsigned n = 0; n != 5000; ++n) {
+        const unsigned group = n & 7, absolute = (n >> 3) & 1;
+        const uint32_t address = 0x80000000u + (rng() % PAGE);
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = rng();
+        std::vector<uint8_t> code;
+        if (absolute) {
+            code = {0x80, uint8_t((group << 3) | 5), uint8_t(address), uint8_t(address >> 8),
+                    uint8_t(address >> 16), uint8_t(address >> 24), uint8_t(rng()), 0xF4};
+        } else {
+            regs[EBX] = address;
+            code = {0x80, uint8_t((group << 3) | 3), uint8_t(rng()), 0xF4};
+        }
+        for (uint8_t& b : data) b = uint8_t(rng());
+        const uint32_t flags = 2u | (rng() & FLAG_MASK);
+        translated.memory.write_bytes(0x80000000u, data, PAGE); interpreted.memory.write_bytes(0x80000000u, data, PAGE);
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        translated.cpu.run(stop); interpreted.cpu.run(stop);
+        if (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof regs) ||
+            ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK) ||
+            translated.cpu.eip != interpreted.cpu.eip ||
+            std::memcmp(translated.memory.base() + 0x80000000u, interpreted.memory.base() + 0x80000000u, PAGE))
+            throw std::runtime_error("byte ALU at a high address differed from the interpreter");
+    }
+    std::printf("X86-DBT PASS: 0x80 byte ALU at addresses >= 0x80000000 matched the interpreter (5000 cases)\n");
+}
+
+// A 0F 84 rel32 must end its own DBT block with the taken and fallthrough exits, like 74 rel8.
+static void jcc_rel32_ends_block() {
+    const std::vector<uint8_t> code = {0x0F, 0x84, 0x05, 0, 0, 0, 0xB8, 1, 0, 0, 0, 0xB9, 2, 0, 0, 0, 0xF4};
+    for (uint32_t zf : {0u, uint32_t(ZF)}) {
+        RuntimeMachine translated, interpreted;
+        translated.load(code); interpreted.load(code);
+        translated.cpu.eflags = interpreted.cpu.eflags = 2u | zf;
+        translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+        translated.cpu.run(CODE + 16); interpreted.cpu.run(CODE + 16);
+        auto block = translated.cpu.dbt_cache.find(CODE);
+        if (block == translated.cpu.dbt_cache.end() || block->second.guest_length != 6)
+            throw std::runtime_error("0F 84 rel32 did not end its DBT block");
+        if (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof translated.cpu.reg) ||
+            translated.cpu.eip != interpreted.cpu.eip || translated.cpu.eflags != interpreted.cpu.eflags)
+            throw std::runtime_error("0F 84 rel32 block exits differed from the interpreter");
+    }
+    std::printf("X86-DBT PASS: 0F 84 rel32 ends its own block with taken and fallthrough exits\n");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -1217,6 +1405,12 @@ int main(int argc, char** argv) {
         unsupported_entry_tracks_straddled_page();
         unsupported_loop_keeps_cache_hit();
         transient_store_refusal_is_retried();
+        randomized_incdec_differential();
+        randomized_jcc_differential();
+        randomized_byte_alu_differential();
+        byte_alu_readonly_differential();
+        byte_alu_high_address_differential();
+        jcc_rel32_ends_block();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;
