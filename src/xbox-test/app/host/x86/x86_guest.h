@@ -4344,10 +4344,17 @@ inline void Guest::register_all() {
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
         if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value); });
     reg.add("kernel32.dll", "ReadFile", Conv::Stdcall, 5, [this,native_file](Cpu& c) -> uint32_t {
-        uint32_t n=c.arg(2),out=c.arg(3); if(n>(1u<<24)||!out||c.arg(4)){set_last_error(87);return 0;}
-        Host::FileCall q{Host::FileCall::Kind::Read};if(!native_file(c.arg(0),q))return 0;q.args[0]=n;
+        // Windows has no ReadFile size cap: a whole-file read of a module over
+        // 16 MiB must succeed. The host read goes in 16 MiB chunks until EOF.
+        uint32_t n=c.arg(2),out=c.arg(3),done=0; if(!out||c.arg(4)){set_last_error(87);return 0;}
+        do {
+        const uint32_t want=std::min(n-done,1u<<24);
+        Host::FileCall q{Host::FileCall::Kind::Read};if(!native_file(c.arg(0),q))return 0;q.args[0]=want;
         if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}
-        if(q.args[1]>n||q.data.size()<q.args[1]){set_last_error(87);return 0;}if(q.args[1])mem.write_bytes(c.arg(1),q.data.data(),q.args[1]);if(out)mem.w32(out,q.args[1]);return 1; });
+        if(q.args[1]>want||q.data.size()<q.args[1]){set_last_error(87);return 0;}if(q.args[1])mem.write_bytes(c.arg(1)+done,q.data.data(),q.args[1]);
+        done+=q.args[1];if(q.args[1]<want)break;
+        } while(done<n);
+        mem.w32(out,done);return 1; });
     reg.add("kernel32.dll", "GetFileSize", Conv::Stdcall, 2, [this,native_file](Cpu& c) -> uint32_t {
         Host::FileCall q{Host::FileCall::Kind::Size};if(!native_file(c.arg(0),q))return 0xffffffffu;q.args[0]=c.arg(1)!=0;
         if(!call_file(q)){set_last_error(q.error?q.error:120);return 0xffffffffu;}if(c.arg(1))mem.w32(c.arg(1),q.args[1]);set_last_error(0);return uint32_t(q.value); });

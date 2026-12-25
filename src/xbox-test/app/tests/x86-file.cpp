@@ -129,6 +129,12 @@ int main() {
     CHECK(call("getfileattributesa",{patha})==0x20);
     CHECK(call("getfilesize",{h,0x3000})==0xfffffff0u&&mem.r32(0x3000)==3&&call("getlasterror",{})==0);
     CHECK(call("readfile",{h,0x3100,5,0x3110,0})==1&&mem.r32(0x3110)==2&&mem.r8(0x3100)=='o'&&mem.r8(0x3101)=='k');
+    // A whole-file read over 16 MiB (a large staged module) succeeds in bounded host chunks.
+    mem.map(0x01000000,0x01200000,PROT_R|PROT_W);
+    read_chunks={std::vector<uint8_t>(1u<<24,0x11),std::vector<uint8_t>(0x1000,0x22)};read_idx=0;
+    CHECK(call("readfile",{h,0x01000000,(1u<<24)+0x1000,0x3110,0})==1&&mem.r32(0x3110)==(1u<<24)+0x1000&&read_idx==2);
+    CHECK(mem.r8(0x01000000+(1u<<24)-1)==0x11&&mem.r8(0x01000000+(1u<<24))==0x22);
+    read_chunks.clear();
     CHECK(call("getfiletime",{h,0x3120,0,0x3130})==1&&mem.r8(0x3120)==0x5a&&mem.r8(0x3130)==0x5a);
     CHECK(call("setfilepointer",{0xdeadbeefu,4,0x3140,0})==0xffffffffu&&call("getlasterror",{})==6);
     CHECK(call("setfilepointer",{h,4,0x3140,0})==8&&mem.r32(0x3140)==1&&call("getlasterror",{})==0);
@@ -147,7 +153,7 @@ int main() {
     CHECK(call("getfiletype",{call("getstdhandle",{uint32_t(-11)})})==2);
     CHECK(call("getfiletype",{call("getstdhandle",{uint32_t(-12)})})==2);
     CHECK(call("getfiletype",{0xdeadbeefu})==0&&call("getlasterror",{})==6);
-    CHECK(calls==13);
+    CHECK(calls==15);
     uint32_t foldera=g.put_str("folder"),folderw=g.put_wstr(u"folder"),patterna=g.put_str("*.dat"),patternw=g.put_wstr(u"*.dat");
     CHECK(call("createdirectorya",{foldera,0})==1);
     CHECK(call("createdirectoryw",{folderw,0})==1);
