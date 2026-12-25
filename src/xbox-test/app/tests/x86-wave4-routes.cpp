@@ -322,10 +322,18 @@ int main() {
 
         CHECK(call(kUser32, "WindowFromPoint", {10u, 10u}) == 0u);
         CHECK(call(kUser32, "GetKeyboardLayoutList", {0u, 0u}) == 1u);
+        CHECK(call(kUser32, "GetKeyboardLayoutList", {0xFFFFFFFFu, 0u}) == 1u);
         const uint32_t layouts = buf(4);
         CHECK(call(kUser32, "GetKeyboardLayoutList", {2u, layouts}) == 1u && mem.r32(layouts) == 0x04090409u);
         const Result layout_bad = run(kUser32, "GetKeyboardLayoutList", {1u, kUnmapped});
         CHECK(layout_bad.ret == 0u && layout_bad.err == 998u);
+        const Result la_wrap = run(kKernel32, "LocalAlloc", {0u, 0xFFFFFFF9u});
+        CHECK(la_wrap.ret == 0u && la_wrap.err == 8u);
+        const Result ga_wrap = run(kKernel32, "GlobalAlloc", {0u, 0xFFFFFFF9u});
+        CHECK(ga_wrap.ret == 0u && ga_wrap.err == 8u);
+        const Result ha_wrap = run(kKernel32, "HeapAlloc", {0x50000000u, 0u, 0xFFFFFFF9u});
+        CHECK(ha_wrap.ret == 0u && ha_wrap.err == 8u);
+        CHECK(call(kOle32, "CoTaskMemAlloc", {0xFFFFFFF9u}) == 0u);
 
         // FindWindowExA with a parent is not implemented; a top-level search matches FindWindowW.
         const Result nested = run(kUser32, "FindWindowExA", {kHwnd, 0u, 0u, 0u});

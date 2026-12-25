@@ -20,6 +20,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 #include <string>
 #include <thread>
@@ -131,11 +132,15 @@ struct GuestHeap {
             return a;
         }
         if (!top) top = base;
+        if (uint64_t(top) + n > 0x7ff00000ull) throw std::runtime_error("PE32 heap exhausted");
         map_upto(top + n);
         uint32_t a = top;
         blocks.push_back(Block{a, n, false});
         top = a + n;
         return a;
+    }
+    uint32_t try_alloc(uint32_t n) {
+        try { return alloc(n); } catch (const std::exception&) { return 0; }
     }
     uint32_t size_of(uint32_t addr) const {
         for (const Block& b : blocks) if (!b.free && b.addr == addr) return b.size;
@@ -160,6 +165,9 @@ struct GuestHeap {
         if (old) mem.write_bytes(p, mem.read_bytes(addr, old < n ? old : n).data(), old < n ? old : n);
         if (addr) release(addr);
         return p;
+    }
+    uint32_t try_realloc(uint32_t addr, uint32_t n) {
+        try { return realloc(addr, n); } catch (const std::exception&) { return 0; }
     }
 };
 
@@ -2631,19 +2639,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "GetModuleFileNameA", Conv::Stdcall, 3, [this,module_file_name](Cpu& c) -> uint32_t {
         uint32_t buf = c.arg(1), n = c.arg(2); if (!buf) return 0;
         if (!n) { set_last_error(122); return 0; }  // ERROR_INSUFFICIENT_BUFFER
-        static const uint16_t hi[32] = {
-            0x20AC,0x0081,0x201A,0x0192,0x201E,0x2026,0x2020,0x2021,
-            0x02C6,0x2030,0x0160,0x2039,0x0152,0x008D,0x017D,0x008F,
-            0x0090,0x2018,0x2019,0x201C,0x201D,0x2022,0x2013,0x2014,
-            0x02DC,0x2122,0x0161,0x203A,0x0153,0x009D,0x017E,0x0178};
-        const std::u16string w = utf8_to_utf16(module_file_name(c.arg(0)));
-        std::string file; file.reserve(w.size());
-        for (char16_t ch : w) {
-            if (ch < 0x80 || (ch >= 0xA0 && ch <= 0xFF)) { file.push_back(char(ch)); continue; }
-            char mapped = '?';
-            for (int i = 0; i < 32; ++i) if (hi[i] == uint16_t(ch)) { mapped = char(0x80 + i); break; }
-            file.push_back(mapped);
-        }
+        const std::string file = module_file_name(c.arg(0));
         bool fits = uint32_t(file.size()) < n;
         uint32_t put = fits ? uint32_t(file.size()) : n - 1;
         mem.write_bytes(buf, file.data(), put); mem.w8(buf + put, 0);
@@ -3416,11 +3412,13 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "HeapDestroy", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap_handles.erase(c.arg(0)); return 1; });
     reg.add("kernel32.dll", "HeapAlloc", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
         uint32_t n = c.arg(2); if (!n) n = 1;
-        uint32_t p = heap.alloc(n);
+        uint32_t p = heap.try_alloc(n);
+        if (!p) { set_last_error(8); return 0; }
         if (c.arg(1) & 8) { auto z = std::vector<uint8_t>(n, 0); mem.write_bytes(p, z.data(), n); }  // HEAP_ZERO_MEMORY
         return p; });
     reg.add("kernel32.dll", "HeapFree", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { heap.release(c.arg(2)); return 1; });
-    reg.add("kernel32.dll", "HeapReAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t { return heap.realloc(c.arg(2), c.arg(3)); });
+    reg.add("kernel32.dll", "HeapReAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
+        uint32_t p = heap.try_realloc(c.arg(2), c.arg(3)); if (!p) set_last_error(8); return p; });
     reg.add("kernel32.dll", "HeapSize", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return heap.size_of(c.arg(2)); });
     // Guest heap keeps no walkable block list: a NULL block validates the heap, an address must be a live allocation.
     reg.add("kernel32.dll", "HeapValidate", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
@@ -3455,9 +3453,11 @@ inline void Guest::register_all() {
         if (returned) mem.w32(returned, 4);
         set_last_error(0); return 1;
     });
-    reg.add("kernel32.dll", "LocalAlloc", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t { return heap.alloc(c.arg(1)); });
+    reg.add("kernel32.dll", "LocalAlloc", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
+        uint32_t p = heap.try_alloc(c.arg(1)); if (!p) set_last_error(8); return p; });
     reg.add("kernel32.dll", "LocalFree", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
-    reg.add("kernel32.dll", "GlobalAlloc", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t { return heap.alloc(c.arg(1)); });
+    reg.add("kernel32.dll", "GlobalAlloc", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
+        uint32_t p = heap.try_alloc(c.arg(1)); if (!p) set_last_error(8); return p; });
     reg.add("kernel32.dll", "GlobalFree", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
     // Virtual memory
     reg.add("kernel32.dll", "VirtualAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
@@ -4305,10 +4305,10 @@ inline void Guest::register_all() {
     reg.add("ole32.dll","OleUninitialize",Conv::Stdcall,0,[this](Cpu&)->uint32_t {
         uint32_t tid=mem.r32(cur_teb+0x24);if(!tid)tid=1;auto it=com_apartments.find(tid);if(it!=com_apartments.end()&&!--it->second.second)com_apartments.erase(it);return 0;
     });
-    reg.add("ole32.dll","CoTaskMemAlloc",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { return heap.alloc(c.arg(0)); });
+    reg.add("ole32.dll","CoTaskMemAlloc",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { return heap.try_alloc(c.arg(0)); });
     reg.add("ole32.dll","CoTaskMemFree",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { if(c.arg(0)&&heap.size_of(c.arg(0)))heap.release(c.arg(0));return 0; });
     reg.add("ole32.dll","CoTaskMemRealloc",Conv::Stdcall,2,[this](Cpu& c)->uint32_t {
-        uint32_t old=c.arg(0),size=c.arg(1);if(!old)return size?heap.alloc(size):0;if(!heap.size_of(old))return 0;if(!size){heap.release(old);return 0;}return heap.realloc(old,size);
+        uint32_t old=c.arg(0),size=c.arg(1);if(!old)return size?heap.try_alloc(size):0;if(!heap.size_of(old))return 0;if(!size){heap.release(old);return 0;}return heap.try_realloc(old,size);
     });
     reg.add("ole32.dll","CoCreateGuid",Conv::Stdcall,1,[this](Cpu& c)->uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0x80004003u;}uint8_t bytes[16]{};if(!host.random_bytes||!host.random_bytes(bytes,16))return 0x80004001u;bytes[7]=uint8_t((bytes[7]&0x0f)|0x40);bytes[8]=uint8_t((bytes[8]&0x3f)|0x80);mem.write_bytes(c.arg(0),bytes,16);return 0;

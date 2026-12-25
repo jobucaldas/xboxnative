@@ -423,8 +423,7 @@ inline uint32_t open_icon(Guest& g, Cpu& c) {
     return g.mem.r32(g.cur_teb + 0x34) == 0u ? 1u : 0u;
 }
 
-// There is no hit-test over the host's windows, so no window is ever found at a point.
-// Single fixed US English keyboard layout (matches the x64 user32 route).
+// Single fixed US English keyboard layout (matches uwph/user32).
 inline uint32_t get_keyboard_layout_list(Guest& g, Cpu& c) {
     const int32_t count = int32_t(c.arg(0));
     const uint32_t list = c.arg(1);
@@ -435,6 +434,7 @@ inline uint32_t get_keyboard_layout_list(Guest& g, Cpu& c) {
     return 1u;
 }
 
+// There is no hit-test over the host's windows, so no window is ever found at a point.
 inline uint32_t window_from_point(Guest&, Cpu&) { return 0u; }
 
 // Only a search of the top-level windows (no parent and no child) is forwarded to FindWindowW.

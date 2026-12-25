@@ -78,12 +78,12 @@ int main(int argc, char** argv) {
     CHECK(call("GetModuleFileNameW", {helper, buf, 260}) == top.size() && wide(buf) == top);
     CHECK(call("GetModuleFileNameA", {helper, buf, 260}) == top.size() && narrow(buf) == top);
     CHECK(call("GetModuleFileNameW", {plug, buf, 260}) == nested.size() && wide(buf) == nested);
-    // Short buffer truncates and terminates, as before.
+    // A short buffer truncates and terminates, as before.
     CHECK(call("GetModuleFileNameW", {helper, buf, 8}) == 8 && wide(buf) == top.substr(0, 7) && guest.last_error() == 122);
 
-    // Non-ASCII UTF-8 app_root encodes to cp1252 for GetModuleFileNameA and UTF-16 for GetModuleFileNameW.
+    // Non-ASCII UTF-8 app_root matches the pinned x86-steam-provider contract: UTF-8 for A, UTF-16 for W.
     guest.exe_path = "C:\\Caf\xC3\xA9\\app.exe";
-    CHECK(call("GetModuleFileNameA", {0, buf, 260}) == 15 && narrow(buf) == "C:\\Caf\xE9\\app.exe");
+    CHECK(call("GetModuleFileNameA", {0, buf, 260}) == 16 && narrow(buf) == "C:\\Caf\xC3\xA9\\app.exe");
     CHECK(call("GetModuleFileNameW", {0, buf, 260}) == 15 && mem.r(buf + 12, 2) == 0x00E9u);
     guest.exe_path = guest_exe_path(host.app_root, "app.exe");
 
