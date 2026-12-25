@@ -245,6 +245,14 @@ struct Cpu {
         if (!fs_base) return false;
         if (seh_frames.size() >= 16) throw Fault(FaultKind::Unsupported, exception_eip, code, "SEH dispatch nesting limit exceeded (16 active dispatches) for exception " + hex32(code));
         const uint32_t saved_esp = reg[ESP], scratch = (saved_esp - 1024 - 864) & ~15u;
+        // Windows commits stack below ESP on demand while it builds the record/CONTEXT, so an exception
+        // raised just above the committed limit still dispatches: touch the pages top-down to grow the guard.
+        if (scratch < saved_esp) {  // no 32-bit wrap
+            for (uint32_t p = (scratch + 863) & ~(Memory::PAGE - 1), low = scratch & ~(Memory::PAGE - 1);; p -= Memory::PAGE) {
+                try { mem.at(p, PROT_W, FaultKind::AccessViolation); } catch (const Fault&) { break; }
+                if (p == low) break;
+            }
+        }
         if (!mem.range_accessible(scratch, 864, PROT_W)) return false;
         const uint32_t record = scratch, context = scratch + 96, dispatcher = scratch + 816, pointers = scratch + 852;
         nparams = std::min(nparams, 15u); flags &= 1u;
