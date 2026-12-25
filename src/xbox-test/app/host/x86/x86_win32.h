@@ -831,6 +831,9 @@ struct Host {
     std::function<uint32_t(Cpu&, uint32_t, uint32_t, bool, uint32_t, bool)> sync_wait_multiple_fn;
     // Parks a worker body whose INFINITE wait cannot be satisfied (no-op outside a body; set by Guest::register_all).
     std::function<void(const char*)> park_worker_fn;
+    // Bounded slice a worker's INFINITE wait gets for host producers (native events, dsound completions,
+    // window messages) before it may park.
+    static constexpr uint32_t WORKER_PARK_SLICE_MS = 25;
     // Checks a wait handle array (known, no duplicates for wait-all) without waiting, acquiring or running guest threads.
     std::function<uint32_t(Cpu&, uint32_t, uint32_t, bool)> sync_validate_handles_fn;
     uint32_t map_native_socket(uintptr_t native) {
@@ -1987,6 +1990,8 @@ inline void register_win32(Registry& r, Host& h) {
             return false;
         };
         c.wait_heartbeat(timeout);  // the caller's real interval, before the 0-timeout polls below
+        // A worker's INFINITE wait may park only after this slice: window messages from host threads can still arrive.
+        const auto worker_park_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(Host::WORKER_PARK_SLICE_MS);
         if (n_count && !h.sync_wait_multiple_fn) {
             c.mem.w32(c.fs_base + 0x34, 120);
             return 0xFFFFFFFFu;
@@ -2012,7 +2017,7 @@ inline void register_win32(Registry& r, Host& h) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 if (h.sync_wait_multiple_fn) h.sync_wait_multiple_fn(c, 0, 0, false, 0, true);
                 if (wake_ready()) return 0u;
-                if (timeout == 0xFFFFFFFFu && h.park_worker_fn) h.park_worker_fn("MsgWaitForMultipleObjects");
+                if (timeout == 0xFFFFFFFFu && h.park_worker_fn && std::chrono::steady_clock::now() >= worker_park_at) h.park_worker_fn("MsgWaitForMultipleObjects");
                 if (timeout != 0xFFFFFFFFu && std::chrono::steady_clock::now() >= deadline) return 258u;
             }
         }
@@ -2030,7 +2035,7 @@ inline void register_win32(Registry& r, Host& h) {
                     if (res != 258u) return res;
                 }
                 if (!timeout || (timeout != 0xFFFFFFFFu && std::chrono::steady_clock::now() >= deadline)) return 258u;
-                if (timeout == 0xFFFFFFFFu && h.park_worker_fn) h.park_worker_fn("MsgWaitForMultipleObjects");
+                if (timeout == 0xFFFFFFFFu && h.park_worker_fn && std::chrono::steady_clock::now() >= worker_park_at) h.park_worker_fn("MsgWaitForMultipleObjects");
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
         }
@@ -2049,7 +2054,7 @@ inline void register_win32(Registry& r, Host& h) {
             const uint32_t res = h.sync_wait_multiple_fn(c, n_count, handles, false, slice, true);
             if (res != 258u) return res;
             if (wake_ready()) return n_count;
-            if (timeout == 0xFFFFFFFFu && h.park_worker_fn) h.park_worker_fn("MsgWaitForMultipleObjects");
+            if (timeout == 0xFFFFFFFFu && h.park_worker_fn && std::chrono::steady_clock::now() >= worker_park_at) h.park_worker_fn("MsgWaitForMultipleObjects");
             if (timeout != 0xFFFFFFFFu && std::chrono::steady_clock::now() >= deadline) return 258u;
         }
     };

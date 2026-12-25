@@ -584,9 +584,10 @@ struct Guest {
         auto it=sync_handles.find(h); if(it==sync_handles.end())return 0xffffffffu; auto& o=sync_objects[it->second];
         uint32_t tid=c.fs_base?c.mem.r32(c.fs_base+0x24):0u; if(!tid)tid=1u;
         if(o.kind==SyncKind::Event&&o.native_event&&native_event_backend_active()){
-            // A worker's INFINITE wait polls first and parks if still unsignaled; it never blocks the creator it runs under.
+            // A worker's INFINITE wait gets one bounded slice for host producers (native events, dsound
+            // completions); only a timeout there parks the body, so the creator is never blocked by it.
             const bool park=in_thread_body&&timeout==0xffffffffu;
-            const uint32_t wait_ms=park?0u:timeout;
+            const uint32_t wait_ms=park?Host::WORKER_PARK_SLICE_MS:timeout;
             if(!host.native_events.wait_multiple&&host.dsound_wait){
                 uint32_t waited=host.dsound_wait(c,h,wait_ms);
                 if(waited!=Host::DSOUND_WAIT_UNHANDLED){
@@ -724,8 +725,8 @@ struct Guest {
             }
             uint32_t rem=remaining_timeout(deadline,timeout);
             if(!rem)return 258u;
-            const bool park=in_thread_body&&timeout==0xffffffffu;  // poll first; park if still unsignaled
-            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,park?0u:rem);
+            const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slice for host producers; park only on its timeout
+            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,park?Host::WORKER_PARK_SLICE_MS:rem);
             if(waited<native_count){
                 uint32_t guest_idx=native_to_guest[waited];
                 if(native_is_aux[waited]&&host.dsound_aux_process){
@@ -770,21 +771,26 @@ struct Guest {
         }
         if(native_count){
             uint32_t waited=258u;
-            const bool park=in_thread_body&&timeout==0xffffffffu;  // poll first; park if still unsignaled
+            const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slices for host producers; park only after an idle one
             if(!aux_count){
-                waited=native_event_wait_multiple(native_handles,native_count,true,park?0u:remaining_timeout(deadline,timeout));
+                waited=native_event_wait_multiple(native_handles,native_count,true,park?Host::WORKER_PARK_SLICE_MS:remaining_timeout(deadline,timeout));
             } else {
+                bool idle_slice=false;  // the last aux slice saw no completion
                 for(;;){
                     waited=native_event_wait_multiple(native_handles,native_count,true,0);
                     if(waited!=258u)break;
-                    if(park)park_unsatisfiable_worker("WaitForMultipleObjects");  // an INFINITE slice loop never ends under a creator
+                    // Re-polled above; still unsignaled after a full idle slice, so no host producer is going to finish it.
+                    if(park&&idle_slice)park_unsatisfiable_worker("WaitForMultipleObjects");
                     uint32_t rem=remaining_timeout(deadline,timeout);
                     if(!rem)break;
-                    uint32_t slice=(rem==0xffffffffu||rem>10u)?10u:rem;
+                    uint32_t slice=park?Host::WORKER_PARK_SLICE_MS:(rem==0xffffffffu||rem>10u)?10u:rem;
                     uint32_t aux_w=native_event_wait_multiple(aux_handles,aux_count,false,slice);
-                    if(aux_w<aux_count&&host.dsound_aux_process)
-                        host.dsound_aux_process(c,entries[aux_entries[aux_w]].handle);
+                    if(aux_w<aux_count&&host.dsound_aux_process){
+                        host.dsound_aux_process(c,entries[aux_entries[aux_w]].handle);  // completes the wait's native event
+                        idle_slice=false;
+                    }
                     else if(aux_w!=258u){waited=0xffffffffu;break;}
+                    else idle_slice=true;
                 }
             }
             if(waited==258u){if(park)park_unsatisfiable_worker("WaitForMultipleObjects");return 258u;}
@@ -1049,6 +1055,9 @@ struct Guest {
             // The exit code is the body's return value (EAX) or the ExitThread code:
             // a returned body is finished too, so GetExitCodeThread answers it, not
             // STILL_ACTIVE (MSDN GetExitCodeThread). Recorded under the HANDLE.
+            // A parked body keeps no exit code, so GetExitCodeThread reports STILL_ACTIVE (259) for it, as for a
+            // live thread. Its handle still counts as signaled (thread_ids), so WaitForSingleObject returns
+            // WAIT_OBJECT_0 and a shutdown join cannot hang on a body that will never finish.
             if (!parked) thread_exit_codes[std::get<0>(t)] = code;
             // DLL_THREAD_DETACH on the thread's own TEB, before its memory goes.
             std::memcpy(saved_regs, c.reg, sizeof saved_regs); saved_eip = c.eip;

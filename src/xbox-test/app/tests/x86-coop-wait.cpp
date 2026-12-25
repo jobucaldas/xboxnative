@@ -7,12 +7,16 @@
 //       joins on normal and exceptional exit.
 // Runs in-memory i686 code and thunks, so it needs no cross compiler. Built with ASan and
 // UBSan by x86-coop-wait.sh. A hang guard turns a livelock into a failure, not a stuck run.
+#include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -27,9 +31,45 @@ static int failures = 0;
 
 static void put32(std::vector<uint8_t>& code, uint32_t v) { for (unsigned i = 0; i < 4; ++i) code.push_back(uint8_t(v >> (8 * i))); }
 
+// Host-side native event backend. Events are flags, and wait_multiple blocks on a condition variable up to the
+// caller's timeout, the way a host event object does. Single-handle, any-mode waits only (all this suite needs).
+struct FakeNative {
+    std::mutex m; std::condition_variable cv;
+    std::map<uintptr_t, bool> signaled, manual;
+    std::vector<uint32_t> timeouts;  // every timeout a wait asked for, in order
+    uintptr_t last = 0;
+    uintptr_t create(bool manual_reset, bool initial) {
+        std::lock_guard<std::mutex> lk(m);
+        last = 0x7100u + 4u * uintptr_t(signaled.size());
+        signaled[last] = initial; manual[last] = manual_reset;
+        return last;
+    }
+    void set(uintptr_t h) {
+        { std::lock_guard<std::mutex> lk(m); signaled[h] = true; }
+        cv.notify_all();
+    }
+    size_t waits() { std::lock_guard<std::mutex> lk(m); return timeouts.size(); }
+    uint32_t wait_multiple(const uintptr_t* handles, uint32_t count, bool wait_all, uint32_t timeout) {
+        std::unique_lock<std::mutex> lk(m);
+        timeouts.push_back(timeout);
+        if (count != 1 || wait_all) return 0xffffffffu;
+        auto ready = [&] { return signaled[handles[0]]; };
+        if (timeout == 0xffffffffu) cv.wait(lk, ready);
+        else if (timeout) cv.wait_for(lk, std::chrono::milliseconds(timeout), ready);
+        if (!ready()) return 258u;
+        if (!manual[handles[0]]) signaled[handles[0]] = false;
+        return 0u;
+    }
+};
+
 // Guest surface on an in-memory image: TEB and stack at 0x1000-0x30000, code at 0x40000, thunks at 0x7FFE0000.
 struct GuestRig {
     Memory mem; ThunkTable th; Host host; Registry reg; Guest g{mem, host, reg}; Cpu cpu{mem, th};
+    void enable_native(FakeNative& f) {
+        host.native_events.create = [&f](bool manual_reset, bool initial) { return f.create(manual_reset, initial); };
+        host.native_events.set = [&f](uintptr_t h) { f.set(h); };
+        host.native_events.wait_multiple = [&f](const uintptr_t* hs, uint32_t n, bool all, uint32_t t) { return f.wait_multiple(hs, n, all, t); };
+    }
     GuestRig() {
         mem.map(0x1000, 0x30000, PROT_R | PROT_W);
         mem.map(0x40000, 0x1000, PROT_R | PROT_W | PROT_X);
@@ -168,6 +208,75 @@ static void test_watchdog_quiet_and_join() {
     EXPECT(joined_in < 1000, "watchdog join after an exception took %lld ms", (long long)joined_in);
 }
 
+// (a2) A worker's INFINITE native wait that a host producer signals inside the bounded slice returns
+// normally: the body is not parked and finishes with its own exit code (77).
+static void test_worker_native_wait_satisfied_by_host() {
+    FakeNative native;
+    GuestRig rig;
+    rig.enable_native(native);
+    constexpr uint32_t CODE = 0x40000;
+    const uint32_t wait_one = rig.stub("kernel32.dll", "WaitForSingleObject", Conv::Stdcall, 2);
+    const uint32_t ev = rig.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+    const uintptr_t native_h = native.last;
+    // Body: push INFINITE; push ev; call WaitForSingleObject; mov eax, 77; ret
+    std::vector<uint8_t> code;
+    code.push_back(0x68); put32(code, 0xFFFFFFFFu);
+    code.push_back(0x68); put32(code, ev);
+    code.push_back(0xE8); put32(code, wait_one - (CODE + uint32_t(code.size()) + 4));
+    code.push_back(0xB8); put32(code, 77);
+    code.push_back(0xC3);
+    rig.mem.write_bytes(CODE, code.data(), uint32_t(code.size()));
+    rig.mem.protect(CODE, 4096, PROT_R | PROT_W | PROT_X);
+    // The host producer signals after the worker's first bounded wait has started (bounded so a regression cannot stall it).
+    std::thread producer([&] {
+        for (int i = 0; i < 2000 && native.waits() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        native.set(native_h);
+    });
+    const uint32_t thread = rig.call("kernel32.dll", "CreateThread", {0, 0, CODE, 0, 0, 0});
+    rig.call("kernel32.dll", "GetExitCodeThread", {thread, 0x3000});  // a poll is a yield point: the body runs here
+    producer.join();
+    EXPECT(rig.mem.r32(0x3000) == 77u, "worker exit code %u, want 77 (its wait completed)", rig.mem.r32(0x3000));
+    EXPECT(rig.host.err.find("parked") == std::string::npos, "worker parked although the host signaled inside the slice: %s", rig.host.err.c_str());
+    EXPECT(std::count(native.timeouts.begin(), native.timeouts.end(), uint32_t(Host::WORKER_PARK_SLICE_MS)) > 0,
+           "the worker's INFINITE native wait never used the bounded slice");
+}
+
+// (c) A worker that parks without signaling the creator's object leaves the creator's own INFINITE wait
+// unsatisfied, so that wait faults. A main-thread INFINITE wait on an unsignaled object faults with no worker.
+static void test_creator_wait_faults_after_park() {
+    constexpr uint32_t CODE = 0x40000;
+    {
+        GuestRig rig;
+        const uint32_t wait_one = rig.stub("kernel32.dll", "WaitForSingleObject", Conv::Stdcall, 2);
+        const uint32_t ev_other = rig.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+        const uint32_t ev_never = rig.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+        // Body: push INFINITE; push ev_never; call WaitForSingleObject; ret (parks; never signals ev_other)
+        std::vector<uint8_t> code;
+        code.push_back(0x68); put32(code, 0xFFFFFFFFu);
+        code.push_back(0x68); put32(code, ev_never);
+        code.push_back(0xE8); put32(code, wait_one - (CODE + uint32_t(code.size()) + 4));
+        code.push_back(0xC3);
+        rig.mem.write_bytes(CODE, code.data(), uint32_t(code.size()));
+        rig.mem.protect(CODE, 4096, PROT_R | PROT_W | PROT_X);
+        rig.call("kernel32.dll", "CreateThread", {0, 0, CODE, 0, 0, 0});
+        bool faulted = false;
+        try { rig.call("kernel32.dll", "WaitForSingleObject", {ev_other, 0xFFFFFFFFu}); }
+        catch (const Fault& f) { faulted = std::string(f.what()).find("unsignaled infinite wait") != std::string::npos; }
+        EXPECT(faulted, "creator's INFINITE wait after a worker park did not fault cleanly");
+        EXPECT(rig.host.err.find("worker thread parked in WaitForSingleObject") != std::string::npos,
+               "worker park not reported before the creator's fault");
+    }
+    {
+        GuestRig solo;  // no worker at all: the main thread is never parked
+        const uint32_t lone = solo.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+        bool faulted = false;
+        try { solo.call("kernel32.dll", "WaitForSingleObject", {lone, 0xFFFFFFFFu}); }
+        catch (const Fault& f) { faulted = std::string(f.what()).find("unsignaled infinite wait") != std::string::npos; }
+        EXPECT(faulted, "main-thread INFINITE wait on an unsignaled object did not fault");
+    }
+}
+
 int main() {
     // Hang guard: a livelock fails the run rather than blocking it.
     std::signal(SIGALRM, [](int) {
@@ -177,6 +286,8 @@ int main() {
     });
     alarm(60);
     test_worker_signal_then_block();
+    test_worker_native_wait_satisfied_by_host();
+    test_creator_wait_faults_after_park();
     test_msgwait_heartbeat();
     test_watchdog_stalled_host_call();
     test_watchdog_quiet_and_join();
