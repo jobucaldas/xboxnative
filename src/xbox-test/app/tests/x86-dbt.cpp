@@ -1152,6 +1152,8 @@ static void readonly_store_faults_like_interpreter() {
         {0xA3, 0x00, 0x10, 0x02, 0x00, 0xF4},                       // mov [0x21000], eax
         {0xC7, 0x05, 0x00, 0x10, 0x02, 0x00, 0x05, 0, 0, 0, 0xF4},  // mov [0x21000], 5
         {0x88, 0x05, 0x00, 0x10, 0x02, 0x00, 0xF4},                 // mov [0x21000], al
+        {0xC6, 0x03, 0x05, 0xF4},                                   // mov byte [ebx], 5
+        {0xC6, 0x05, 0x00, 0x10, 0x02, 0x00, 0x05, 0xF4},           // mov byte [0x21000], 5
     };
     for (const auto& code : stores) {
         RuntimeMachine translated, interpreted;
@@ -1375,6 +1377,169 @@ static void jcc_rel32_ends_block() {
     std::printf("X86-DBT PASS: 0F 84 rel32 ends its own block with taken and fallthrough exits\n");
 }
 
+// SUB/CMP AL, MOV AL..BL imm8, TEST/CMP r/m8, MOV r/m8 imm8 and IMUL r32 against the interpreter, mod 3 or memory.
+static void randomized_hot_byte_and_imul_differential() {
+    std::mt19937 rng(0x48425949u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    auto fresh = [&](uint32_t regs[8]) {
+        for (unsigned i = 0; i != 8; ++i) regs[i] = (rng() & 1) ? edge_value(rng) : uint32_t(rng());
+        for (uint8_t& b : data) b = uint8_t(rng());
+    };
+    // ModRM operand: mod 3 on AL..BL, or a memory form, with the reg field set to field.
+    auto byte_operand = [&](uint8_t opcode, uint8_t field, bool imm, uint32_t regs[8]) {
+        std::vector<uint8_t> code = {opcode};
+        if (rng() & 1) code.push_back(uint8_t(0xC0 | (field << 3) | (rng() & 3)));
+        else { auto address = address_bytes(rng, field, regs); code.insert(code.end(), address.begin(), address.end()); }
+        if (imm) code.push_back(uint8_t(rng()));
+        return code;
+    };
+    for (uint8_t opcode : {uint8_t(0x2C), uint8_t(0x3C), uint8_t(0xB0), uint8_t(0xB1), uint8_t(0xB2), uint8_t(0xB3)}) {
+        for (unsigned n = 0; n != 5000; ++n) {
+            uint32_t regs[8]; fresh(regs);
+            runtime_compare({opcode, uint8_t(rng())}, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, cases);
+        }
+    }
+    for (uint8_t opcode : {uint8_t(0x84), uint8_t(0x38), uint8_t(0x3A)}) {
+        for (unsigned n = 0; n != 5000; ++n) {
+            uint32_t regs[8]; fresh(regs);
+            runtime_compare(byte_operand(opcode, uint8_t(rng() & 3), false, regs), 1, rng, regs, 2u | (rng() & FLAG_MASK), data, cases);
+        }
+    }
+    for (unsigned n = 0; n != 5000; ++n) {
+        uint32_t regs[8]; fresh(regs);
+        runtime_compare(byte_operand(0xC6, 0, true, regs), 1, rng, regs, 2u | (rng() & FLAG_MASK), data, cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {
+        uint32_t regs[8]; fresh(regs);
+        const uint8_t reg = uint8_t(rng() & 7);
+        std::vector<uint8_t> code = {0x0F, 0xAF};
+        if (rng() & 1) code.push_back(uint8_t(0xC0 | (reg << 3) | (rng() & 7)));
+        else { auto address = address_bytes(rng, reg, regs); code.insert(code.end(), address.begin(), address.end()); }
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, cases);
+    }
+    std::printf("X86-DBT PASS: SUB/CMP AL, MOV AL..BL imm8, TEST/CMP r/m8, MOV r/m8 imm8 and IMUL r32 matched the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// The same byte forms and IMUL at addresses >= 0x80000000, absolute and based, stores included.
+static void hot_byte_high_address_differential() {
+    static RuntimeMachine translated, interpreted;
+    static const bool mapped = [] {
+        translated.memory.map(0x80000000u, PAGE, PROT_R | PROT_W);
+        interpreted.memory.map(0x80000000u, PAGE, PROT_R | PROT_W);
+        return true;
+    }();
+    (void)mapped;
+    std::mt19937 rng(0x48483830u); uint8_t data[PAGE]; uint64_t cases = 0;
+    for (unsigned n = 0; n != 5000; ++n) {
+        const unsigned form = n % 4;  // 0: TEST, 1: CMP (38/3A), 2: MOV r/m8 imm8, 3: IMUL
+        const bool absolute = (n >> 3) & 1;
+        const uint32_t address = 0x80000000u + (rng() % (PAGE - 4));
+        const uint8_t reg = form == 2 ? 0 : uint8_t(rng() & (form == 3 ? 7 : 3));
+        std::vector<uint8_t> code = form == 3 ? std::vector<uint8_t>{0x0F, 0xAF}
+            : std::vector<uint8_t>{uint8_t(form == 0 ? 0x84 : form == 1 ? 0x38 + (n & 2) : 0xC6)};
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = rng();
+        if (absolute) {
+            code.push_back(uint8_t((reg << 3) | 5));
+            for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(address >> (8 * k)));
+        } else {
+            regs[EBX] = address;
+            code.push_back(uint8_t((reg << 3) | 3));
+        }
+        if (form == 2) code.push_back(uint8_t(rng()));
+        code.push_back(0xF4);
+        for (uint8_t& b : data) b = uint8_t(rng());
+        const uint32_t flags = 2u | (rng() & FLAG_MASK);
+        translated.memory.write_bytes(0x80000000u, data, PAGE); interpreted.memory.write_bytes(0x80000000u, data, PAGE);
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        const uint64_t native_before = translated.cpu.translated_blocks;
+        translated.cpu.run(stop); interpreted.cpu.run(stop);
+        if (translated.cpu.translated_blocks == native_before)
+            throw std::runtime_error("hot byte or IMUL form at a high address fell back instead of translating");
+        if (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof regs) ||
+            ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK) ||
+            translated.cpu.eip != interpreted.cpu.eip ||
+            std::memcmp(translated.memory.base() + 0x80000000u, interpreted.memory.base() + 0x80000000u, PAGE))
+            throw std::runtime_error("hot byte or IMUL form at a high address differed from the interpreter");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: TEST, CMP, MOV r/m8 imm8 and IMUL at addresses >= 0x80000000 matched the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// AND/OR/XOR on a PROT_X page exit to the dispatcher; the saved flags must already have AF cleared.
+static void logic_store_exit_clears_af() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x41464C47u); uint8_t data[PAGE]; uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 5000; ++n) {
+        const unsigned group = (n & 1) ? 4u : (n & 2) ? 1u : 6u;  // AND, OR, XOR
+        std::vector<uint8_t> code;
+        switch (n % 3) {
+        case 0: code = {0x80, uint8_t((group << 3) | 3), uint8_t(rng()), 0xF4}; break;  // byte group 1 on [ebx]
+        case 1: code = {0x81, uint8_t((group << 3) | 3), uint8_t(rng()), uint8_t(rng()), uint8_t(rng()), uint8_t(rng()), 0xF4}; break;
+        default: code = {uint8_t(0x09 + (group == 4 ? 0x18 : group == 6 ? 0x28 : 0)), uint8_t(((rng() & 7) << 3) | 3), 0xF4}; break;
+        }
+        const uint32_t ebx = DATA + PAGE + (rng() % (PAGE - 4));
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = rng();
+        regs[EBX] = ebx;
+        for (uint8_t& b : data) b = uint8_t(rng());
+        const uint32_t flags = 2u | uint32_t(AF) | (rng() & FLAG_MASK);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->memory.write_bytes(DATA + PAGE, data, PAGE);
+            m->memory.protect(DATA + PAGE, PAGE, PROT_R | PROT_W | PROT_X);
+        }
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        const uint64_t native_before = translated.cpu.translated_blocks;
+        translated.cpu.run(stop); interpreted.cpu.run(stop);
+        if (translated.cpu.translated_blocks == native_before)
+            throw std::runtime_error("logic-op store to a PROT_X page fell back instead of translating");
+        if (translated.cpu.eflags & uint32_t(AF))
+            throw std::runtime_error("AND/OR/XOR left AF set when the store exited a PROT_X page");
+        if (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof regs) ||
+            ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK) ||
+            translated.cpu.eip != interpreted.cpu.eip ||
+            std::memcmp(translated.memory.base() + DATA + PAGE, interpreted.memory.base() + DATA + PAGE, PAGE))
+            throw std::runtime_error("logic-op store to a PROT_X page differed from the interpreter");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: AND/OR/XOR stores to PROT_X pages exited with AF clear and matched the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// AH..BH byte registers, reserved C6 groups and 66-prefixed new forms must fall back, not translate.
+static void hot_byte_fallback_contract() {
+    const std::vector<std::vector<uint8_t>> forms = {
+        {0xB4, 0x01}, {0xB5, 0x01}, {0xB6, 0x01}, {0xB7, 0x01},        // MOV AH..BH, imm8
+        {0x84, 0xC4}, {0x84, 0xE0},                                    // TEST with AH as rm or as reg
+        {0x38, 0xC4}, {0x3A, 0xE0},                                    // CMP with AH as rm or as reg
+        {0xC6, 0xC4, 0x01},                                            // MOV AH, imm8
+        {0xC6, 0x08, 0x01},                                            // C6 /1 is reserved
+        {0x66, 0x3C, 0x01}, {0x66, 0x2C, 0x01}, {0x66, 0xB0, 0x01},    // 66 prefix on the new forms
+        {0x66, 0x84, 0xC0}, {0x66, 0x38, 0xC0}, {0x66, 0xC6, 0xC0, 0x01}, {0x66, 0x0F, 0xAF, 0xC0},
+    };
+    for (const auto& code : forms) {
+        bool fell_back = false;
+        try { (void)dbt::runtime_translate(code, CODE); } catch (const std::runtime_error&) { fell_back = true; }
+        if (!fell_back) throw std::runtime_error("unsupported byte or prefixed form was translated instead of falling back");
+    }
+    std::printf("X86-DBT PASS: AH..BH, reserved C6 groups and 66-prefixed new forms fell back to the interpreter\n");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -1411,6 +1576,10 @@ int main(int argc, char** argv) {
         byte_alu_readonly_differential();
         byte_alu_high_address_differential();
         jcc_rel32_ends_block();
+        randomized_hot_byte_and_imul_differential();
+        hot_byte_high_address_differential();
+        logic_store_exit_clears_af();
+        hot_byte_fallback_contract();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;
