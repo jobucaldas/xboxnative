@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Sweep #3 PE32 x86 routes (issue #505): the 25 exports that Guest::register_all() does not bind, across dbghelp,
 // iphlpapi, kernel32, ole32, setupapi and ws2_32. register_sweep3_routes() runs after register_all(); the
-// coordinator wires the call. Three existing routes are wrapped in place so their results are mirrored
-// (SetPriorityClass, WSAEventSelect, closesocket). Nothing else is edited.
+// coordinator wires the call. Existing routes are wrapped in place so their results are mirrored (SetPriorityClass,
+// WSAEventSelect, and closesocket in ws2_32.dll and wsock32.dll). Nothing else is edited.
 //
 // Honest limits, each also stated at its route:
 //  - No symbol source exists. SymFromAddr and SymGetSymFromAddr fail with ERROR_NOT_FOUND for an address in a module.
@@ -13,12 +13,14 @@
 //  - No waitable timer exists (CreateWaitableTimerA fails), so CancelWaitableTimer always sees an invalid handle.
 //  - WSAEnumNetworkEvents polls each socket with a host select. FD_CLOSE is never reported and error codes are always 0.
 //  - DYNAMIC_TIME_ZONE_INFORMATION carries the GetTimeZoneInformation data with an empty TimeZoneKeyName.
-//  - CoMarshalInterThreadInterfaceInStream returns an opaque token. Only CoGetInterfaceAndReleaseStream accepts it.
+//  - CoMarshalInterThreadInterfaceInStream returns an IStream object. QueryInterface, AddRef and Release work; the other
+//    IStream methods return E_NOTIMPL.
 #pragma once
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <map>
 #include <memory>
@@ -52,6 +54,14 @@ constexpr uint32_t kRelationProcessorCore = 0u, kRelationNumaNode = 1u, kRelatio
 constexpr uint32_t kFdRead = 0x01u, kFdWrite = 0x02u, kFdOob = 0x04u, kFdAccept = 0x08u, kFdConnect = 0x10u;
 constexpr uint32_t kNormalPriorityClass = 0x20u;
 constexpr uint32_t kTextLimit = 64u;  // longer than any IPv6 text form, including an embedded IPv4 suffix
+constexpr uint32_t kFuncTableOffset = 48u, kFrameFieldsEnd = 76u;  // STACKFRAME: FuncTableEntry, Params, Far, Virtual
+constexpr uint32_t kHrPointer = 0x80004003u, kHrNotImplemented = 0x80004001u, kStreamSize = 16u;
+
+// A marshaled stream object: its refcount, and the IUnknown it holds one reference to (0 once consumed).
+struct Stream {
+    uint32_t refs = 1;
+    uint32_t held = 0;
+};
 
 // Mirrors of state owned by other register functions (see the wrappers at the end of register_sweep3_routes).
 struct State {
@@ -60,7 +70,8 @@ struct State {
     uint32_t priority_class = kNormalPriorityClass;  // last successful SetPriorityClass value
     bool select_shadow = false;              // WSAEventSelect is bound and mirrored
     std::map<uint32_t, uint32_t> select_masks;  // socket token -> FD_* mask from WSAEventSelect
-    std::map<uint32_t, uint32_t> streams;    // CoMarshal token -> IUnknown this token holds one reference to
+    std::map<uint32_t, Stream> streams;      // stream object -> refcount and the IUnknown it holds
+    std::map<const ThunkTable*, uint32_t> stream_vtables;  // one IStream-shaped vtable per thunk table
 };
 
 enum class Text { ok, too_long, unreadable };
@@ -93,14 +104,27 @@ inline uint32_t sized_error(Memory& mem, uint32_t p, uint32_t size) {
     return 0;
 }
 
-// Calls a route registered as dll!name. The route reads its stdcall arguments from the guest stack, so the
-// slots are rewritten first. Empty when the route is not bound.
+// Puts the dwords of a call's stack slots back when the call ends, including when the route throws.
+struct StackSlots {
+    Memory& mem;
+    uint32_t esp;
+    std::vector<uint32_t> saved;
+    ~StackSlots() {
+        for (uint32_t i = 0; i < saved.size(); ++i) mem.w32(esp + 4 + 4 * i, saved[i]);
+    }
+};
+
+// Calls a route registered as dll!name. The route reads its stdcall arguments from the guest stack, so the slots are
+// rewritten first. Each dword they cover is restored afterwards, so the caller's frame is intact whatever its arity.
+// Empty when the route is not bound.
 inline std::optional<uint32_t> call_route(Guest& g, Cpu& c, const char* dll, const char* name,
                                           std::initializer_list<uint32_t> args) {
     auto it = g.reg.map.find({std::string(dll), Registry::key_sym(name)});
     if (it == g.reg.map.end()) return std::nullopt;
+    StackSlots slots{c.mem, c.reg[ESP], {}};
+    for (uint32_t i = 0; i < args.size(); ++i) slots.saved.push_back(c.mem.r32(slots.esp + 4 + 4 * i));
     uint32_t index = 0;
-    for (uint32_t v : args) c.mem.w32(c.reg[ESP] + 4 + 4 * index++, v);
+    for (uint32_t v : args) c.mem.w32(slots.esp + 4 + 4 * index++, v);
     return it->second.fn(c);
 }
 
@@ -187,7 +211,9 @@ inline uint32_t stack_walk(Guest& g, Cpu& c) {
                   readable(g.mem, next_fp, 8) ? g.mem.r32(next_fp + 4) : 0u);
     write_address(g.mem, frame + kFrameOffset, next_fp);
     write_address(g.mem, frame + kStackOffset, fp + 8);
-    return 1;
+    // FuncTableEntry, Params, Far and Virtual have no PE32 meaning here, so they are cleared on every step.
+    for (uint32_t off = kFuncTableOffset; off < kFrameFieldsEnd; off += 4) g.mem.w32(frame + off, 0u);
+    return next_fp ? 1u : 0u;  // the last frame (AddrFrame 0) is reported as FALSE
 }
 
 // ---- iphlpapi.dll ----
@@ -328,14 +354,109 @@ inline uint32_t capture_backtrace_route(Guest& g, Cpu& c) {
 
 // ---- ole32.dll ----
 
-// The stream is a token: a 16-byte heap block mapped to the IUnknown it holds one reference to. The reference comes
-// from QueryInterface(riid) at marshal time. CoGetInterfaceAndReleaseStream always consumes the token.
+// IStream objects are guest blocks with the vtable at offset 0. Their refcount and held IUnknown live in State.
+// One vtable serves each ThunkTable. QueryInterface, AddRef and Release are implemented. The other IStream and
+// ISequentialStream methods return E_NOTIMPL.
+constexpr uint32_t kStreamSlots = 14u;
+
+// IID_IUnknown, IID_IStream and IID_ISequentialStream in guest (little-endian) byte order.
+inline bool is_stream_iid(Memory& mem, uint32_t riid) {
+    if (!readable(mem, riid, 16)) return false;
+    static const uint8_t kIUnknown[16] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46};
+    static const uint8_t kIStream[16] = {0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46};
+    static const uint8_t kISequentialStream[16] = {0x30, 0x3A, 0x73, 0x0C, 0x1C, 0x2A, 0xCE, 0x11, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D};
+    const std::vector<uint8_t> id = mem.read_bytes(riid, 16);
+    return !std::memcmp(id.data(), kIUnknown, 16) || !std::memcmp(id.data(), kIStream, 16) ||
+           !std::memcmp(id.data(), kISequentialStream, 16);
+}
+
+inline Stream* find_stream(State& st, uint32_t stm) {
+    auto it = st.streams.find(stm);
+    return it == st.streams.end() ? nullptr : &it->second;
+}
+
+// Drops one reference. The last one releases the held IUnknown, erases the stream and frees its block.
+inline uint32_t stream_release(Guest& g, Cpu& c, State& st, uint32_t stm) {
+    Stream* s = find_stream(st, stm);
+    if (!s) return 0u;
+    if (s->refs > 0) --s->refs;
+    if (s->refs > 0) return s->refs;
+    const uint32_t held = s->held;
+    st.streams.erase(stm);
+    g.heap.release(stm);
+    if (held) com_release(g, c, held);
+    return 0u;
+}
+
+// Builds the vtable for the calling ThunkTable. A failed slot rolls back the thunks added so far.
+inline uint32_t stream_vtable(Guest& g, State& st, Cpu& caller) {
+    auto found = st.stream_vtables.find(&caller.thunks);
+    if (found != st.stream_vtables.end()) return found->second;
+    const size_t before = caller.thunks.entries.size();
+    uint32_t slots[kStreamSlots] = {};
+    auto add = [&caller](const char* name, uint32_t argc, std::function<uint32_t(Cpu&)> fn) -> uint32_t {
+        Thunk t{};
+        t.dll = "ole32.dll";
+        t.name = name;
+        t.conv = Conv::Stdcall;
+        t.argc = argc;
+        t.fn = std::move(fn);
+        return caller.thunks.add(std::move(t));
+    };
+    try {
+        slots[0] = add("IUnknown::QueryInterface", 3, [&g, &st](Cpu& c) -> uint32_t {
+            const uint32_t stm = c.arg(0), riid = c.arg(1), ppv = c.arg(2);
+            if (!writable(g.mem, ppv, 4)) return kHrPointer;
+            g.mem.w32(ppv, 0);
+            Stream* s = find_stream(st, stm);
+            if (!s) return kHrInvalidArg;
+            if (!is_stream_iid(g.mem, riid)) return kHrNoInterface;
+            ++s->refs;
+            g.mem.w32(ppv, stm);
+            return 0u;
+        });
+        slots[1] = add("IUnknown::AddRef", 1, [&st](Cpu& c) -> uint32_t {
+            Stream* s = find_stream(st, c.arg(0));
+            return s ? ++s->refs : 0u;
+        });
+        slots[2] = add("IUnknown::Release", 1, [&g, &st](Cpu& c) -> uint32_t { return stream_release(g, c, st, c.arg(0)); });
+        struct Method { const char* name; uint32_t argc; };
+        const Method methods[kStreamSlots - 3u] = {
+            {"ISequentialStream::Read", 4}, {"ISequentialStream::Write", 4}, {"IStream::Seek", 5},
+            {"IStream::SetSize", 3}, {"IStream::CopyTo", 6}, {"IStream::Commit", 2}, {"IStream::Revert", 1},
+            {"IStream::LockRegion", 6}, {"IStream::UnlockRegion", 6}, {"IStream::Stat", 3}, {"IStream::Clone", 2}};
+        for (uint32_t i = 0; i < kStreamSlots - 3u; ++i)
+            slots[3 + i] = add(methods[i].name, methods[i].argc, [](Cpu&) -> uint32_t { return kHrNotImplemented; });
+    } catch (...) {
+        caller.thunks.truncate(before);
+        throw;
+    }
+    const uint32_t vtable = g.heap.alloc(kStreamSlots * 4u);
+    for (uint32_t i = 0; i < kStreamSlots; ++i) g.mem.w32(vtable + 4 * i, slots[i]);
+    st.stream_vtables[&caller.thunks] = vtable;
+    return vtable;
+}
+
+// Allocates a zeroed stream block with the vtable at offset 0 and one reference. The stream takes over `held`.
+inline uint32_t new_stream(Guest& g, State& st, uint32_t vtable, uint32_t held) {
+    const uint32_t stm = g.heap.alloc(kStreamSize);
+    if (!stm) return 0u;
+    const std::vector<uint8_t> zero(kStreamSize, uint8_t(0));
+    g.mem.write_bytes(stm, zero.data(), kStreamSize);
+    g.mem.w32(stm, vtable);
+    st.streams[stm] = Stream{1u, held};
+    return stm;
+}
+
+// The reference from QueryInterface(riid) on unk is the one the stream holds. Failure leaves nothing held.
 inline uint32_t co_marshal_route(Guest& g, State& st, Cpu& c) {
     const uint32_t riid = c.arg(0), unk = c.arg(1), out = c.arg(2);
-    if (writable(g.mem, out, 4)) g.mem.w32(out, 0);
+    if (!writable(g.mem, out, 4)) return kHrPointer;
+    g.mem.w32(out, 0);
     if (!readable(g.mem, riid, 16) || !unk) return kHrInvalidArg;
     uint32_t query = 0;
     if (!com_slot(g.mem, unk, 0, query)) return kHrInvalidArg;
+    const uint32_t vtable = stream_vtable(g, st, c);
     const uint32_t scratch = g.heap.alloc(4);
     if (!scratch) return kHrOutOfMemory;
     g.mem.w32(scratch, 0);
@@ -343,30 +464,32 @@ inline uint32_t co_marshal_route(Guest& g, State& st, Cpu& c) {
     const uint32_t held = g.mem.r32(scratch);
     g.heap.release(scratch);
     if (static_cast<int32_t>(hr) < 0) return hr;  // QueryInterface failed and holds nothing
-    const uint32_t token = g.heap.alloc(16);
-    if (!token || !writable(g.mem, out, 4)) {
+    if (!held) return kHrNoInterface;
+    const uint32_t stm = new_stream(g, st, vtable, held);
+    if (!stm) {
         com_release(g, c, held);
-        if (token) g.heap.release(token);
-        return token ? kHrInvalidArg : kHrOutOfMemory;
+        return kHrOutOfMemory;
     }
-    st.streams[token] = held;
-    g.mem.w32(out, token);
-    return 0;
+    g.mem.w32(out, stm);
+    return 0u;
 }
 
+// Consumes the stream on every path once it is known, so invalid riid or ppv still releases it, as Windows does.
 inline uint32_t co_get_interface_route(Guest& g, State& st, Cpu& c) {
-    const uint32_t token = c.arg(0), riid = c.arg(1), out = c.arg(2);
-    if (!writable(g.mem, out, 4)) return kHrInvalidArg;
-    g.mem.w32(out, 0);
-    if (!readable(g.mem, riid, 16)) return kHrInvalidArg;
-    auto entry = st.streams.find(token);
-    if (entry == st.streams.end()) return kHrInvalidArg;
-    const uint32_t unk = entry->second;
-    st.streams.erase(entry);
-    g.heap.release(token);
-    uint32_t query = 0;
-    const uint32_t hr = com_slot(g.mem, unk, 0, query) ? c.call(query, {unk, riid, out}) : kHrNoInterface;
-    com_release(g, c, unk);  // the token's reference is consumed whether or not the query succeeded
+    const uint32_t stm = c.arg(0), riid = c.arg(1), out = c.arg(2);
+    Stream* s = find_stream(st, stm);
+    if (!s) return kHrInvalidArg;
+    const uint32_t held = s->held;
+    uint32_t hr = kHrInvalidArg;
+    if (!writable(g.mem, out, 4)) {
+        hr = kHrPointer;
+    } else {
+        g.mem.w32(out, 0);
+        uint32_t query = 0;
+        if (readable(g.mem, riid, 16))
+            hr = (held && com_slot(g.mem, held, 0, query)) ? c.call(query, {held, riid, out}) : kHrNoInterface;
+    }
+    stream_release(g, c, st, stm);  // the stream's reference goes whether or not the query succeeded
     return hr;
 }
 
@@ -616,6 +739,9 @@ inline uint32_t enum_network_events_route(Guest& g, State& st, Cpu& c) {
 }  // namespace sweep3
 
 inline void register_sweep3_routes(Guest& g) {
+    // Guest::register_all() never binds these exports, so a bound StackWalk means this already ran. A second call
+    // would replace the State the wrappers below share and stack a second wrapper on each existing route.
+    if (g.reg.map.count({"dbghelp.dll", Registry::key_sym("StackWalk")})) return;
     auto st = std::make_shared<sweep3::State>();
 
     // dbghelp.dll (8)
@@ -704,13 +830,16 @@ inline void register_sweep3_routes(Guest& g) {
             return ret;
         };
     }
-    if (auto it = g.reg.map.find({"ws2_32.dll", "closesocket"}); it != g.reg.map.end()) {
-        it->second.fn = [st, inner = it->second.fn](Cpu& c) -> uint32_t {
-            const uint32_t sock = c.arg(0);
-            const uint32_t ret = inner(c);
-            if (ret == 0) st->select_masks.erase(sock);
-            return ret;
-        };
+    // wsock32.dll!closesocket is its own registry entry with a copy of the ws2_32 route, so each entry is wrapped.
+    for (const char* dll : {"ws2_32.dll", "wsock32.dll"}) {
+        if (auto it = g.reg.map.find({dll, "closesocket"}); it != g.reg.map.end()) {
+            it->second.fn = [st, inner = it->second.fn](Cpu& c) -> uint32_t {
+                const uint32_t sock = c.arg(0);
+                const uint32_t ret = inner(c);
+                if (ret == 0) st->select_masks.erase(sock);
+                return ret;
+            };
+        }
     }
 }
 

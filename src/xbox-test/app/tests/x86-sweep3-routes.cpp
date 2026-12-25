@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <set>
 #include <string>
 #include <vector>
 #include "../host/x86/x86_sweep3_routes.h"
@@ -35,11 +36,12 @@ constexpr uint32_t kTz = 0x2d400, kIface = 0x2d700, kIfaceBad = 0x2d740, kRegTyp
 constexpr uint32_t kTraceOut = 0x2d500, kTraceHash = 0x2d600, kSymDisp = 0x2d800;
 constexpr uint32_t kFakeModule = 0x28000, kFrameA = 0x2a000, kFrameB = 0x2a100, kStackFrame = 0x2b000;
 constexpr uint32_t kObject = 0x2c000, kVtbl = 0x2c100, kQi = 0x2c200, kAddRef = 0x2c240, kRelease = 0x2c260;
-constexpr uint32_t kRiid = 0x2c300, kMarshalOut = 0x2c400, kGetOut = 0x2c404;
+constexpr uint32_t kRiid = 0x2c300, kMarshalOut = 0x2c400, kGetOut = 0x2c404, kIidStream = 0x2c500, kIidOther = 0x2c520;
 constexpr uint32_t kStack = 0x2f000;
 constexpr uint32_t kErrInvalidHandle = 6u, kErrInvalidParameter = 87u, kErrNotSupported = 50u;
 constexpr uint32_t kErrModNotFound = 126u;
 constexpr uint32_t kInvalid = 0xffffffffu, kCurrent = 0xffffffffu, kWaitFailed = 0xffffffffu;
+constexpr uint32_t kFdRead = 0x01u, kFdWrite = 0x02u;
 
 // Unified sample case for inet_pton and inet_ntop: canonical is null for text that must be rejected.
 struct AddressCase { uint32_t family; const char* text; const char* canonical; };
@@ -74,6 +76,9 @@ int main() {
         if (it != reg.map.end()) CHECK(it->second.argc == e.argc);
     }
     CHECK(sizeof expected / sizeof expected[0] == 25);
+    const size_t routes_after_first = reg.map.size();
+    register_sweep3_routes(guest);  // a second call is a no-op
+    CHECK(reg.map.size() == routes_after_first);
 
     auto call = [&](const char* dll, const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
         auto it = reg.map.find({dll, Registry::key_sym(name)});
@@ -85,6 +90,24 @@ int main() {
         return it->second.fn(cpu);
     };
     auto last_error = [&]() { return mem.r32(cpu.fs_base + 0x34); };
+    // Runs a route with argc stdcall dwords and a sentinel dword just past them. The route must leave it alone.
+    auto guarded = [&](const char* dll, const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
+        const uint32_t sentinel_at = cpu.reg[ESP] + 4 + 4 * uint32_t(args.size());
+        mem.w32(sentinel_at, 0xdeadbeefu);
+        const uint32_t ret = call(dll, name, args);
+        CHECK(mem.r32(sentinel_at) == 0xdeadbeefu);
+        return ret;
+    };
+    // Calls slot `slot` of the vtable of obj. obj is passed as the first argument.
+    auto vcall = [&](uint32_t obj, uint32_t slot, std::initializer_list<uint32_t> args) -> uint32_t {
+        const Thunk* t = table.at(mem.r32(mem.r32(obj) + 4 * slot));
+        CHECK(t != nullptr);
+        if (!t) return 0xdeadbeefu;
+        uint32_t index = 0;
+        mem.w32(cpu.reg[ESP] + 4 + 4 * index++, obj);
+        for (uint32_t v : args) mem.w32(cpu.reg[ESP] + 4 + 4 * index++, v);
+        return t->fn(cpu);
+    };
 
     // ---- inet_pton / inet_ntop ----
     for (const AddressCase& k : address_cases) {
@@ -173,15 +196,18 @@ int main() {
     CHECK(call("dbghelp.dll", "SymCleanup", {kCurrent}) == 1);
     CHECK(call("dbghelp.dll", "SymCleanup", {kCurrent}) == 0 && last_error() == kErrInvalidHandle);
 
-    // StackWalk unwinds one caller per call; the chain ends with ERROR_NO_MORE_ITEMS.
+    // StackWalk unwinds one caller per call. The final frame (AddrFrame 0) is reported as FALSE; the call after it
+    // ends with ERROR_NO_MORE_ITEMS. FuncTableEntry, Params, Far and Virtual are cleared on each step.
     mem.w32(kFrameA, kFrameB);
     mem.w32(kFrameA + 4, 0x402000u);
     mem.w32(kFrameB, 0u);
     mem.w32(kFrameB + 4, 0x403000u);
     mem.w32(kStackFrame + 24, kFrameA);
+    for (uint32_t off = 48; off < 76; off += 4) mem.w32(kStackFrame + off, 0xaaaaaaaau);
     CHECK(call("dbghelp.dll", "StackWalk", {0x14cu, kCurrent, 0, kStackFrame, 0, 0, 0, 0, 0}) == 1);
     CHECK(mem.r32(kStackFrame) == 0x402000u && mem.r32(kStackFrame + 24) == kFrameB);
-    CHECK(call("dbghelp.dll", "StackWalk", {0x14cu, kCurrent, 0, kStackFrame, 0, 0, 0, 0, 0}) == 1);
+    for (uint32_t off = 48; off < 76; off += 4) CHECK(mem.r32(kStackFrame + off) == 0u);
+    CHECK(call("dbghelp.dll", "StackWalk", {0x14cu, kCurrent, 0, kStackFrame, 0, 0, 0, 0, 0}) == 0);
     CHECK(mem.r32(kStackFrame) == 0x403000u && mem.r32(kStackFrame + 24) == 0u);
     CHECK(call("dbghelp.dll", "StackWalk", {0x14cu, kCurrent, 0, kStackFrame, 0, 0, 0, 0, 0}) == 0 && last_error() == 259u);
     CHECK(call("dbghelp.dll", "StackWalk", {0x8664u, kCurrent, 0, kStackFrame, 0, 0, 0, 0, 0}) == 0 && last_error() == kErrNotSupported);
@@ -216,27 +242,115 @@ int main() {
     host.wsa_startup_count = 1;
     CHECK(call("ws2_32.dll", "WSAEnumNetworkEvents", {0x41000001u, 0, kOut}) == kInvalid && last_error() == 10038u);
 
-    // ---- ole32 COM stream token: one reference held by the token, consumed by CoGetInterfaceAndReleaseStream ----
+    // ---- ole32 IStream from CoMarshalInterThreadInterfaceInStream: the stream holds one reference to the object ----
     // Guest stubs: QueryInterface stores `this` at *ppv and AddRefs; AddRef and Release adjust the count at +4.
     const uint8_t qi_code[] = {0x8B, 0x44, 0x24, 0x04, 0x8B, 0x54, 0x24, 0x0C, 0x89, 0x02, 0xFF, 0x40, 0x04, 0x31, 0xC0, 0xC2, 0x0C, 0x00};
     const uint8_t addref_code[] = {0x8B, 0x4C, 0x24, 0x04, 0xFF, 0x41, 0x04, 0x8B, 0x41, 0x04, 0xC2, 0x04, 0x00};
     const uint8_t release_code[] = {0x8B, 0x4C, 0x24, 0x04, 0xFF, 0x49, 0x04, 0x8B, 0x41, 0x04, 0xC2, 0x04, 0x00};
+    const uint8_t iid_stream[16] = {0x0C, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46};
+    const uint8_t iid_other[16] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10};
     mem.write_bytes(kQi, qi_code, sizeof qi_code);
     mem.write_bytes(kAddRef, addref_code, sizeof addref_code);
     mem.write_bytes(kRelease, release_code, sizeof release_code);
+    mem.write_bytes(kIidStream, iid_stream, sizeof iid_stream);
+    mem.write_bytes(kIidOther, iid_other, sizeof iid_other);
     mem.w32(kVtbl, kQi);
     mem.w32(kVtbl + 4, kAddRef);
     mem.w32(kVtbl + 8, kRelease);
     mem.w32(kObject, kVtbl);
     mem.w32(kObject + 4, 1u);
+    auto marshal = [&]() -> uint32_t {
+        CHECK(call("ole32.dll", "CoMarshalInterThreadInterfaceInStream", {kRiid, kObject, kMarshalOut}) == 0u);
+        return mem.r32(kMarshalOut);
+    };
     mem.w32(kMarshalOut, 0xffffffffu);
     CHECK(call("ole32.dll", "CoMarshalInterThreadInterfaceInStream", {kRiid, 0, kMarshalOut}) == 0x80070057u);
-    CHECK(call("ole32.dll", "CoMarshalInterThreadInterfaceInStream", {kRiid, kObject, kMarshalOut}) == 0u);
-    const uint32_t token = mem.r32(kMarshalOut);
-    CHECK(token != 0u && mem.r32(kObject + 4) == 2u);
-    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {token, kRiid, kGetOut}) == 0u);
+    const uint32_t stm = marshal();
+    CHECK(stm != 0u && mem.r32(stm) != 0u && mem.r32(kObject + 4) == 2u);
+
+    // AddRef and QueryInterface(IID_IStream) count on the stream; an unknown IID is refused and leaves ppv NULL.
+    CHECK(vcall(stm, 1, {}) == 2u);
+    CHECK(vcall(stm, 0, {kIidStream, kGetOut}) == 0u && mem.r32(kGetOut) == stm);
+    CHECK(vcall(stm, 0, {kIidOther, kGetOut}) == 0x80004002u && mem.r32(kGetOut) == 0u);
+
+    // Release drops the stream's count. The last release frees the stream and releases the held IUnknown.
+    CHECK(vcall(stm, 2, {}) == 2u);
+    CHECK(vcall(stm, 2, {}) == 1u);
+    CHECK(vcall(stm, 2, {}) == 0u && mem.r32(kObject + 4) == 1u);
+    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {stm, kRiid, kGetOut}) == 0x80070057u);
+
+    // CoGetInterfaceAndReleaseStream consumes the stream on invalid riid or ppv too, and releases the held IUnknown.
+    const uint32_t stm_bad_riid = marshal();
+    CHECK(mem.r32(kObject + 4) == 2u);
+    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {stm_bad_riid, 0, kGetOut}) == 0x80070057u);
+    CHECK(mem.r32(kObject + 4) == 1u);
+    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {stm_bad_riid, kRiid, kGetOut}) == 0x80070057u);
+    const uint32_t stm_bad_ppv = marshal();
+    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {stm_bad_ppv, kRiid, 0}) == 0x80004003u);
+    CHECK(mem.r32(kObject + 4) == 1u);
+    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {stm_bad_ppv, kRiid, kGetOut}) == 0x80070057u);
+
+    // The normal path: the interface comes out with its own reference, and the stream's reference is consumed.
+    const uint32_t stm_ok = marshal();
+    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {stm_ok, kRiid, kGetOut}) == 0u);
     CHECK(mem.r32(kGetOut) == kObject && mem.r32(kObject + 4) == 2u);
-    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {token, kRiid, kGetOut}) == 0x80070057u);
+    CHECK(call("ole32.dll", "CoGetInterfaceAndReleaseStream", {stm_ok, kRiid, kGetOut}) == 0x80070057u);
+
+    // ---- SetupDi routes: the device-set probe must not write past the caller's own stdcall arguments ----
+    CHECK(guarded("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", {hdev, kIface, 0, 0, kRequired, 0}) == 0);
+    CHECK(guarded("setupapi.dll", "SetupDiGetDeviceInterfaceDetailW", {0x1234u, kIface, 0, 0, kRequired, 0}) == 0);
+    CHECK(guarded("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", {hdev, kIface, 0, kRegType, 0, 0, kRequired}) == 0);
+    CHECK(guarded("setupapi.dll", "SetupDiGetDeviceRegistryPropertyW", {0x1234u, kIface, 0, kRegType, 0, 0, kRequired}) == 0);
+    CHECK(guarded("setupapi.dll", "SetupDiGetDeviceInterfaceAlias", {hdev, kIface, kIface, kIface}) == 0);
+    CHECK(guarded("setupapi.dll", "SetupDiGetDeviceInterfaceAlias", {0x1234u, kIface, kIface, kIface}) == 0);
+    CHECK(guarded("setupapi.dll", "SetupDiOpenDeviceInterfaceRegKey", {hdev, kIface, 0, 0x3fu}) == kInvalid);
+    CHECK(guarded("setupapi.dll", "SetupDiOpenDeviceInterfaceRegKey", {0x1234u, kIface, 0, 0x3fu}) == kInvalid);
+
+    // ---- WSAEventSelect -> WSAEnumNetworkEvents -> closesocket, against a mock host socket layer ----
+    std::set<uintptr_t> ready_read, ready_write;
+    uint32_t closes = 0;
+    host.socket_call = [&](Host::SocketCall& q) {
+        q.supported = true;
+        q.result = 0;
+        if (q.kind == Host::SocketCall::Kind::CloseSocket) ++closes;
+        if (q.kind == Host::SocketCall::Kind::Select) {
+            for (uintptr_t fd : q.read_fds) q.result += ready_read.count(fd) ? 1 : 0;
+            for (uintptr_t fd : q.write_fds) q.result += ready_write.count(fd) ? 1 : 0;
+        }
+    };
+    const uint32_t sock = host.map_native_socket(0x55u);
+    guest.sync_objects[7].signaled = true;
+    CHECK(call("ws2_32.dll", "WSAEventSelect", {sock, 0x1234u, kFdRead | kFdWrite}) == 0u);
+    ready_read.insert(0x55u);
+    CHECK(call("ws2_32.dll", "WSAEnumNetworkEvents", {sock, 0x1234u, kOut}) == 0u);
+    CHECK(mem.r32(kOut) == kFdRead);  // FD_READ is ready; FD_WRITE is selected but not ready
+    for (uint32_t i = 1; i <= 10; ++i) CHECK(mem.r32(kOut + 4 * i) == 0u);
+    CHECK(!guest.sync_objects[7].signaled);  // the event is reset after the report
+
+    ready_read.clear();
+    ready_write.insert(0x55u);
+    guest.sync_objects[7].signaled = true;
+    CHECK(call("ws2_32.dll", "WSAEnumNetworkEvents", {sock, 0x1234u, kOut}) == 0u && mem.r32(kOut) == kFdWrite);
+    CHECK(!guest.sync_objects[7].signaled);
+
+    ready_write.clear();
+    guest.sync_objects[7].signaled = true;
+    CHECK(call("ws2_32.dll", "WSAEnumNetworkEvents", {sock, 0x1234u, kOut}) == 0u && mem.r32(kOut) == 0u);
+    CHECK(!guest.sync_objects[7].signaled);  // reset even when nothing is ready
+
+    // A zero mask clears the binding, so nothing is reported even when the socket is readable.
+    ready_read.insert(0x55u);
+    CHECK(call("ws2_32.dll", "WSAEventSelect", {sock, 0x1234u, 0u}) == 0u);
+    CHECK(call("ws2_32.dll", "WSAEnumNetworkEvents", {sock, 0x1234u, kOut}) == 0u && mem.r32(kOut) == 0u);
+
+    // closesocket through both DLL names: the host sees the close and the token is gone afterwards.
+    CHECK(call("ws2_32.dll", "WSAEventSelect", {sock, 0x1234u, kFdRead}) == 0u);
+    CHECK(call("ws2_32.dll", "closesocket", {sock}) == 0u && closes == 1u);
+    CHECK(call("ws2_32.dll", "WSAEnumNetworkEvents", {sock, 0u, kOut}) == kInvalid && last_error() == 10038u);
+    const uint32_t sock2 = host.map_native_socket(0x56u);
+    CHECK(call("ws2_32.dll", "WSAEventSelect", {sock2, 0x1234u, kFdRead}) == 0u);
+    CHECK(call("wsock32.dll", "closesocket", {sock2}) == 0u && closes == 2u);
+    CHECK(call("ws2_32.dll", "WSAEnumNetworkEvents", {sock2, 0u, kOut}) == kInvalid && last_error() == 10038u);
 
     std::printf("x86-sweep3-routes: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
