@@ -234,6 +234,7 @@ EXPORTS
  GetWindowTextA=c_GetWindowTextA
  SetLayeredWindowAttributes=c_SetLayeredWindowAttributes
  SetWindowRgn=c_SetWindowRgn
+ SetWindowCompositionAttribute=c_SetWindowCompositionAttribute
  FlashWindowEx=c_FlashWindowEx
  AttachThreadInput=c_AttachThreadInput
  SetRectEmpty=c_SetRectEmpty

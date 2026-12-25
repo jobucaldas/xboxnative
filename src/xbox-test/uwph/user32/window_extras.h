@@ -250,6 +250,15 @@ extern "C" BOOL WINAPI c_SetLayeredWindowAttributes(HWND h,COLORREF,BYTE,DWORD){
  return TRUE;
 }
 extern "C" int WINAPI c_SetWindowRgn(HWND h,HRGN,BOOL){std::lock_guard<std::recursive_mutex> l(mutex);return window(h)?1:0;}
+// SetWindowCompositionAttribute(HWND, WINDOWCOMPOSITIONATTRIBDATA*) (undocumented; blur, accent
+// and dark-title policy). No compositor applies any of it, so a valid call refuses with
+// ERROR_CALL_NOT_IMPLEMENTED, as Wine 10 does; a bad handle or null data is refused first.
+extern "C" BOOL WINAPI c_SetWindowCompositionAttribute(HWND h,void* data){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ if(!window(h)){SetLastError(ERROR_INVALID_WINDOW_HANDLE);return FALSE;}
+ if(!data){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+ SetLastError(ERROR_CALL_NOT_IMPLEMENTED);return FALSE;
+}
 // Returns whether the window was active before the call; nothing flashes.
 extern "C" BOOL WINAPI c_FlashWindowEx(const void* info){
  struct Flash{UINT size;HWND hwnd;DWORD flags;UINT count;DWORD timeout;};

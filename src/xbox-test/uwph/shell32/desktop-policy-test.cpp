@@ -115,7 +115,27 @@ int main() {
     CHECK(!il_create(nullptr) && !il_create("") && !il_create(too_long.c_str()));
     CHECK(path_from_list(nullptr, listed) == FALSE && listed[0] == L'\0');
 
+    // uxtheme by ordinal (Wine 10 uxtheme.spec, -noname): #104 RefreshImmersiveColorPolicyState,
+    // #132 ShouldAppsUseDarkMode, #133 AllowDarkModeForWindow, #135 SetPreferredAppMode. A null name
+    // must dispatch by ordinal only, for uxtheme.dll alone.
+    using RefreshPolicy = void (WINAPI*)();
+    using AppsDark = BOOLEAN (WINAPI*)();
+    using AllowDark = BOOLEAN (WINAPI*)(HWND, BOOLEAN);
+    using PreferredMode = int (WINAPI*)(int);
+    auto refresh = reinterpret_cast<RefreshPolicy>(desktop_policy::resolve("UXTHEME.dll", nullptr, 104));
+    auto apps_dark = reinterpret_cast<AppsDark>(desktop_policy::resolve("uxtheme.dll", nullptr, 132));
+    auto allow_dark = reinterpret_cast<AllowDark>(desktop_policy::resolve("uxtheme.dll", nullptr, 133));
+    auto preferred = reinterpret_cast<PreferredMode>(desktop_policy::resolve("uxtheme.dll", nullptr, 135));
+    CHECK(refresh && apps_dark && allow_dark && preferred);
+    CHECK(!desktop_policy::resolve("uxtheme.dll", nullptr, 0) && !desktop_policy::resolve("uxtheme.dll", nullptr, 103) &&
+          !desktop_policy::resolve("uxtheme.dll", nullptr, 134) && !desktop_policy::resolve("uxtheme.dll", nullptr, 136) &&
+          !desktop_policy::resolve("comctl32.dll", nullptr, 132) && !desktop_policy::resolve(nullptr, nullptr, 132) &&
+          !desktop_policy::resolve("uxtheme.dll", "ShouldAppsUseDarkMode"));
+    refresh();
+    CHECK(apps_dark() == FALSE && allow_dark(nullptr, TRUE) == FALSE && allow_dark(reinterpret_cast<HWND>(0x1234), FALSE) == FALSE);
+    CHECK(preferred(2) == 0 && preferred(1) == 2 && preferred(0) == 1);
+
     if (failures) { std::printf("SHELL32 DESKTOP POLICY TEST FAIL failures=%d\n", failures); return 1; }
-    std::puts("SHELL32 DESKTOP POLICY TEST PASS DragQueryFileA no files, SHOpenFolderAndSelectItems E_NOTIMPL, imm32/comdlg32/winmm/gdiplus answers, shell32 ILFree/ILCreateFromPathA ordinals");
+    std::puts("SHELL32 DESKTOP POLICY TEST PASS DragQueryFileA no files, SHOpenFolderAndSelectItems E_NOTIMPL, imm32/comdlg32/winmm/gdiplus answers, shell32 ILFree/ILCreateFromPathA ordinals, uxtheme dark mode ordinals");
     return 0;
 }

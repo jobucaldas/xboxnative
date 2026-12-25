@@ -46,6 +46,10 @@ int main(int argc, char** argv) {
         // the console's dwmapi.dll does not export the name at all.
         auto flush = reinterpret_cast<HRESULT (WINAPI*)(void)>(dwmapi_core::resolve("dwmapi.dll", "DwmFlush"));
         CHECK(flush && flush() == E_NOTIMPL);
+        // DwmEnableMMCSS: no compositor to schedule, so both flag values refuse (Wine 10 returns S_OK).
+        auto mmcss = reinterpret_cast<HRESULT (WINAPI*)(BOOL)>(dwmapi_core::resolve("dwmapi.dll", "DwmEnableMMCSS"));
+        CHECK(mmcss && mmcss(TRUE) == E_NOTIMPL && mmcss(FALSE) == E_NOTIMPL);
+        CHECK(!dwmapi_core::resolve("dwmapi.dll", "dwmenablemmcss") && !dwmapi_core::resolve("user32.dll", "DwmEnableMMCSS"));
         // DwmGetCompositionTimingInfo: no compositor statistics exist, so a valid
         // call refuses instead of inventing a refresh rate (Wine reports one).
         // Since Windows 8.1, any non-null HWND returns E_INVALIDARG.
