@@ -14,6 +14,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -44,6 +45,28 @@ struct State {
     std::set<uint32_t> closed_fds;
     std::map<const ThunkTable*, uint32_t> memory_resources;    // thunk table -> guest object
 };
+
+// The State of one register_qt_and_misc_routes call, by Guest, so another route table can record a setjmp capture in
+// the same jumps map that _setjmp3 and longjmp use. The entry expires with the routes that own the State.
+inline std::map<const Guest*, std::weak_ptr<State>>& shared_states() {
+    static std::map<const Guest*, std::weak_ptr<State>> states;
+    return states;
+}
+inline std::mutex& shared_states_mutex() {
+    static std::mutex m;
+    return m;
+}
+// Records a capture exactly as _setjmp3 does: the call-time esp, the return address and the live call depth. It does
+// nothing when the guest has no registered qt routes (longjmp then relies on its stack floor check alone).
+inline void record_jump(const Guest& g, uint32_t buf, uint32_t esp, uint32_t eip, size_t depth) {
+    std::shared_ptr<State> state;
+    {
+        std::lock_guard<std::mutex> lock(shared_states_mutex());
+        const auto it = shared_states().find(&g);
+        if (it != shared_states().end()) state = it->second.lock();
+    }
+    if (state) state->jumps[buf] = Jump{esp, eip, depth};
+}
 
 inline int hex_digit(char16_t c) {
     if (c >= u'0' && c <= u'9') return c - u'0';
@@ -461,6 +484,11 @@ inline uint32_t url_unescape(Guest& g, Cpu& c) {
 inline void register_qt_and_misc_routes(Guest& g) {
     using namespace qtmisc;
     auto s = std::make_shared<State>();
+    {
+        std::lock_guard<std::mutex> lock(shared_states_mutex());
+        for (auto it = shared_states().begin(); it != shared_states().end();) it = it->second.expired() ? shared_states().erase(it) : std::next(it);
+        shared_states()[&g] = s;
+    }
     Guest* gp = &g;
     Registry& r = g.reg;
     auto std_call = [&r](const char* dll, const char* name, unsigned argc, std::function<uint32_t(Cpu&)> fn) {

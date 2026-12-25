@@ -4,6 +4,7 @@
 // driven through the registry with its guest-memory edge cases. File routes run against a small in-memory host
 // (Host::file_call and Host::destructive_file_guard fakes) so that guard decisions and host errors can be forced.
 #include <cctype>
+#include <optional>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -44,7 +45,7 @@ static const char* const expected_data[] = {"_acmdln", "_adjust_fdiv", "_pctype"
 
 constexpr uint32_t kStack = 0x2f000;
 constexpr uint32_t kA = 0x2d000, kB = 0x2d200, kOut = 0x2d400, kBig = 0x2d800, kStat = 0x2e000, kFind = 0x2e200,
-    kTm = 0x2e600, kBuf = 0x2e800, kRo = 0x40000;
+    kTm = 0x2e600, kBuf = 0x2e800, kBuf2 = 0x2ea00, kRo = 0x40000;
 constexpr uint32_t kEnd = 0x31000;  // first unmapped address of the main mapping
 constexpr uint32_t kEnoent = 2u, kEbadf = 9u, kEnomem = 12u, kEacces = 13u, kEexist = 17u, kEinval = 22u, kEmfile = 24u,
     kEdom = 33u, kErange = 34u, kEnosys = 40u, kEnotempty = 41u, kEof = 0xffffffffu, kFail = 0xffffffffu;
@@ -62,13 +63,25 @@ struct FakeFs {
     uint64_t serial = 0x100;
     std::vector<std::string> guard_log;
     bool allow = true, has_guard = true;
+    std::string deny_prefix;  // when set, the guard also refuses absolute paths under it (compared in lower case)
     int closes = 0;
 
     static std::string lower(std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
     std::string full(std::string p) const {
         for (char& ch : p) if (ch == '/') ch = '\\';
-        if (p.size() >= 2 && p[1] == ':') return lower(p);
-        return lower(cwd + "\\" + p);
+        const std::string joined = (p.size() >= 2 && p[1] == ':') ? p : cwd + "\\" + p;
+        std::vector<std::string> parts;  // fold "." and ".." as Win32 does
+        for (size_t at = 0; at <= joined.size();) {
+            size_t end = joined.find('\\', at);
+            if (end == std::string::npos) end = joined.size();
+            const std::string part = joined.substr(at, end - at);
+            if (part == "..") { if (parts.size() > 1) parts.pop_back(); }
+            else if (!part.empty() && part != ".") parts.push_back(part);
+            at = end + 1;
+        }
+        std::string out;
+        for (size_t i = 0; i < parts.size(); ++i) out += (i ? "\\" : "") + parts[i];
+        return lower(out);
     }
     static uint64_t filetime(int64_t unix_time) { return static_cast<uint64_t>(unix_time + 11644473600ll) * 10000000ull; }
     static void put(std::vector<uint8_t>& b, size_t at, uint64_t v, unsigned bytes) {
@@ -194,6 +207,28 @@ struct FakeFs {
             ok();
             return;
         }
+        case K::Read: {
+            if (!open_files.count(q.handle)) { err(6); return; }
+            const std::string& data = nodes[open_files[q.handle]].data;
+            const size_t at = static_cast<size_t>(positions[q.handle]);
+            const size_t n = at >= data.size() ? 0u : std::min<size_t>(q.args[0], data.size() - at);
+            q.data.assign(data.begin() + static_cast<std::ptrdiff_t>(std::min(at, data.size())), data.begin() + static_cast<std::ptrdiff_t>(std::min(at, data.size()) + n));
+            q.args[1] = static_cast<uint32_t>(n);
+            positions[q.handle] += static_cast<int64_t>(n);
+            ok();
+            return;
+        }
+        case K::Write: {
+            if (!open_files.count(q.handle)) { err(6); return; }
+            std::string& data = nodes[open_files[q.handle]].data;
+            const size_t at = static_cast<size_t>(positions[q.handle]);
+            if (data.size() < at + q.data.size()) data.resize(at + q.data.size(), '\0');
+            std::memcpy(&data[at], q.data.data(), q.data.size());
+            q.args[0] = static_cast<uint32_t>(q.data.size());
+            positions[q.handle] += static_cast<int64_t>(q.data.size());
+            ok();
+            return;
+        }
         case K::GetCurrentDirectoryA:
             q.value = cwd.size();
             q.data.assign(cwd.begin(), cwd.end());
@@ -250,7 +285,7 @@ struct Env {
             std::string narrow;
             for (char16_t ch : path) narrow.push_back(static_cast<char>(ch));
             fs.guard_log.push_back(std::string(operation) + ":" + narrow);
-            return fs.allow;
+            return fs.allow && (fs.deny_prefix.empty() || FakeFs::lower(narrow).rfind(fs.deny_prefix, 0) != 0);
         };
         fs.add("C:\\Game", true, "", 0);
         fs.add("C:\\Game\\a.txt", false, "hello world", 0x80);
@@ -258,6 +293,8 @@ struct Env {
         fs.add("C:\\Game\\run.exe", false, "MZ", 0x80);
         fs.add("C:\\Game\\sub", true, "", 0);
         fs.add("C:\\Game\\sub\\b.dat", false, "bb", 0x80);
+        fs.add("C:\\protected", true, "", 0);
+        fs.add("C:\\protected\\x.txt", false, "x", 0x80);
         guest->register_all();
         static_cast<void>(ext::register_routes(*guest));
     }
@@ -411,6 +448,8 @@ static void test_strings(Env& e) {
     CHECK(call(e, "_strcmpi", Args().u(0).u(kB)) == 0x7fffffffu && err(e) == kEinval);
     e.mem.w8(kEnd - 1, 'h');
     CHECK(call(e, "_strcmpi", Args().u(kEnd - 1).u(kB)) == 0x7fffffffu);  // runs off the mapping without a NUL
+    CHECK(call(e, "_strnicmp", Args().u(0xffffffffu).u(0xffffffffu).u(5)) == 0x7fffffffu);  // wraps past the address space
+    CHECK(call(e, "_strnicmp", Args().u(kB).u(0xfffffffcu).u(0xffffffffu)) == 0x7fffffffu);
     put_c(e, kB, "HELPX");
     CHECK(call(e, "_strnicmp", Args().u(kA).u(kB).u(3)) == 0u);
     CHECK(call(e, "_strnicmp", Args().u(kA).u(kB).u(4)) != 0u);
@@ -686,7 +725,7 @@ static void test_stdio(Env& e) {
     e.mem.w8(kBuf, 'Q');
     clear_err(e);
     CHECK(call(e, "fgets", Args().u(kBuf).u(10).u(in)) == 0u && e.mem.r8(kBuf) == 'Q' && err(e) == 0u);
-    CHECK(call(e, "fgets", Args().u(kBuf).u(1).u(in)) == kBuf && e.mem.r8(kBuf) == 0u);
+    CHECK(call(e, "fgets", Args().u(kBuf).u(1).u(in)) == 0u && e.mem.r8(kBuf) == 'Q');  // EOF before any character
     CHECK(call(e, "fgets", Args().u(kBuf).u(0).u(in)) == 0u && err(e) == kEinval);
     CHECK(call(e, "fgets", Args().u(kBuf).u(0xffffffffu).u(in)) == 0u);
     CHECK(call(e, "fgets", Args().u(0).u(5).u(in)) == 0u);
@@ -715,7 +754,7 @@ static void test_stdio(Env& e) {
     CHECK(call(e, "freopen", Args().u(kA).u(kB).u(0x1234)) == 0u && err(e) == kEbadf && e.fs.guard_log.empty());
     e.fs.allow = false;
     CHECK(call(e, "freopen", Args().u(kA).u(kB).u(out)) == 0u && err(e) == kEacces);
-    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "freopen:out.txt");
+    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "freopen:C:\\Game\\out.txt");
     e.fs.allow = true;
     CHECK(call(e, "freopen", Args().u(kA).u(kB).u(out)) == 0u && err(e) == kEnoent);
     put_c(e, kB, "r");
@@ -774,7 +813,7 @@ static void test_files(Env& e) {
     e.fs.guard_log.clear();
     put_c(e, kB, "newdir");
     CHECK(call(e, "_mkdir", Args().u(kB)) == 0u && e.fs.nodes.count("c:\\game\\newdir") == 1u);
-    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_mkdir:newdir");
+    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_mkdir:C:\\Game\\newdir");
     CHECK(call(e, "_mkdir", Args().u(kB)) == kFail && err(e) == kEexist && doserr(e) == 183u);
     CHECK(call(e, "_rmdir", Args().u(kB)) == 0u && e.fs.nodes.count("c:\\game\\newdir") == 0u);
     put_c(e, kB, "sub");
@@ -791,7 +830,7 @@ static void test_files(Env& e) {
     e.fs.allow = true;
     e.fs.guard_log.clear();
     CHECK(call(e, "rename", Args().u(kA).u(kB)) == 0u && e.fs.nodes.count("c:\\game\\moved.txt") == 1u && e.fs.nodes.count("c:\\game\\a.txt") == 0u);
-    CHECK(e.fs.guard_log.size() == 2u && e.fs.guard_log[0] == "rename:a.txt" && e.fs.guard_log[1] == "rename:moved.txt");
+    CHECK(e.fs.guard_log.size() == 2u && e.fs.guard_log[0] == "rename:C:\\Game\\a.txt" && e.fs.guard_log[1] == "rename:C:\\Game\\moved.txt");
     put_c(e, kA, "ro.txt");
     CHECK(call(e, "rename", Args().u(kB).u(kA)) == kFail && err(e) == kEexist);
     CHECK(call(e, "rename", Args().u(kA).u(kA)) == kFail);
@@ -829,7 +868,7 @@ static void test_files(Env& e) {
     clear_err(e);
     e.fs.allow = false;
     CHECK(call(e, "_open", Args().u(kB).u(0x8000 | 0x100 | 1).u(0x80)) == kFail && err(e) == kEacces);
-    CHECK(e.fs.nodes.count("c:\\game\\new.bin") == 0u && e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_open:new.bin");
+    CHECK(e.fs.nodes.count("c:\\game\\new.bin") == 0u && e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_open:C:\\Game\\new.bin");
     CHECK(call(e, "_open", Args().u(kA).u(1).u(0)) == kFail && err(e) == kEacces);  // write access alone is guarded
     CHECK(call(e, "_open", Args().u(kA).u(0x8 | 0).u(0)) == kFail);                   // O_APPEND too
     e.fs.allow = true;
@@ -870,7 +909,7 @@ static void test_files(Env& e) {
     CHECK(call(e, "_lseek", Args().u(wfd).u(4).u(0)) == 4u);
     e.fs.guard_log.clear();
     CHECK(call(e, "_chsize", Args().u(wfd).u(100)) == 0u && e.fs.nodes["c:\\game\\new.bin"].data.size() == 100u);
-    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_chsize:new.bin");
+    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_chsize:C:\\Game\\new.bin");
     CHECK(call(e, "_lseek", Args().u(wfd).u(0).u(1)) == 4u);  // the file position survives
     CHECK(call(e, "_chsize", Args().u(wfd).u(5)) == 0u && e.fs.nodes["c:\\game\\new.bin"].data.size() == 5u);
     e.fs.allow = false;
@@ -890,7 +929,7 @@ static void test_files(Env& e) {
     e.fs.guard_log.clear();
     CHECK(call(e, "_utime", Args().u(kA).u(kStat)) == 0u);
     CHECK(e.fs.nodes["c:\\game\\a.txt"].atime == 1100000000 && e.fs.nodes["c:\\game\\a.txt"].mtime == 1200000000);
-    CHECK(e.fs.closes == closes + 1 && e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_utime:a.txt");
+    CHECK(e.fs.closes == closes + 1 && e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_utime:C:\\Game\\a.txt");
     CHECK(call(e, "_utime", Args().u(kA).u(0)) == 0u && e.fs.nodes["c:\\game\\a.txt"].mtime >= 0);
     e.mem.w32(kStat, 0xffffffffu);
     clear_err(e);
@@ -972,7 +1011,10 @@ static void test_paths(Env& e) {
     CHECK(e.mem.r32(kFind) == 0x80u && get_c(e, kFind + 20) == "a.txt" && e.mem.r32(kFind + 16) == 11u);
     CHECK(e.mem.r32(kFind + 4) == 1000000200u && e.mem.r32(kFind + 8) == 1000000100u && e.mem.r32(kFind + 12) == 1000000200u);
     CHECK(e.mem.r32(kFind + 280) == 0xeeeeeeeeu);
-    CHECK(call(e, "_findnext", Args().u(h).u(kFind)) == 0u && get_c(e, kFind + 20) == "ro.txt" && e.mem.r32(kFind) == 0x01u);
+    clear_err(e);
+    CHECK(call(e, "_findnext", Args().u(h).u(kRo)) == kFail && err(e) == kEinval);
+    CHECK(call(e, "_findnext", Args().u(h).u(kEnd - 100)) == kFail && err(e) == kEinval);  // 280 bytes do not fit
+    CHECK(call(e, "_findnext", Args().u(h).u(kFind)) == 0u && get_c(e, kFind + 20) == "ro.txt" && e.mem.r32(kFind) == 0x01u);  // not skipped
     clear_err(e);
     CHECK(call(e, "_findnext", Args().u(h).u(kFind)) == kFail && err(e) == kEnoent);
     CHECK(call(e, "_findclose", Args().u(h)) == 0u && e.fs.searches.empty());
@@ -997,6 +1039,191 @@ static void test_paths(Env& e) {
     CHECK(opened == 32u && err(e) == kEmfile && e.fs.searches.size() == 32u);
 }
 
+// Guard decisions are taken on the absolute path, so a traversal cannot hide from a policy written for absolute paths.
+static void test_guard_paths(Env& e) {
+    e.fs.deny_prefix = "c:\\protected";
+    e.fs.guard_log.clear();
+    clear_err(e);
+    put_c(e, kA, "sub\\..\\..\\protected\\x.txt");
+    CHECK(call(e, "remove", Args().u(kA)) == kFail && err(e) == kEacces && e.fs.nodes.count("c:\\protected\\x.txt") == 1u);
+    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "remove:C:\\protected\\x.txt");
+    CHECK(call(e, "_unlink", Args().u(kA)) == kFail && e.fs.nodes.count("c:\\protected\\x.txt") == 1u);
+    put_c(e, kB, "../protected/new");
+    CHECK(call(e, "_mkdir", Args().u(kB)) == kFail && err(e) == kEacces && e.fs.nodes.count("c:\\protected\\new") == 0u);
+    CHECK(call(e, "_open", Args().u(kA).u(1).u(0)) == kFail && err(e) == kEacces);
+    CHECK(call(e, "_open", Args().u(kB).u(0x100 | 1).u(0x80)) == kFail && e.fs.nodes.count("c:\\protected\\new") == 0u);
+    put_c(e, kB, "a.txt");
+    CHECK(call(e, "rename", Args().u(kB).u(kA)) == kFail && err(e) == kEacces && e.fs.nodes.count("c:\\game\\a.txt") == 1u);  // target is guarded
+    CHECK(call(e, "rename", Args().u(kA).u(kB)) == kFail && e.fs.nodes.count("c:\\protected\\x.txt") == 1u);               // source is guarded
+    e.mem.w32(kStat, 5u); e.mem.w32(kStat + 4, 5u);
+    CHECK(call(e, "_utime", Args().u(kA).u(kStat)) == kFail && e.fs.nodes["c:\\protected\\x.txt"].mtime == 1000000200);
+    for (const std::string& entry : e.fs.guard_log) CHECK(entry.find("..") == std::string::npos && entry.find('/') == std::string::npos);
+
+    // The same traversal that stays inside the allowed tree is passed through, resolved.
+    e.fs.guard_log.clear();
+    put_c(e, kA, "sub\\..\\a.txt");
+    CHECK(call(e, "remove", Args().u(kA)) == 0u && e.fs.nodes.count("c:\\game\\a.txt") == 0u);
+    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "remove:C:\\Game\\a.txt");
+    e.fs.add("C:\\Game\\a.txt", false, "hello world", 0x80);
+
+    // A fully qualified path reaches the guard with its separators and dots normalised.
+    e.fs.guard_log.clear();
+    put_c(e, kA, "C:/Game/sub/b.dat");
+    CHECK(call(e, "remove", Args().u(kA)) == 0u && e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "remove:C:\\Game\\sub\\b.dat");
+
+    // An unresolvable relative path never reaches the guard and fails with the host's error; no guard fails closed first.
+    e.fs.guard_log.clear();
+    const auto saved_call = e.host.file_call;
+    e.host.file_call = nullptr;
+    put_c(e, kA, "rel.txt");
+    clear_err(e);
+    CHECK(call(e, "remove", Args().u(kA)) == kFail && err(e) == kEnosys && e.fs.guard_log.empty());
+    e.host.file_call = saved_call;
+    e.fs.deny_prefix.clear();
+}
+
+// _open, msvcrt_ext2_write, _lseek, msvcrt_ext2_read and msvcrt_ext2_close on one descriptor table.
+static void test_fd_cycle(Env& e) {
+    Guest& g = *e.guest;
+    Cpu& cpu = *e.cpu;
+    CHECK(!msvcrt_ext2_read(g, cpu, 0, kBuf, 4) && !msvcrt_ext2_write(g, cpu, 1, kBuf, 4) && !msvcrt_ext2_close(g, cpu, 2));
+    CHECK(!msvcrt_ext2_read(g, cpu, -1, kBuf, 4) && !msvcrt_ext2_close(g, cpu, 3) && !msvcrt_ext2_write(g, cpu, 99, kBuf, 4));
+
+    put_c(e, kA, "cycle.bin");
+    const uint32_t fd = call(e, "_open", Args().u(kA).u(0x8000 | 0x100 | 2).u(0x80));  // O_BINARY | O_CREAT | O_RDWR
+    CHECK(fd != kFail);
+    const int32_t ifd = static_cast<int32_t>(fd);
+    put_c(e, kB, "hello");
+    clear_err(e);
+    CHECK(msvcrt_ext2_write(g, cpu, ifd, kB, 5) == std::optional<int32_t>(5));
+    CHECK(e.fs.nodes["c:\\game\\cycle.bin"].data == "hello");
+    CHECK(call(e, "_lseek", Args().u(fd).u(0).u(1)) == 5u);
+    CHECK(call(e, "_lseek", Args().u(fd).u(0).u(0)) == 0u);
+    e.mem.write_bytes(kOut, std::string(16, 'z').c_str(), 16);
+    CHECK(msvcrt_ext2_read(g, cpu, ifd, kOut, 16) == std::optional<int32_t>(5));
+    CHECK(std::string(reinterpret_cast<const char*>(e.mem.read_bytes(kOut, 6).data()), 6) == "helloz");  // nothing past the data
+    CHECK(msvcrt_ext2_read(g, cpu, ifd, kOut, 16) == std::optional<int32_t>(0));  // end of file
+    CHECK(msvcrt_ext2_read(g, cpu, ifd, kOut, 0) == std::optional<int32_t>(0) && msvcrt_ext2_write(g, cpu, ifd, kB, 0) == std::optional<int32_t>(0));
+
+    // Argument checks
+    clear_err(e);
+    CHECK(msvcrt_ext2_read(g, cpu, ifd, kOut, 0x80000000u) == std::optional<int32_t>(-1) && err(e) == kEinval);
+    CHECK(msvcrt_ext2_write(g, cpu, ifd, kB, 0xffffffffu) == std::optional<int32_t>(-1) && err(e) == kEinval);
+    clear_err(e);
+    CHECK(msvcrt_ext2_read(g, cpu, ifd, kRo, 4) == std::optional<int32_t>(-1) && err(e) == kEinval);  // read only page
+    CHECK(msvcrt_ext2_read(g, cpu, ifd, kEnd - 2, 8) == std::optional<int32_t>(-1));                    // runs off the mapping
+    CHECK(msvcrt_ext2_read(g, cpu, ifd, 0, 4) == std::optional<int32_t>(-1));
+    CHECK(msvcrt_ext2_write(g, cpu, ifd, kEnd - 2, 8) == std::optional<int32_t>(-1) && err(e) == kEinval);
+    CHECK(msvcrt_ext2_write(g, cpu, ifd, 0, 4) == std::optional<int32_t>(-1));
+    CHECK(e.fs.nodes["c:\\game\\cycle.bin"].data == "hello");
+
+    // Direction follows the open flags.
+    put_c(e, kA, "a.txt");
+    const uint32_t rfd = call(e, "_open", Args().u(kA).u(0x8000).u(0));  // O_RDONLY
+    const uint32_t wfd = call(e, "_open", Args().u(kA).u(0x8000 | 1).u(0));  // O_WRONLY
+    CHECK(rfd != kFail && wfd != kFail);
+    clear_err(e);
+    CHECK(msvcrt_ext2_write(g, cpu, static_cast<int32_t>(rfd), kB, 2) == std::optional<int32_t>(-1) && err(e) == kEbadf);
+    clear_err(e);
+    CHECK(msvcrt_ext2_read(g, cpu, static_cast<int32_t>(wfd), kOut, 2) == std::optional<int32_t>(-1) && err(e) == kEbadf);
+    CHECK(e.fs.nodes["c:\\game\\a.txt"].data == "hello world");
+    CHECK(msvcrt_ext2_read(g, cpu, static_cast<int32_t>(rfd), kOut, 5) == std::optional<int32_t>(5) && get_c(e, kOut).substr(0, 5) == "hello");
+    CHECK(msvcrt_ext2_close(g, cpu, static_cast<int32_t>(rfd)) == std::optional<int32_t>(0));
+    CHECK(msvcrt_ext2_close(g, cpu, static_cast<int32_t>(wfd)) == std::optional<int32_t>(0));
+
+    // O_APPEND writes land at the end whatever the position.
+    const uint32_t afd = call(e, "_open", Args().u(kA).u(0x8000 | 0x8 | 1).u(0));
+    CHECK(afd != kFail && call(e, "_lseek", Args().u(afd).u(0).u(0)) == 0u);
+    put_c(e, kB, "!!");
+    CHECK(msvcrt_ext2_write(g, cpu, static_cast<int32_t>(afd), kB, 2) == std::optional<int32_t>(2));
+    CHECK(e.fs.nodes["c:\\game\\a.txt"].data == "hello world!!");
+    CHECK(msvcrt_ext2_close(g, cpu, static_cast<int32_t>(afd)) == std::optional<int32_t>(0));
+
+    // Close releases the host handle and the slot; the descriptor is then unknown to every helper and to _lseek.
+    const size_t open_before = e.fs.open_files.size();
+    CHECK(msvcrt_ext2_close(g, cpu, ifd) == std::optional<int32_t>(0));
+    CHECK(e.fs.open_files.size() + 1u == open_before);
+    CHECK(!msvcrt_ext2_close(g, cpu, ifd) && !msvcrt_ext2_read(g, cpu, ifd, kOut, 1) && !msvcrt_ext2_write(g, cpu, ifd, kB, 1));
+    clear_err(e);
+    CHECK(call(e, "_lseek", Args().u(fd).u(0).u(0)) == kFail && err(e) == kEbadf);
+    const uint32_t again = call(e, "_open", Args().u(kA).u(0).u(0));
+    CHECK(again == fd);  // the lowest free slot is reused
+    CHECK(msvcrt_ext2_close(g, cpu, static_cast<int32_t>(again)) == std::optional<int32_t>(0));
+
+    // A host failure on close still frees the slot and reports the error.
+    const uint32_t doomed = call(e, "_open", Args().u(kA).u(0).u(0));
+    e.fs.open_files.clear();
+    clear_err(e);
+    CHECK(msvcrt_ext2_close(g, cpu, static_cast<int32_t>(doomed)) == std::optional<int32_t>(-1) && err(e) == kEbadf);
+    CHECK(!msvcrt_ext2_close(g, cpu, static_cast<int32_t>(doomed)));
+
+    // More than 32 sequential opens succeed once each is closed, and nothing is left open on the host.
+    uint32_t ok = 0;
+    for (int i = 0; i < 100; ++i) {
+        const uint32_t d = call(e, "_open", Args().u(kA).u(0).u(0));
+        if (d != kFail && msvcrt_ext2_close(g, cpu, static_cast<int32_t>(d)) == std::optional<int32_t>(0)) ++ok;
+    }
+    CHECK(ok == 100u && e.fs.open_files.empty());
+    // Held descriptors still hit the cap, and freeing one makes room.
+    std::vector<uint32_t> held;
+    for (int i = 0; i < 40; ++i) { const uint32_t d = call(e, "_open", Args().u(kA).u(0).u(0)); if (d != kFail) held.push_back(d); }
+    CHECK(held.size() == 32u && err(e) == kEmfile);
+    CHECK(msvcrt_ext2_close(g, cpu, static_cast<int32_t>(held[7])) == std::optional<int32_t>(0));
+    CHECK(call(e, "_open", Args().u(kA).u(0).u(0)) == held[7]);
+}
+
+// _setjmp records its capture where _setjmp3 does, so longjmp applies the same callback-frame check to both.
+static bool longjmp_throws(Env& e, uint32_t buf) {
+    const uint32_t esp = e.cpu->reg[ESP];
+    e.mem.w32(esp + 4u, buf);
+    e.mem.w32(esp + 8u, 1u);
+    bool threw = false;
+    try {
+        e.reg.map.at({"msvcrt.dll", "longjmp"}).fn(*e.cpu);
+    } catch (const Fault&) {
+        threw = true;
+    }
+    return threw;
+}
+
+static void test_setjmp_capture(Env& e) {
+    e.mem.w32(kStack, 0x401234u);
+    e.cpu->reg[EBP] = 0x11u; e.cpu->reg[EBX] = 0x22u; e.cpu->reg[EDI] = 0x33u; e.cpu->reg[ESI] = 0x44u;
+    e.cpu->call_entry_esps.clear();
+    constexpr uint32_t kCopy = kBuf2 + 0x100;
+    CHECK(call(e, "_setjmp", Args().u(kBuf).u(0)) == 0u);
+    CHECK(call(e, "_setjmp3", Args().u(kBuf2).u(0)) == 0u);
+    for (uint32_t i = 0; i < 9; ++i) { CHECK(e.mem.r32(kBuf + 4u * i) == e.mem.r32(kBuf2 + 4u * i)); e.mem.w32(kCopy + 4u * i, e.mem.r32(kBuf + 4u * i)); }
+
+    // A host callback frame entered after the capture sits above it: both captures refuse to unwind across it. The
+    // callback's entry esp is above the captured esp, so the stack floor alone would let the jump through.
+    e.cpu->call_entry_esps.push_back(kStack + 0x800u);
+    CHECK(longjmp_throws(e, kBuf));
+    CHECK(longjmp_throws(e, kBuf2));
+    // An unrecorded copy of the same words has nothing to compare against and passes the floor check.
+    const uint32_t saved_esp = e.cpu->reg[ESP];
+    CHECK(!longjmp_throws(e, kCopy));
+    CHECK(e.cpu->reg[EAX] == 1u && e.cpu->eip == 0x401234u && e.cpu->reg[ESP] == kStack + 4u);
+    e.cpu->reg[ESP] = saved_esp;
+    e.cpu->call_entry_esps.clear();
+
+    // Captured inside the callback (same depth), the jump is allowed for both.
+    e.cpu->call_entry_esps.push_back(kStack + 0x800u);
+    CHECK(call(e, "_setjmp", Args().u(kBuf).u(0)) == 0u);
+    CHECK(call(e, "_setjmp3", Args().u(kBuf2).u(0)) == 0u);
+    CHECK(!longjmp_throws(e, kBuf));
+    e.cpu->reg[ESP] = saved_esp;
+    CHECK(!longjmp_throws(e, kBuf2));
+    e.cpu->reg[ESP] = saved_esp;
+    // Leaving that callback and capturing again at depth 0 restores the first behaviour for the recorded buffer.
+    e.cpu->call_entry_esps.clear();
+    CHECK(call(e, "_setjmp", Args().u(kBuf).u(0)) == 0u);
+    e.cpu->call_entry_esps.push_back(kStack + 0x800u);
+    CHECK(longjmp_throws(e, kBuf));
+    e.cpu->call_entry_esps.clear();
+    e.cpu->reg[ESP] = saved_esp;
+}
+
 int main() {
     test_registration();
     {
@@ -1014,6 +1241,18 @@ int main() {
     {
         auto env = std::make_unique<Env>();
         test_paths(*env);
+    }
+    {
+        auto env = std::make_unique<Env>();
+        test_guard_paths(*env);
+    }
+    {
+        auto env = std::make_unique<Env>();
+        test_fd_cycle(*env);
+    }
+    {
+        auto env = std::make_unique<Env>();
+        test_setjmp_capture(*env);
     }
     std::printf("x86-msvcrt-ext2: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;

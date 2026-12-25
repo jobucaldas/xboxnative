@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// msvcrt.dll extension routes for PE32 guests (Sweep #5, second batch): the 70 exports that neither
-// Guest::register_all() nor x86_msvcrt_ext.h bind. register_msvcrt_ext2_routes() must run after register_all()
-// (which clears the data table) and the coordinator wires the call. A name that is already bound, as a route or as
-// data, is left alone and counted as skipped, so a second call adds nothing. msvcrt_ext2::register_routes() does the
-// same work and returns the added and skipped counts. The header is standalone: it includes only x86_guest.h and
-// nothing else is edited.
+// msvcrt.dll extension routes for PE32 guests: the 70 exports that neither Guest::register_all() nor
+// x86_msvcrt_ext.h bind. The call register_msvcrt_ext2_routes(*this) goes inside Guest::register_all(), right after
+// register_msvcrt_ext_routes(*this), so that it runs after the data table is cleared. A name that is already bound, as
+// a route or as data, is left alone and counted as skipped, so a second call adds nothing.
+// msvcrt_ext2::register_routes() does the same work and returns the added and skipped counts. The header includes
+// x86_guest.h and x86_qt_and_misc_routes.h (the shared setjmp capture table); no other file is needed.
 //
 // Calling conventions: every route is cdecl and pops nothing. Routes that return double push the result on the guest
 // x87 stack and leave EAX alone. A double argument takes two stack slots, low dword first. _ftol takes its operand in
@@ -17,14 +17,19 @@
 //  - Process and shell spawning (_popen, _pclose, _execlp, _execvp) is refused: 0 or -1 with errno EACCES.
 //  - Every file or directory mutation (_open and _sopen with write intent, _mkdir, _rmdir, remove, _unlink, rename,
 //    _chsize, _utime, freopen with a write mode) asks Host::destructive_file_guard first and fails closed: a denied
-//    request or a missing guard gives -1 (or NULL) with errno EACCES. File access itself goes through
-//    Host::file_call; with no file_call the call fails with ENOSYS.
+//    request or a missing guard gives -1 (or NULL) with errno EACCES. The guard sees the absolute path: a relative
+//    path is resolved against the host current directory and "." and ".." are folded first, so a traversal cannot
+//    hide from a policy written in absolute paths. File access itself goes through Host::file_call; with no file_call
+//    the call fails with ENOSYS.
 //
 // Honest limits, each also stated at its route:
 //  - The CRT file layer of Guest is a stub (fopen fails, _read, _write and _close only know descriptors 0 to 2). The
-//    descriptors _open and _sopen return live in a private table of 32 entries: _lseek and _chsize use them, but
-//    nothing here can close them, so they are held until the process ends and the 33rd open fails with EMFILE.
-//    _findfirst handles are held the same way (32 entries, released by _findclose).
+//    descriptors _open and _sopen return live in a private per-Guest table of 32 entries. _lseek and _chsize use it
+//    directly. msvcrt_ext2_read, msvcrt_ext2_write and msvcrt_ext2_close (declared after the namespace) work on the
+//    same table for the _read, _write and _close routes to call; each answers std::nullopt for a descriptor it does
+//    not own. Until those calls are wired, descriptors are held until the process ends and the 33rd open fails with
+//    EMFILE. Closing releases the slot. Reads and writes are binary (no text-mode translation). _findfirst handles
+//    are held the same way (32 entries, released by _findclose).
 //  - FILE-based stdio knows only stdin, stdout and stderr. stdin has no input (EOF), the others are write only, and
 //    all three are unseekable (fseek fails, ftell answers 0, as fgetpos does). freopen reaches the guard for a write
 //    mode and then fails with ENOENT, the same answer fopen gives.
@@ -36,10 +41,10 @@
 //  - _ftime and _utime (with a NULL time) read the guest clock, the same source as GetLocalTime and _strdate.
 //  - strtok keeps one save pointer for the process; the real CRT keeps one per thread.
 //  - strtol examines at most 65535 characters. _stricmp style comparisons are ASCII only (the C locale).
-//  - __CxxFrameHandler's sibling _except_handler3 does not run __except filters or unwind: it always declines
-//    (ExceptionContinueSearch).
+//  - _except_handler3 does not run __except filters or unwind: it always declines (ExceptionContinueSearch).
 //  - _setjmp stores the same jmp_buf words as the _setjmp3 route (Ebp, Ebx, Edi, Esi, Esp, Eip, registration, trylevel,
-//    cookie), so longjmp accepts the buffer, but no capture is recorded: longjmp relies on its stack floor check.
+//    cookie) and records the capture in the same table, so longjmp applies the same callback-frame check to both.
+//    Without registered qt routes nothing is recorded and longjmp relies on its stack floor check alone.
 //  - raise: signal() installs no handlers in this guest, so every valid signal takes its default action (exit code 3).
 //  - __p__environ returns a char** snapshot rebuilt when the guest environment changes; at most 4096 entries and 1 MiB
 //    of text are exposed. The previous snapshot is released on rebuild.
@@ -54,10 +59,13 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 #include "x86_guest.h"
+#include "x86_qt_and_misc_routes.h"
 
 namespace x86 {
 namespace msvcrt_ext2 {
@@ -129,8 +137,8 @@ constexpr uint32_t kFail = 0xffffffffu;  // -1
 
 struct FdEntry {
     uint64_t host = 0;
-    std::string path;
-    bool write = false;
+    std::string path;  // absolute, as the guard saw it
+    bool read = false, write = false, append = false;
 };
 
 struct State {
@@ -144,6 +152,34 @@ struct State {
     std::string environ_snapshot;
     std::vector<uint32_t> environ_strings;
 };
+
+// The State of the routes registered for a Guest, so the helpers declared after this namespace reach the same fd table.
+inline std::map<const Guest*, std::weak_ptr<State>>& shared_states() {
+    static std::map<const Guest*, std::weak_ptr<State>> states;
+    return states;
+}
+inline std::mutex& shared_states_mutex() {
+    static std::mutex m;
+    return m;
+}
+inline std::shared_ptr<State> find_state(const Guest& g) {
+    std::lock_guard<std::mutex> lock(shared_states_mutex());
+    const auto it = shared_states().find(&g);
+    return it == shared_states().end() ? nullptr : it->second.lock();
+}
+// The live State of a Guest, created on the first registration; later registrations reuse it.
+inline std::shared_ptr<State> state_for(const Guest& g) {
+    std::lock_guard<std::mutex> lock(shared_states_mutex());
+    auto& states = shared_states();
+    for (auto it = states.begin(); it != states.end();) it = it->second.expired() ? states.erase(it) : std::next(it);
+    std::weak_ptr<State>& slot = states[&g];
+    std::shared_ptr<State> live = slot.lock();
+    if (!live) {
+        live = std::make_shared<State>();
+        slot = live;
+    }
+    return live;
+}
 
 inline void fail(Guest& g, State& st, uint32_t err, uint32_t dos = 0u) {
     set_errno(g, err);
@@ -175,12 +211,18 @@ inline bool host_file(Guest& g, State& st, Host::FileCall& q) {
     return false;
 }
 
-// The destructive operation guard: a missing guard fails closed.
+inline bool absolute_path(Guest& g, State& st, std::string rel, std::string& out);
+
+// The destructive operation guard: a missing guard fails closed. The guard is handed the absolute path (relative paths
+// are resolved and "." and ".." folded first); a path that cannot be resolved fails with the host's error.
 inline bool allowed(Guest& g, State& st, const char* operation, const std::string& path) {
+    if (!g.host.destructive_file_guard) { fail(g, st, kEacces, 5u); return false; }
+    std::string full;
+    if (!absolute_path(g, st, path, full)) return false;
     std::u16string wide;
-    wide.reserve(path.size());
-    for (char ch : path) wide.push_back(static_cast<char16_t>(byte_of(ch)));
-    if (g.host.destructive_file_guard && g.host.destructive_file_guard(operation, wide)) return true;
+    wide.reserve(full.size());
+    for (char ch : full) wide.push_back(static_cast<char16_t>(byte_of(ch)));
+    if (g.host.destructive_file_guard(operation, wide)) return true;
     fail(g, st, kEacces, 5u);
     return false;
 }
@@ -312,7 +354,8 @@ inline uint32_t ftime_route(Guest& g, State& st, Cpu& c) {
     const uint32_t out = c.arg(0);
     int64_t seconds = 0;
     uint32_t millis = 0;
-    if (!writable(g.mem, out, 10) || !guest_clock(g, seconds, millis)) { fail(g, st, kEinval); return 0u; }
+    if (!writable(g.mem, out, 10)) { fail(g, st, kEinval); return 0u; }
+    if (!guest_clock(g, seconds, millis)) { fail(g, st, kEnomem, 8u); return 0u; }
     std::vector<uint8_t> b(10, 0);
     put32(b, 0, static_cast<uint32_t>(seconds & 0x7fffffffll));
     put16(b, 4, millis);  // millitm; timezone and dstflag stay 0 (UTC)
@@ -390,7 +433,8 @@ inline uint32_t case_route(Guest& g, State& st, Cpu& c, bool to_upper) {
 inline uint32_t compare_nocase(Guest& g, State& st, uint32_t a, uint32_t b, uint32_t limit) {
     if (a == 0u || b == 0u) { fail(g, st, kEinval); return kCmpError; }
     for (uint32_t i = 0; i < limit; ++i) {
-        if (i >= kStringLimit || !readable(g.mem, a + i, 1) || !readable(g.mem, b + i, 1)) {
+        if (i >= kStringLimit || uint64_t(a) + i > 0xffffffffull || uint64_t(b) + i > 0xffffffffull ||
+            !readable(g.mem, a + i, 1) || !readable(g.mem, b + i, 1)) {
             fail(g, st, kEinval);
             return kCmpError;
         }
@@ -643,6 +687,7 @@ inline uint32_t setjmp_route(Guest& g, State& st, Cpu& c) {
     const uint32_t words[9] = {c.reg[EBP], c.reg[EBX], c.reg[EDI], c.reg[ESI], esp, c.mem.r32(esp),
                                c.fs_base ? c.mem.r32(c.fs_base) : 0xffffffffu, 0xffffffffu, 0x56433230u};
     for (uint32_t i = 0; i < 9u; ++i) g.mem.w32(buf + i * 4u, words[i]);
+    qtmisc::record_jump(g, buf, esp, words[5], c.call_entry_esps.size());
     return 0u;
 }
 
@@ -655,12 +700,7 @@ inline uint32_t fgets_route(Guest& g, State& st, Cpu& c) {
     if (index < 0) { fail(g, st, kEbadf, 6u); return 0u; }
     if (!buf || n <= 0) { fail(g, st, kEinval); return 0u; }
     if (index != 0) { fail(g, st, kEbadf, 6u); return 0u; }
-    if (n == 1) {
-        if (!writable(g.mem, buf, 1)) { fail(g, st, kEinval); return 0u; }
-        g.mem.w8(buf, 0);
-        return buf;
-    }
-    return 0u;  // stdin has no input
+    return 0u;  // stdin has no input: end of file before any character, whatever the buffer size, and buf is untouched
 }
 
 // ---- files, directories and descriptors ----
@@ -860,7 +900,8 @@ inline uint32_t open_route(Guest& g, State& st, Cpu& c, bool with_share) {
         return kFail;
     }
     const bool writes = rights != 0u || (oflag & (kAppend | kCreat | kTrunc | kTemporary)) != 0u;
-    if (writes && !allowed(g, st, with_share ? "_sopen" : "_open", path)) return kFail;
+    std::string full = path;
+    if (writes && (!absolute_path(g, st, path, full) || !allowed(g, st, with_share ? "_sopen" : "_open", full))) return kFail;
     uint32_t fd = kFirstFd;
     while (fd < kFirstFd + kMaxFds && st.fds.count(fd)) ++fd;
     if (fd >= kFirstFd + kMaxFds) { fail(g, st, kEmfile, 4u); return kFail; }
@@ -877,8 +918,10 @@ inline uint32_t open_route(Guest& g, State& st, Cpu& c, bool with_share) {
     }
     FdEntry entry;
     entry.host = q.value;
-    entry.path = path;
+    entry.path = full;
+    entry.read = rights != 1u;
     entry.write = rights != 0u;
+    entry.append = (oflag & kAppend) != 0u;
     if (oflag & kAppend) {
         Host::FileCall to_end{Host::FileCall::Kind::SeekEx};
         to_end.handle = entry.host;
@@ -930,6 +973,85 @@ inline uint32_t chsize_route(Guest& g, State& st, Cpu& c) {
     }
     seek_to(g, st, host, saved, 0u, ignored);
     return ok ? 0u : kFail;
+}
+
+// ---- descriptor I/O for the _read, _write and _close routes of Guest ----
+
+constexpr uint32_t kIoChunk = 1u << 24;
+
+inline std::optional<int32_t> fd_read(Guest& g, int32_t fd, uint32_t buf, uint32_t count) {
+    const std::shared_ptr<State> st = find_state(g);
+    if (!st || fd < 0) return std::nullopt;
+    const auto it = st->fds.find(static_cast<uint32_t>(fd));
+    if (it == st->fds.end()) return std::nullopt;
+    if (!it->second.read) { fail(g, *st, kEbadf, 5u); return -1; }
+    if (count > 0x7fffffffu) { fail(g, *st, kEinval, 87u); return -1; }
+    if (count == 0u) return 0;
+    if (!writable(g.mem, buf, count)) { fail(g, *st, kEinval, 87u); return -1; }
+    uint32_t done = 0;
+    while (done < count) {
+        const uint32_t want = std::min(count - done, kIoChunk);
+        Host::FileCall q{Host::FileCall::Kind::Read};
+        q.handle = it->second.host;
+        q.args[0] = want;
+        if (!g.call_file(q)) {
+            if (done != 0u) break;
+            const uint32_t code = q.error ? q.error : 120u;
+            fail(g, *st, code == 5u ? kEbadf : win_errno(code), code);
+            return -1;
+        }
+        const uint32_t got = q.args[1];
+        if (got > want || q.data.size() < got) { fail(g, *st, kEinval, 87u); return done != 0u ? static_cast<int32_t>(done) : -1; }
+        if (got != 0u) g.mem.write_bytes(buf + done, q.data.data(), got);
+        done += got;
+        if (got < want) break;
+    }
+    return static_cast<int32_t>(done);
+}
+
+inline std::optional<int32_t> fd_write(Guest& g, int32_t fd, uint32_t buf, uint32_t count) {
+    const std::shared_ptr<State> st = find_state(g);
+    if (!st || fd < 0) return std::nullopt;
+    const auto it = st->fds.find(static_cast<uint32_t>(fd));
+    if (it == st->fds.end()) return std::nullopt;
+    if (!it->second.write) { fail(g, *st, kEbadf, 5u); return -1; }
+    if (count > 0x7fffffffu) { fail(g, *st, kEinval, 87u); return -1; }
+    if (count == 0u) return 0;
+    if (!readable(g.mem, buf, count)) { fail(g, *st, kEinval, 87u); return -1; }
+    if (it->second.append) {
+        int64_t end = 0;
+        if (!seek_to(g, *st, it->second.host, 0, 2u, end)) return -1;
+    }
+    uint32_t done = 0;
+    while (done < count) {
+        const uint32_t want = std::min(count - done, kIoChunk);
+        Host::FileCall q{Host::FileCall::Kind::Write};
+        q.handle = it->second.host;
+        q.data = g.mem.read_bytes(buf + done, want);
+        if (!g.call_file(q)) {
+            const uint32_t code = q.error ? q.error : 120u;
+            fail(g, *st, code == 5u ? kEbadf : win_errno(code), code);
+            return -1;
+        }
+        const uint32_t put = q.args[0];
+        if (put > want) { fail(g, *st, kEinval, 87u); return -1; }
+        done += put;
+        if (put < want) break;
+    }
+    if (done < count) { fail(g, *st, kEnospc, 112u); return -1; }
+    return static_cast<int32_t>(done);
+}
+
+inline std::optional<int32_t> fd_close(Guest& g, int32_t fd) {
+    const std::shared_ptr<State> st = find_state(g);
+    if (!st || fd < 0) return std::nullopt;
+    const auto it = st->fds.find(static_cast<uint32_t>(fd));
+    if (it == st->fds.end()) return std::nullopt;
+    Host::FileCall q{Host::FileCall::Kind::Close};
+    q.handle = it->second.host;
+    const bool ok = host_file(g, *st, q);
+    st->fds.erase(it);  // the slot is released even when the host close failed: the handle is gone either way
+    return ok ? 0 : -1;
 }
 
 inline uint32_t utime_route(Guest& g, State& st, Cpu& c) {
@@ -1022,6 +1144,7 @@ inline uint32_t findfirst_route(Guest& g, State& st, Cpu& c) {
 inline uint32_t findnext_route(Guest& g, State& st, Cpu& c) {
     const auto it = st.finds.find(c.arg(0));
     if (it == st.finds.end()) { fail(g, st, kEinval, 6u); return kFail; }
+    if (!writable(g.mem, c.arg(1), 280)) { fail(g, st, kEinval, 87u); return kFail; }
     Host::FileCall q{Host::FileCall::Kind::FindNextA};
     q.handle = it->second;
     if (!host_file(g, st, q)) return kFail;
@@ -1050,7 +1173,7 @@ inline uint32_t alloc_zeroed(Guest& g, uint32_t size) {
 
 inline Report register_routes(Guest& g) {
     Report report;
-    auto st = std::make_shared<State>();
+    const std::shared_ptr<State> st = state_for(g);
     auto bound = [&g](const char* name) {
         const std::pair<std::string, std::string> key(kDll, Registry::key_sym(name));
         return g.reg.map.count(key) != 0 || g.reg.data.count(key) != 0;
@@ -1249,5 +1372,20 @@ inline Report register_routes(Guest& g) {
 }  // namespace msvcrt_ext2
 
 inline void register_msvcrt_ext2_routes(Guest& g) { static_cast<void>(msvcrt_ext2::register_routes(g)); }
+
+// Descriptor I/O on the table _open and _sopen fill, for the _read, _write and _close routes to call first. Each
+// returns std::nullopt for a descriptor this table does not own (0 to 2, or any other number), so the caller keeps its
+// own handling there. For an owned descriptor the result is the route's return value, with errno set on failure:
+// _read and _write answer the byte count or -1 (EBADF for a descriptor opened the other way round, EINVAL for a count
+// above INT_MAX or a buffer that is not entirely accessible), _close answers 0 or -1 and frees the slot.
+inline std::optional<int32_t> msvcrt_ext2_read(Guest& g, Cpu&, int32_t fd, uint32_t buf, uint32_t count) {
+    return msvcrt_ext2::fd_read(g, fd, buf, count);
+}
+inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu&, int32_t fd, uint32_t buf, uint32_t count) {
+    return msvcrt_ext2::fd_write(g, fd, buf, count);
+}
+inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu&, int32_t fd) {
+    return msvcrt_ext2::fd_close(g, fd);
+}
 
 }  // namespace x86
