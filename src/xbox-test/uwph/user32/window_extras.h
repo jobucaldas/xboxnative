@@ -51,12 +51,12 @@ extern "C" LRESULT WINAPI c_DefWindowProcA(HWND h,UINT m,WPARAM w,LPARAM p){retu
 extern "C" LRESULT WINAPI c_SendMessageA(HWND h,UINT m,WPARAM w,LPARAM p){
  return ansiWindow(h)?sendRaw(h,m,w,p):ansiText(c_SendMessageW,h,m,w,p);
 }
-// CallWindowProcA: an ANSI procedure (c_DefWindowProcA) or any procedure of an ANSI
-// window takes ANSI text as is; another procedure of a Unicode window receives it
-// converted, as SendMessageA does. A null procedure returns 0, as CallWindowProcW.
+// CallWindowProcA passes the caller's buffer to the procedure unchanged, as Wine
+// 11.23 does for the procedure pointers it was given (probed: a Unicode procedure,
+// DefWindowProcW included, receives ANSI text as is). DefWindowProcA converts by
+// itself. A null procedure returns 0, as CallWindowProcW.
 extern "C" LRESULT WINAPI c_CallWindowProcA(Proc proc,HWND h,UINT m,WPARAM w,LPARAM p){
- if(!proc)return 0;
- return (proc==c_DefWindowProcA||ansiWindow(h))?proc(h,m,w,p):ansiText(proc,h,m,w,p);
+ return proc?proc(h,m,w,p):0;
 }
 extern "C" BOOL WINAPI c_PostMessageA(HWND h,UINT m,WPARAM w,LPARAM p){return c_PostMessageW(h,m,w,p);} // posted payloads are scalar; WM_CHAR > 127 is refused by the W path
 extern "C" BOOL WINAPI c_GetKeyboardLayoutNameA(LPSTR name){if(!name)return FALSE;strcpy(name,"00000409");return TRUE;} // fixed en-US layout, as the W form
