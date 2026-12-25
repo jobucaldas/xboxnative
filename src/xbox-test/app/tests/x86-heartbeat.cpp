@@ -69,7 +69,7 @@ static void test_trace_off_is_silent() {
     EXPECT(rig.run(), "loop program did not reach its trailing hlt with tracing off");
     EXPECT(rig.cpu.executed >= (1ull << 20), "loop ran only %llu instructions", (unsigned long long)rig.cpu.executed);
     EXPECT(lines.empty(), "tracing off still emitted %zu heartbeat line(s)", lines.size());
-    EXPECT(rig.cpu.last_import == nullptr, "tracing off still recorded last_import");
+    EXPECT(rig.cpu.last_import_eip == 0, "tracing off still recorded last_import");
 }
 
 static void test_wait_heartbeat() {
@@ -78,10 +78,11 @@ static void test_wait_heartbeat() {
     cpu.diag = [&](const std::string& s) { lines.push_back(s); };
     cpu.trace_fault_context = true;
     cpu.wait_heartbeat(499);
+    EXPECT(lines.empty(), "a 499 ms wait emitted a heartbeat");
     cpu.wait_heartbeat(0xffffffffu);
-    EXPECT(lines.empty(), "waits under 500 ms or infinite emitted a heartbeat");
+    EXPECT(lines.size() == 1 && is_heartbeat(lines[0]), "an INFINITE wait did not emit one heartbeat (%zu lines)", lines.size());
     cpu.wait_heartbeat(500);
-    EXPECT(lines.size() == 1 && is_heartbeat(lines[0]), "a 500 ms wait did not emit one heartbeat (%zu lines)", lines.size());
+    EXPECT(lines.size() == 1, "a 500 ms wait inside the 5 s cadence emitted again (%zu lines)", lines.size());
     cpu.wait_heartbeat(2000);
     EXPECT(lines.size() == 1, "second wait inside the 5 s cadence emitted again (%zu lines)", lines.size());
 
@@ -90,6 +91,32 @@ static void test_wait_heartbeat() {
     silent.diag = [&](const std::string& s) { quiet.push_back(s); };
     silent.wait_heartbeat(5000);
     EXPECT(quiet.empty(), "wait heartbeat fired with trace_fault_context off");
+}
+
+// A guest call into a stub records the stub address; truncating the table must not
+// leave the heartbeat with a dangling thunk: it reports last_import=none instead.
+static void test_truncated_thunk_fallback() {
+    Memory mem; ThunkTable thunks; Cpu cpu{mem, thunks};
+    constexpr uint32_t CODE = 0x10000, STACK = 0x30000;
+    cpu.dbt_enabled = false; thunks.base = 0x7FFE0000; map_thunk_page(mem, thunks);
+    mem.map(CODE, 4096, PROT_R | PROT_W); mem.map(STACK, 4096, PROT_R | PROT_W);
+    const uint32_t stub = thunks.add(Thunk{"user32.dll", "GetTickCount", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 7u; }});
+    const uint32_t rel = stub - (CODE + 5);
+    const std::vector<uint8_t> code = {0xE8, uint8_t(rel), uint8_t(rel >> 8), uint8_t(rel >> 16), uint8_t(rel >> 24), 0xF4};
+    mem.write_bytes(CODE, code.data(), uint32_t(code.size()));
+    mem.protect(CODE, 4096, PROT_R | PROT_X);
+    cpu.trace_fault_context = true;
+    cpu.eip = CODE; cpu.reg[ESP] = STACK + 4096 - 16;
+    bool stopped = false;
+    try { cpu.run(0); } catch (const Fault& f) { stopped = f.kind == FaultKind::Unsupported && f.eip == CODE + 5; }
+    EXPECT(stopped, "stub call program did not reach its trailing hlt");
+    EXPECT(cpu.last_import_eip == stub, "host call did not record the stub address");
+    thunks.truncate(0);
+    std::vector<std::string> lines;
+    cpu.diag = [&](const std::string& s) { lines.push_back(s); };
+    cpu.wait_heartbeat(500);
+    EXPECT(lines.size() == 1 && lines[0].find("last_import=none") != std::string::npos,
+           "truncated stub was not reported as none: %s", lines.empty() ? "(no line)" : lines[0].c_str());
 }
 
 static std::vector<uint8_t> minimal_pe32() {
@@ -129,6 +156,7 @@ int main() {
     test_periodic_heartbeat();
     test_trace_off_is_silent();
     test_wait_heartbeat();
+    test_truncated_thunk_fallback();
     test_milestones(false);
     test_milestones(true);
     if (failures) { printf("X86-HEARTBEAT FAIL: %d check(s)\n", failures); return 1; }
