@@ -1261,20 +1261,9 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
     std::wstring providerDir=provider_dir(c.appid);
     bool offdeviceProvider=false;
 #ifdef PLAY_RUNNER_OFFDEVICE_X86_STEAM
-    if(!steamProvider) {
-        wchar_t offDir[1024];DWORD offLen=GetEnvironmentVariableW(L"PRUN_STEAM_PROVIDER_DIR",offDir,1024);
-        if(offLen&&offLen<1024) {
-            std::wstring candidate(offDir,offLen);
-            const std::wstring target=candidate+(steamstub?L"\\steamclient.dll":L"\\steam_api.dll");
-            if(GetFileAttributesW(target.c_str())!=INVALID_FILE_ATTRIBUTES) {
-                providerDir=candidate;
-                if(steamstub)x86::set_steam_client_registry(22202u,play_runtime::narrow(target));
-                x86::set_staged_module_path(steamstub?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
-                steamProvider=true;
-                offdeviceProvider=true;
-                lp_sink("PRUN PE32 off-device Steam provider staged (fixture account)");
-            }
-        }
+    if(!steamProvider&&play_runner_stage_x86_provider(steamstub,providerDir)) {
+        steamProvider=true;
+        offdeviceProvider=true;
     }
 #endif
     if(steamProvider&&!offdeviceProvider) {

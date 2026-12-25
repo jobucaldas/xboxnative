@@ -801,7 +801,9 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                                                const uint8_t* prot = nullptr, uint32_t* generation = nullptr) {
     Emitter out;
     const uint8_t xmm_mask = runtime_xmm_mask(guest);
+#if !defined(_WIN32)
     bool uses_xmm = xmm_mask != 0;
+#endif
 #if defined(_WIN32)
     // Fixed 14-byte Win64 prologue saving every callee-saved GPR before using RDI/RSI.
     out.b(0x56); out.b(0x57); out.b(0x41); out.b(0x54); out.b(0x41); out.b(0x55); out.b(0x41); out.b(0x56); out.b(0x41); out.b(0x57);
