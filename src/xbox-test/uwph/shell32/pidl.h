@@ -66,6 +66,19 @@ inline BOOL WINAPI path_from_id_list_a(const void* list, LPSTR path) {
     if (!WideCharToMultiByte(CP_ACP, 0, found, -1, path, MAX_PATH, nullptr, nullptr)) { path[0] = 0; return FALSE; }
     return TRUE;
 }
+// ILFree (shell32 #155, Wine 10 shell32.spec): releases a list and does nothing for null.
+inline void WINAPI il_free(void* list) {
+    if (list) CoTaskMemFree(list);
+}
+// ILCreateFromPathA (shell32 #189): a list holding the path, as SHGetSpecialFolderLocation issues.
+// There is no shell namespace to consult, so the path is not checked for existence; null,
+// empty and over-long paths (no list fits them) return null.
+inline void* WINAPI il_create_from_path_a(const char* path) {
+    if (!path || !*path) return nullptr;
+    WCHAR wide[MAX_PATH];
+    if (!MultiByteToWideChar(CP_ACP, 0, path, -1, wide, MAX_PATH)) return nullptr;
+    return allocate(wide);
+}
 // The shell allocator: one process-wide object over the COM task allocator.
 // CoTaskMem blocks cannot be sized or recognized, so GetSize answers -1 (the
 // documented reply for a block the allocator does not know) and DidAlloc -1

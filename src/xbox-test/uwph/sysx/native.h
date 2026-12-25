@@ -5,8 +5,9 @@
 #include <cstdio>
 #include <mutex>
 
-// Only real System32 exports. No guest handle adaptation, DLL search through
-// game directories, fallback success, or replacement network/crypto protocol.
+// Only real System32 exports (and, for two raw file system calls and the privilege
+// adjusters, a refusal; see refuse_create_file). No guest handle adaptation, DLL
+// search through game directories, fallback success, or replacement network/crypto protocol.
 namespace sysx_native {
 struct Library {
     const char* name;
@@ -70,6 +71,12 @@ inline constexpr struct { const char* dll; const char* symbol; } allowed[] = {
         {"ntdll.dll", "NtSetInformationThread"},
         {"ntdll.dll", "NtQueryInformationThread"},
         {"ntdll.dll", "NtQueryInformationProcess"},
+        // A guest-shipped dbgcore.dll (the minidump writer) imports these. The first two read
+        // state and change nothing. NtGetNextThread is OpenThread over an enumeration: the
+        // same access rights and the same OS check as the OpenThread kernel32 routes natively.
+        {"ntdll.dll", "NtQuerySystemInformation"},
+        {"ntdll.dll", "NtQueryVirtualMemory"},
+        {"ntdll.dll", "NtGetNextThread"},
         {"wininet.dll", "InternetOpenA"},
         {"wininet.dll", "InternetConnectA"},
         {"wininet.dll", "InternetCrackUrlA"},
@@ -96,8 +103,40 @@ inline bool ntdll_crt(const char* name) {
 using ProcResolver = FARPROC (*)(HMODULE, LPCSTR);
 inline ProcResolver proc_resolver = nullptr;
 #endif
+// NtCreateFile and NtDeviceIoControlFile are refused, never forwarded. Either would reach
+// files and devices of the process without the path and write guards of the kernel32 file
+// route, and a guest-shipped dbgcore.dll imports both. Refusing lets that DLL map while
+// its dump writer fails cleanly. They can be served for real only through that route
+// (NT path to Win32 path, then the same guards), never as raw system calls.
+struct IoStatus { union { LONG status; void* pointer; }; ULONG_PTR information; };   // IO_STATUS_BLOCK, x64
+static_assert(sizeof(IoStatus) == 16, "IO_STATUS_BLOCK layout");
+inline LONG finish_refused(IoStatus* io, LONG status) {
+    if (io) { io->status = status; io->information = 0; }
+    return status;
+}
+inline LONG NTAPI refuse_create_file(HANDLE*, ULONG, void*, IoStatus* io, void*, ULONG, ULONG, ULONG, ULONG, void*, ULONG) {
+    return finish_refused(io, static_cast<LONG>(0xC0000022));   // STATUS_ACCESS_DENIED
+}
+inline LONG NTAPI refuse_device_io_control(HANDLE, HANDLE, void*, void*, IoStatus* io, ULONG, void*, ULONG, void*, ULONG) {
+    return finish_refused(io, static_cast<LONG>(0xC00000BB));   // STATUS_NOT_SUPPORTED
+}
+// RtlAcquirePrivilege/RtlReleasePrivilege: the process token is never adjusted. A guest
+// never holds a privilege to enable (an AppContainer token has none beyond the always-on
+// SeChangeNotify), so Acquire reports it not held and hands out no state; Release has
+// nothing to restore and never reads the state it is given.
+inline LONG NTAPI refuse_acquire_privilege(PULONG, ULONG, ULONG, PVOID* state) {
+    if (state) *state = nullptr;
+    return static_cast<LONG>(0xC0000061);   // STATUS_PRIVILEGE_NOT_HELD
+}
+inline LONG NTAPI release_privilege(PVOID) { return 0; }
 inline uintptr_t resolve(const char* dll, const char* name) {
     if (!dll || !name) return 0;
+    if (!_stricmp(dll, "ntdll.dll")) {
+        if (!strcmp(name, "NtCreateFile")) return reinterpret_cast<uintptr_t>(&refuse_create_file);
+        if (!strcmp(name, "NtDeviceIoControlFile")) return reinterpret_cast<uintptr_t>(&refuse_device_io_control);
+        if (!strcmp(name, "RtlAcquirePrivilege")) return reinterpret_cast<uintptr_t>(&refuse_acquire_privilege);
+        if (!strcmp(name, "RtlReleasePrivilege")) return reinterpret_cast<uintptr_t>(&release_privilege);
+    }
     bool matched = !_stricmp(dll, "ntdll.dll") && ntdll_crt(name);
     for (const auto& entry : allowed)
         if (!matched && !_stricmp(dll, entry.dll) && !strcmp(name, entry.symbol)) {

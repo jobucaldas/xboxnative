@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <cstring>
 #include <cstdint>
+#include "gl11.h"
 
 namespace opengl32_core {
 // No guest OpenGL context can be created or bound by this backend. Wine 10
@@ -38,8 +39,21 @@ inline BOOL WINAPI make_current(HDC dc, HGLRC context) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
 }
+// Classic GL 1.1 calls (gl11.h) with no current context, which is the only state
+// here. Wine 10 null_opengl_funcs (unix_thunks.c) makes each one do nothing and
+// return 0 (glGetString is NULL, and glGetIntegerv or glGenTextures leave their
+// outputs untouched), except glGetError, which reports GL_INVALID_OPERATION. One
+// body serves every other name: x64 has a single calling convention in which the
+// caller pops its arguments, so none of the declared parameters (floating point
+// ones included) has to be read.
+static_assert(sizeof(void*) == 8, "one no-context body for every gl* signature relies on the x64 calling convention");
+inline uintptr_t WINAPI no_context_call() { return 0; }
+inline uint32_t WINAPI no_context_error() { return 0x0502; }   // GL_INVALID_OPERATION
 inline uintptr_t resolve(const char* dll, const char* name) {
     if (!dll || !name || _stricmp(dll, "opengl32.dll")) return 0;
+    if (!strcmp(name, "glGetError")) return reinterpret_cast<uintptr_t>(&no_context_error);
+    for (const char* gl : classic_gl_names)
+        if (!strcmp(name, gl)) return reinterpret_cast<uintptr_t>(&no_context_call);
     if (!strcmp(name, "wglGetCurrentContext")) return reinterpret_cast<uintptr_t>(&get_current_context);
     if (!strcmp(name, "wglGetCurrentDC")) return reinterpret_cast<uintptr_t>(&get_current_dc);
     if (!strcmp(name, "wglGetProcAddress")) return reinterpret_cast<uintptr_t>(&get_proc_address);

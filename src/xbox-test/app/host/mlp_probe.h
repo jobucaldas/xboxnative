@@ -184,7 +184,7 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     }
     // Desktop process policies and services (AppPolicy*, ktmw32): before the
     // system loader, whose answers describe the UWP host package.
-    if(auto policy=desktop_policy::resolve(key.c_str(),name)) { address=policy; outcome=gap_summary::Outcome::routed; }
+    if(auto policy=desktop_policy::resolve(key.c_str(),name,ordinal)) { address=policy; outcome=gap_summary::Outcome::routed; }
     if(!address) address=sysx_native::resolve(dll,name);
     // Closed list: the ntdll natives mingw-w64 GCC's threading runtime (Mesa's d3d12 driver) imports; see mcf_ntdll.h.
     if(!address) address=mcf_ntdll::resolve(dll,name);
@@ -199,7 +199,8 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
         address=reinterpret_cast<uintptr_t>(&DeviceFamily::fn);
         outcome=gap_summary::Outcome::routed;
     }
-    if(!address && key=="dbghelp.dll" && name) {
+    // dbgcore.dll holds the minidump writer dbghelp forwards to: the same refusal when the system has none.
+    if(!address && name && (key=="dbghelp.dll" || (key=="dbgcore.dll" && !strcmp(name,"MiniDumpWriteDump")))) {
         struct DbgHelp {
             static DWORD& options() { static DWORD opts=0; return opts; }
             static BOOL WINAPI sym_init(HANDLE,PCSTR,BOOL){return TRUE;}

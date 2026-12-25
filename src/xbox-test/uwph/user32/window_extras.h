@@ -60,6 +60,26 @@ extern "C" LRESULT WINAPI c_CallWindowProcA(Proc proc,HWND h,UINT m,WPARAM w,LPA
 }
 extern "C" BOOL WINAPI c_PostMessageA(HWND h,UINT m,WPARAM w,LPARAM p){return c_PostMessageW(h,m,w,p);} // posted payloads are scalar; WM_CHAR > 127 is refused by the W path
 extern "C" BOOL WINAPI c_GetKeyboardLayoutNameA(LPSTR name){if(!name)return FALSE;strcpy(name,"00000409");return TRUE;} // fixed en-US layout, as the W form
+// Keyboard layouts: the one fixed en-US layout (c_GetKeyboardLayout, 0x04090409) is the
+// system default and always loaded. Listing follows Wine 11.23: the count is 1 for any
+// size, and the list is filled only when there is room. A null list with room cannot be
+// filled (Wine would fault): 0 and ERROR_INVALID_PARAMETER.
+extern "C" UINT WINAPI c_GetKeyboardLayoutList(int count,HKL* list){
+ if(count>0){if(!list){SetLastError(ERROR_INVALID_PARAMETER);return 0;}list[0]=(HKL)(ULONG_PTR)0x04090409;}
+ return 1;
+}
+// Only the KLID of that layout can be loaded (loading it again returns its handle; the
+// flags only reorder or activate, which one layout makes moot). A null, malformed or
+// other KLID fails as an unknown layout (Wine ignores the name, so it is no reference).
+extern "C" HKL WINAPI c_LoadKeyboardLayoutA(LPCSTR klid,UINT){
+ if(!klid||strcmp(klid,"00000409")){SetLastError(ERROR_INVALID_PARAMETER);return nullptr;}
+ return (HKL)(ULONG_PTR)0x04090409;
+}
+// The system default layout cannot be unloaded and no other is ever loaded.
+extern "C" BOOL WINAPI c_UnloadKeyboardLayout(HKL layout){
+ SetLastError(ULONG_PTR(layout)==0x04090409?ERROR_ACCESS_DENIED:ERROR_INVALID_KEYBOARD_HANDLE);
+ return FALSE;
+}
 extern "C" HANDLE WINAPI c_RegisterDeviceNotificationA(HANDLE recipient,void* filter,DWORD flags){return c_RegisterDeviceNotificationW(recipient,filter,flags);} // same validation; the A filter types differ only in name fields
 // SendInput through its independent synthetic feed (input_feed.h), preserving
 // its own key/button edges without changing physical-feed state or GameInput.
@@ -118,6 +138,23 @@ extern "C" UINT WINAPI c_SendInput(UINT count,Input* inputs,int size){
   } else {SetLastError(ERROR_NOT_SUPPORTED);break;} // INPUT_HARDWARE
  }
  return done;
+}
+// keybd_event is one keyboard SendInput entry, as in Wine; it has no result to report.
+extern "C" void WINAPI c_keybd_event(BYTE vk,BYTE scan,DWORD flags,ULONG_PTR extra){
+ Input in{};in.type=1;in.key=KeyInput{vk,scan,flags,0,extra};
+ c_SendInput(1,&in,sizeof(in));
+}
+// BringWindowToTop: an invalid handle is FALSE (ERROR_INVALID_WINDOW_HANDLE). The window
+// becomes the first of its siblings; siblings run newest first (window_tree.h), so that is
+// the back of `windows`. The desktop and message-only windows have no siblings. The window
+// is not activated: no foreground change is made here, only the order.
+extern "C" BOOL WINAPI c_BringWindowToTop(HWND h){
+ std::lock_guard<std::recursive_mutex> l(mutex);
+ auto w=window(h);if(!w)return FALSE;
+ if(w==desktop||w->messageOnly)return TRUE;
+ auto it=std::find_if(windows.begin(),windows.end(),[w](const auto& p){return p.get()==w;});
+ if(it!=windows.end())std::rotate(it,it+1,windows.end());
+ return TRUE;
 }
 // IsWindowUnicode: whether the window procedure's class was registered through
 // the W API (RegisterClass(Ex)A marks it ANSI).
@@ -496,6 +533,13 @@ extern "C" UINT WINAPI c_GetDlgItemTextA(HWND h,int id,LPSTR out,int maxCount){
  HWND item=c_GetDlgItem(h,id);
  if(!item){if(out&&maxCount>0)out[0]=0;return 0;}
  return UINT(c_GetWindowTextA(item,out,maxCount));
+}
+// A missing dialog or control clears the buffer (when it has room) and returns 0; the
+// text truncates to maxCount-1 characters (Wine 11.23).
+extern "C" UINT WINAPI c_GetDlgItemTextW(HWND h,int id,LPWSTR out,int maxCount){
+ HWND item=c_GetDlgItem(h,id);
+ if(!item){if(out&&maxCount>0)out[0]=0;return 0;}
+ return UINT(c_GetWindowTextW(item,out,maxCount));
 }
 extern "C" BOOL WINAPI c_SetDlgItemInt(HWND h,int id,UINT value,BOOL isSigned){
  char buf[32]{};
