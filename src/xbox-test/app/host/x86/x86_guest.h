@@ -1386,6 +1386,7 @@ struct Guest {
         if (!dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         std::vector<uint8_t> bytes = dll_source(lower);
         if (bytes.empty()) { set_last_error(126); return 0; }
+        const size_t first_new = dll_order.size();  // load_dll appends the dependencies it maps past this point
         try {
             load_dll(mem, table, reg, bytes, dll_source, dlls, 0, &dll_order,
                      [this, &table](const std::string& dll, const std::string& sym) {
@@ -1402,21 +1403,31 @@ struct Guest {
         // load_dll reserved and completed the slot in `dlls` itself (cycles
         // reuse it): read the base from the table instead of copying the Dll.
         uint32_t base = dlls[lower].image.base;
-        dll_order.push_back(lower);
-        add_module(lower, base);  // GetModuleHandleW must find LoadLibrary'd DLLs
-        size_t slash = lower.rfind('/');
-        if (slash != std::string::npos) {  // a nested module also answers to its file name, as on Windows
-            modules.emplace(lower.substr(slash + 1), base);
-            if (!host.app_root.empty()) {
-                std::string full = host.app_root + "\\" + lower;
-                std::replace(full.begin(), full.end(), '/', '\\');
-                module_paths[lower] = full;
+        // The requested module follows its dependencies in dll_order (post-order);
+        // a cycle back edge may already have recorded it.
+        if (std::find(dll_order.begin(), dll_order.end(), lower) == dll_order.end()) dll_order.push_back(lower);
+        // Every module this call mapped (dependencies included) gets the same
+        // registration, so run_new_dll_mains reaches each entry point.
+        for (size_t i = first_new; i < dll_order.size(); ++i) {
+            const std::string name = dll_order[i];
+            auto mapped = dlls.find(name);
+            if (mapped == dlls.end()) continue;
+            const uint32_t mod_base = mapped->second.image.base;
+            add_module(name, mod_base);  // GetModuleHandleW must find LoadLibrary'd DLLs
+            size_t slash = name.rfind('/');
+            if (slash != std::string::npos) {  // a nested module also answers to its file name, as on Windows
+                modules.emplace(name.substr(slash + 1), mod_base);
+                if (!host.app_root.empty()) {
+                    std::string full = host.app_root + "\\" + name;
+                    std::replace(full.begin(), full.end(), '/', '\\');
+                    module_paths[name] = full;
+                }
             }
+            // AddressOfEntryPoint == 0 means no entry point (a resource-only or
+            // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
+            // the decision tests the RVA (Bugbot 4559749424).
+            if (mapped->second.image.entry_rva) dll_entries[name] = mapped->second.image.entry;  // absolute
         }
-        // AddressOfEntryPoint == 0 means no entry point (a resource-only or
-        // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
-        // the decision tests the RVA (Bugbot 4559749424).
-        if (dlls[lower].image.entry_rva) dll_entries[lower] = dlls[lower].image.entry;  // absolute
         // The module lists name the new modules before any DllMain runs, so an
         // attach routine that walks PEB.Ldr finds its own module.
         sync_ldr();
@@ -2260,6 +2271,18 @@ inline void Guest::register_all() {
     reg.add_data("msvcrt.dll", "__initenv", initenv);
     reg.add_data("msvcrt.dll", "__winitenv", initenv);
     reg.add_data("msvcrt.dll", "__mb_cur_max", mb_cur_max);
+    // Legacy msvcrt locale variables: DATA exports that the CRT reads, writes
+    // and Interlocked-updates in place, so each needs a zeroed writable cell
+    // (a function thunk lands in RX memory). __lc_handle is LC_MAX + 1 handles.
+    for (const char* lc_name : {"__lc_codepage", "__setlc_active", "__unguarded_readlc_active", "__lc_collate_cp"}) {
+        const uint32_t cell = heap.alloc(16); mem.w32(cell, 0);
+        reg.add_data("msvcrt.dll", lc_name, cell);
+    }
+    {
+        const uint32_t handles = heap.alloc(32);
+        for (uint32_t i = 0; i < 6; ++i) mem.w32(handles + i * 4, 0);
+        reg.add_data("msvcrt.dll", "__lc_handle", handles);
+    }
     reg.add_data("msvcrt.dll", "_iob", iob_addr);
     // __iob_func is a FUNCTION (FILE* __iob_func(void), stdio.h): its IAT slot
     // must hold a callable thunk, not the table address — a data binding makes
@@ -4991,7 +5014,6 @@ inline void Guest::register_all() {
     // msvcrt: CRT startup, heap, strings, stdio
     reg.add("msvcrt.dll", "_lock", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
     reg.add("msvcrt.dll", "_unlock", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("msvcrt.dll", "__lc_codepage", Conv::Cdecl, 0, [this](Cpu&) -> uint32_t { return mb_cur_max; });
     reg.add("msvcrt.dll", "wcslen", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t {
         uint32_t n = 0; while (mem.r(c.arg(0) + n * 2, 2)) ++n; return n; });
     reg.add("msvcrt.dll", "strerror", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t {

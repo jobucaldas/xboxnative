@@ -31,7 +31,7 @@ static int checks, failures;
 // served_by() leaves the contract name in place.
 // _fstat and _fstati64 are macros over _fstat32/_fstat64i32/_fstat64 in mingw.
 static const std::set<std::string> kMsvcrtOnly = {
-    "_amsg_exit", "_free", "_fstat", "_fstati64", "__getmainargs", "__lc_codepage", "_lock",
+    "_amsg_exit", "_free", "_fstat", "_fstati64", "__getmainargs", "_lock",
     "_malloc", "__p__commode", "__p___initenv", "__p__iob", "__p___mb_cur_max", "__set_app_type",
     "_unlock", "__wgetmainargs", "_beginthreadex",
     "_aligned_free", "_aligned_malloc", "_close", "_endthreadex", "_setjmp3", "_strdup",
