@@ -34,6 +34,7 @@ namespace wave4 {
 // Win32, COM, GDI+, WinINet, multimedia and vfw results (winerror.h, winuser.h, wininet.h, gdiplustypes.h, mmsystem.h).
 constexpr uint32_t kErrInvalidHandle = 6u, kErrNotEnoughMemory = 8u, kErrInvalidParameter = 87u;
 constexpr uint32_t kErrNoAccess = 998u, kErrCallNotImplemented = 120u, kErrInternetCannotConnect = 12029u;
+constexpr uint32_t kErrBufferOverflow = 111u;
 constexpr uint32_t kHrOk = 0u, kHrNoInterface = 0x80004002u, kHrPointer = 0x80004003u;
 constexpr uint32_t kHrInvalidArg = 0x80070057u, kHrOutOfMemory = 0x8007000Eu;
 constexpr uint32_t kWaitObject0 = 0u, kWaitFailed = 0xffffffffu, kGdiError = 0xffffffffu;
@@ -54,6 +55,10 @@ constexpr uint32_t kMfBitmap = 0x4u, kMfOwnerDraw = 0x100u, kMfSeparator = 0x800
 constexpr uint32_t kAtomMax = 0xffffu;                       // a class name at most this value is an atom
 constexpr uint32_t kCurrentProcess = 0xffffffffu;            // GetCurrentProcess pseudo handle
 constexpr uint32_t kMaxText = 0x8000u;                       // characters: the longest path or environment value
+// Longest expanded environment string, in characters without the NUL. A longer result fails with ERROR_BUFFER_OVERFLOW.
+constexpr size_t kMaxExpandedChars = 32767;
+// Largest block handed out through IMalloc. Larger requests fail with NULL before the guest heap is touched.
+constexpr uint32_t kMaxAllocBytes = 0x10000000u;
 
 // IID_IUnknown and IID_IMalloc in guest (little-endian) byte order.
 constexpr uint8_t kIidUnknown[16] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46};
@@ -310,7 +315,8 @@ inline uint32_t create_waitable_timer_w(Guest& g, Cpu& c) {
 }
 
 // Reads one variable through the bound GetEnvironmentVariableW. False when it is not set.
-inline bool environment_value(Guest& g, Cpu& c, Temps& temps, const std::u16string& name, std::u16string& value) {
+inline bool environment_value(Guest& g, Cpu& c, const std::u16string& name, std::u16string& value) {
+    Temps temps(g.heap);  // released on return, so each lookup frees its blocks before the next lookup
     const uint32_t name_ptr = temps.alloc(uint32_t(2u * (name.size() + 1)));
     if (!name_ptr) return false;
     write_wide(g.mem, name_ptr, name);
@@ -326,12 +332,12 @@ inline bool environment_value(Guest& g, Cpu& c, Temps& temps, const std::u16stri
 }
 
 // Each %NAME% whose variable is set is replaced by its value. Anything else stays as written. The result is copied to
-// dst when it fits; otherwise the required size in characters, NUL included, is returned and nothing is written.
+// dst when it fits; otherwise the required size in characters, NUL included, is returned and nothing is written. A result
+// longer than kMaxExpandedChars fails with ERROR_BUFFER_OVERFLOW and returns 0.
 inline uint32_t expand_environment_w(Guest& g, Cpu& c) {
     const uint32_t src = c.arg(0), dst = c.arg(1), size = c.arg(2);
     std::u16string text;
     if (!read_wide(g.mem, src, kMaxText, text)) return fail(g, kErrInvalidParameter);
-    Temps temps(g.heap);
     std::u16string result;
     size_t i = 0;
     while (i < text.size()) {
@@ -345,12 +351,14 @@ inline uint32_t expand_environment_w(Guest& g, Cpu& c) {
             break;
         }
         std::u16string value;
-        if (close == i + 1 || !environment_value(g, c, temps, text.substr(i + 1, close - i - 1), value))
+        if (close == i + 1 || !environment_value(g, c, text.substr(i + 1, close - i - 1), value))
             result.append(text, i, close - i + 1);
         else
             result += value;
+        if (result.size() > kMaxExpandedChars) return fail(g, kErrBufferOverflow);
         i = close + 1;
     }
+    if (result.size() > kMaxExpandedChars) return fail(g, kErrBufferOverflow);
     const uint32_t needed = uint32_t(result.size() + 1);
     if (dst && size >= needed) {
         if (!writable(g.mem, dst, 2u * needed)) return fail(g, kErrNoAccess);
@@ -385,7 +393,6 @@ inline uint32_t bring_window_to_top(Guest& g, Cpu& c) {
     return forward_route(g, c, "user32.dll", "SetWindowPos",
                          {c.arg(0), kHwndTop, 0u, 0u, 0u, 0u, kSwpNoMove | kSwpNoSize});
 }
-
 
 // No flash state is kept. A valid FLASHWINFO reports that the window is not flashing.
 inline uint32_t flash_window_ex(Guest& g, Cpu& c) {
@@ -577,18 +584,35 @@ inline uint32_t malloc_release(Allocator& st, Cpu& c) {
     return refs;
 }
 
-inline uint32_t malloc_alloc(Guest& g, Cpu& c) { return g.heap.alloc(c.arg(1)); }
+// GuestHeap::alloc behind the cap. A request above kMaxAllocBytes, or one that faults or throws while the arena is mapped,
+// returns NULL and leaves the heap as it was.
+inline uint32_t guest_alloc(Guest& g, uint32_t bytes) {
+    if (bytes > kMaxAllocBytes) return 0u;
+    try {
+        return g.heap.alloc(bytes);
+    } catch (const std::exception&) {
+        return 0u;
+    }
+}
 
-// Mirrors CoTaskMemRealloc: an unknown block fails, and a zero size frees the block.
+inline uint32_t malloc_alloc(Guest& g, Cpu& c) { return guest_alloc(g, c.arg(1)); }
+
+// Mirrors CoTaskMemRealloc: an unknown block fails, a zero size frees the block, and a grow that is refused or fails
+// leaves the old block valid.
 inline uint32_t malloc_realloc(Guest& g, Cpu& c) {
     const uint32_t old = c.arg(1), size = c.arg(2);
-    if (!old) return size ? g.heap.alloc(size) : 0u;
+    if (!old) return size ? guest_alloc(g, size) : 0u;
     if (!g.heap.size_of(old)) return 0u;
     if (!size) {
         g.heap.release(old);
         return 0u;
     }
-    return g.heap.realloc(old, size);
+    if (size > kMaxAllocBytes) return 0u;
+    try {
+        return g.heap.realloc(old, size);
+    } catch (const std::exception&) {
+        return 0u;
+    }
 }
 
 inline uint32_t malloc_free(Guest& g, Cpu& c) {
@@ -612,6 +636,14 @@ inline uint32_t malloc_object(Guest& g, const std::shared_ptr<Allocator>& st, Cp
     if (found != st->objects.end()) return found->second;
     const size_t before = caller.thunks.entries.size();
     uint32_t slots[kMallocSlots] = {};
+    uint32_t vtable = 0u, object = 0u;  // blocks this build owns until it succeeds
+    // Gives back every block and thunk this build added. Every failure path uses it, including a throw from the heap.
+    const auto rollback = [&g, &caller, before, &vtable, &object]() -> uint32_t {
+        if (vtable) g.heap.release(vtable);
+        if (object) g.heap.release(object);
+        caller.thunks.truncate(before);
+        return 0u;
+    };
     const auto add = [&caller](const char* name, uint32_t argc, std::function<uint32_t(Cpu&)> fn) -> uint32_t {
         Thunk t{};
         t.dll = "shell32.dll";
@@ -631,19 +663,14 @@ inline uint32_t malloc_object(Guest& g, const std::shared_ptr<Allocator>& st, Cp
         slots[6] = add("IMalloc::GetSize", 2, [&g](Cpu& c) -> uint32_t { return malloc_get_size(g, c); });
         slots[7] = add("IMalloc::DidAlloc", 2, [&g](Cpu& c) -> uint32_t { return malloc_did_alloc(g, c); });
         slots[8] = add("IMalloc::HeapMinimize", 1, [](Cpu&) -> uint32_t { return 0u; });
+        vtable = g.heap.alloc(4u * kMallocSlots);
+        object = vtable ? g.heap.alloc(4u) : 0u;
+        if (!vtable || !object) return rollback();
+        for (uint32_t i = 0; i < kMallocSlots; ++i) g.mem.w32(vtable + 4u * i, slots[i]);
+        g.mem.w32(object, vtable);
     } catch (const std::exception&) {
-        caller.thunks.truncate(before);
-        return 0u;
+        return rollback();
     }
-    const uint32_t vtable = g.heap.alloc(4u * kMallocSlots);
-    const uint32_t object = vtable ? g.heap.alloc(4u) : 0u;
-    if (!vtable || !object) {
-        if (vtable) g.heap.release(vtable);
-        caller.thunks.truncate(before);
-        return 0u;
-    }
-    for (uint32_t i = 0; i < kMallocSlots; ++i) g.mem.w32(vtable + 4u * i, slots[i]);
-    g.mem.w32(object, vtable);
     st->objects[&caller.thunks] = object;
     st->refs[object] = 0u;
     return object;

@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include "../host/x86/x86_wave4_routes.h"
@@ -51,8 +52,9 @@ constexpr uint32_t kStack = 0x2f000;
 constexpr uint32_t kSentinel = 0xdeadbeefu;
 constexpr uint32_t kHwnd = 0x1234u, kDc = 0x1234u, kUnmapped = 0x40000000u, kInvalid = 0xffffffffu;
 constexpr uint32_t kErrInvalidHandle = 6u, kErrInvalidParameter = 87u, kErrNotImplemented = 120u;
-constexpr uint32_t kErrInternetCannotConnect = 12029u;
+constexpr uint32_t kErrInternetCannotConnect = 12029u, kErrBufferOverflow = 111u;
 constexpr uint32_t kHrPointer = 0x80004003u, kHrNoInterface = 0x80004002u, kHrInvalidArg = 0x80070057u;
+constexpr uint32_t kHrOutOfMemory = 0x8007000Eu;
 const char* const kKernel32 = "kernel32.dll", *const kUser32 = "user32.dll", *const kGdi32 = "gdi32.dll";
 const char* const kWininet = "wininet.dll", *const kOleaut32 = "oleaut32.dll", *const kComctl32 = "comctl32.dll";
 const char* const kGdiplus = "gdiplus.dll", *const kImm32 = "imm32.dll", *const kShell32 = "shell32.dll";
@@ -213,6 +215,37 @@ int main() {
         const uint32_t unset = put_wide(u"%WAVE4_NOPE%"), unset_out = buf(40);
         CHECK(call(kKernel32, "ExpandEnvironmentStringsW", {unset, unset_out, 40}) == 13);
         CHECK(get_wide(unset_out) == u"%WAVE4_NOPE%");
+
+        // Small buffers: a path longer than the buffer is reported by its length and nothing is written into the buffer.
+        const uint32_t tiny_temp = buf(8), tiny_temp_w = buf(1024);
+        for (uint32_t i = 0; i < 8; ++i) mem.w8(tiny_temp + i, 0x41);
+        const uint32_t tiny_temp_ret = call(kKernel32, "GetTempPathA", {4u, tiny_temp});
+        CHECK(tiny_temp_ret == call(kKernel32, "GetTempPathW", {4u, tiny_temp_w}));
+        if (tiny_temp_ret != 0u && tiny_temp_ret < 4u) {
+            CHECK(mem.read_cstr(tiny_temp) == narrow(get_wide(tiny_temp_w)));
+        } else {
+            for (uint32_t i = 0; i < 8; ++i) CHECK(mem.r(tiny_temp + i, 1) == 0x41u);
+        }
+        const uint32_t tiny_long = buf(8), tiny_long_w = buf(1024);
+        for (uint32_t i = 0; i < 8; ++i) mem.w8(tiny_long + i, 0x41);
+        const uint32_t tiny_long_ret = call(kKernel32, "GetLongPathNameA", {put_ansi("C:\\wave4\\probe.txt"), tiny_long, 4u});
+        CHECK(tiny_long_ret == call(kKernel32, "GetLongPathNameW", {put_wide(u"C:\\wave4\\probe.txt"), tiny_long_w, 4u}));
+        if (tiny_long_ret != 0u && tiny_long_ret < 4u) {
+            CHECK(mem.read_cstr(tiny_long) == narrow(get_wide(tiny_long_w)));
+        } else {
+            for (uint32_t i = 0; i < 8; ++i) CHECK(mem.r(tiny_long + i, 1) == 0x41u);
+        }
+
+        // Expansion cap: 8 references to a 4000-character value stay under 32767 characters; 10 exceed it.
+        guest.guest_environment["wave4_big"] = std::string(4000, 'x');
+        std::u16string eight_refs, ten_refs;
+        for (int n = 0; n < 8; ++n) eight_refs += u"%WAVE4_BIG%";
+        for (int n = 0; n < 10; ++n) ten_refs += u"%WAVE4_BIG%";
+        const Result over = run(kKernel32, "ExpandEnvironmentStringsW", {put_wide(ten_refs), 0u, 0u});
+        CHECK(over.ret == 0u && over.err == kErrBufferOverflow);
+        const uint32_t under_out = buf(64004);
+        CHECK(call(kKernel32, "ExpandEnvironmentStringsW", {put_wide(eight_refs), under_out, 32001u}) == 32001u);
+        CHECK(get_wide(under_out).size() == 32000u);
 
         // Pointer checks: a mapped code address is executable, a null or unmapped address is bad.
         CHECK(call(kKernel32, "IsBadCodePtr", {0x2000u}) == 0u);
@@ -430,6 +463,59 @@ int main() {
         CHECK(vcall(obj, 5, {q}) == 0u && vcall(obj, 6, {q}) == kInvalid);
         CHECK(vcall(obj, 8, {}) == 0u);
         CHECK(vcall(obj, 6, {kHwnd}) == kInvalid);
+
+        // Sizes above the cap, including wrapping values, fail with NULL and leave the heap alone.
+        CHECK(vcall(obj, 3, {0xFFFFFFF9u}) == 0u);
+        CHECK(vcall(obj, 3, {0xFFFFFFFFu}) == 0u);
+        CHECK(vcall(obj, 3, {0x7FFFFFF1u}) == 0u);
+        CHECK(vcall(obj, 4, {0u, 0x7FFFFFF1u}) == 0u);
+        const uint32_t keep = vcall(obj, 3, {32u});
+        CHECK(keep != 0u && vcall(obj, 6, {keep}) == 32u);
+        CHECK(vcall(obj, 4, {keep, 0xFFFFFFF9u}) == 0u);
+        CHECK(vcall(obj, 6, {keep}) == 32u);      // the old block survives a refused grow
+        CHECK(vcall(obj, 4, {keep, 0u}) == 0u);   // Realloc(pv, 0) frees the block
+        CHECK(vcall(obj, 6, {keep}) == kInvalid);
+
+        // A thunk table with room for three thunks cannot take the fourth: the build fails with E_OUTOFMEMORY and
+        // leaves no thunk behind, because QueryInterface, AddRef and Release are rolled back with it.
+        ThunkTable tight;
+        tight.capacity = 3;
+        Cpu tight_cpu(mem, tight);
+        tight_cpu.reg[ESP] = kStack;
+        tight_cpu.fs_base = 0x1000;
+        const uint32_t tight_out = buf(4);
+        mem.w32(kStack + 4, tight_out);
+        const auto sh_route = reg.map.find({std::string(kShell32), Registry::key_sym("SHGetMalloc")});
+        CHECK(sh_route != reg.map.end());
+        if (sh_route != reg.map.end()) CHECK(sh_route->second.fn(tight_cpu) == kHrOutOfMemory);
+        CHECK(tight.entries.empty());
+        CHECK(mem.r32(tight_out) == 0u);
+    }
+
+    // ---- StackSlots on unwind ----
+    // OpenIcon has argc one and forwards to ShowWindow, which takes two slots. The forward overwrites the dword past
+    // OpenIcon's argument. When ShowWindow throws, the guard must put the caller's dwords back as the exception unwinds.
+    {
+        const auto open_icon = reg.map.find({std::string(kUser32), Registry::key_sym("OpenIcon")});
+        const auto show_window = reg.map.find({std::string(kUser32), Registry::key_sym("ShowWindow")});
+        CHECK(open_icon != reg.map.end() && show_window != reg.map.end());
+        if (open_icon != reg.map.end() && show_window != reg.map.end()) {
+            const auto original = show_window->second.fn;
+            show_window->second.fn = [](Cpu&) -> uint32_t { throw std::runtime_error("wave4 test: ShowWindow unwinds"); };
+            const uint32_t esp = cpu.reg[ESP];
+            mem.w32(esp + 4, kHwnd);
+            mem.w32(esp + 8, kSentinel);
+            bool threw = false;
+            try {
+                static_cast<void>(open_icon->second.fn(cpu));
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            show_window->second.fn = original;
+            CHECK(threw);
+            CHECK(mem.r32(esp + 4) == kHwnd);
+            CHECK(mem.r32(esp + 8) == kSentinel);
+        }
     }
 
     // ---- winmm.dll, avifil32.dll, msvfw32.dll ----
