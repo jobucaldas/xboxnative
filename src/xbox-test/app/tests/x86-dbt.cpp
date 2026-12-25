@@ -1144,9 +1144,15 @@ static void standalone_jcc_and_high_byte_fallback() {
     std::printf("X86-DBT PASS: standalone jz block translated and AH..BH byte moves matched the interpreter\n");
 }
 
-// A translated store through a register into a read-only page must fault like the interpreter, not write through.
+// A translated store through a register or absolute address into a read-only page must fault like the interpreter.
 static void readonly_store_faults_like_interpreter() {
-    const std::vector<std::vector<uint8_t>> stores = {{0xC7, 0x03, 0x05, 0, 0, 0, 0xF4}, {0x88, 0x03, 0xF4}};  // mov [ebx],5 ; mov [ebx],al
+    const std::vector<std::vector<uint8_t>> stores = {
+        {0xC7, 0x03, 0x05, 0, 0, 0, 0xF4},                          // mov [ebx], 5
+        {0x88, 0x03, 0xF4},                                         // mov [ebx], al
+        {0xA3, 0x00, 0x10, 0x02, 0x00, 0xF4},                       // mov [0x21000], eax
+        {0xC7, 0x05, 0x00, 0x10, 0x02, 0x00, 0x05, 0, 0, 0, 0xF4},  // mov [0x21000], 5
+        {0x88, 0x05, 0x00, 0x10, 0x02, 0x00, 0xF4},                 // mov [0x21000], al
+    };
     for (const auto& code : stores) {
         RuntimeMachine translated, interpreted;
         translated.load(code); interpreted.load(code);
@@ -1162,7 +1168,23 @@ static void readonly_store_faults_like_interpreter() {
             translated_write != interpreted_write || !translated_write || translated_addr != DATA + PAGE)
             throw std::runtime_error("translated store to a read-only page did not fault like the interpreter");
     }
-    std::printf("X86-DBT PASS: translated stores to read-only memory faulted like the interpreter\n");
+    // Verify moffs32 (0xA1/0xA3) at a high address (>= 0x80000000) does not sign-extend.
+    RuntimeMachine high_t, high_i;
+    const std::vector<uint8_t> high_code = {
+        0xB8, 0x78, 0x56, 0x34, 0x12,
+        0xA3, 0x00, 0x00, 0x00, 0x80,
+        0x31, 0xC0,
+        0xA1, 0x00, 0x00, 0x00, 0x80,
+        0xF4,
+    };
+    high_t.load(high_code); high_i.load(high_code);
+    high_t.memory.map(0x80000000u, PAGE, PROT_R | PROT_W); high_i.memory.map(0x80000000u, PAGE, PROT_R | PROT_W);
+    high_t.cpu.dbt_enabled = true; high_i.cpu.dbt_enabled = false;
+    high_t.cpu.run(CODE + uint32_t(high_code.size() - 1)); high_i.cpu.run(CODE + uint32_t(high_code.size() - 1));
+    if (high_t.cpu.reg[EAX] != 0x12345678u || high_i.cpu.reg[EAX] != 0x12345678u ||
+        high_t.memory.r32(0x80000000u) != 0x12345678u || high_t.cpu.eflags != high_i.cpu.eflags)
+        throw std::runtime_error("high-address moffs32 load/store differed from interpreter");
+    std::printf("X86-DBT PASS: translated stores to read-only memory and high-address moffs32 matched the interpreter\n");
 }
 
 int main(int argc, char** argv) {

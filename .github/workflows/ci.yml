@@ -647,4 +647,10 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-u32-tail.sh
       - name: "x86 PEB.Ldr ntdll and kernel32 preseed"
         run: bash src/xbox-test/app/tests/x86-ldr-preseed.sh
+      - name: "x86 nested app-local DLL path rules"
+        run: bash src/xbox-test/app/tests/x86-dll-path.sh
+      - name: "x86 sweep 3 Win32 route contracts"
+        run: bash src/xbox-test/app/tests/x86-sweep3-routes.sh
+      - name: "x86 d3dx9 donor ole32 and gdi32 route contracts"
+        run: bash src/xbox-test/app/tests/x86-d3dx-gaps.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

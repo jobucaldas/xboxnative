@@ -66,11 +66,11 @@ int main() {
     ThunkTable table; Host host; Registry reg; Guest guest(mem, host, reg); guest.cur_teb = 0x1000;
     Cpu cpu(mem, table); cpu.reg[ESP] = kStack; cpu.fs_base = 0x1000;
 
-    // Registration: absent from register_all(), present after register_sweep3_routes(), slot counts match.
+    // Registration: register_all() wires all 25 unique exports with matching slot counts; re-calling is a no-op.
     guest.register_all();
-    for (const Expected& e : expected) CHECK(reg.map.find({e.dll, Registry::key_sym(e.name)}) == reg.map.end());
-    register_sweep3_routes(guest);
+    std::set<std::pair<std::string, std::string>> seen_keys;
     for (const Expected& e : expected) {
+        CHECK(seen_keys.emplace(e.dll, Registry::key_sym(e.name)).second);
         auto it = reg.map.find({e.dll, Registry::key_sym(e.name)});
         CHECK(it != reg.map.end());
         if (it != reg.map.end()) CHECK(it->second.argc == e.argc);

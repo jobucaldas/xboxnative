@@ -1198,11 +1198,12 @@ struct Guest {
         return dll == "kernel32.dll" || dll == "ntdll.dll" || dll == "msvcrt.dll" || registry_serves(dll);
     }
     // PEB.Ldr: rebuilds the three module lists from the loader's tables. The
-    // executable comes first, then the OS-served modules that have an image (in
-    // the order they were first asked for), then guest DLLs in load order, so
-    // InInitializationOrder (everything but the executable) lists a DLL after
-    // the DLLs it imports. A harness that never ran init_process has no Ldr
-    // region and nothing is written.
+    // executable comes first, then the OS-served modules that have an image
+    // (ordered by base address: ntdll.dll, kernel32.dll, then lazily mapped OS
+    // modules), then guest DLLs in load order, so InInitializationOrder
+    // (everything but the executable) lists a DLL after the DLLs it imports.
+    // A harness that never ran init_process has no Ldr region and nothing is
+    // written.
     Ldr ldr;
     void sync_ldr() {
         if (!mem.mapped(LDR_ADDR)) return;
@@ -1263,7 +1264,10 @@ struct Guest {
         uint32_t h = kOsModuleBase + uint32_t(os_modules.size()) * kOsModuleStride;
         // A guest DLL that preferred this slot keeps it; the pseudo-module
         // takes the next free one instead of colliding with the image.
-        while (!mem.free_range(h, kOsModuleStride)) h += kOsModuleStride;
+        while (!mem.free_range(h, kOsModuleStride)) {
+            if (h >= 0xFFFF0000u - kOsModuleStride) throw std::runtime_error("x86 OS module address space exhausted");
+            h += kOsModuleStride;
+        }
         map_os_module_image(dll, h, table);
         os_modules[dll] = h;
         add_module(dll, h);  // GetModuleHandleA("ntdll.dll") answers it too
@@ -1764,6 +1768,7 @@ inline void register_qt_and_misc_routes(Guest& g);  // x86_qt_and_misc_routes.h
 inline void register_k32_tail(Guest& g);  // x86_k32_tail.h
 inline void register_u32_tail(Guest& g);  // x86_u32_tail.h
 inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
+inline void register_sweep3_routes(Guest& g);  // x86_sweep3_routes.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -4359,11 +4364,11 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "ReadFile", Conv::Stdcall, 5, [this,native_file](Cpu& c) -> uint32_t {
         // Windows has no ReadFile size cap: a whole-file read of a module over
         // 16 MiB must succeed. The host read goes in 16 MiB chunks until EOF.
-        uint32_t n=c.arg(2),out=c.arg(3),done=0; if(!out||c.arg(4)){set_last_error(87);return 0;}
+        uint32_t n=c.arg(2),out=c.arg(3),done=0; if(!out||c.arg(4)||uint64_t(c.arg(1))+n>(1ull<<32)){set_last_error(87);return 0;}
         do {
         const uint32_t want=std::min(n-done,1u<<24);
         Host::FileCall q{Host::FileCall::Kind::Read};if(!native_file(c.arg(0),q))return 0;q.args[0]=want;
-        if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}
+        if(!call_file(q)){if(done){mem.w32(out,done);return 1;}set_last_error(q.error?q.error:120);return 0;}
         if(q.args[1]>want||q.data.size()<q.args[1]){set_last_error(87);return 0;}if(q.args[1])mem.write_bytes(c.arg(1)+done,q.data.data(),q.args[1]);
         done+=q.args[1];if(q.args[1]<want)break;
         } while(done<n);
@@ -5728,6 +5733,9 @@ inline void Guest::register_all() {
     register_k32_tail(*this);
     register_u32_tail(*this);
     register_d3dx_gaps(*this);
+    // Keep all route registration inside register_all() so preseed_os_modules
+    // snapshots the complete kernel32 export table.
+    register_sweep3_routes(*this);
 }
 
 }
@@ -5737,3 +5745,4 @@ inline void Guest::register_all() {
 #include "x86_k32_tail.h"
 #include "x86_u32_tail.h"
 #include "x86_d3dx_gaps.h"
+#include "x86_sweep3_routes.h"

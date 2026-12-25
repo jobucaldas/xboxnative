@@ -410,7 +410,7 @@ struct Cpu {
                             // A fault past the instruction's own bytes only ends the prefetch.
                             while (bytes.size() < pc + 15) {
                                 try { bytes.push_back(mem.fetch8(eip + uint32_t(bytes.size()))); }
-                                catch (...) { if (bytes.size() <= pc) throw; break; }
+                                catch (const Fault&) { if (bytes.size() <= pc) throw; break; }
                             }
                             uint32_t ea = 0; bool memory = false, absolute_memory = false, memory_write = false;
                             uint8_t memory_size = 0, opcode = bytes[pc]; last_opcode = opcode;

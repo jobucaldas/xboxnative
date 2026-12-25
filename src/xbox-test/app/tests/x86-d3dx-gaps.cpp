@@ -75,11 +75,15 @@ static void test_istream(Guest& g, Cpu& cpu, ThunkTable& thunks) {
     CHECK(call_api(g, cpu, thunks, "ole32.dll", "GetHGlobalFromStream", {0x1234, n_ptr}) == 0x80070057u, "bad stream");
     CHECK(g.mem.r32(n_ptr) == 0u, "bad stream clears out");
 
-    // QueryInterface IID_IStream
+    // QueryInterface IID_IStream and IID_ISequentialStream
     const uint8_t kIStream[16] = {0x0C,0,0,0,0,0,0,0,0xC0,0,0,0,0,0,0,0x46};
     g.mem.write_bytes(iid_ptr, kIStream, 16);
     CHECK(call_vtable(g, cpu, thunks, stm, 0, {iid_ptr, out_ptr}) == 0u && g.mem.r32(out_ptr) == stm, "QI IStream");
     CHECK(call_vtable(g, cpu, thunks, stm, 2, {}) == 1u, "Release after QI leaves 1 ref");
+    const uint8_t kISeqStream[16] = {0x30,0x3A,0x73,0x0C,0x1C,0x2A,0xCE,0x11,0xAD,0xE5,0x00,0xAA,0x00,0x44,0x77,0x3D};
+    g.mem.write_bytes(iid_ptr, kISeqStream, 16);
+    CHECK(call_vtable(g, cpu, thunks, stm, 0, {iid_ptr, out_ptr}) == 0u && g.mem.r32(out_ptr) == stm, "QI ISequentialStream");
+    CHECK(call_vtable(g, cpu, thunks, stm, 2, {}) == 1u, "Release after seq QI leaves 1 ref");
 
     // Write > 16 bytes so HGLOBAL grows and syncs
     const char* msg = "Hello, PE32 IStream world!";

@@ -432,6 +432,10 @@ inline uint32_t stream_vtable(Guest& g, State& st, Cpu& caller) {
         throw;
     }
     const uint32_t vtable = g.heap.alloc(kStreamSlots * 4u);
+    if (!vtable) {
+        caller.thunks.truncate(before);
+        return 0u;
+    }
     for (uint32_t i = 0; i < kStreamSlots; ++i) g.mem.w32(vtable + 4 * i, slots[i]);
     st.stream_vtables[&caller.thunks] = vtable;
     return vtable;
@@ -457,6 +461,7 @@ inline uint32_t co_marshal_route(Guest& g, State& st, Cpu& c) {
     uint32_t query = 0;
     if (!com_slot(g.mem, unk, 0, query)) return kHrInvalidArg;
     const uint32_t vtable = stream_vtable(g, st, c);
+    if (!vtable) return kHrOutOfMemory;
     const uint32_t scratch = g.heap.alloc(4);
     if (!scratch) return kHrOutOfMemory;
     g.mem.w32(scratch, 0);

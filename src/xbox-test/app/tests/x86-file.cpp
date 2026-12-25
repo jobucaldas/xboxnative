@@ -69,7 +69,7 @@ int main() {
     std::u16string last_createw_path,last_deleted_w; uint32_t last_createw_access=0,last_createw_share=0; unsigned close_count=0,createw_count=0;
     std::string mock_cwd="root";
     std::u16string mock_cwd_w=u"root",last_df_w;std::string last_df_a;Host::FileCall::Kind ex_kind=Host::FileCall::Kind::DiskFreeW;
-    std::vector<std::vector<uint8_t>> read_chunks; size_t read_idx=0;
+    std::vector<std::vector<uint8_t>> read_chunks; size_t read_idx=0; bool read_fail_after_first=false;
     std::vector<uint8_t> written_bytes;
     host.file_call=[&](Host::FileCall& q){++calls;switch(q.kind){
     case Host::FileCall::Kind::CreateW:
@@ -79,6 +79,7 @@ int main() {
         else{CHECK(q.path_w==u"save.dat"||q.path_w==u"root\\save.dat");if(calls==1)CHECK(q.args[0]==0x80000000u);q.value=native_handle;q.succeeded=true;}
         break;
     case Host::FileCall::Kind::Read:
+        if(read_fail_after_first&&read_idx>0){q.error=23;q.succeeded=false;break;}
         if(!read_chunks.empty()){
             if(read_idx<read_chunks.size()){q.data=read_chunks[read_idx++];q.args[1]=uint32_t(q.data.size());}
             else{q.data.clear();q.args[1]=0;}
@@ -154,6 +155,14 @@ int main() {
     CHECK(call("getfiletype",{call("getstdhandle",{uint32_t(-12)})})==2);
     CHECK(call("getfiletype",{0xdeadbeefu})==0&&call("getlasterror",{})==6);
     CHECK(calls==15);
+    // ReadFile edge cases: 32-bit wrap rejected, short chunk stops at EOF, error on chunk 2 preserves partial read.
+    g.set_last_error(0);
+    CHECK(call("readfile",{ha,0xfffff000u,0x2000u,0x3110,0})==0&&call("getlasterror",{})==87);
+    read_chunks={std::vector<uint8_t>(0x800,0x33)};read_idx=0;
+    CHECK(call("readfile",{ha,0x01000000,(1u<<24)+0x1000,0x3110,0})==1&&mem.r32(0x3110)==0x800&&read_idx==1);
+    read_chunks={std::vector<uint8_t>(1u<<24,0x44)};read_idx=0;read_fail_after_first=true;
+    CHECK(call("readfile",{ha,0x01000000,(1u<<24)+0x1000,0x3110,0})==1&&mem.r32(0x3110)==(1u<<24)&&read_idx==1);
+    read_fail_after_first=false;read_chunks.clear();
     uint32_t foldera=g.put_str("folder"),folderw=g.put_wstr(u"folder"),patterna=g.put_str("*.dat"),patternw=g.put_wstr(u"*.dat");
     CHECK(call("createdirectorya",{foldera,0})==1);
     CHECK(call("createdirectoryw",{folderw,0})==1);
