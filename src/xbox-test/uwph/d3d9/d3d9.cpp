@@ -645,7 +645,17 @@ struct VertexBuffer : Resource<IDirect3DVertexBuffer9> {
     D3DSHIM_QI
     ID3D11Buffer* buffer=nullptr;   // also `inner`
     D3DVERTEXBUFFER_DESC desc{};
-    ~VertexBuffer() {}
+    // A non-dynamic buffer is a D3D11 default buffer (no CPU access) with this
+    // zero-initialised CPU mirror: Lock hands out the mirror and Unlock uploads
+    // it, so every pool is lockable as on Windows. Null for a dynamic buffer,
+    // which maps the D3D11 buffer itself.
+    unsigned char* shadow=nullptr;
+    UINT lockOffset=0;
+    UINT lockSize=0;
+    DWORD lockFlags=0;
+    ~VertexBuffer() {
+        d3dshim::release(shadow);
+    }
     D3DRESOURCETYPE STDMETHODCALLTYPE GetType() override { return D3DRTYPE_VERTEXBUFFER; }
     HRESULT STDMETHODCALLTYPE Lock(UINT offset,UINT size,void** data,DWORD flags) override {
         if(!data)return D3DERR_INVALIDCALL;
@@ -653,15 +663,25 @@ struct VertexBuffer : Resource<IDirect3DVertexBuffer9> {
         if(!buffer||!context)return D3DERR_INVALIDCALL;
         if(locked)return D3DERR_INVALIDCALL;
         if(!cpuVisible) {
-            d3dshim::noteOnce("D3D9 shim: Lock on a default-pool vertex buffer refused, as on Windows");
+            d3dshim::noteOnce("D3D9 shim: Lock on a vertex buffer without CPU access refused");
             return D3DERR_INVALIDCALL;
+        }
+        if(shadow) {
+            // size 0 locks to the end; the subtraction cannot wrap after the offset check.
+            if(offset>=desc.Size||size>desc.Size-offset)return D3DERR_INVALIDCALL;
+            lockOffset=offset;
+            lockSize=size?size:(desc.Size-offset);
+            lockFlags=flags;
+            locked=true;
+            *data=shadow+offset;
+            return D3D_OK;
         }
         D3D11_MAPPED_SUBRESOURCE mapped{};
         // A dynamic D3D11 buffer only accepts WRITE_DISCARD or
         // WRITE_NO_OVERWRITE, never plain WRITE; the D3D9 flags pick between
         // them, so a lock without D3DLOCK_DISCARD keeps what earlier locks of
         // the same buffer wrote (a streaming lock at a non-zero offset).
-        // Every buffer here is dynamic, SYSTEMMEM included (CreateVertexBuffer
+        // Only a D3DUSAGE_DYNAMIC buffer reaches here (CreateVertexBuffer
         // serves it as dynamic storage), so no lock is a staging read.
         HRESULT hr=context->Map(buffer,0,bufferMapMode(false,flags),0,&mapped);
         if(FAILED(hr))return D3DERR_INVALIDCALL;
@@ -674,8 +694,12 @@ struct VertexBuffer : Resource<IDirect3DVertexBuffer9> {
     }
     HRESULT STDMETHODCALLTYPE Unlock() override {
         if(!locked)return D3DERR_INVALIDCALL;
-        context->Unmap(buffer,0);
         locked=false;
+        if(shadow) {
+            if(!(lockFlags&D3DLOCK_READONLY))context->UpdateSubresource(buffer,0,nullptr,shadow,0,0);
+            return D3D_OK;
+        }
+        context->Unmap(buffer,0);
         return D3D_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDesc(D3DVERTEXBUFFER_DESC* out) override {
@@ -721,6 +745,11 @@ struct IndexBuffer : Resource<IDirect3DIndexBuffer9> {
         if(!locked)return D3DERR_INVALIDCALL;
         locked=false;
         if(!(lockFlags&D3DLOCK_READONLY)) {
+            if(!(desc.Usage&D3DUSAGE_DYNAMIC)) {
+                // Default D3D11 buffer: upload the whole mirror.
+                context->UpdateSubresource(buffer,0,nullptr,shadow,0,0);
+                return D3D_OK;
+            }
             D3D11_MAPPED_SUBRESOURCE mapped{};
             HRESULT hr=context->Map(buffer,0,bufferMapMode(false,lockFlags),0,&mapped);
             if(FAILED(hr))return D3DERR_INVALIDCALL;
@@ -1681,6 +1710,12 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         // resource with a staging shadow for LockRect; this is also the safe
         // spelling for a managed texture on the console's D3D11-on-12 path.
         d3d9_detail::applyManagedTextureBacking(desc,pool);
+        // D3D11 has no dynamic mip chain either: a dynamic texture with more
+        // than one level is default, and CreateTexture adds the staging shadow.
+        if(desc.Usage==D3D11_USAGE_DYNAMIC&&desc.MipLevels>1) {
+            desc.Usage=D3D11_USAGE_DEFAULT;
+            desc.CPUAccessFlags=0;
+        }
         const HRESULT removedBefore=pool==D3DPOOL_MANAGED?device()->GetDeviceRemovedReason():S_OK;
         const HRESULT hr=device()->CreateTexture2D(&desc,nullptr,out);
         if(pool==D3DPOOL_MANAGED&&FAILED(hr)) {
@@ -1711,8 +1746,10 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         // A MANAGED texture is default (D3D11 has no dynamic mip chain, and a
         // dynamic single-mip texture device-removes on the console's d3d11on12
         // wrapping path), but D3D9 lets a managed resource be locked at every
-        // level, so it gets a staging copy to lock through.
-        if(pool==D3DPOOL_MANAGED) {
+        // level, so it gets a staging copy to lock through. A dynamic texture
+        // with several levels is default for the same reason (createTexture2D)
+        // and locks through the same kind of copy.
+        if(pool==D3DPOOL_MANAGED||((usage&D3DUSAGE_DYNAMIC)&&mips>1)) {
             D3D11_TEXTURE2D_DESC shadowDesc{};
             texture->GetDesc(&shadowDesc);
             shadowDesc.Usage=D3D11_USAGE_STAGING;
@@ -1825,19 +1862,17 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         if(!length)return D3DERR_INVALIDCALL;
         D3D11_BUFFER_DESC desc{};
         desc.ByteWidth=length;
-        desc.Usage=usageFor(pool,usage);
         // A vertex buffer the guest locks is bound as a shader resource only in
         // D3D11's byte-addressable model, which the draw path does not use; the
         // bind flag it needs is VERTEX_BUFFER.
         desc.BindFlags=D3D11_BIND_VERTEX_BUFFER;
-        desc.CPUAccessFlags=cpuAccessFor(pool,usage);
-        // D3D11 refuses a staging buffer with a bind flag, so a SYSTEMMEM
-        // buffer is served as dynamic CPU-writable storage instead: D3D9's
-        // observable contract for it is Lock/Unlock, which that supports.
-        if(desc.Usage==D3D11_USAGE_STAGING) {
-            desc.Usage=D3D11_USAGE_DYNAMIC;
-            desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
-        }
+        // D3DUSAGE_DYNAMIC maps the D3D11 buffer. Every other buffer, whatever
+        // its pool (DEFAULT, MANAGED, SYSTEMMEM), is lockable on Windows, so it
+        // is a default D3D11 buffer with a CPU mirror that Unlock uploads
+        // (D3D11 refuses a staging buffer with a bind flag).
+        const bool dynamic=(usage&D3DUSAGE_DYNAMIC)!=0;
+        desc.Usage=dynamic?D3D11_USAGE_DYNAMIC:D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags=dynamic?D3D11_CPU_ACCESS_WRITE:0;
         ID3D11Buffer* buffer=nullptr;
         const HRESULT removedBefore=device()->GetDeviceRemovedReason();
         HRESULT hr=device()->CreateBuffer(&desc,nullptr,&buffer);
@@ -1850,7 +1885,11 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         wrapper->device=static_cast<IDirect3DDevice9*>(self);
         wrapper->device11=device();
         wrapper->context=context();
-        wrapper->cpuVisible=desc.CPUAccessFlags!=0;
+        wrapper->cpuVisible=true;
+        if(!dynamic) {
+            wrapper->shadow=static_cast<unsigned char*>(d3dshim::allocate(length));
+            if(!wrapper->shadow){d3dshim::destroy(wrapper);return E_OUTOFMEMORY;}
+        }
         wrapper->desc.Format=D3DFMT_VERTEXDATA;
         wrapper->desc.Type=D3DRTYPE_VERTEXBUFFER;
         wrapper->desc.Usage=usage;
@@ -1871,13 +1910,12 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         }
         D3D11_BUFFER_DESC desc{};
         desc.ByteWidth=length;
-        desc.Usage=usageFor(pool,usage);
         desc.BindFlags=D3D11_BIND_INDEX_BUFFER;
-        desc.CPUAccessFlags=cpuAccessFor(pool,usage);
-        if(desc.Usage==D3D11_USAGE_STAGING) {
-            desc.Usage=D3D11_USAGE_DYNAMIC;
-            desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
-        }
+        // Same split as CreateVertexBuffer: dynamic maps the D3D11 buffer, any
+        // other pool is default plus the CPU mirror below.
+        const bool dynamic=(usage&D3DUSAGE_DYNAMIC)!=0;
+        desc.Usage=dynamic?D3D11_USAGE_DYNAMIC:D3D11_USAGE_DEFAULT;
+        desc.CPUAccessFlags=dynamic?D3D11_CPU_ACCESS_WRITE:0;
         ID3D11Buffer* buffer=nullptr;
         HRESULT hr=device()->CreateBuffer(&desc,nullptr,&buffer);
         if(FAILED(hr))return D3DERR_INVALIDCALL;
@@ -1888,11 +1926,9 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         wrapper->device=static_cast<IDirect3DDevice9*>(self);
         wrapper->device11=device();
         wrapper->context=context();
-        wrapper->cpuVisible=desc.CPUAccessFlags!=0;
-        if(wrapper->cpuVisible) {
-            wrapper->shadow=static_cast<unsigned char*>(d3dshim::allocate(length));
-            if(!wrapper->shadow){d3dshim::destroy(wrapper);return E_OUTOFMEMORY;}
-        }
+        wrapper->cpuVisible=true;
+        wrapper->shadow=static_cast<unsigned char*>(d3dshim::allocate(length));
+        if(!wrapper->shadow){d3dshim::destroy(wrapper);return E_OUTOFMEMORY;}
         wrapper->desc.Format=format;
         wrapper->desc.Type=D3DRTYPE_INDEXBUFFER;
         wrapper->desc.Usage=usage;
@@ -3857,6 +3893,12 @@ struct Factory : d3dshim::Base, IDirect3D9Ex {
     D3DSHIM_REF
     D3DSHIM_QI
     IDXGIFactory* factory=nullptr;
+    // Ascending 60 Hz mode list EnumAdapterModes reports for every usable format;
+    // the desktop mode (GetAdapterDisplayMode) is the last entry.
+    static constexpr UINT kAdapterModeCount=11;
+    static constexpr UINT kAdapterModes[kAdapterModeCount][2]={
+        {640,480},{800,600},{1024,768},{1280,720},{1280,800},{1280,960},
+        {1280,1024},{1366,768},{1600,900},{1680,1050},{1920,1080}};
     HRESULT init() {
         if(factory)return S_OK;
         return d3dshim::factory(&factory);
@@ -3878,12 +3920,13 @@ struct Factory : d3dshim::Base, IDirect3D9Ex {
     }
     UINT STDMETHODCALLTYPE GetAdapterModeCount(UINT adapter,D3DFORMAT format) override {
         if(adapter!=0)return 0;
-        return dxgiFormat(format)==DXGI_FORMAT_UNKNOWN?0:1;
+        return dxgiFormat(format)==DXGI_FORMAT_UNKNOWN?0:kAdapterModeCount;
     }
     HRESULT STDMETHODCALLTYPE EnumAdapterModes(UINT adapter,D3DFORMAT format,UINT index,D3DDISPLAYMODE* mode) override {
-        if(adapter!=0||index!=0||!mode)return D3DERR_INVALIDCALL;
+        if(adapter!=0||index>=kAdapterModeCount||!mode)return D3DERR_INVALIDCALL;
         if(dxgiFormat(format)==DXGI_FORMAT_UNKNOWN)return D3DERR_INVALIDCALL;
-        mode->Width=1920;mode->Height=1080;mode->RefreshRate=60;mode->Format=format;
+        mode->Width=kAdapterModes[index][0];mode->Height=kAdapterModes[index][1];
+        mode->RefreshRate=60;mode->Format=format;
         return D3D_OK;
     }
     HRESULT STDMETHODCALLTYPE GetAdapterDisplayMode(UINT adapter,D3DDISPLAYMODE* mode) override {

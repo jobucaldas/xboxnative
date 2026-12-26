@@ -104,6 +104,9 @@ struct Memory {
 #endif
     }
     uint32_t stack_reserve_base = 0, stack_limit = 0, stack_guard = 0, stack_teb_limit = 0;
+    // 32-bit Windows OptIn DEP: an image without IMAGE_DLLCHARACTERISTICS_NX_COMPAT
+    // may execute any readable page. Off by default so W^X stays strict.
+    bool dep_optin_off = false;
     void configure_stack(uint32_t reserve_base, uint32_t committed_limit, uint32_t teb_limit) {
         stack_reserve_base=reserve_base;stack_limit=committed_limit;stack_teb_limit=teb_limit;
         stack_guard=committed_limit>reserve_base?committed_limit-PAGE:0;
@@ -177,6 +180,9 @@ struct Memory {
         // check) promotes the page instead of faulting. Only pages mapped
         // with PROT_COW promote; the interpreter's own W^X code pages do not.
         if (!(prot[i] & need) && need == PROT_W && (prot[i] & PROT_COW)) prot[i] |= PROT_W;
+        // OptIn DEP off: a fetch from a readable page promotes it lazily; pages
+        // that are never executed keep their data protection.
+        if (!(prot[i] & need) && need == PROT_X && dep_optin_off && (prot[i] & PROT_R)) prot[i] |= PROT_X;
         if (!(prot[i] & need)) fail(k, a, k == FaultKind::ExecuteViolation ? "execute violation" : (need & PROT_W) ? "write access violation" : "read access violation", (need & PROT_W) != 0);
         return page[i] + (a & 4095);
     }
@@ -206,7 +212,8 @@ struct Memory {
         if (!size || end > 0x100000000ull) return size == 0;
         uint32_t first = addr >> 12, last = uint32_t((end - 1) >> 12);
         for (uint32_t i = first;; ++i) {
-            if (!page[i] || (!(prot[i] & need) && !(need == PROT_W && (prot[i] & PROT_COW)))) return false;
+            if (!page[i] || (!(prot[i] & need) && !(need == PROT_W && (prot[i] & PROT_COW)) &&
+                                            !(need == PROT_X && dep_optin_off && (prot[i] & PROT_R)))) return false;
             if (i == last) break;
         }
         return true;

@@ -917,6 +917,8 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
                                return 0u;
                            },
                            {}, observe_dll);  // top image: unnamed (never re-entered by a cycle)
+        // 32-bit Windows OptIn DEP: the exe's NX_COMPAT bit decides it for the process.
+        mem.dep_optin_off = (top.image.dll_characteristics & 0x0100u) == 0;
         dlls.emplace("__top__", std::move(top));  // not a named module; keeps the top image's exports reachable
         Image img = dlls["__top__"].image;
         guest.dlls = std::move(dlls);

@@ -665,6 +665,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-ldr-preseed.sh
       - name: "x86 nested app-local DLL path rules"
         run: bash src/xbox-test/app/tests/x86-dll-path.sh
+      - name: "x86 OptIn DEP, DllCharacteristics and nested importer DLL dependencies"
+        run: bash src/xbox-test/app/tests/x86-wave12b-loader-dep.sh
       - name: "x86 sweep 3 Win32 route contracts"
         run: bash src/xbox-test/app/tests/x86-sweep3-routes.sh
       - name: "x86 d3dx9 donor ole32 and gdi32 route contracts"
