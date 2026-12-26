@@ -41,12 +41,16 @@
 //    throw info); the C++ frame handler of this runtime declines every exception, so an unhandled throw ends the run
 //    with an unsupported fault. A NULL object (a rethrow) is raised like any other.
 //  - Locale data is the C locale. _Gettnames returns one heap block (46 dwords of pointers and flags, then the text)
-//    in a private layout. _Strftime knows %a %A %b %B %c %d %H %I %j %m %M %p %S %U %w %W %x %X %y %Y %z %Z and %%
+//    in a private layout. _Getdays, _Getmonths and _Gettnames each build their block once and return the same pointer
+//    on later calls, so repeated calls do not grow the guest heap; a block the guest freed is rebuilt.
+//    _Strftime knows %a %A %b %B %c %d %H %I %j %m %M %p %S %U %w %W %x %X %y %Y %z %Z and %%
 //    with the # flag; the locale argument is ignored and %Z prints UTC (this guest keeps local time as UTC).
 //  - __crtCompareStringA compares bytes (ASCII case folding with NORM_IGNORECASE), __crtLCMapStringA maps ASCII case
 //    only (LCMAP_LOWERCASE or LCMAP_UPPERCASE). _mbsspn assumes a single byte code page.
-//  - _open_osfhandle adopts a guest file handle (from CreateFile) into the descriptor table; the access mode is not
-//    known, so the descriptor is readable and writable, and the original handle stays in the guest handle table.
+//  - _open_osfhandle adopts a guest file handle (from CreateFile) into the descriptor table and removes it from the
+//    guest handle table, so the descriptor owns the host handle (as in the real CRT, _close closes it and a later
+//    CloseHandle on the old value closes nothing). The access mode is not known, so the descriptor is readable and
+//    writable.
 //  - wcstombs, like the C locale of msvcrt.dll, narrows by truncation to a byte and fails with EILSEQ above U+00FF.
 //  - bsearch runs the guest comparator through Cpu::call (cdecl, key first, element second) at most 32 times.
 #pragma once
@@ -81,9 +85,16 @@ struct Report {
     uint32_t added = 0, skipped = 0;
 };
 
-// Host stubs of the exception vftable and the C locale text blocks, shared by the routes of one registration.
+// A guest heap block handed out once and reused: its address and the bytes it was built with.
+struct Cached {
+    uint32_t at = 0;
+    std::vector<uint8_t> image;
+};
+
+// Host stubs of the exception vftable and the C locale blocks, shared by the routes of one registration.
 struct Local {
     uint32_t vtable = 0, unknown_what = 0;
+    Cached days, months, tnames;
 };
 
 // ---- guest strings ----
@@ -323,7 +334,7 @@ inline uint32_t wopen_core(Guest& g, e2::State& st, const std::string& path, uin
     return fd;
 }
 
-// _wcreat is _wopen(path, _O_CREAT | _O_TRUNC | _O_RDWR, pmode).
+// _wcreat is _wopen(path, _O_CREAT | _O_TRUNC | _O_RDWR, pmode), as in Wine's dlls/msvcrt/file.c.
 inline uint32_t wopen_route(Guest& g, e2::State& st, Cpu& c, bool create_only) {
     std::string path;
     if (!read_wpath(g, st, c.arg(0), path)) return e2::kFail;
@@ -502,18 +513,31 @@ constexpr const char* kMonthAbbr[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun"
 constexpr const char* kMonthName[12] = {"January", "February", "March", "April", "May", "June", "July", "August",
                                         "September", "October", "November", "December"};
 
-inline uint32_t names_route(Guest& g, e2::State& st, bool days) {
+// A cached block is reused while it is still allocated and still holds the bytes it was built with; a guest that freed
+// it (the real CRT hands out malloc blocks) gets a fresh one on the next call.
+inline bool cached_valid(Guest& g, const Cached& block) {
+    return block.at != 0u && g.heap.size_of(block.at) >= block.image.size() &&
+           e2::readable(g.mem, block.at, static_cast<uint32_t>(block.image.size())) &&
+           g.mem.read_bytes(block.at, static_cast<uint32_t>(block.image.size())) == block.image;
+}
+
+inline uint32_t names_route(Guest& g, e2::State& st, Cached& cache, bool days) {
+    if (cached_valid(g, cache)) return cache.at;
     std::string text;
     for (size_t i = 0; i < (days ? 7u : 12u); ++i) {
         text += std::string(":") + (days ? kDayAbbr[i] : kMonthAbbr[i]) + ":" + (days ? kDayName[i] : kMonthName[i]);
     }
     const uint32_t at = e2::put_text(g, text);
-    if (at == 0u) e2::fail(g, st, e2::kEnomem, 8u);
+    if (at == 0u) { e2::fail(g, st, e2::kEnomem, 8u); return 0u; }
+    cache.at = at;
+    cache.image.assign(text.begin(), text.end());
+    cache.image.push_back(0u);
     return at;
 }
 
 // One block: 46 dwords (43 text pointers, calendar type, reference count, LCID), then the text itself.
-inline uint32_t gettnames_route(Guest& g, e2::State& st) {
+inline uint32_t gettnames_route(Guest& g, e2::State& st, Cached& cache) {
+    if (cached_valid(g, cache)) return cache.at;
     constexpr uint32_t kWords = 46u, kTexts = 43u;
     std::vector<std::string> text;
     for (const char* s : kDayAbbr) text.push_back(s);
@@ -536,6 +560,8 @@ inline uint32_t gettnames_route(Guest& g, e2::State& st) {
     e2::put32(image, 4u * kTexts, 1u);          // calendar type: Gregorian
     e2::put32(image, 4u * (kTexts + 2u), 0x409u);  // LCID
     g.mem.write_bytes(block, image.data(), total);
+    cache.at = block;
+    cache.image = std::move(image);
     return block;
 }
 
@@ -801,7 +827,7 @@ inline uint32_t wcschr_route(Guest& g, e2::State& st, Cpu& c, bool last) {
 
 inline uint32_t wcscmp_route(Guest& g, e2::State& st, Cpu& c) {
     std::u16string a, b;
-    if (!wide_arg(g, st, c.arg(0), a) || !wide_arg(g, st, c.arg(1), b)) return 0u;
+    if (!wide_arg(g, st, c.arg(0), a) || !wide_arg(g, st, c.arg(1), b)) return e2::kFail;  // -1, never "equal"
     for (size_t i = 0; i <= std::min(a.size(), b.size()); ++i) {
         const uint32_t x = i < a.size() ? static_cast<uint32_t>(a[i]) : 0u, y = i < b.size() ? static_cast<uint32_t>(b[i]) : 0u;
         if (x != y) return x < y ? e2::kFail : 1u;
@@ -848,6 +874,7 @@ inline uint32_t open_osfhandle_route(Guest& g, e2::State& st, Cpu& c) {
     entry.write = true;
     entry.append = (flags & 0x8u) != 0u;
     st.fds[fd] = std::move(entry);
+    g.file_handles.erase(handle);  // the descriptor is now the sole owner: a later CloseHandle cannot close it twice
     return fd;
 }
 
@@ -953,9 +980,9 @@ inline Report register_routes(Guest& g) {
     route("_wutime", 2, [&g, st](Cpu& c) -> uint32_t { return wutime_route(g, *st, c); });
 
     // locale, time, and string and CRT utilities (23)
-    route("_Getdays", 0, [&g, st](Cpu&) -> uint32_t { return names_route(g, *st, true); });
-    route("_Getmonths", 0, [&g, st](Cpu&) -> uint32_t { return names_route(g, *st, false); });
-    route("_Gettnames", 0, [&g, st](Cpu&) -> uint32_t { return gettnames_route(g, *st); });
+    route("_Getdays", 0, [&g, st, local](Cpu&) -> uint32_t { return names_route(g, *st, local->days, true); });
+    route("_Getmonths", 0, [&g, st, local](Cpu&) -> uint32_t { return names_route(g, *st, local->months, false); });
+    route("_Gettnames", 0, [&g, st, local](Cpu&) -> uint32_t { return gettnames_route(g, *st, local->tnames); });
     route("_Strftime", 5, [&g, st](Cpu& c) -> uint32_t { return strftime_route(g, *st, c); });
     route("__crtCompareStringA", 7, [&g, st](Cpu& c) -> uint32_t { return crt_compare_route(g, *st, c); });
     route("__crtLCMapStringA", 8, [&g, st](Cpu& c) -> uint32_t { return crt_lcmap_route(g, *st, c); });
@@ -1003,7 +1030,7 @@ inline Report register_routes(Guest& g) {
         g.reg.add_data(kDll, name, slot);
         ++report.added;
     };
-    data_cell("_osver", 0u);
+    data_cell("_osver", 0x4A65u);  // HIWORD(GetVersion()) of the guest: build 19045, like _winmajor 10
     data_cell("_winmajor", 10u);
     return report;
 }

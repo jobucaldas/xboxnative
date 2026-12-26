@@ -72,7 +72,7 @@ struct FakeFs {
     std::vector<std::string> guard_log;
     bool allow = true;
     std::string deny_prefix;  // when set, the guard also refuses absolute paths under it (compared in lower case)
-    int host_calls = 0, mutations = 0;
+    int host_calls = 0, mutations = 0, closes = 0, failed_closes = 0;
 
     static std::string lower(std::string s) { for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch))); return s; }
     std::string full(std::string p) const {
@@ -202,7 +202,7 @@ struct FakeFs {
             return;
         }
         case K::Close:
-            if (open_files.erase(q.handle)) ok(); else err(6);
+            if (open_files.erase(q.handle)) { ++closes; ok(); } else { ++failed_closes; err(6); }
             return;
         case K::SeekEx: {
             if (!open_files.count(q.handle)) { err(6); return; }
@@ -417,7 +417,10 @@ static void test_registration() {
 
     // The data cells are writable guest dwords with their initial values.
     const uint32_t winmajor = e.reg.data.at({"msvcrt.dll", "_winmajor"}), osver = e.reg.data.at({"msvcrt.dll", "_osver"});
-    CHECK(winmajor != osver && e.mem.r32(winmajor) == 10u && e.mem.r32(osver) == 0u);
+    CHECK(winmajor != osver && e.mem.r32(winmajor) == 10u && e.mem.r32(osver) == 0x4A65u);
+    // _osver and _winmajor agree with GetVersion(): major in the low byte, build in the high word.
+    const uint32_t version = e.reg.map.at({"kernel32.dll", "getversion"}).fn(*e.cpu);
+    CHECK((version & 0xffu) == e.mem.r32(winmajor) && (version >> 16) == e.mem.r32(osver));
     e.mem.w32(winmajor, 6u);
     CHECK(e.mem.r32(winmajor) == 6u);
 
@@ -1080,7 +1083,19 @@ static void test_locale_time(Env& e) {
     CHECK(get_c(e, e.mem.r32(t + 4u * 40u)) == "MM/dd/yy" && get_c(e, e.mem.r32(t + 4u * 41u)) == "dddd, MMMM dd, yyyy");
     CHECK(get_c(e, e.mem.r32(t + 4u * 42u)) == "HH:mm:ss");
     CHECK(e.mem.r32(t + 4u * 43u) == 1u && e.mem.r32(t + 4u * 44u) == 0u && e.mem.r32(t + 4u * 45u) == 0x409u);
-    CHECK(call(e, "_Gettnames") != t);
+    // Repeated calls return the same blocks, so the guest heap does not grow.
+    for (int i = 0; i < 5; ++i) {
+        CHECK(call(e, "_Getdays") == d && call(e, "_Getmonths") == m && call(e, "_Gettnames") == t);
+    }
+    CHECK(d != m && m != t && d != t);
+    // A block the guest freed (the real CRT returns malloc blocks) is rebuilt, never handed out dangling.
+    e.guest->heap.release(d);
+    const uint32_t d2 = call(e, "_Getdays");
+    CHECK(d2 != 0u && get_c(e, d2) == days && e.guest->heap.size_of(d2) != 0u && call(e, "_Getdays") == d2);
+    // Overwritten contents are not trusted either.
+    e.mem.w8(t, 'X');
+    const uint32_t t2 = call(e, "_Gettnames");
+    CHECK(t2 != 0u && t2 != t && get_c(e, e.mem.r32(t2)) == "Sun" && call(e, "_Gettnames") == t2);
 
     // _Strftime: 2001-09-09 01:46:40, a Sunday, day 251 of the year.
     put_tm(e, kTm, 40, 46, 1, 9, 8, 101, 0, 251);
@@ -1375,9 +1390,13 @@ static void test_wcs(Env& e) {
     CHECK(cmp(u"\uffff", u"a") == 1 && cmp(u"a", u"\uffff") == -1);
     CHECK(cmp(u"", u"a") == -1 && cmp(u"a", u"") == 1);
     clear_err(e);
-    CHECK(call(e, "wcscmp", Args().u(0).u(kB)) == 0u && err(e) == kEinval);
+    CHECK(call(e, "wcscmp", Args().u(0).u(kB)) == kFail && err(e) == kEinval);  // -1, not "equal"
     clear_err(e);
-    CHECK(call(e, "wcscmp", Args().u(kA).u(kUnmapped)) == 0u && err(e) == kEinval);
+    CHECK(call(e, "wcscmp", Args().u(kA).u(kUnmapped)) == kFail && err(e) == kEinval);
+    clear_err(e);
+    CHECK(call(e, "wcscmp", Args().u(0).u(0)) == kFail && err(e) == kEinval);
+    clear_err(e);
+    CHECK(call(e, "wcscmp", Args().u(kUnmapped).u(kB)) == kFail && err(e) == kEinval);
 
     // wcstombs in the C locale
     put_w(e, kA, u"hello");
@@ -1474,16 +1493,45 @@ static void test_osfhandle(Env& e) {
     const uint32_t handle = e.guest->add_file_handle(q.value);
     const uint32_t fd = call(e, "_open_osfhandle", Args().u(handle).u(0x8000));
     CHECK(fd >= 3u && fd != kFail);
+    CHECK(e.guest->file_handles.count(handle) == 0);  // the descriptor is the sole owner
     const auto got = msvcrt_ext2_read(*e.guest, *e.cpu, s32(fd), kOut, 5);
     CHECK(got.has_value() && *got == 5 && std::memcmp(e.mem.read_bytes(kOut, 5).data(), "hello", 5) == 0);
     clear_err(e);
-    CHECK(call(e, "_open_osfhandle", Args().u(handle).u(0x8000)) == kFail && err(e) == kEinval);  // already owned
+    CHECK(call(e, "_open_osfhandle", Args().u(handle).u(0x8000)) == kFail && err(e) == kEbadf);  // no longer a guest handle
     clear_err(e);
     CHECK(call(e, "_open_osfhandle", Args().u(0x1234).u(0x8000)) == kFail && err(e) == kEbadf);
     const uint32_t other = e.guest->add_file_handle(0x9999);
     clear_err(e);
     CHECK(call(e, "_open_osfhandle", Args().u(other).u(0x1)) == kFail && err(e) == kEinval);  // bad flags
+    CHECK(e.fs.closes == 0);
     CHECK(msvcrt_ext2_close(*e.guest, *e.cpu, s32(fd)).value_or(-9) == 0 && e.fs.open_files.empty());
+    CHECK(e.fs.closes == 1 && e.fs.failed_closes == 0);
+    // _close then CloseHandle on the old value: the host handle is closed once, CloseHandle makes no host call.
+    const int calls = e.fs.host_calls;
+    auto close_handle = e.reg.map.find({"kernel32.dll", Registry::key_sym("CloseHandle")});
+    CHECK(close_handle != e.reg.map.end());
+    if (close_handle != e.reg.map.end()) {
+        e.mem.w32(e.cpu->reg[ESP] + 4u, handle);
+        CHECK(close_handle->second.fn(*e.cpu) == 1u);
+    }
+    CHECK(e.fs.host_calls == calls && e.fs.closes == 1 && e.fs.failed_closes == 0);
+    // CloseHandle first: it must not close the host handle the descriptor still uses.
+    Host::FileCall again{Host::FileCall::Kind::CreateA};
+    again.path_a = "a.txt";
+    again.args[2] = 3u;
+    e.fs.call(again);
+    const uint32_t second = e.guest->add_file_handle(again.value);
+    const uint32_t second_fd = call(e, "_open_osfhandle", Args().u(second).u(0x8000));
+    CHECK(second_fd != kFail);
+    if (close_handle != e.reg.map.end()) {
+        e.mem.w32(e.cpu->reg[ESP] + 4u, second);
+        CHECK(close_handle->second.fn(*e.cpu) == 1u);
+    }
+    CHECK(e.fs.closes == 1 && e.fs.failed_closes == 0 && e.fs.open_files.count(again.value) == 1);
+    const auto reread = msvcrt_ext2_read(*e.guest, *e.cpu, s32(second_fd), kOut, 5);
+    CHECK(reread.has_value() && *reread == 5);
+    CHECK(msvcrt_ext2_close(*e.guest, *e.cpu, s32(second_fd)).value_or(-9) == 0);
+    CHECK(e.fs.closes == 2 && e.fs.failed_closes == 0);
     // Fill the table, the next call fails with EMFILE, and every descriptor can be released.
     std::vector<uint32_t> fds;
     for (uint32_t i = 0; i < 40u; ++i) {
