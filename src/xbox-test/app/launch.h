@@ -16,6 +16,7 @@
 #include "x86_host.h"
 #include "x86_route.h"
 #include "installs.h"
+#include "steam_interfaces_txt.h"
 
 struct LaunchState {
     std::atomic<int> phase{0};          // 0 never, 1 starting, 2 finished, 3 guest running
@@ -401,6 +402,8 @@ static bool stage_steam_provider(uint32_t appid,const std::wstring& exePath) {
         std::to_string(session->steamid)+"\nlanguage=english\n[user::saves]\nlocal_save_path=./saves\n");
     // No LAN/peer networking yet: achievements and cloud saves sync through the launcher.
     write_text(dir+L"\\steam_settings\\configs.main.ini","[main::connectivity]\ndisable_networking=1\n");
+    // The interface versions the game names in its own DLL (issue #532).
+    steam_interfaces_txt::write_from_dll_if_missing(std::filesystem::path(exePath).parent_path()/L"steam_api64.dll",dir+L"\\steam_settings");
     char line[200];
     if(wrapped) {
         play_runtime::set_steam_client(target,valve);play_runtime::set_app_ticket(ticket);
@@ -436,6 +439,8 @@ static bool stage_steam_provider_x86(uint32_t appid,const std::wstring& exePath)
         write_text(dir+L"\\steam_settings\\configs.user.ini","[user::general]\naccount_name=Player\naccount_steamid="+
             std::to_string(session->steamid)+"\nlanguage=english\n[user::saves]\nlocal_save_path=./saves\n");
         write_text(dir+L"\\steam_settings\\configs.main.ini","[main::connectivity]\ndisable_networking=1\n");
+        // The interface versions the game names in its own DLL (issue #532).
+        steam_interfaces_txt::write_from_dll_if_missing(std::filesystem::path(exePath).parent_path()/L"steam_api.dll",dir+L"\\steam_settings");
         if(wrapped)x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(target));
         // The staged DLL's own module path is where gbe reads steam_settings (the dll_source serves the same name).
         x86::set_staged_module_path(wrapped?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));

@@ -25,6 +25,9 @@ static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& provider
     const std::wstring target=candidate+(steamstub?L"\\steamclient.dll":L"\\steam_api.dll");
     if(GetFileAttributesW(target.c_str())==INVALID_FILE_ATTRIBUTES)return false;
     providerDir=candidate;
+    // The game's own steam_api.dll names the interface versions it wants (issue #532).
+    wchar_t gameRoot[32768];DWORD gameLen=GetEnvironmentVariableW(L"PRUN_GAME_ROOT",gameRoot,32768);
+    if(gameLen&&gameLen<32768)steam_interfaces_txt::write_from_dll_if_missing(std::filesystem::path(std::wstring(gameRoot,gameLen))/L"steam_api.dll",std::filesystem::path(candidate)/L"steam_settings");
     if(steamstub)x86::set_steam_client_registry(22202u,play_runtime::narrow(target));
     x86::set_staged_module_path(steamstub?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
     lp_sink("PRUN PE32 off-device Steam provider staged (fixture account)");
