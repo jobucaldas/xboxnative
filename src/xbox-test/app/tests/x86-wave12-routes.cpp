@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the Sweep #12 routes (x86_wave12_routes.h). The 99 names must be bound by register_wave12_routes() with
-// their slot counts and calling conventions, and a name bound earlier is kept. A second call changes nothing, and Guest::register_all()
-// binds none of the 99 names, so every name is new. Each route runs with a sentinel just past its arguments and is checked against its
+// Offline contract test for the Sweep #12 routes (x86_wave12_routes.h). The 99 names must be bound by Guest::register_all() and
+// by standalone register_wave12_routes() with their slot counts and calling conventions, and a name bound earlier is kept. A second
+// call changes nothing. Each route runs with a sentinel just past its arguments and is checked against its
 // result, its last error, the output it writes or the forward target it calls. Forward targets are recording stubs, so no file, window,
 // clipboard, socket or shutdown is touched.
 #include <algorithm>
@@ -211,7 +211,7 @@ static void check_table(Registry& reg, const char* label) {
 }
 
 int main() {
-    // ---- register_all binds none of the 99 names, so the wave 12 call adds all of them, and a second call adds none ----
+    // ---- register_all already wires all 99 names and shell32.dll!#74, so a second wave 12 call adds nothing ----
     {
         Memory mem;
         mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X);
@@ -223,11 +223,9 @@ int main() {
         guest.cur_teb = 0x1000;
         guest.register_all();
         const size_t before = reg.map.size();
-        register_wave12_routes(guest);
-        CHECK(reg.map.size() == before + 99u);
         check_table(reg, "register_all");
         register_wave12_routes(guest);
-        CHECK(reg.map.size() == before + 99u);
+        CHECK(reg.map.size() == before);
         const std::pair<std::string, uint16_t> ordinal_key("shell32.dll", 74u);
         CHECK(reg.ordinals.count(ordinal_key) == 1u);
         CHECK(reg.ordinals[ordinal_key] == Registry::key_sym("SHCreateStdEnumFmtEtc"));

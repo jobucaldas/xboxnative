@@ -43,6 +43,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+// Delay x86_wave12_routes.h until namespace x86::wave11 below is defined.
+#define X86_DELAY_WAVE12_INCLUDE
 #include "x86_guest.h"
 
 namespace x86 {
@@ -994,3 +996,8 @@ inline void register_wave11_routes(Guest& g) {
 }
 
 }  // namespace x86
+
+#ifdef X86_DELAY_WAVE12_INCLUDE
+#undef X86_DELAY_WAVE12_INCLUDE
+#include "x86_wave12_routes.h"
+#endif

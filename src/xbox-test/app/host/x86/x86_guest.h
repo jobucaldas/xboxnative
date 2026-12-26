@@ -2213,6 +2213,7 @@ inline void register_ddraw_routes(Guest& g);  // x86_ddraw.h
 inline void register_wave10_routes(Guest& g);  // x86_wave10_routes.h
 inline void register_wave11_routes(Guest& g);  // x86_wave11_routes.h
 inline void register_steam2_routes(Guest& g);  // x86_steam2_routes.h
+inline void register_wave12_routes(Guest& g);  // x86_wave12_routes.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -6407,6 +6408,7 @@ inline void Guest::register_all() {
     register_wave10_routes(*this);
     register_wave11_routes(*this);
     register_steam2_routes(*this);
+    register_wave12_routes(*this);
     register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
 }
 
@@ -6429,6 +6431,9 @@ inline void Guest::register_all() {
 #include "x86_wave10_routes.h"
 #include "x86_wave11_routes.h"
 #include "x86_steam2_routes.h"
+#ifndef X86_DELAY_WAVE12_INCLUDE
+#include "x86_wave12_routes.h"
+#endif
 #include "x86_ddraw.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"

@@ -729,6 +729,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wave11-routes.sh
       - name: "x86 owner-gated Steam2 routes and D3D9 trace helper"
         run: bash src/xbox-test/app/tests/x86-steam2-routes.sh
+      - name: "x86 Win32 wave 12 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave12-routes.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.
