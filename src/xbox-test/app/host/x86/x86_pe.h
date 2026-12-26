@@ -61,7 +61,11 @@ struct Image {
         bool present = false;
         uint32_t start = 0, end = 0, index_ptr = 0, callbacks = 0, zero_fill = 0;
     } tls;
-    bool is_dll = false;
+    bool is_dll = false;  // IMAGE_FILE_DLL in the file header: only such an image has a DllMain to call
+    // FirstThunk entries as the file held them, keyed by their RVA, for import
+    // descriptors with OriginalFirstThunk == 0. load_pe32 overwrites those slots
+    // with thunk stubs, and load_dll's guest-DLL rebind still needs the names.
+    std::map<uint32_t, uint32_t> unbound_thunks;
     // Export table of a mapped image (guest addresses): name/ordinal -> RVA.
     // Filled from the PE's export directory so GetProcAddress can serve guest
     // modules without a second copy of the file.
@@ -148,6 +152,7 @@ inline Image load_pe32(Memory& mem, ThunkTable& table, const Registry& reg, cons
     uint32_t preferred = u32(file, opt + 28);
     wxl::Pe32 pe; pe.map(file, load_base ? load_base : preferred);
     Image img; img.base = pe.logical; img.size = uint32_t(pe.bytes.size()); img.entry_rva = pe.entry; img.entry = pe.logical + pe.entry; img.relocations = pe.relocations;
+    img.is_dll = (u32(file, nt + 22, 2) & 0x2000u) != 0;  // IMAGE_FILE_DLL
     if(optional_size>=80){img.stack_reserve=u32(file,opt+72);img.stack_commit=u32(file,opt+76);}
     // Sections: headers R; each section gets its own page protections.
     mem.map(img.base, img.size, PROT_R | PROT_W);
@@ -158,9 +163,10 @@ inline Image load_pe32(Memory& mem, ThunkTable& table, const Registry& reg, cons
         uint32_t name = u32(pe.bytes, d + 12);
         if (!name) break;
         std::string dll = pe.string(name); for (auto& c : dll) if (c >= 'A' && c <= 'Z') c += 32;
-        size_t src = u32(pe.bytes, d), dst = u32(pe.bytes, d + 16); if (!src) src = dst;
+        size_t src = u32(pe.bytes, d), dst = u32(pe.bytes, d + 16); const bool snapshot = !src; if (!src) src = dst;
         for (unsigned j = 0;; ++j) {
             uint32_t t = u32(pe.bytes, src + size_t(j) * 4); if (!t) break;
+            if (snapshot) img.unbound_thunks[uint32_t(dst + size_t(j) * 4)] = t;  // the bind below overwrites this slot
             const bool by_ordinal = (t & 0x80000000u) != 0;
             const uint16_t ordinal = uint16_t(t & 65535);
             std::string sym = by_ordinal ? "#" + std::to_string(ordinal) : pe.string(t + 2);
@@ -509,7 +515,6 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
     }
     try {
     Image img = load_pe32(mem, table, reg, file, load_base);
-    img.is_dll = true;
     // Export and import RVAs index the mapped image, not the raw file, so
     // both walks below read the flat image load_pe32 produced (relocated,
     // RVA == index), copied back out of guest memory.
@@ -564,9 +569,14 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
         // load_pe32 already applied section protections, so the IAT pages are
         // read-only now; they go writable for the rebind and back afterwards
         // (the IAT is data a guest must not write, as Windows maps it).
-        size_t src = u32(flat, d), dst = u32(flat, d + 16); if (!src) src = dst;
+        // With OriginalFirstThunk == 0 the names lived in FirstThunk, which load_pe32
+        // already overwrote with thunk stubs: read them from its snapshot instead.
+        size_t src = u32(flat, d), dst = u32(flat, d + 16); const bool snapshot = !src; if (!src) src = dst;
         for (unsigned j = 0;; ++j) {
-            uint32_t t = u32(flat, src + size_t(j) * 4); if (!t) break;
+            uint32_t t;
+            if (snapshot) { auto o = img.unbound_thunks.find(uint32_t(dst + size_t(j) * 4)); t = o == img.unbound_thunks.end() ? 0 : o->second; }
+            else t = u32(flat, src + size_t(j) * 4);
+            if (!t) break;
             uint32_t addr = 0;
             std::string label = dll + "!" + (t & 0x80000000u ? "#" + std::to_string(t & 65535) : pe_str(flat, t + 2));
             if (t & 0x80000000u) {
@@ -628,6 +638,22 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
         } else if (self) loaded.erase(module_name);
         throw;
     }
+}
+// LOAD_LIBRARY_AS_DATAFILE / AS_IMAGE_RESOURCE view: the sections laid out as an
+// image (resource lookups walk it by RVA), read-only, at a free base in the DLL
+// arena. No relocation, no imports, no TLS and no entry point; the caller keeps
+// it out of the module tables, as the Windows loader does for such a view.
+inline Dll load_dll_data(Memory& mem, const std::vector<uint8_t>& file) {
+    wxl::Pe32 pe; pe.map(file, u32(file, u32(file, 0x3c) + 24 + 28));  // at the preferred base: nothing relocates
+    const uint32_t size = uint32_t(pe.bytes.size());
+    uint32_t base = 0x38000000u;
+    while (base < 0x60000000u && !mem.free_range(base, size)) base += 0x1000000u;
+    if (base >= 0x60000000u) throw std::runtime_error("DLL data view: no free base");
+    mem.map(base, size, PROT_R | PROT_W);
+    mem.write_bytes(base, pe.bytes.data(), size);
+    mem.protect(base, size, PROT_R);
+    Dll view; view.image.base = base; view.image.size = size; view.map_index = next_map_index();
+    return view;
 }
 // Thunk page (read+execute, never fetched through the interpreter), stack, TEB32, PEB32.
 // Mapping the page fixes the table's capacity: the process-return sentinel is

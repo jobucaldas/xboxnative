@@ -137,6 +137,7 @@ struct Memory {
     // so a later load may reuse the range as zero-filled memory.
     void unmap(uint32_t addr, uint32_t size) {
         uint64_t end = (uint64_t(addr) + size + PAGE - 1) & ~uint64_t(PAGE - 1);
+        if (end > ADDRESS_SPACE_SIZE) throw std::runtime_error("x86 unmap: beyond 4 GiB");
         uint32_t first = addr & ~(PAGE - 1);
         for (uint64_t a = first; a < end;) {
             if (!page[a >> 12]) { a += PAGE; continue; }
@@ -193,11 +194,11 @@ struct Memory {
         if (n > 1 && (a & (PAGE - 1)) + n <= PAGE) {
             uint8_t* p = at(a, PROT_W, FaultKind::AccessViolation);
             touch(a, n);
-            for (unsigned i = 0; i < n; ++i) p[i] = uint8_t(v >> (8 * i));
+            for (unsigned i = 0; i < n; ++i) p[i] = uint8_t(uint64_t(v) >> (8 * i));  // n may be 8 (FPU env zeros): no 32-bit shift
             return;
         }
         for (unsigned i = 0; i < n; ++i) at(a + i, PROT_W, FaultKind::AccessViolation);
-        for (unsigned i = 0; i < n; ++i) w8(a + i, uint8_t(v >> (8 * i)));
+        for (unsigned i = 0; i < n; ++i) w8(a + i, uint8_t(uint64_t(v) >> (8 * i)));
     }
     bool range_accessible(uint32_t addr, uint32_t size, uint8_t need) const {
         uint64_t end = uint64_t(addr) + size;

@@ -63,6 +63,7 @@ jobs:
           bash src/xbox-test/app/tests/steam-app-ticket.sh
           bash src/xbox-test/app/tests/steam-client-package.sh
           bash src/xbox-test/app/tests/steam-token-store.sh
+          bash src/xbox-test/app/tests/steam-interfaces-txt.sh
           bash src/xbox-test/app/tests/steam-genuine.sh
           bash src/xbox-test/app/tests/launch-report.sh
           bash src/xbox-test/app/tests/redact.sh
@@ -558,6 +559,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-dbt.sh
       - name: x86 PE32 lifecycle diagnostics (milestones, heartbeat; ASan and UBSan)
         run: bash src/xbox-test/app/tests/x86-heartbeat.sh
+      - name: x86 PE32 thunk stub labels (fault, stack and recent ring; ASan and UBSan)
+        run: bash src/xbox-test/app/tests/x86-thunk-labels.sh
       - name: "Play import gap summary fixture (x64 and x86)"
         run: bash src/xbox-test/app/tests/gap-summary.sh
       - name: "x86 guest surface (mingw CRT program through the interpreter: printf, heap, TLS, VirtualAlloc)"
@@ -636,6 +639,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-dx-dsound-routes.sh
       - name: "x86 x3daudio1_7, mfplat and physxloader route contracts"
         run: bash src/xbox-test/app/tests/x86-x3daudio.sh
+      - name: "x86 XACT 3.7 engine activation (CoCreateInstance, IXACT3Engine vtable, clean bank and wave failure)"
+        run: bash src/xbox-test/app/tests/x86-xact.sh
       - name: "x86 Castle Crashers, GTA IV, and Qt5 system route contracts"
         run: bash src/xbox-test/app/tests/x86-castle-routes.sh
       - name: "x86 multi-game gdi32, advapi32 and ws2_32 tail route contracts"
@@ -668,8 +673,12 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-seh-raise.sh
       - name: "x86 SEH unwind through nested dispatches and host callbacks"
         run: bash src/xbox-test/app/tests/x86-seh-unwind.sh
+      - name: "x86 DIB depths and PE32 diagnostic logging (ASan and UBSan)"
+        run: bash src/xbox-test/app/tests/x86-dib-diag.sh
       - name: "x86 recursive LoadLibrary DllMain order and msvcrt locale data"
         run: bash src/xbox-test/app/tests/x86-dyn-dllmain.sh
+      - name: "x86 loader data-file views, EXE TLS slot 0 and OFT-less imports"
+        run: bash src/xbox-test/app/tests/x86-loader-tls.sh
       - name: "x86 cooperative worker waits, MsgWait heartbeat and watchdog"
         run: bash src/xbox-test/app/tests/x86-coop-wait.sh
       - name: "x86 Win32 extension route contracts"
@@ -678,6 +687,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-msvcrt-ext2.sh
       - name: "x86 DBT page index, VirtualProtect and watchdog guards"
         run: bash src/xbox-test/app/tests/x86-perf-guards.sh
+      - name: "x86 VirtualAlloc granularity, release, decommit and re-reserve"
+        run: bash src/xbox-test/app/tests/x86-virtual-alloc.sh
       - name: "x86 Win32 wave 6 route contracts"
         run: bash src/xbox-test/app/tests/x86-wave6-routes.sh
       - name: "x86 GDI+, WinMM and MSACM32 route contracts"

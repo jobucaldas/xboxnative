@@ -2747,6 +2747,8 @@ static void runImpl() {
     state->event("SetCurrentDirectoryW guest root");
     if(!setDir || !setDir(state->cwd.c_str())) {state->event("SetCurrentDirectoryW failed error="+std::to_string(GetLastError()));return;}
     if(state->log) for(const auto& line:mlp::launch_gap.report(state->exe->key,"x64").lines) state->log(line.c_str());
+    // Refuse an entry that would jump to base+0 before any guest initialization runs.
+    if(auto why=wxl::pe_layout::exeEntryError(state->exe->image.dll,state->exe->image.entry); !why.empty()) {state->setFailureReason(why);return;}
     if(!initializePending()) return;
     char entry[128];snprintf(entry,sizeof entry,"EXE entry %s+0x%lx",state->exe->key.c_str(),state->exe->image.entry);state->event(entry);state->executed=true;
     state->code=((DWORD(WINAPI*)())(state->exe->image.base+state->exe->image.entry))();

@@ -16,6 +16,7 @@
 #include "x86_host.h"
 #include "x86_route.h"
 #include "installs.h"
+#include "steam_interfaces_txt.h"
 
 struct LaunchState {
     std::atomic<int> phase{0};          // 0 never, 1 starting, 2 finished, 3 guest running
@@ -366,7 +367,7 @@ static bool genuine_steam_call(const std::wstring& dll,const std::string& token,
 static bool genuine_steam_opt_in() {
     std::string text;return read_file_s(g_dir+L"\\genuinesteam.txt",text)&&steam_genuine::opt_in(text);
 }
-static bool stage_steam_provider(uint32_t appid,const std::wstring& exePath) {
+static bool stage_steam_provider(uint32_t appid,const std::wstring& exePath,const std::wstring& gameRoot) {
     wchar_t exe[2048];DWORD n=GetModuleFileNameW(nullptr,exe,2048);
     if(!n||n>=2048)return false;
     std::wstring package(exe,n);package.resize(package.find_last_of(L"\\/")+1);
@@ -401,6 +402,8 @@ static bool stage_steam_provider(uint32_t appid,const std::wstring& exePath) {
         std::to_string(session->steamid)+"\nlanguage=english\n[user::saves]\nlocal_save_path=./saves\n");
     // No LAN/peer networking yet: achievements and cloud saves sync through the launcher.
     write_text(dir+L"\\steam_settings\\configs.main.ini","[main::connectivity]\ndisable_networking=1\n");
+    // The interface versions the game names in its own DLL: beside the exe first, then the game root (issue #532).
+    steam_interfaces_txt::write_from_folders_if_missing({std::filesystem::path(exePath).parent_path(),std::filesystem::path(gameRoot)},L"steam_api64.dll",dir+L"\\steam_settings");
     char line[200];
     if(wrapped) {
         play_runtime::set_steam_client(target,valve);play_runtime::set_app_ticket(ticket);
@@ -414,7 +417,7 @@ static bool stage_steam_provider(uint32_t appid,const std::wstring& exePath) {
     return true;
 }
 static std::wstring provider_dir(uint32_t appid);
-static bool stage_steam_provider_x86(uint32_t appid,const std::wstring& exePath) {
+static bool stage_steam_provider_x86(uint32_t appid,const std::wstring& exePath,const std::wstring& gameRoot) {
     auto session=user_session();
     const bool signedIn=session&&!session->anon&&session->steamid;
     std::string ticket; bool ownershipPassed=false;
@@ -436,6 +439,8 @@ static bool stage_steam_provider_x86(uint32_t appid,const std::wstring& exePath)
         write_text(dir+L"\\steam_settings\\configs.user.ini","[user::general]\naccount_name=Player\naccount_steamid="+
             std::to_string(session->steamid)+"\nlanguage=english\n[user::saves]\nlocal_save_path=./saves\n");
         write_text(dir+L"\\steam_settings\\configs.main.ini","[main::connectivity]\ndisable_networking=1\n");
+        // The interface versions the game names in its own DLL: beside the exe first, then the game root (issue #532).
+        steam_interfaces_txt::write_from_folders_if_missing({std::filesystem::path(exePath).parent_path(),std::filesystem::path(gameRoot)},L"steam_api.dll",dir+L"\\steam_settings");
         if(wrapped)x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(target));
         // The staged DLL's own module path is where gbe reads steam_settings (the dll_source serves the same name).
         x86::set_staged_module_path(wrapped?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
@@ -1257,7 +1262,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
     regb::init(g_dir,lp_sink); // guest registry (PlayerPrefs) for the PE32 route too: LocalState\registry.sqlite
     x86::set_steam_client_registry(0,"");x86::clear_staged_module_paths();
     const bool steamstub=steamstub_wrapped(path);
-    bool steamProvider=stage_steam_provider_x86(c.appid,path);
+    bool steamProvider=stage_steam_provider_x86(c.appid,path,c.root);
     std::wstring providerDir=provider_dir(c.appid);
     bool offdeviceProvider=false;
 #ifdef PLAY_RUNNER_OFFDEVICE_X86_STEAM
@@ -1427,7 +1432,7 @@ static void lp_run_impl(LpCtx& c) {
                                    [](HMODULE h,const char* name,WORD ordinal){return donor_pe::from_handle(h,name,ordinal);});
     if(!user32_core::test(lp_sink)) {c.failName="u32c-test.exe";lp_sink("U32C FAIL regression PE; no game code executed");return;}
     regb::init(g_dir,lp_sink); // guest registry (PlayerPrefs): LocalState\registry.sqlite
-    const bool steamProvider=stage_steam_provider(c.appid,exeDir+L"\\"+exe);
+    const bool steamProvider=stage_steam_provider(c.appid,exeDir+L"\\"+exe,c.root);
     if(steamProvider) {
         try{cloud_sync(c.appid,c.root,false,0);}catch(...){lp_sink("STEAM cloud download: exception");}
         try{achievements_sync(c.appid,false);}catch(...){lp_sink("STEAM achievements: exception");}

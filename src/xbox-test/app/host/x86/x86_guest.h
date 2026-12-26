@@ -40,6 +40,7 @@
 #include "x86_d3d11.h"
 #include "x86_dsound.h"
 #include "x86_x3daudio.h"
+#include "x86_xact.h"
 #include "x86_gdi_advapi_ws2.h"
 namespace x86 {
 // Loaded guest DLLs, shared between the loader and the Guest surface. Kept in
@@ -246,8 +247,49 @@ struct Guest {
     unsigned heap_serial = 0;
     std::map<uint32_t, uint32_t> heap_handles;  // handle -> arena base
     std::map<uint32_t, uint32_t> critical_section_debug;  // RTL_CRITICAL_SECTION -> debug record
-    std::map<uint32_t, uint32_t> virtual_alloc; // guest addr -> size
-    uint32_t virtual_top = 0x60000000u;  // above the DLL relocation arena (0x38000000-0x60000000)
+    std::map<uint32_t, uint32_t> virtual_alloc; // allocation base -> reserved size; mapped pages inside it are the committed ones
+    // Lowest address the NULL-address VirtualAlloc search starts from: above the DLL relocation arena
+    // (0x38000000-0x60000000), lowered when a region is released so its range is reused.
+    uint32_t virtual_top = 0x60000000u;
+    // Windows reserves in 64 KiB units: a region owns its pages and the tail up to the next 64 KiB boundary.
+    static uint64_t virtual_span_end(uint32_t base, uint32_t size) { return (uint64_t(base) + size + 0xffffu) & ~uint64_t(0xffffu); }
+    // A search hint is always 64 KiB aligned and never below the arena: a region reserved below it (an explicit
+    // low address) must not drag the NULL search into the DLL relocation arena.
+    static uint32_t virtual_hint(uint64_t addr) {
+        return uint32_t(std::min<uint64_t>(std::max<uint64_t>((addr + 0xffffu) & ~uint64_t(0xffffu), 0x60000000u), 0xffff0000u));
+    }
+    std::map<uint32_t, uint32_t>::iterator virtual_region_at(uint32_t addr) {
+        auto it = virtual_alloc.upper_bound(addr);
+        if (it == virtual_alloc.begin()) return virtual_alloc.end();
+        --it;
+        return uint64_t(addr) < uint64_t(it->first) + it->second ? it : virtual_alloc.end();
+    }
+    // True when [base, base+size) touches no tracked region (tail included) and no mapped page.
+    bool virtual_range_free(uint32_t base, uint32_t size) {
+        if (uint64_t(base) + size > Memory::ADDRESS_SPACE_SIZE) return false;
+        auto next = virtual_alloc.upper_bound(base);
+        if (next != virtual_alloc.begin()) { auto prev = next; --prev; if (virtual_span_end(prev->first, prev->second) > base) return false; }
+        if (next != virtual_alloc.end() && uint64_t(next->first) < uint64_t(base) + size) return false;
+        return mem.free_range(base, size);
+    }
+    // First 64 KiB-aligned range of `size` bytes (page multiple) at or above virtual_top; 0 when none is left.
+    uint32_t virtual_find(uint32_t size) {
+        uint64_t span = (uint64_t(size) + 0xffffu) & ~uint64_t(0xffffu), cand = virtual_hint(virtual_top);
+        for (;;) {
+            if (cand + span > Memory::ADDRESS_SPACE_SIZE) return 0;
+            auto next = virtual_alloc.upper_bound(uint32_t(cand));
+            if (next != virtual_alloc.begin()) {
+                auto prev = next; --prev;
+                uint64_t e = virtual_span_end(prev->first, prev->second);
+                if (e > cand) { cand = e; continue; }
+            }
+            if (next != virtual_alloc.end() && next->first < cand + span) { cand = virtual_span_end(next->first, next->second); continue; }
+            bool hit = false;
+            for (uint64_t a = cand; a < cand + size && !hit; a += Memory::PAGE)
+                if (mem.mapped(uint32_t(a))) { cand = (a + 0x10000u) & ~uint64_t(0xffffu); hit = true; }
+            if (!hit) return uint32_t(cand);
+        }
+    }
     unsigned next_tls = 0, thread_serial = 0;
     uint64_t tls_used = 1;  // TlsAlloc/FlsAlloc slot bitmap; slot 0 reserved (see TlsAlloc)
     std::map<uint32_t, uint32_t> fls_callbacks;  // FLS index -> guest cleanup callback
@@ -308,7 +350,7 @@ struct Guest {
     std::map<int32_t, uint32_t> std_handles{{-10, Host::H_STDIN}, {-11, Host::H_STDOUT}, {-12, Host::H_STDERR}};
     std::map<uint32_t, uint64_t> find_handles;         // guest search handle -> native find HANDLE
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> com_apartments; // guest thread id -> model, init count
-    struct GdiObject { uint32_t kind=0, width=0, height=0, bits=0, bpp=0, color=0; bool top_down=true, stock=false; uint32_t pitch=0;
+    struct GdiObject { uint32_t kind=0, width=0, height=0, bits=0, bpp=0, color=0; bool top_down=true, stock=false; uint32_t pitch=0, masks[3]{0x7c00u,0x03e0u,0x001fu};  // 16bpp BI_BITFIELDS masks (555 unless a DIB says otherwise)
         // Fonts (kind 3) keep the logical LOGFONT fields verbatim; width/height hold the rasterizer cell size.
         int32_t lf_height=0, lf_width=0, escapement=0, orientation=0; uint32_t weight=0, charset=0, out_precision=0, clip_precision=0, quality=0, pitch_family=0;
         bool italic=false, underline=false, strikeout=false; std::u16string face{}; };
@@ -332,6 +374,18 @@ struct Guest {
     // the thunk page is mapped; the loader records them, run_dll_mains
     // dispatches. (Image::entry is already absolute: base + entry RVA.)
     std::map<std::string, uint32_t> dll_entries;
+    // LOAD_LIBRARY_AS_DATAFILE / AS_IMAGE_RESOURCE views by base: never in `dlls`, `modules` or PEB.Ldr.
+    // Their HMODULE is base | 1 (data file) and/or | 2 (image resource); see resource_module.
+    std::map<uint32_t, Dll> data_modules;
+    // A module handle as the resource APIs read it: NULL is the executable, and the low two bits a
+    // data-file view carries are flags, not address (Windows masks them the same way).
+    uint32_t resource_module(uint32_t h) const { return h ? h & ~3u : image_base; }
+    bool resource_module_known(uint32_t base) const {
+        if (!base) return false;
+        if (base == image_base || data_modules.count(base)) return true;
+        for (const auto& dll : dlls) if (dll.second.image.base == base) return true;
+        return false;
+    }
     // The heap arena starts at 0x08000000: above the exe (0x400000) and its
     // stack, below the 0x10000000 base mingw/MSVC give every DLL by default —
     // a DLL at its preferred base and later heap growth must never fight over
@@ -1416,6 +1470,8 @@ struct Guest {
         std::string lower = dll_key(requested);
         if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         if (host.route_trace) host.route_trace("LoadLibrary " + lower);
+        // The running executable is already mapped: answer its base, never map it a second time.
+        if (image_base) { auto exe = modules.find(lower); if (exe != modules.end() && exe->second == image_base) return image_base; }
         auto it = dlls.find(lower);
         // A bare name answers to a loaded nested module of that file name, as on Windows:
         // same base, one more reference, no second read from the host.
@@ -1464,8 +1520,9 @@ struct Guest {
             }
             // AddressOfEntryPoint == 0 means no entry point (a resource-only or
             // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
-            // the decision tests the RVA (Bugbot 4559749424).
-            if (mapped->second.image.entry_rva) dll_entries[name] = mapped->second.image.entry;  // absolute
+            // the decision tests the RVA (Bugbot 4559749424). An image without
+            // IMAGE_FILE_DLL (an executable) has no DllMain, whatever its entry point.
+            if (mapped->second.image.entry_rva && mapped->second.image.is_dll) dll_entries[name] = mapped->second.image.entry;  // absolute
         }
         // The module lists name the new modules before any DllMain runs, so an
         // attach routine that walks PEB.Ldr finds its own module.
@@ -1476,6 +1533,29 @@ struct Guest {
         // each module as it maps it (Bugbot 4559267301).
         if (cpu) { run_new_dll_mains(*cpu); sync_ldr(); }
         return base;
+    }
+    // LoadLibraryEx: the data-file flags (LOAD_LIBRARY_AS_DATAFILE 0x2, AS_IMAGE_RESOURCE 0x20,
+    // AS_DATAFILE_EXCLUSIVE 0x40) map the file for resource lookup only, with no imports bound and no
+    // entry point run. The handle carries base | 1 (data file) and/or | 2 (image resource).
+    uint32_t load_guest_library_ex(Cpu& c, const std::string& requested, uint32_t flags) {
+        if (!(flags & 0x62u)) return load_guest_dll(&c, requested, c.thunks);
+        std::string lower = dll_key(requested);
+        if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
+        if (host.route_trace) host.route_trace("LoadLibraryEx data " + lower);
+        if (image_base) { auto exe = modules.find(lower); if (exe != modules.end() && exe->second == image_base) return image_base; }
+        if (os_served(lower)) return os_module_handle(lower, c.thunks);
+        std::vector<uint8_t> bytes = dll_source ? dll_source(lower) : std::vector<uint8_t>{};
+        if (bytes.empty()) { set_last_error(126); return 0; }
+        Dll view;
+        try { view = load_dll_data(mem, bytes); }
+        catch (const std::exception& e) {
+            set_last_error(std::string(e.what()).find("no free base") != std::string::npos ? 8u : 193u);
+            return 0;
+        }
+        view.host_name = lower;
+        const uint32_t base = view.image.base;
+        data_modules[base] = std::move(view);
+        return base | ((flags & 0x42u) ? 1u : 0u) | ((flags & 0x20u) ? 2u : 0u);
     }
     uint32_t resolve_delay_loaded(Cpu& c) {
         const uint32_t base=c.arg(0), descriptor=c.arg(1), thunk=c.arg(4);
@@ -1549,6 +1629,14 @@ struct Guest {
     }
     bool free_library(Cpu& c, uint32_t h) {
         if (h == image_base) return true;
+        auto view = (h & 3u) ? data_modules.find(h & ~3u) : data_modules.end();  // a data-file handle carries flag bits
+        if (view != data_modules.end()) {
+            for (auto res = resource_handles.begin(); res != resource_handles.end();)
+                res = res->second.module == view->first ? resource_handles.erase(res) : std::next(res);
+            mem.unmap(view->first, view->second.image.size);
+            data_modules.erase(view);
+            return true;
+        }
         for (auto it = dlls.begin(); it != dlls.end(); ++it) if (it->second.image.base == h) {
             if (it->second.refs > 1) { --it->second.refs; sync_ldr(); return true; }
             uint32_t base = it->second.image.base, size = it->second.image.size;
@@ -1867,6 +1955,7 @@ inline void Guest::register_all() {
     };
     register_dsound(reg, host);
     register_x3daudio(reg);
+    xact::register_engine_com(host.com);
     register_ws2(reg, host);
     register_castle_and_sys(*this);
     // GDI handles are guest tokens, never native pointers. DIB pixels live in
@@ -1881,10 +1970,13 @@ inline void Guest::register_all() {
         if(!gdi_objects.count(0x73001007u))gdi_objects[0x73001007u]=GdiObject{4,0,0,0,0,0,true,true};
     };
     auto make_bitmap = [this, gdi_handle](uint32_t w, uint32_t h, uint32_t bpp, bool top_down) -> uint32_t {
-        if (!w || !h || w > 16384 || h > 16384 || bpp != 32 || uint64_t(w) * h * 4 > 0x4000000u) { set_last_error(87); return 0; }
-        uint32_t handle = gdi_handle(), bits = heap.alloc(w * h * 4);
-        std::vector<uint8_t> zero(size_t(w) * h * 4, 0); mem.write_bytes(bits, zero.data(), uint32_t(zero.size()));
-        gdi_objects[handle] = GdiObject{1, w, h, bits, bpp, 0, top_down, false, w * 4}; return handle;
+        // Rows are DWORD aligned, ((w * bpp + 31) / 32) * 4 bytes, as CreateDIBSection and GetObject report them.
+        if (!w || !h || w > 16384 || h > 16384 || !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32)) { set_last_error(87); return 0; }
+        const uint32_t pitch = uint32_t(((uint64_t(w) * bpp + 31) / 32) * 4);
+        if (uint64_t(pitch) * h > 0x4000000u) { set_last_error(87); return 0; }
+        uint32_t handle = gdi_handle(), bits = heap.alloc(pitch * h);
+        std::vector<uint8_t> zero(size_t(pitch) * h, 0); mem.write_bytes(bits, zero.data(), uint32_t(zero.size()));
+        gdi_objects[handle] = GdiObject{1, w, h, bits, bpp, 0, top_down, false, pitch}; return handle;
     };
     reg.add("gdi32.dll", "GetDeviceCaps", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         if(!gdi_dcs.count(c.arg(0))&&!host.dc_handles.count(c.arg(0))){set_last_error(6);return 0;}
@@ -1908,9 +2000,26 @@ inline void Guest::register_all() {
     reg.add("gdi32.dll", "CreateDIBSection", Conv::Stdcall, 6, [this,make_bitmap](Cpu& c) -> uint32_t {
         uint32_t info=c.arg(1); if(!info||c.arg(2)>1||c.arg(4)){set_last_error(c.arg(4)?50:87);return 0;}
         uint32_t w=c.mem.r32(info+4), raw_h=c.mem.r32(info+8), planes=c.mem.r(info+12,2), bpp=c.mem.r(info+14,2), compression=c.mem.r32(info+16);
-        int32_t signed_h=int32_t(raw_h);if(!planes||(compression!=0&&compression!=3)){set_last_error(87);return 0;}
-        if (compression==3 && (bpp!=32 || c.mem.r32(info+40)!=0x00ff0000u || c.mem.r32(info+44)!=0x0000ff00u || c.mem.r32(info+48)!=0x000000ffu)) { set_last_error(87); return 0; }
+        int32_t signed_h=int32_t(raw_h);if(!planes||(compression!=0&&compression!=3)||!(bpp==1||bpp==4||bpp==8||bpp==16||bpp==24||bpp==32)){set_last_error(87);return 0;}
+        // BI_BITFIELDS: 32bpp takes the 888 masks; 16bpp takes its own, each contiguous, within 16 bits and
+        // disjoint, as parse_dib checks them. The masks are stored on the object after it is made.
+        uint32_t masks[3]={0, 0, 0};
+        if (compression==3) {
+            for (uint32_t k=0;k<3;++k) masks[k]=c.mem.r32(info+40+4*k);
+            auto contiguous=[](uint32_t m)->bool { if(!m) return false; while(!(m&1u)) m>>=1; return (m&(m+1u))==0; };
+            const bool valid = bpp==32 ? (masks[0]==0x00ff0000u && masks[1]==0x0000ff00u && masks[2]==0x000000ffu)
+                : (bpp==16 && !((masks[0]|masks[1]|masks[2])&~0xffffu) && contiguous(masks[0]) && contiguous(masks[1]) && contiguous(masks[2]) &&
+                   !(masks[0]&masks[1]) && !(masks[0]&masks[2]) && !(masks[1]&masks[2]));
+            if (!valid) { set_last_error(87); return 0; }
+        }
+        // <=8bpp: the color table follows the header. biClrUsed above 1 << bpp is clamped to it, as Wine 11 does;
+        // 0 also means 1 << bpp. DIB_PAL_COLORS entries are 16-bit palette indices. The table must be readable.
+        if (bpp <= 8) {
+            const uint32_t header_size = c.mem.r32(info), max_entries = 1u << bpp, used = c.mem.r32(info+32), entries = used && used < max_entries ? used : max_entries, entry_size = c.arg(2) ? 2u : 4u;
+            if (header_size < 40 || uint64_t(info) + header_size + uint64_t(entries) * entry_size > 0x100000000ull || !c.mem.range_accessible(info+header_size, entries*entry_size, PROT_R)) { set_last_error(87); return 0; }
+        }
         uint32_t h=make_bitmap(w,uint32_t(signed_h<0?-int64_t(signed_h):signed_h),bpp,signed_h<0);
+        if (h && compression==3) for (uint32_t k=0;k<3;++k) gdi_objects[h].masks[k]=masks[k];
         if(h&&c.arg(3)) c.mem.w32(c.arg(3),gdi_objects[h].bits);
         return h;
     });
@@ -1958,10 +2067,15 @@ inline void Guest::register_all() {
         if (i==gdi_objects.end() || i->second.kind!=1 || !info || c.arg(6)>1 || start>i->second.height) { set_last_error(87); return 0; }
         auto& o=i->second; if (start+lines>o.height) lines=o.height-start;
         uint32_t requested_bpp=c.mem.r(info+14,2), requested_compression=c.mem.r32(info+16);
-        const bool bitfields=!requested_bpp||requested_compression==3;  // a requery of BI_BITFIELDS keeps the masks
+        // biBitCount 0 asks for the object's own format: 16 and 32bpp report BI_BITFIELDS, the rest BI_RGB.
+        // An explicit BI_BITFIELDS requery keeps the masks.
+        const bool bitfields=requested_bpp ? requested_compression==3 : (o.bpp==16||o.bpp==32);
         c.mem.w32(info+4,o.width); c.mem.w32(info+8,o.top_down?-int32_t(o.height):int32_t(o.height)); c.mem.w(info+12,1,2); c.mem.w(info+14,uint16_t(requested_bpp?requested_bpp:o.bpp),2); c.mem.w32(info+16,bitfields?3:0);
         if (!bits || !lines) {
-            if (bitfields && o.bpp==32) { c.mem.w32(info+40,0x00ff0000); c.mem.w32(info+44,0x0000ff00); c.mem.w32(info+48,0x000000ff); }
+            if (bitfields && (o.bpp==16||o.bpp==32)) {  // 32bpp is always 888; 16bpp reports the object's masks
+                const uint32_t fixed32[3]={0x00ff0000u,0x0000ff00u,0x000000ffu};
+                for (uint32_t k=0;k<3;++k) c.mem.w32(info+40+4*k, o.bpp==16 ? o.masks[k] : fixed32[k]);
+            }
             return lines;
         }
         if (o.bpp!=32 || requested_bpp!=32) { set_last_error(87); return 0; }
@@ -2694,7 +2808,14 @@ inline void Guest::register_all() {
     // reports its full staged path; a guest DLL reports its file under the exe's directory (the rule the
     // loader list uses). Any other module keeps the exe answer.
     auto module_file_name = [this](uint32_t module) -> std::string {
+        module = resource_module(module);  // a data-file handle carries flag bits; NULL is the executable
         if (module && module != image_base) {
+            for (const auto& view : data_modules)
+                if (view.first == module) {
+                    std::string full = exe_path.substr(0, exe_path.find_last_of("\\/") + 1) + view.second.host_name;
+                    std::replace(full.begin(), full.end(), '/', '\\');
+                    return full;
+                }
             for (const auto& kv : modules) {
                 if (kv.second != module) continue;
                 auto path = module_paths.find(kv.first);
@@ -2789,6 +2910,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "ExitProcess", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { do_exit(c, c.arg(0)); return 0; });
     reg.add("kernel32.dll", "TerminateProcess", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         if (c.arg(0) != 0xFFFFFFFFu && !process_handles.count(c.arg(0))) { set_last_error(6); return 0; }
+        c.trace_terminate(c.arg(0), c.arg(1));
         do_exit(c, c.arg(1)); return 1; });
     // Only this process exists: its pseudo handle and OpenProcess handles answer its id.
     reg.add("kernel32.dll", "GetProcessId", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
@@ -3546,43 +3668,85 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "GlobalFree", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
     // Virtual memory
     reg.add("kernel32.dll", "VirtualAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
-        uint32_t req = c.arg(0), want = (c.arg(1) + 0xfffu) & ~0xfffu, type = c.arg(2), prot = c.arg(3);
-        if (!want) want = 0x1000;
+        // Supported: MEM_COMMIT 0x1000, MEM_RESERVE 0x2000 (with the MEM_TOP_DOWN 0x100000 hint, ignored) and a
+        // lone MEM_RESET 0x80000. Anything else, including type 0, is ERROR_INVALID_PARAMETER.
+        uint32_t req = c.arg(0), size = c.arg(1), type = c.arg(2), prot = c.arg(3);
+        const bool commit = (type & 0x1000u) != 0, reserve = (type & 0x2000u) != 0, reset = type == 0x80000u;
+        if (!reset && ((!commit && !reserve) || (type & ~0x103000u))) { set_last_error(87); return 0; }
         uint8_t access = (prot & 0x01) ? 0 : PROT_R;
         if (prot & (0x04 | 0x08 | 0x40 | 0x80)) access |= PROT_W;
         if (prot & (0x10 | 0x20 | 0x40 | 0x80)) access |= PROT_X;
+        auto commit_pages = [&](uint64_t first, uint64_t end) {  // map what is missing, re-protect what is mapped
+            for (uint64_t a = first; a < end; a += 0x1000u) {
+                if (!mem.mapped(uint32_t(a))) mem.map(uint32_t(a), 0x1000u, access);
+                else mem.protect(uint32_t(a), 0x1000u, access);
+            }
+        };
+        if (reset && !req) { set_last_error(87); return 0; }
         if (req) {
-            uint32_t base = req & ~0xfffu;
-            bool overlaps_tracked = false;
-            for (const auto& kv : virtual_alloc) {
-                if (base >= kv.first && base < kv.first + kv.second) { overlaps_tracked = true; break; }
+            // Pages covering [req, req + size); the arithmetic is 64-bit so a huge size cannot wrap.
+            const uint64_t first = req & ~0xfffu, end = (uint64_t(req) + (size ? size : 1u) + 0xfffu) & ~uint64_t(0xfffu);
+            if (end > Memory::ADDRESS_SPACE_SIZE) { set_last_error(487); return 0; }
+            if (reserve) {
+                // A new reservation starts on a 64 KiB boundary, may not touch any region or mapped page, and
+                // never silently lands somewhere else: the caller asked for this address.
+                const uint32_t base = req & ~0xffffu;
+                if (base < 0x10000u || !virtual_range_free(base, uint32_t(end - base))) { set_last_error(487); return 0; }
+                virtual_alloc[base] = uint32_t(end - base);
+                if (!commit) return base;
+                commit_pages(first, end);
+                return uint32_t(first);
             }
-            if (overlaps_tracked || ((type & 0x3000u) == 0x1000u)) {
-                if (uint64_t(base) + want > Memory::ADDRESS_SPACE_SIZE) return 0;
-                for (uint32_t off = 0; off < want; off += 0x1000u) {
-                    if (!mem.mapped(base + off)) mem.map(base + off, 0x1000u, access);
-                    else mem.protect(base + off, 0x1000u, access);
-                }
-                if (!overlaps_tracked) virtual_alloc[base] = want;
-                return base;
+            // MEM_COMMIT or MEM_RESET only: inside one reservation, including pages an earlier MEM_DECOMMIT dropped.
+            auto region = virtual_region_at(uint32_t(first));
+            if (region != virtual_alloc.end()) {
+                if (end > uint64_t(region->first) + region->second) { set_last_error(487); return 0; }
+            } else {
+                // Outside any reservation only memory that is already mapped (stack, image, heap pages the
+                // interpreter owns) may be re-protected; unmapped pages are free and cannot be committed.
+                for (uint64_t a = first; a < end; a += 0x1000u)
+                    if (!mem.mapped(uint32_t(a))) { set_last_error(487); return 0; }
             }
-            if (type & 0x2000u) {
-                bool free = uint64_t(base) + want <= Memory::ADDRESS_SPACE_SIZE;
-                for (uint32_t off = 0; free && off < want; off += 0x1000u)
-                    if (mem.mapped(base + off)) free = false;
-                if (free) {
-                    mem.map(base, want, access);
-                    virtual_alloc[base] = want;
-                    return base;
-                }
+            if (reset) {  // MEM_RESET discards contents; the interpreter keeps them, which is a valid answer
+                for (uint64_t a = first; a < end; a += 0x1000u)
+                    if (!mem.mapped(uint32_t(a))) { set_last_error(487); return 0; }
+                return uint32_t(first);
             }
+            commit_pages(first, end);
+            return uint32_t(first);
         }
-        uint32_t p = virtual_top; virtual_top += want;
-        mem.map(p, want, access); virtual_alloc[p] = want;
+        uint64_t want64 = (uint64_t(size) + 0xfffu) & ~uint64_t(0xfffu);  // 64-bit: a size near 4 GiB must not wrap to 0
+        if (!want64) want64 = 0x1000;
+        if (want64 >= Memory::ADDRESS_SPACE_SIZE) { set_last_error(8); return 0; }
+        uint32_t want = uint32_t(want64);
+        uint32_t p = virtual_find(want);
+        if (!p) { set_last_error(8); return 0; }
+        if (commit) mem.map(p, want, access);  // a lone MEM_RESERVE records the range and maps nothing
+        virtual_alloc[p] = want;
+        if (p == virtual_hint(virtual_top)) virtual_top = virtual_hint(virtual_span_end(p, want));
         return p; });
     reg.add("kernel32.dll", "VirtualFree", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
-        auto it = virtual_alloc.find(c.arg(0)); if (it == virtual_alloc.end()) return 0;
-        virtual_alloc.erase(it); return 1; });
+        uint32_t addr = c.arg(0), size = c.arg(1), type = c.arg(2);
+        auto region = virtual_region_at(addr);
+        if (region == virtual_alloc.end()) { set_last_error(487); return 0; }
+        const uint32_t base = region->first, reserved = region->second;
+        if (type == 0x8000u) {  // MEM_RELEASE: whole allocation, by its base, with dwSize 0
+            if (size || addr != base) { set_last_error(87); return 0; }
+            if (invalidate_dbt) invalidate_dbt(base, reserved);
+            mem.unmap(base, reserved);
+            virtual_alloc.erase(region);
+            virtual_top = std::min(virtual_hint(virtual_top), virtual_hint(base));
+            return 1;
+        }
+        if (type == 0x4000u) {  // MEM_DECOMMIT: page-aligned sub-range; the reservation stays
+            if (!size && addr != base) { set_last_error(87); return 0; }
+            uint64_t first = size ? (addr & ~0xfffu) : base, end = size ? (uint64_t(addr) + size + 0xfffu) & ~uint64_t(0xfffu) : uint64_t(base) + reserved;
+            if (first < base || end > uint64_t(base) + reserved) { set_last_error(487); return 0; }
+            if (invalidate_dbt) invalidate_dbt(uint32_t(first), uint32_t(end - first));
+            mem.unmap(uint32_t(first), uint32_t(end - first));
+            return 1;
+        }
+        set_last_error(87); return 0; });
     reg.add("kernel32.dll", "VirtualProtect", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
         uint32_t a = c.arg(0) & ~0xfffu, n = (c.arg(1) + 0xfffu) & ~0xfffu, prot = c.arg(2), old = c.arg(3);
         // Page-protection flags (winnt.h): 0x02 READONLY, 0x04 READWRITE,
@@ -3620,9 +3784,21 @@ inline void Guest::register_all() {
         // Real images allocate as writecopy (0x80); report that.
         // MEMORY_BASIC_INFORMATION32: BaseAddress(0) AllocationBase(4)
         // AllocationProtect(8) RegionSize(12) State(16) Protect(20) Type(24).
-        mem.w32(p + 0, base); mem.w32(p + 4, base); mem.w32(p + 8, win ? 0x80u : 0u);
+        uint32_t allocation_base = base, alloc_protect = win ? 0x80u : 0u, state = mem.mapped(a) ? 0x1000u : 0x10000u;  // MEM_COMMIT / MEM_FREE
+        auto region = virtual_region_at(a);
+        if (region != virtual_alloc.end()) {
+            // Inside a VirtualAlloc reservation: pages the guest decommitted or never committed are MEM_RESERVE,
+            // never MEM_FREE, and the region runs over the following pages that share state and protection.
+            allocation_base = region->first;
+            if (!mem.mapped(a)) { state = 0x2000u; alloc_protect = 0x04u; }  // MEM_RESERVE
+            const uint64_t region_end = uint64_t(region->first) + region->second;
+            uint64_t end = uint64_t(base) + 0x1000u;
+            while (end < region_end && mem.mapped(uint32_t(end)) == mem.mapped(a) && (!mem.mapped(a) || mem.protect_of(uint32_t(end)) == pr)) end += 0x1000u;
+            size = uint32_t(end - base);
+        }
+        mem.w32(p + 0, base); mem.w32(p + 4, allocation_base); mem.w32(p + 8, alloc_protect);
         mem.w32(p + 12, size);
-        mem.w32(p + 16, mem.mapped(a) ? 0x1000u : 0x10000u);  // MEM_COMMIT / MEM_FREE
+        mem.w32(p + 16, state);
         mem.w32(p + 20, win);                                  // Protect: the real protection
         mem.w32(p + 24, 0x20000);                              // Type: MEM_PRIVATE
         return 28; });
@@ -3956,16 +4132,16 @@ inline void Guest::register_all() {
     };
     auto find_resource = [this,resource_data](Cpu& c,bool wide,bool extended)->uint32_t {
         uint32_t module=c.arg(0),typep=extended?c.arg(1):c.arg(2),namep=extended?c.arg(2):c.arg(1),lang=extended?c.arg(3):0;
-        uint32_t base=module?module:image_base;bool known=base==image_base;for(const auto& dll:dlls)if(dll.second.image.base==base)known=true;
-        if(!base||!known){set_last_error(1813);return 0;}uint32_t data=0,size=0,error=0;
+        uint32_t base=resource_module(module);
+        if(!resource_module_known(base)){set_last_error(1813);return 0;}uint32_t data=0,size=0,error=0;
         if(!resource_data(base,typep,namep,wide,uint16_t(lang),extended,data,size,error)){set_last_error(error);return 0;}
         for(const auto& resource:resource_handles)if(resource.second.module==base&&resource.second.data==data&&resource.second.size==size){set_last_error(0);return resource.first;}
         uint32_t handle=0x74000000u+(++resource_serial);resource_handles[handle]={base,data,size};set_last_error(0);return handle;
     };
     auto enum_resource_names = [this,resource_key](Cpu& c,bool wide)->uint32_t {
         uint32_t module=c.arg(0),typep=c.arg(1),callback=c.arg(2),param=c.arg(3);
-        uint32_t base=module?module:image_base;bool known=base==image_base;for(const auto& dll:dlls)if(dll.second.image.base==base)known=true;
-        if(!known){set_last_error(1813);return 0;}if(!callback){set_last_error(87);return 0;}
+        uint32_t base=resource_module(module);
+        if(!resource_module_known(base)){set_last_error(1813);return 0;}if(!callback){set_last_error(87);return 0;}
         uint32_t nt=base+mem.r32(base+0x3c);if(mem.r32(nt)!=0x00004550){set_last_error(1813);return 0;}
         uint32_t opt=nt+24,rva=mem.r32(opt+96+16);if(!rva){set_last_error(1813);return 0;}uint32_t root=base+rva;
         uint32_t te=resource_key(root,root,typep,wide);if(!te){set_last_error(1813);return 0;}uint32_t td=mem.r32(te+4);if(!(td&0x80000000u)){set_last_error(1813);return 0;}
@@ -4016,12 +4192,12 @@ inline void Guest::register_all() {
         }
         return forward("forwarded",module,name);
     });
-    reg.add("kernel32.dll","LoadResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=(c.arg(0)?c.arg(0):image_base)){set_last_error(1814);return 0;}return c.arg(1);});
+    reg.add("kernel32.dll","LoadResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=resource_module(c.arg(0))){set_last_error(1814);return 0;}return c.arg(1);});
     reg.add("kernel32.dll","LockResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(0));return it==resource_handles.end()?0:it->second.data;});
-    reg.add("kernel32.dll","SizeofResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=(c.arg(0)?c.arg(0):image_base)){set_last_error(1814);return 0;}return it->second.size;});
+    reg.add("kernel32.dll","SizeofResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=resource_module(c.arg(0))){set_last_error(1814);return 0;}return it->second.size;});
     reg.add("kernel32.dll","FreeResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{return resource_handles.erase(c.arg(0))?0u:1u;});
     for(bool wide:{false,true}){std::string name=wide?"LoadStringW":"LoadStringA";reg.add("user32.dll",name,Conv::Stdcall,4,[this,resource_data,wide](Cpu& c)->uint32_t{
-        uint32_t module=c.arg(0)?c.arg(0):image_base,id=c.arg(1),buffer=c.arg(2),capacity=c.arg(3);bool known=module&&module==image_base;for(const auto& dll:dlls)if(module&&dll.second.image.base==module)known=true;
+        uint32_t module=resource_module(c.arg(0)),id=c.arg(1),buffer=c.arg(2),capacity=c.arg(3);bool known=resource_module_known(module);
         if(!buffer||int32_t(capacity)<0||id>0xffff){set_last_error(87);return 0;}
         auto fail=[&](uint32_t err)->uint32_t{if(int32_t(capacity)>0&&mem.range_accessible(buffer,wide?2u:1u,PROT_W)){if(wide)mem.w(buffer,0,2);else mem.w8(buffer,0);}set_last_error(err);return 0;};
         if(!module||!known)return fail(1813);
@@ -4221,8 +4397,8 @@ inline void Guest::register_all() {
     // The guest has no attached debugger. Windows reports FALSE and discards
     // OutputDebugString calls when no debugger is present.
     reg.add("kernel32.dll", "IsDebuggerPresent", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("kernel32.dll", "OutputDebugStringA", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("kernel32.dll", "OutputDebugStringW", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0; });
+    reg.add("kernel32.dll", "OutputDebugStringA", Conv::Stdcall, 1, [](Cpu& c) -> uint32_t { c.trace_debug_string(c.arg(0), false); return 0; });
+    reg.add("kernel32.dll", "OutputDebugStringW", Conv::Stdcall, 1, [](Cpu& c) -> uint32_t { c.trace_debug_string(c.arg(0), true); return 0; });
     // The guest's file APIs use the Windows ANSI code-page path surface; no
     // SetFileApisToOEM route is exposed, so the process remains in ANSI mode.
     reg.add("kernel32.dll", "AreFileApisANSI", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 1; });
@@ -4364,6 +4540,8 @@ inline void Guest::register_all() {
         if (c.arg(0) && c.arg(3) && c.arg(4)) {
             const uint32_t result = dinput8_cocreate(host.com, c);
             if (result != 0x80040154u) return result;
+            const uint32_t engine = xact::cocreate(host.com, c);  // XACT 3.7 engine stand-in, see x86_xact.h
+            if (engine != 0x80040154u) return engine;
         }
         static const uint8_t clsid_sound8[]={0x3f,0xcc,0x01,0x39,0xb5,0x84,0xa4,0x4f,0xba,0x35,0xaa,0x81,0x72,0xb8,0xa0,0x9b};
         static const uint8_t clsid_sound[]={0x46,0xd9,0xd4,0x47,0xe8,0x62,0xcf,0x11,0x93,0xbc,0x44,0x45,0x53,0x54,0x00,0x00};
@@ -5120,11 +5298,11 @@ inline void Guest::register_all() {
         for (uint32_t i = 0;; ++i) { uint16_t w = uint16_t(mem.r(p + i * 2, 2)); if (!w) break; n.push_back(char(w & 0xff)); }
         return load_guest_dll(&c, n, c.thunks); });
     reg.add("kernel32.dll", "LoadLibraryExA", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
-        return load_guest_dll(&c, str(c.arg(0)), c.thunks); });
+        return load_guest_library_ex(c, str(c.arg(0)), c.arg(2)); });
     reg.add("kernel32.dll", "LoadLibraryExW", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
         uint32_t p = c.arg(0); std::string n;
         for (uint32_t i = 0;; ++i) { uint16_t w = uint16_t(mem.r(p + i * 2, 2)); if (!w) break; n.push_back(char(w & 0xff)); }
-        return load_guest_dll(&c, n, c.thunks); });
+        return load_guest_library_ex(c, n, c.arg(2)); });
     reg.add("kernel32.dll", "GetModuleHandleW", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         if (!c.arg(0)) return image_base;
         std::string n;

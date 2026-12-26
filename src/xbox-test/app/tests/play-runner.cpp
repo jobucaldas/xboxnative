@@ -56,6 +56,7 @@ static std::wstring g_dir;
 #include "../host/guest_watchdog.h"
 #include "../steam_leaderboards.h"
 #include "../steam_persona.h"
+#include "../steam_interfaces_txt.h"
 #include "../launch_target.h"
 extern "C" int play_runner_pe32(const wchar_t* stateRoot,const wchar_t* gameRoot,const wchar_t* exe,unsigned long* exitCode);
 // OFF-DEVICE stand-in for the application's CoreWindow (game mode only). Play's
@@ -339,6 +340,16 @@ static std::string lobbyChatBody(uint64_t lobby,uint64_t sender,const std::strin
     pb_u(out,1,3405340);pb_fixed64(out,2,lobby);pb_fixed64(out,3,sender);pb_s(out,4,text);
     return out;
 }
+// An environment value of any length, without a fixed stack buffer; empty when unset.
+static std::wstring runner_env(const wchar_t* name) {
+    const DWORD needed=GetEnvironmentVariableW(name,nullptr,0);
+    if(!needed)return {};
+    std::wstring value(needed,L'\0');
+    const DWORD got=GetEnvironmentVariableW(name,&value[0],needed);
+    if(!got||got>=needed)return {};
+    value.resize(got);
+    return value;
+}
 int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
     wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring root=path;root.resize(root.find_last_of(L"\\/"));
     g_dir=root;
@@ -461,7 +472,15 @@ int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
       logline("PRUN steam client staged (off-device fixture account)");}}
     // Optional Steam API provider (owned game): mapped in place of steam_api64.dll.
     {wchar_t provider[1024];DWORD n=GetEnvironmentVariableW(L"PRUN_STEAM_PROVIDER",provider,1024);
-     if(n&&n<1024)play_runtime::set_steam_provider(std::wstring(provider,n));}
+     if(n&&n<1024)play_runtime::set_steam_provider(std::wstring(provider,n));
+     // The game's own steam_api64.dll names the interface versions it wants: beside its exe first, then the game root (issue #532).
+     const std::wstring gameRoot=runner_env(L"PRUN_GAME_ROOT"),gameExe=runner_env(L"PRUN_GAME_EXE");
+     if(n&&n<1024&&!gameRoot.empty()) {
+         const std::filesystem::path gameFolder(gameRoot);
+         const std::filesystem::path exeDir=gameExe.empty()?gameFolder:(gameFolder/gameExe).parent_path();
+         steam_interfaces_txt::write_from_folders_if_missing({exeDir,gameFolder},L"steam_api64.dll",
+             steam_interfaces_txt::settings_beside(std::filesystem::path(std::wstring(provider,n))));
+     }}
     // Leaderboard bridge (steam_leaderboards.h): the same seed policy the
     // launcher runs, driven by a fake Steam backend instead of the CM session.
     // The guest's Find is observed at the provider's export, the rows are

@@ -115,6 +115,66 @@ struct Cpu {
     // loop checks the clock every 1<<20 instructions and emits at most every 5 s;
     // blocking waits of 500 ms or more (INFINITE included) check it too. Null diag = silent.
     std::function<void(const std::string&)> diag;
+    // Bounded PE32 diagnostics: OutputDebugString text, first-chance exceptions, int 0x29.
+    // Lines reach diag only while trace_fault_context is set. Each category has a per-Cpu budget;
+    // past it a single note says the rest are suppressed.
+    struct DiagBudget { unsigned left = 64; bool noted = false; };
+    DiagBudget debug_text_budget, exception_budget;
+    bool diag_enabled() const { return trace_fault_context && diag; }
+    // True when one more line of this category may be emitted. Past the budget, the first refusal says so once.
+    bool diag_admit(DiagBudget& budget) {
+        if (!diag_enabled()) return false;
+        if (budget.left) { --budget.left; return true; }
+        if (!budget.noted) { budget.noted = true; diag("PE32 diagnostics: further lines of this kind suppressed (rate limit)"); }
+        return false;
+    }
+    // Guest debug text as one trace-safe line: printable ASCII kept, backslash and other units escaped as \xNN or
+    // \uNNNN, at most 512 units then "...". Unreadable memory reads as <unreadable>; never faults.
+    std::string debug_text(uint32_t p, bool wide) {
+        const uint32_t unit = wide ? 2u : 1u;
+        std::string out;
+        try {
+            for (uint32_t i = 0; i < 512; ++i) {
+                if (uint64_t(p) + uint64_t(i + 1) * unit > 0x100000000ull) break;  // stop at the top of the address space
+                const uint32_t u = wide ? mem.r(p + 2 * i, 2) : mem.r8(p + i);
+                if (!u) return out;
+                if (u >= 0x20 && u < 0x7f && u != '\\') { out.push_back(char(u)); continue; }
+                char e[12];
+                if (u <= 0xff) snprintf(e, sizeof e, "\\x%02x", u); else snprintf(e, sizeof e, "\\u%04x", u);
+                out += e;
+            }
+            out += "...";
+        } catch (const Fault&) { out += "<unreadable>"; }
+        return out;
+    }
+    void trace_debug_string(uint32_t p, bool wide) {
+        if (!p || !diag_admit(debug_text_budget)) return;  // budget first: a suppressed call reads no guest memory
+        diag(std::string(wide ? "PE32 OutputDebugStringW: " : "PE32 OutputDebugStringA: ") + debug_text(p, wide));
+    }
+    // Only this process exists, so every accepted handle is the calling process. The exit line is
+    // unbudgeted: the process ends with it.
+    void trace_terminate(uint32_t handle, uint32_t code) {
+        if (!diag_enabled()) return;
+        char b[160]; snprintf(b, sizeof b, "PE32 TerminateProcess: handle=0x%08x (self) exit=0x%08x", handle, code); diag(b);
+    }
+    // First-chance: the exception before any handler runs. Access violations add the access and address.
+    void trace_first_chance(uint32_t code, uint32_t exception_eip, uint32_t nparams, const uint32_t* params) {
+        if (!diag_admit(exception_budget)) return;
+        char b[200];
+        if (code == 0xC0000005u && nparams >= 2)
+            snprintf(b, sizeof b, "PE32 first-chance exception code=0x%08X eip=0x%08X access=%s address=0x%08X", code, exception_eip, params[0] ? "write" : "read", params[1]);
+        else
+            snprintf(b, sizeof b, "PE32 first-chance exception code=0x%08X eip=0x%08X", code, exception_eip);
+        diag(b);
+    }
+    // int 0x29 is the __fastfail trap, its code in ECX. The interpreter stops there, so the line is unbudgeted.
+    void trace_int_vector() {
+        if (!diag_enabled()) return;
+        uint32_t vector = 0;
+        try { vector = mem.r8(start + 1); } catch (const Fault&) { return; }
+        if (vector != 0x29) return;
+        char b[128]; snprintf(b, sizeof b, "PE32 int 0x29 (__fastfail) code=0x%08X eip=0x%08X", reg[ECX], start); diag(b);
+    }
     const char* phase = "load";                    // load | dllmains | entry
     uint32_t last_import_eip = 0;                  // stub address of the last host call while tracing (0 = none)
     uint64_t next_heartbeat_insns = 1ull << 20;
@@ -151,13 +211,19 @@ struct Cpu {
         if (trace_fault_context && timeout_ms >= 500u) heartbeat_due();
     }
     std::function<std::string(uint32_t)> format_eip;
+    // dll!name for a thunk stub (an ordinal keeps its #N name), else format_eip's module label.
+    // Read-only and non-throwing: an address that is not a live stub falls through to format_eip.
+    std::string label_eip(uint32_t at) const {
+        if (const Thunk* t = thunks.at(at)) return t->dll + "!" + t->name;
+        return format_eip ? format_eip(at) : std::string();
+    }
     std::array<uint32_t, 12> recent_eip{};
     unsigned recent_next = 0, recent_count = 0;
     std::string fault_context() const {
         std::string s;
         for (unsigned i = 0; i < recent_count; ++i) {
             uint32_t at = recent_eip[(recent_next + recent_eip.size() - recent_count + i) % recent_eip.size()];
-            std::string label = format_eip ? format_eip(at) : std::string();
+            std::string label = label_eip(at);
             s += i ? " " : "recent x86: ";
             if (label.empty()) { char b[16]; snprintf(b, sizeof b, "0x%08x", at); s += b; }
             else s += label;
@@ -177,7 +243,7 @@ struct Cpu {
             if (!mem.mapped(a) || !mem.mapped(a + 3)) break;
             uint32_t value;
             try { value = mem.r32(a); } catch (const Fault&) { break; }
-            std::string label = format_eip ? format_eip(value) : std::string();
+            std::string label = label_eip(value);
             if (i) s += ' ';
             if (label.empty()) { char b[16]; snprintf(b, sizeof b, "0x%08x", value); s += b; }
             else s += label;
@@ -309,6 +375,7 @@ struct Cpu {
     // resumes with, exception_eip both ExceptionAddress and the resume EIP.
     bool dispatch_exception(uint32_t code, uint32_t flags, uint32_t exception_eip, uint32_t nparams, const uint32_t* params, uint32_t caller_esp) {
         seh_walked = 0; seh_last_handler = 0;
+        trace_first_chance(code, exception_eip, nparams, params);
         if (!fs_base) return false;
         if (seh_frames.size() >= 16) throw Fault(FaultKind::Unsupported, exception_eip, code, "SEH dispatch nesting limit exceeded (16 active dispatches) for exception " + hex32(code));
         const uint32_t saved_esp = reg[ESP], scratch = (saved_esp - 1024 - 864) & ~15u;
@@ -818,7 +885,7 @@ struct Cpu {
             reg[EBP] = frame; reg[ESP] -= alloc; return; }
         case 0xCA: { uint16_t pop_n = uint16_t(fetchn(2)); eip = pop(); reg[ESP] += pop_n; return; }
         case 0xCB: eip = pop(); return;  // retf: flat model, same as ret
-        case 0xCD: unsupported("int imm8");
+        case 0xCD: trace_int_vector(); unsupported("int imm8");
         case 0xCE: unsupported("into");
         case 0xCF: unsupported("iret");
         case 0xD7: setreg(EAX, 1, mem.r8((reg[EBX] + (reg[EAX] & 0xffu)) + seg)); return;  // xlatb

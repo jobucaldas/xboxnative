@@ -1077,6 +1077,9 @@ inline void register_gdi_advapi_ws2(GuestT& g) {
         auto bi = g.gdi_objects.find(c.arg(0));
         if (bi == g.gdi_objects.end() || bi->second.kind != 1 || !bi->second.width || !bi->second.height || !bi->second.bits)
             return fail_err(c, 6);
+        // Non-32bpp DIBs can be allocated and queried, but blit and render paths read 32bpp pixels only,
+        // so a pattern from one fails cleanly rather than becoming a color-0 brush.
+        if (bi->second.bpp != 32) return fail_err(c, 120);
         const auto& bm = bi->second;
         PatternBrush pb{};
         pb.width = bm.width;

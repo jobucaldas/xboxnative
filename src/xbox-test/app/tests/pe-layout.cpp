@@ -145,9 +145,29 @@ static void ilOnly() {
         }
     }
 }
+// IL-only PE32+ managed images, as the Play mapper decides them: an IL-only DLL is
+// inert data, an IL-only executable is refused, and an executable at entry RVA 0 never runs.
+static void managedPe32Plus() {
+    // A .text section whose raw data holds an IMAGE_COR20_HEADER at file 0x208 (RVA 0x2008).
+    auto cor20 = [](uint32_t flags) {
+        std::vector<uint8_t> f(0x400, 0);
+        for (unsigned i = 0; i < 4; ++i) { f[0x208 + i] = uint8_t(cor20Size >> (8 * i)); f[0x218 + i] = uint8_t(flags >> (8 * i)); }
+        return f;
+    };
+    auto image = cor20(comImageIlOnly);
+    std::vector<Section> sections{section(".text", 0x2000, 0x200, 0x200, 0x200, scnRead | scnExecute)};
+    uint32_t flags = 0;
+    CHECK(readCorFlags(image.data(), image.size(), sections, 0x2008, cor20Size, flags).empty());
+    CHECK(flags == comImageIlOnly && ilOnlyError(flags).empty());
+    REJECTS(ilOnlyPe32PlusError(false), "managed (CLR) image: needs a .NET runtime host");
+    CHECK(ilOnlyPe32PlusError(true).empty());
+    REJECTS(exeEntryError(false, 0), "entry RVA 0");
+    CHECK(exeEntryError(false, 0x2000).empty() && exeEntryError(true, 0).empty());
+}
 int main() {
     alignment();
     ilOnly();
+    managedPe32Plus();
     if (failures) { std::fprintf(stderr, "PE-LAYOUT FAIL: %d check(s)\n", failures); return 1; }
     std::puts("PE-LAYOUT PASS: SectionAlignment 0x2000 accepted, malformed layouts rejected, IL-only PE32 accepted as non-executable data, 32-bit-required/non-IL-only rejected");
     return 0;
