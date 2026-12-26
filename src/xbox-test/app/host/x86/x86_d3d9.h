@@ -14,6 +14,9 @@ inline void register_d3d9_perf(Registry& r) {
         {"D3DPERF_QueryRepeatFrame",0},{"D3DPERF_SetOptions",1},{"D3DPERF_GetStatus",0}};
     for(const auto& entry:table)r.add("d3d9.dll",entry.name,Conv::Stdcall,entry.argc,[](Cpu&)->uint32_t{return 0;});
 }
+// The one guest HMONITOR: any valid host monitor is the virtual display, as MonitorFromWindow and DXGI_OUTPUT_DESC report it.
+inline constexpr uint32_t kD3d9PrimaryMonitor = 0xCE000001u;
+inline uint32_t d3d9_guest_monitor_handle(bool valid) { return valid ? kD3d9PrimaryMonitor : 0u; }
 }
 #if defined(_WIN32)
 #include <windows.h>
@@ -205,6 +208,9 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     check_multisample("IDirect3D9");check_multisample("IDirect3D9Ex");
     method("IDirect3D9",14,4,[d3d9](Proxy& p,Cpu& c)->uint32_t {D3DCAPS9 x{};HRESULT hr=d3d9(p)->GetDeviceCaps(c.arg(1),D3DDEVTYPE(c.arg(2)),&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(3),&x,sizeof(x));return uint32_t(hr);});
     method("IDirect3D9Ex",14,4,[d3d9](Proxy& p,Cpu& c)->uint32_t {D3DCAPS9 x{};HRESULT hr=d3d9(p)->GetDeviceCaps(c.arg(1),D3DDEVTYPE(c.arg(2)),&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(3),&x,sizeof(x));return uint32_t(hr);});
+    // GetAdapterMonitor: the host HMONITOR is never truncated, it becomes the guest's one virtual monitor (or 0 for NULL).
+    method("IDirect3D9",15,2,[d3d9](Proxy& p,Cpu& c)->uint32_t {return d3d9_guest_monitor_handle(d3d9(p)->GetAdapterMonitor(c.arg(1))!=nullptr);});
+    method("IDirect3D9Ex",15,2,[d3d9](Proxy& p,Cpu& c)->uint32_t {return d3d9_guest_monitor_handle(d3d9(p)->GetAdapterMonitor(c.arg(1))!=nullptr);});
     auto create_device=[&](const char* iface) { method(iface,16,7,[d3d9,&s,&h](Proxy& p,Cpu& c)->uint32_t {
         if(!c.arg(6))return E_POINTER;
         D3DPRESENT_PARAMETERS pp{};if(FAILED(d3d9_present_parameters(h,c,c.arg(5),pp)))return E_POINTER;
