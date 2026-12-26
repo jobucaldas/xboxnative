@@ -69,6 +69,7 @@ struct ThunkTable {
 struct Cpu {
     Memory& mem; ThunkTable& thunks;
     uint32_t reg[8] = {}, eip = 0, eflags = 2, fs_base = 0, gs_base = 0;
+    uint16_t seg_reg[6] = {0x23u, 0x1bu, 0x23u, 0x23u, 0x3bu, 0x00u};  // ES, CS, SS, DS, FS, GS selectors (flat model: bases stay in fs_base and gs_base)
     bool host_transfer_requested = false;
     void resume_at(uint32_t target_eip, uint32_t target_esp) { eip=target_eip;reg[ESP]=target_esp;host_transfer_requested=true; }
     uint64_t executed = 0, limit = 500ull * 1000 * 1000, tsc = 0;
@@ -639,7 +640,9 @@ struct Cpu {
                     };
                     try {
                         std::vector<uint32_t> store_pages;
-                        std::vector<std::pair<size_t, uint8_t>> starts;  // offset and opcode of each decoded instruction
+                        // Offset and opcode of each decoded instruction, with the block state before it was added.
+                        struct StartEntry { size_t pc; uint8_t opcode; size_t store_pages_n; size_t mem_gen_n; bool may_fault; };
+                        std::vector<StartEntry> starts;
                         size_t pc = 0; uint8_t last_opcode = 0; bool interpreter_boundary = false, may_fault = false;
                         bool needs_prot = false, needs_generation = false;
                         while (pc < 64 && uint64_t(eip) + pc < Memory::ADDRESS_SPACE_SIZE) {
@@ -654,6 +657,7 @@ struct Cpu {
                             size_t len;
                             try { len = dbt::runtime_instruction(bytes, pc, ea, memory, absolute_memory, memory_write, memory_size); }
                             catch (const std::runtime_error&) { if (!pc) throw; interpreter_boundary = true; break; }
+                            const StartEntry entry{pc, opcode, store_pages.size(), memory_generations.size(), may_fault};  // state before this instruction's effects
                             if (memory && !absolute_memory) needs_prot = true;
                             if ((opcode >= 0x50 && opcode <= 0x5F) || opcode == 0x68 || opcode == 0x6A ||
                                 opcode == 0x8F || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xC9 || opcode == 0xE8 ||
@@ -679,7 +683,7 @@ struct Cpu {
                                     if (page == last) break;
                                 }
                             }
-                            starts.emplace_back(pc, opcode);
+                            starts.push_back(entry);
                             pc += len;
                             if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB || opcode == 0xE2 ||
                                 (opcode == 0xFF && (((bytes[pc - len + 1] >> 3) & 7) == 2 || ((bytes[pc - len + 1] >> 3) & 7) == 4))) break;
@@ -692,21 +696,32 @@ struct Cpu {
                         bytes.resize(pc);
                         std::vector<dbt::InstructionMap> instruction_map;
                         std::vector<uint8_t> native;
+                        // Drops the last instruction and restores the block state right after the one before it.
+                        auto pop_last = [&] {
+                            const StartEntry popped = starts.back(); starts.pop_back();
+                            pc = popped.pc; last_opcode = starts.back().opcode;
+                            store_pages.resize(popped.store_pages_n); memory_generations.resize(popped.mem_gen_n);
+                            may_fault = popped.may_fault;
+                            bytes.resize(pc); instruction_map.clear();
+                        };
                         for (;;) {
                             try {
                                 native = dbt::runtime_translate(bytes, eip, &instruction_map,
                                                                 (needs_prot || needs_generation) ? mem.prot.data() : nullptr,
                                                                 needs_generation ? mem.generation.data() : nullptr);
-                                break;
                             } catch (const std::runtime_error&) {
                                 // Keep the translatable prefix of a rejected block (one ending in a call
                                 // through a register, say): only the rejected instruction is interpreted,
                                 // as its own block, instead of every instruction before it.
                                 if (starts.size() < 2) throw;
-                                pc = starts.back().first; starts.pop_back();
-                                last_opcode = starts.back().second; interpreter_boundary = true;
-                                bytes.resize(pc); instruction_map.clear();
+                                pop_last(); interpreter_boundary = true;
+                                continue;
                             }
+                            if (native.size() <= dbt::Executable::max_code_size()) break;
+                            // Too big for one page: end the block earlier. It still chains to the rest, so
+                            // interpreter_boundary is left as it was.
+                            if (starts.size() < 2) throw std::runtime_error("translated block exceeds one page");
+                            pop_last();
                         }
                         dbt::RuntimeBlock block;
                         block.guest_pc = eip; block.guest_length = uint32_t(pc); block.exit_opcode = last_opcode;
@@ -1009,6 +1024,22 @@ struct Cpu {
         case 0x86: case 0x87: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); uint32_t a = rd(r, sz), b = getreg(modrm_reg, sz); wr(r, sz, b); setreg(modrm_reg, sz, a); return; }
         case 0x88: case 0x89: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); wr(r, sz, getreg(modrm_reg, sz)); return; }
         case 0x8A: case 0x8B: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); setreg(modrm_reg, sz, rd(r, sz)); return; }
+        case 0x8C: {  // MOV r/m16, Sreg: a memory destination is always 16 bits, a 32-bit register is zero extended
+            Rm r = modrm();
+            if (modrm_reg >= 6) unsupported("8c /6-7");
+            const uint16_t v = seg_reg[modrm_reg];
+            if (!r.isreg) mem.w(r.ea + seg, v, 2);
+            else if (n == 2) setreg(r.regno, 2, v);
+            else reg[r.regno] = v;
+            return;
+        }
+        case 0x8E: {  // MOV Sreg, r/m16: always reads 16 bits; CS is not loadable
+            Rm r = modrm();
+            if (modrm_reg == 1 || modrm_reg >= 6) unsupported("8e /1,6,7");
+            const uint16_t v = uint16_t(rd(r, 2));
+            seg_reg[modrm_reg] = v;
+            return;
+        }
         case 0x8D: { Rm r = modrm(); if (r.isreg) unsupported("lea reg"); setreg(modrm_reg, n, r.ea); return; }
         case 0x8F: {  // a memory destination is written before ESP moves, so a fault leaves ESP alone; POP ESP keeps x86 semantics
             Rm r = modrm(); if (modrm_reg) unsupported("8f /n");

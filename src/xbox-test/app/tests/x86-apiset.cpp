@@ -58,10 +58,10 @@ static const std::set<std::string> kMsvcrtOnly = {
     "??1type_info@@uae@xz", "??4exception@@qaeaav0@abv0@@z", "?what@exception@@ubepbdxz",
     "__crtcomparestringa", "__crtlcmapstringa", "_cicosh", "_cisinh", "_citanh",
     "_cxxthrowexception", "_fpclass", "_getdays", "_getmonths", "_gettnames", "_kbhit",
-    "_mbsspn", "_open_osfhandle", "_pipe", "_strftime", "_waccess", "_wchdir", "_wchmod",
+    "_mbsspn", "_open_osfhandle", "_pipe", "_stricoll", "_strftime", "_waccess", "_wchdir", "_wchmod",
     "_wcreat", "_wfindfirst", "_wfindnext", "_wfreopen", "_wfullpath", "_wmkdir", "_wopen",
     "_wputenv", "_wremove", "_wrmdir", "_wspawnv", "_wspawnve", "_wspawnvp", "_wspawnvpe",
-    "_wstat", "_wunlink", "_wutime", "asctime", "bsearch", "fgetwc", "fputwc", "perror",
+    "_wstat", "_wunlink", "_wutime", "asctime", "bsearch", "fgetwc", "fputwc", "mbstowcs", "perror",
     "rewind", "wcscat", "wcschr", "wcscmp", "wcscpy", "wcsrchr", "wcstombs",
     // x86_wave9_routes.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
     "_chdir", "_chdrive", "_fcvt", "_gcvt", "_heapmin", "_ltoa", "_makepath", "_msize",

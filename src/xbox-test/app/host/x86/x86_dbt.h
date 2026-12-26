@@ -47,12 +47,16 @@ struct Executable {
     void* address = MAP_FAILED;
 #endif
     size_t size = 4096;
-    explicit Executable(const std::vector<uint8_t>& code) {
+    // Largest translated block one page holds (Windows keeps room for the unwind data).
+    static constexpr size_t max_code_size() {
 #if defined(_WIN32)
-        if (code.size() > size - 64) throw std::runtime_error("translated block exceeds one page");
+        return 4096u - 64u;
 #else
-        if (code.size() > size) throw std::runtime_error("translated block exceeds one page");
+        return 4096u;
 #endif
+    }
+    explicit Executable(const std::vector<uint8_t>& code) {
+        if (code.size() > max_code_size()) throw std::runtime_error("translated block exceeds one page");
 #if defined(_WIN32)
         using AllocFromApp = LPVOID(WINAPI*)(LPVOID, SIZE_T, DWORD, DWORD);
         using ProtectFromApp = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD);
