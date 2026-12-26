@@ -603,7 +603,7 @@ static void aligned_sse_memory_alignment() {
     std::mt19937 rng(0x414c4e31u); static uint8_t data[3 * PAGE];
     const std::vector<std::vector<uint8_t>> forms = {
         {0x0f, 0x28, 0x08}, {0x0f, 0x29, 0x08}, {0x66, 0x0f, 0x28, 0x08}, {0x66, 0x0f, 0x29, 0x08},
-        {0x66, 0x0f, 0x6f, 0x08}, {0x66, 0x0f, 0x7f, 0x08}, {0x0f, 0x58, 0x08}, {0x66, 0x0f, 0xdb, 0x08}};
+        {0x66, 0x0f, 0x6f, 0x08}, {0x66, 0x0f, 0x7f, 0x08}, {0x0f, 0x58, 0x08}, {0x66, 0x0f, 0xdb, 0x08}, {0x0f, 0x57, 0x08}};
     unsigned cases = 0;
     for (const auto& form : forms) {
         for (uint32_t offset : {0x200u, 0x204u, 0x209u}) {
@@ -1531,6 +1531,9 @@ static void hot_byte_fallback_contract() {
         {0xC6, 0x08, 0x01},                                            // C6 /1 is reserved
         {0x66, 0x3C, 0x01}, {0x66, 0x2C, 0x01}, {0x66, 0xB0, 0x01},    // 66 prefix on the new forms
         {0x66, 0x84, 0xC0}, {0x66, 0x38, 0xC0}, {0x66, 0xC6, 0xC0, 0x01}, {0x66, 0x0F, 0xAF, 0xC0},
+        {0x32, 0xC4}, {0x32, 0xE0}, {0x1A, 0xC4}, {0x1A, 0xE0}, {0x86, 0xC4}, {0x86, 0xE0},  // AH..BH
+        {0xF7, 0xF8},                                                  // IDIV is not translated
+        {0x66, 0x0F, 0x57, 0xC0},                                      // 66-prefixed XORPD is not translated
     };
     for (const auto& code : forms) {
         bool fell_back = false;
@@ -1538,6 +1541,215 @@ static void hot_byte_fallback_contract() {
         if (!fell_back) throw std::runtime_error("unsupported byte or prefixed form was translated instead of falling back");
     }
     std::printf("X86-DBT PASS: AH..BH, reserved C6 groups and 66-prefixed new forms fell back to the interpreter\n");
+}
+
+// MOV eAX, moffs32 from an unreadable page and MOV moffs32, eAX to a read-only page fault like the interpreter.
+static void moffs_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x4D4F4646u); uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 5000; ++n) {
+        const bool store = n & 1;
+        const uint32_t address = DATA + PAGE + uint32_t(rng() % (PAGE - 4));
+        std::vector<uint8_t> code = {uint8_t(store ? 0xA3 : 0xA1)};
+        for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(address >> (8 * k)));
+        code.push_back(0xF4);
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        const uint32_t flags = 2u | (rng() & FLAG_MASK);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->memory.protect(DATA + PAGE, PAGE, store ? PROT_R : 0);
+        }
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        bool translated_faulted = false, interpreted_faulted = false;
+        uint32_t translated_addr = 0, interpreted_addr = 0;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        try { translated.cpu.run(stop); } catch (const Fault& f) { translated_faulted = true; translated_addr = f.addr; }
+        try { interpreted.cpu.run(stop); } catch (const Fault& f) { interpreted_faulted = true; interpreted_addr = f.addr; }
+        if (!translated_faulted || !interpreted_faulted || translated_addr != address || interpreted_addr != address)
+            throw std::runtime_error("moffs32 access to an inaccessible page did not fault like the interpreter");
+        if (std::memcmp(translated.cpu.reg, regs, sizeof regs) || std::memcmp(interpreted.cpu.reg, regs, sizeof regs) ||
+            ((translated.cpu.eflags ^ flags) & FLAG_MASK))
+            throw std::runtime_error("moffs32 fault changed a register or a flag");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: MOV eAX, moffs32 loads and MOV moffs32, eAX stores faulted like the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// XOR r8, r/m8 (0x32), SBB r8, r/m8 (0x1A) and XCHG r/m8, r8 (0x86) on AL..BL, register and memory forms.
+static void randomized_byte_xor_sbb_xchg_differential() {
+    std::mt19937 rng(0x58534258u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    for (uint8_t opcode : {uint8_t(0x32), uint8_t(0x1A), uint8_t(0x86)}) {
+        for (unsigned n = 0; n != 5000; ++n) {
+            uint32_t regs[8];
+            for (uint32_t& r : regs) r = uint32_t(rng());
+            for (uint8_t& b : data) b = uint8_t(rng());
+            const uint8_t field = uint8_t(rng() & 3);
+            std::vector<uint8_t> code = {opcode};
+            if (n & 1) code.push_back(uint8_t(0xC0 | (field << 3) | (rng() & 3)));
+            else { auto address = address_bytes(rng, field, regs); code.insert(code.end(), address.begin(), address.end()); }
+            runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, cases);
+        }
+    }
+    std::printf("X86-DBT PASS: XOR r8, SBB r8 and XCHG r/m8 on AL..BL matched the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// XCHG to a read-only page must fault before either operand changes, as the interpreter does.
+static void byte_xchg_readonly_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x58434852u); uint8_t data[PAGE]; uint64_t cases = 0;
+    for (uint8_t& b : data) b = uint8_t(rng());
+    for (RuntimeMachine* m : {&translated, &interpreted}) {
+        m->memory.protect(DATA + PAGE, PAGE, PROT_R | PROT_W);
+        m->memory.write_bytes(DATA + PAGE, data, PAGE);
+        m->memory.protect(DATA + PAGE, PAGE, PROT_R);
+    }
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 5000; ++n) {
+        const uint8_t field = uint8_t(rng() & 3);
+        const bool absolute = n & 1;
+        const uint32_t address = DATA + PAGE + uint32_t(rng() % PAGE);
+        std::vector<uint8_t> code = {0x86};
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        if (absolute) { code.push_back(uint8_t((field << 3) | 5)); for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(address >> (8 * k))); }
+        else { regs[EBX] = address; code.push_back(uint8_t((field << 3) | 3)); }
+        code.push_back(0xF4);
+        const uint32_t flags = 2u | (rng() & FLAG_MASK);
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        bool translated_faulted = false, interpreted_faulted = false;
+        uint32_t translated_addr = 0, interpreted_addr = 0;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        try { translated.cpu.run(stop); } catch (const Fault& f) { translated_faulted = true; translated_addr = f.addr; }
+        try { interpreted.cpu.run(stop); } catch (const Fault& f) { interpreted_faulted = true; interpreted_addr = f.addr; }
+        if (!translated_faulted || !interpreted_faulted || translated_addr != address || interpreted_addr != address)
+            throw std::runtime_error("XCHG to a read-only page did not fault like the interpreter");
+        if (std::memcmp(translated.cpu.reg, regs, sizeof regs) || std::memcmp(interpreted.cpu.reg, regs, sizeof regs) ||
+            ((translated.cpu.eflags ^ flags) & FLAG_MASK) || ((interpreted.cpu.eflags ^ flags) & FLAG_MASK) ||
+            std::memcmp(translated.memory.base() + DATA + PAGE, data, PAGE))
+            throw std::runtime_error("XCHG fault changed a register, a flag or the read-only page");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: XCHG r/m8 to a read-only page faulted with no partial update (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// DIV r/m32 whose quotient fits: the divisor is nonzero and EDX is below it, in register and memory forms.
+static void randomized_div32_differential() {
+    std::mt19937 rng(0x44495633u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    for (unsigned n = 0; n != 5000; ++n) {
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        for (uint8_t& b : data) b = uint8_t(1 + rng() % 255);  // nonzero bytes: every memory divisor is nonzero
+        std::vector<uint8_t> code = {0xF7};
+        if (n % 3 == 0) {
+            uint8_t rm = uint8_t(rng() & 7);
+            if (rm == EDX) rm = EAX;  // a divisor in EDX always overflows
+            code.push_back(uint8_t(0xC0 | (6 << 3) | rm));
+            const uint32_t divisor = rng() % 3 == 0 ? uint32_t(rng()) | 1u : 1u + uint32_t(rng() % 0xFFFu);
+            regs[rm] = divisor; regs[EDX] = uint32_t(rng() % divisor);
+        } else if (n % 3 == 1) {
+            const uint32_t address = DATA + 0x800 + 4 * uint32_t(rng() % 64);
+            code.push_back(uint8_t((6 << 3) | 5));
+            for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(address >> (8 * k)));
+            regs[EDX] = uint32_t(rng() & 1);
+        } else {
+            static const uint8_t bases[] = {0, 1, 3, 5, 6, 7};
+            const uint8_t base = bases[rng() % 6];
+            regs[base] = DATA + 0x400;
+            code.push_back(uint8_t(0x40 | (6 << 3) | base)); code.push_back(uint8_t(4 * (rng() % 16)));
+            regs[EDX] = uint32_t(rng() & 1);
+        }
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, cases);
+    }
+    std::printf("X86-DBT PASS: DIV r/m32 with a fitting quotient matched the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// Zero divisors and quotients above 0xFFFFFFFF must raise #DE through the interpreter, never a host SIGFPE.
+static void div32_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x44495646u); uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 5000; ++n) {
+        const uint32_t divisor = n % 3 == 0 ? 0u : uint32_t(rng());
+        const uint32_t high = divisor ? uint32_t(divisor + uint64_t(rng()) % (0x100000000ull - divisor)) : uint32_t(rng());
+        const bool memory = n & 1;
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        std::vector<uint8_t> code = {0xF7};
+        uint8_t divisor_bytes[4];
+        for (unsigned k = 0; k != 4; ++k) divisor_bytes[k] = uint8_t(divisor >> (8 * k));
+        if (memory) {
+            code.push_back(uint8_t((6 << 3) | 5));
+            for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t((DATA + 0x800) >> (8 * k)));
+        } else {
+            uint8_t rm = uint8_t(rng() & 7);
+            if (rm == EDX) rm = EBX;
+            code.push_back(uint8_t(0xC0 | (6 << 3) | rm));
+            regs[rm] = divisor;
+        }
+        regs[EDX] = high;
+        code.push_back(0xF4);
+        const uint32_t flags = 2u | (rng() & FLAG_MASK);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->load(code);
+            m->memory.write_bytes(DATA + 0x800, divisor_bytes, 4);
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        bool translated_faulted = false, interpreted_faulted = false;
+        FaultKind translated_kind = FaultKind::AccessViolation, interpreted_kind = FaultKind::AccessViolation;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        try { translated.cpu.run(stop); } catch (const Fault& f) { translated_faulted = true; translated_kind = f.kind; }
+        try { interpreted.cpu.run(stop); } catch (const Fault& f) { interpreted_faulted = true; interpreted_kind = f.kind; }
+        if (!translated_faulted || !interpreted_faulted || translated_kind != FaultKind::DivideError || interpreted_kind != FaultKind::DivideError)
+            throw std::runtime_error("DIV that overflows or divides by zero did not raise #DE through the interpreter");
+        if (std::memcmp(translated.cpu.reg, regs, sizeof regs) || std::memcmp(interpreted.cpu.reg, regs, sizeof regs) ||
+            ((translated.cpu.eflags ^ flags) & FLAG_MASK) || ((interpreted.cpu.eflags ^ flags) & FLAG_MASK))
+            throw std::runtime_error("DIV fault changed a register or a flag");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: DIV by zero and quotient overflow raised #DE through the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// XORPS xmm, xmm/m128 (0F 57) in register and aligned memory forms against the interpreter.
+static void randomized_xorps_differential() {
+    std::mt19937 rng(0x58505331u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    for (unsigned n = 0; n != 5000; ++n) {
+        uint32_t regs[8]; uint32_t xmm[8][4];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        for (auto& row : xmm) for (uint32_t& r : row) r = uint32_t(rng());
+        for (uint8_t& b : data) b = uint8_t(rng());
+        const uint8_t dst = uint8_t(rng() & 7), src = uint8_t(rng() & 7);
+        std::vector<uint8_t> code = {0x0F, 0x57};
+        if (n % 3 == 0) code.push_back(uint8_t(0xC0 | (dst << 3) | src));
+        else if (n % 3 == 1) {
+            const uint32_t address = DATA + 16 * uint32_t(rng() % ((3 * PAGE - 16) / 16));
+            code.push_back(uint8_t((dst << 3) | 5));
+            for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(address >> (8 * k)));
+        } else {
+            regs[EBX] = DATA + 0x400;
+            code.push_back(uint8_t(0x40 | (dst << 3) | 3)); code.push_back(uint8_t(16 * (rng() % 7)));
+        }
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, cases, FLAG_MASK, xmm);
+    }
+    std::printf("X86-DBT PASS: XORPS register and aligned memory forms matched the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
 }
 
 int main(int argc, char** argv) {
@@ -1580,6 +1792,12 @@ int main(int argc, char** argv) {
         hot_byte_high_address_differential();
         logic_store_exit_clears_af();
         hot_byte_fallback_contract();
+        moffs_fault_differential();
+        randomized_byte_xor_sbb_xchg_differential();
+        byte_xchg_readonly_differential();
+        randomized_div32_differential();
+        div32_fault_differential();
+        randomized_xorps_differential();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;

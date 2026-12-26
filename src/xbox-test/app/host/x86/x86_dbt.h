@@ -597,6 +597,22 @@ inline void runtime_emit_align16_check(Emitter& out, uint32_t guest_eip, uint8_t
     fallback_jumps.push_back(runtime_jmp(out));
     out.patch32(aligned, int32_t(out.bytes.size() - (aligned + 4))); out.b(0x9d);
 }
+// DIV r/m32 raises #DE for a zero divisor or a quotient above 0xFFFFFFFF. EDX >= divisor (unsigned) is exactly
+// that set, so it is checked before the native div and sent to the interpreter, which raises the same fault.
+// DIV leaves the guest flags alone, so they are saved around the check and restored on both paths.
+// rm is the host register holding the divisor, or R11 when the operand is memory already resolved into R11.
+inline void runtime_emit_div32(Emitter& out, uint8_t rm, bool memory, uint32_t guest_eip, uint8_t state_slot,
+                               std::vector<size_t>& fallback_jumps) {
+    out.b(0x9c);
+    out.rex(2, 0, rm); out.b(0x3b); out.modrm(memory ? 0 : 3, 2, rm);  // cmp edx, divisor
+    size_t fits = runtime_jcc(out, 0x82);                              // jb: edx < divisor, quotient fits
+    out.b(0x9d); runtime_mov_imm(out, 11, guest_eip);
+    runtime_mov_reg_mem64(out, 13, 4, state_slot); runtime_store_reg_mem32(out, 13, offsetof(RuntimeState, fallback_eip), 11);
+    fallback_jumps.push_back(runtime_jmp(out));
+    out.patch32(fits, int32_t(out.bytes.size() - (fits + 4)));
+    out.rex(0, 0, rm); out.b(0xf7); out.modrm(memory ? 0 : 3, 6, rm);  // div r/m32
+    out.b(0x9d);
+}
 inline void runtime_emit_guest_stack_address(Emitter& out) {
     out.rex(11, runtime_reg(4), 12, true); out.b(0x8D); out.modrm(0, 11, 4); out.b(uint8_t(((runtime_reg(4) & 7) << 3) | (12 & 7)));
 }
@@ -719,7 +735,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
     if (op == 0x0F) {
         uint8_t op2 = runtime_u8(b, p);
         if (op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
-            op2 == 0x58 || op2 == 0x59 || op2 == 0xc6) {
+            op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0xc6) {
             uint8_t m = runtime_u8(b, p);
             if ((m >> 6) != 3) {
                 RuntimeAddress a = runtime_address(b, p, m); memory_operand = true;
@@ -759,18 +775,19 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         op == 0x13 || op == 0x1B || op == 0x23 || op == 0x2B || op == 0x33 || op == 0x3B ||
         op == 0x84 || op == 0x85 || op == 0x80 || op == 0x81 || op == 0x83 || op == 0xF6 || op == 0xF7 ||
         op == 0x88 || op == 0x8A || op == 0xC7 || op == 0xC6 || op == 0x3A ||
+        op == 0x32 || op == 0x1A || op == 0x86 ||
         op == 0xFE || op == 0xFF;
     if (modrm_op) {
         uint8_t m = runtime_u8(b, p); unsigned group = (m >> 3) & 7;
-        if ((op == 0x88 || op == 0x8A || op == 0x84 || op == 0x38 || op == 0x3A) && (group >= 4 || ((m >> 6) == 3 && (m & 7) >= 4)))
+        if ((op == 0x88 || op == 0x8A || op == 0x84 || op == 0x38 || op == 0x3A || op == 0x32 || op == 0x1A || op == 0x86) && (group >= 4 || ((m >> 6) == 3 && (m & 7) >= 4)))
             throw std::runtime_error("high-byte register needs the interpreter");
         if ((op == 0xC7 || op == 0xC6) && group != 0) throw std::runtime_error("unsupported mov immediate group");
         bool unary = op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF;
         if ((m >> 6) != 3) {
             RuntimeAddress a = runtime_address(b, p, m); memory_operand = op != 0x8d;
             if (runtime_fixed_absolute(a)) { memory_ea = a.displacement; absolute_memory = true; }
-            memory_size = ((op <= 0x3b && !(op & 1)) || op == 0x84 || op == 0x88 || op == 0x8A || op == 0x80 || op == 0xf6 || op == 0xfe || op == 0xC6) ? 1 : 4;
-            memory_write = op == 0x88 || op == 0x89 || op == 0xC7 || op == 0xC6 ||
+            memory_size = ((op <= 0x3b && !(op & 1)) || op == 0x84 || op == 0x86 || op == 0x88 || op == 0x8A || op == 0x80 || op == 0xf6 || op == 0xfe || op == 0xC6) ? 1 : 4;
+            memory_write = op == 0x86 || op == 0x88 || op == 0x89 || op == 0xC7 || op == 0xC6 ||
                 ((op <= 0x3b) && ((op & 7) == 1) && op != 0x39) ||
                 ((op == 0x80 || op == 0x81 || op == 0x83) && group != 7) ||
                 ((op == 0xf6 || op == 0xf7) && (group == 2 || group == 3)) ||
@@ -778,7 +795,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         }
         if (op == 0x81 || (op == 0xF7 && group == 0) || (op == 0xC7 && group == 0)) runtime_u32(b, p);
         else if (op == 0x80 || op == 0x83 || op == 0xC6 || (op == 0xF6 && group == 0)) runtime_u8(b, p);
-        if (unary && group > 3 && !(op == 0xFF && (group == 4 || group == 6))) throw std::runtime_error("unsupported unary DBT group");
+        if (unary && group > 3 && !(op == 0xFF && (group == 4 || group == 6)) && !(op == 0xF7 && group == 6)) throw std::runtime_error("unsupported unary DBT group");
         if (op == 0xFE && group > 1) throw std::runtime_error("unsupported byte unary DBT group");
         if ((op == 0x80 || op == 0xF6 || op == 0xFE || op == 0xC6) && (m >> 6) == 3 && (m & 7) >= 4)
             throw std::runtime_error("high-byte register needs the interpreter");
@@ -807,7 +824,7 @@ inline uint8_t runtime_xmm_mask(const std::vector<uint8_t>& guest) {
         if (p < guest.size() && guest[p] == 0x0F && p + 2 < guest.size()) {
             uint8_t op2 = guest[p + 1];
             if (prefixed || op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
-                op2 == 0x58 || op2 == 0x59 || op2 == 0xc6)
+                op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0xc6)
                 modrm_at = p + 2;
         }
         uint32_t memory_ea = 0; bool memory_operand = false, absolute_memory = false, memory_write = false; uint8_t memory_size = 0;
@@ -1023,7 +1040,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         else if (op == 0x0F) {
             uint8_t op2 = runtime_u8(guest, p), m = runtime_u8(guest, p);
             if (op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
-                op2 == 0x58 || op2 == 0x59 || op2 == 0xc6) {
+                op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0xc6) {
                 RuntimeAddress a; bool memory = (m >> 6) != 3;
                 const bool memory_write = op2 == 0x11 || op2 == 0x29;
                 if (memory) {
@@ -1134,8 +1151,23 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 if (runtime_fixed_absolute(a)) touch_static(a, 4);
                 exit_dynamic_store(!runtime_fixed_absolute(a), true);
             }
-        } else if (op == 0x38 || op == 0x3A) {
-            // CMP r/m8, r8 / CMP r8, r/m8 on AL..BL only; the decoder sends AH..BH to the interpreter.
+        } else if (op == 0x86) {
+            // XCHG r/m8, r8 on AL..BL only; the decoder sends AH..BH to the interpreter. The memory check is a
+            // write check, so a read-only page falls back before either operand changes.
+            uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
+            RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
+            uint8_t reg = runtime_reg((m >> 3) & 7), rm = memory ? 11 : runtime_reg(m & 7);
+            if (memory) {
+                runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), true, 1); mark_memory(true, 1);
+            }
+            out.b(uint8_t(0x40 | ((reg >> 3) << 2) | (rm >> 3)));  // byte form: REX so host RSI is SIL
+            out.b(0x86); out.modrm(memory ? 0 : 3, reg, rm);
+            if (memory) {
+                if (runtime_fixed_absolute(a)) touch_static(a, 1);
+                exit_dynamic_store(!runtime_fixed_absolute(a), true);
+            }
+        } else if (op == 0x38 || op == 0x3A || op == 0x32 || op == 0x1A) {
+            // CMP r/m8, r8 / CMP r8, r/m8, XOR r8, r/m8 and SBB r8, r/m8 on AL..BL only; the decoder sends AH..BH to the interpreter.
             uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
             uint8_t reg = runtime_reg((m >> 3) & 7), rm = memory ? 11 : runtime_reg(m & 7);
@@ -1144,6 +1176,9 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             }
             out.b(uint8_t(0x40 | ((reg >> 3) << 2) | (rm >> 3)));
             out.b(op); out.modrm(memory ? 0 : 3, reg, rm);
+            if (op == 0x32) { // XOR leaves AF clear in the interpreter; the host op leaves it undefined
+                out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
+            }
         } else if (op == 0x8B || op == 0x89 || op == 0x8D ||
                    (op <= 0x3B && (op & 7) == 1) ||
                    (op <= 0x3B && (op & 7) == 3) || op == 0x84 || op == 0x85) {
@@ -1202,6 +1237,12 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 if (group == 6) { runtime_emit_guest_stack_adjust(out, true); runtime_emit_guest_stack_address(out); out.rex(13, 0, 11); out.b(0x89); out.modrm(0, 13, 3); }
                 else if (group == 4) { out.rex(11, 0, 13); out.b(0x8B); out.modrm(3, 11, 13); branch_terminated = true; break; }
                 else { uint32_t return_eip = guest_pc + uint32_t(p); runtime_emit_guest_stack_adjust(out, true); runtime_emit_guest_stack_address(out); out.rex(0, 0, 11); out.b(0xC7); out.modrm(0, 0, 3); out.d(return_eip); out.rex(11, 0, 13); out.b(0x8B); out.modrm(3, 11, 13); branch_terminated = true; break; }
+            } else if (op == 0xF7 && group == 6) {
+                // DIV r/m32: the divisor and quotient check runs before the native div (runtime_emit_div32).
+                if (memory) {
+                    runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), false, 4); mark_memory(false, 4);
+                }
+                runtime_emit_div32(out, memory ? uint8_t(11) : runtime_reg(m & 7), memory, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             } else {
             uint8_t rm = memory ? 11 : runtime_reg(m & 7);
             bool memory_write = (op == 0x80 || op == 0x81 || op == 0x83) ? group != 7 :
