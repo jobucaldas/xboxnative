@@ -2062,6 +2062,7 @@ inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu& c, int32_t fd);  
 inline void register_wave6_routes(Guest& g);  // x86_wave6_routes.h
 inline void register_wave6_media_routes(Guest& g);  // x86_wave6_media_routes.h
 inline void register_msvcrt_ext3_routes(Guest& g);  // x86_msvcrt_ext3.h
+inline void register_wave8_routes(Guest& g);  // x86_wave8_routes.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -6212,6 +6213,7 @@ inline void Guest::register_all() {
     register_wave6_routes(*this);
     register_wave6_media_routes(*this);
     register_msvcrt_ext3_routes(*this);
+    register_wave8_routes(*this);
 }
 
 }
@@ -6228,6 +6230,7 @@ inline void Guest::register_all() {
 #include "x86_msvcrt_ext2.h"
 #include "x86_wave6_routes.h"
 #include "x86_wave6_media_routes.h"
+#include "x86_wave8_routes.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"
 #endif

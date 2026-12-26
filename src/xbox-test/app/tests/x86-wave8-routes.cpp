@@ -171,9 +171,9 @@ static void install_stubs(Rig& r) {
 static void check_registration() {
     Rig r;
     r.guest.register_all();
-    const size_t before = r.reg.map.size();
+    const size_t names = r.reg.map.size();
     register_wave8_routes(r.guest);
-    CHECK(r.reg.map.size() == before + 105u);
+    CHECK(r.reg.map.size() == names);  // register_all() already wired all 105 routes
     for (const Expected& e : expected) {
         auto it = r.reg.map.find({std::string(e.dll), Registry::key_sym(e.name)});
         CHECK(it != r.reg.map.end());
@@ -183,7 +183,6 @@ static void check_registration() {
 
 static void check_skip_bound() {
     Rig r;
-    r.guest.register_all();
     r.reg.add("user32.dll", "GetCaretBlinkTime", Conv::Stdcall, 0u, [](Cpu&) -> uint32_t { return 7u; });
     const size_t before = r.reg.map.size();
     register_wave8_routes(r.guest);
