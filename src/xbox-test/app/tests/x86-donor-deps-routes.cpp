@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the donor dependency routes (x86_donor_deps_routes.h, issue #575). The 62 names must be
-// unbound by Guest::register_all() (no collisions), bound by register_donor_deps_routes() with their slot counts and
-// calling conventions, and a second call changes nothing. A name bound earlier is kept. Each route runs with a sentinel
+// Offline contract test for the donor dependency routes (x86_donor_deps_routes.h, issue #575). Guest::register_all()
+// binds all 62 names with their slot counts and calling conventions, and calling register_donor_deps_routes() again
+// changes nothing. On a blank registry register_donor_deps_routes() adds exactly 62 names, and a name bound earlier is
+// kept. Each route runs with a sentinel
 // just past its arguments and is checked against its result, its last error or errno, and the guest memory it writes.
 // The destructive file guard is a recording stub, so no file is opened, created, moved or deleted.
 #include <cmath>
@@ -172,14 +173,11 @@ static void write_variant_i4(Rig& r, uint32_t p, uint32_t value) {
 }
 
 static void check_collisions_and_bindings() {
+    // Guest::register_all() binds all 62 donor routes, and a second call adds nothing.
     Rig r;
     r.guest.register_all();
     const size_t before = r.reg.map.size();
     const size_t data_before = r.reg.data.size();
-    for (const Expected& e : expected) CHECK(r.reg.map.count({std::string(e.dll), Registry::key_sym(e.name)}) == 0u);
-    register_donor_deps_routes(r.guest);
-    CHECK(r.reg.map.size() == before + 62u);
-    CHECK(r.reg.data.size() == data_before);
     for (const Expected& e : expected) {
         auto it = r.reg.map.find({std::string(e.dll), Registry::key_sym(e.name)});
         CHECK(it != r.reg.map.end());
@@ -189,15 +187,22 @@ static void check_collisions_and_bindings() {
         }
     }
     register_donor_deps_routes(r.guest);
-    CHECK(r.reg.map.size() == before + 62u);
+    CHECK(r.reg.map.size() == before);
+    CHECK(r.reg.data.size() == data_before);
+
+    // A blank registry gets exactly the 62 names and zero data entries, and a second call adds nothing.
+    Rig blank;
+    register_donor_deps_routes(blank.guest);
+    CHECK(blank.reg.map.size() == 62u);
+    CHECK(blank.reg.data.empty());
+    register_donor_deps_routes(blank.guest);
+    CHECK(blank.reg.map.size() == 62u);
 
     // A name bound before the donor routes is kept.
     Rig kept;
-    kept.guest.register_all();
     kept.reg.add("advapi32.dll", "RegDeleteTreeW", Conv::Stdcall, 2, [](Cpu&) -> uint32_t { return 0x1234u; });
-    const size_t kept_before = kept.reg.map.size();
     register_donor_deps_routes(kept.guest);
-    CHECK(kept.reg.map.size() == kept_before + 61u);
+    CHECK(kept.reg.map.size() == 62u);
     CHECK(invoke(kept, "advapi32.dll", "RegDeleteTreeW", {1u, 0u}).ret == 0x1234u);
 }
 

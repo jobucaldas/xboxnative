@@ -731,6 +731,16 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-steam2-routes.sh
       - name: "x86 Win32 wave 12 route contracts"
         run: bash src/xbox-test/app/tests/x86-wave12-routes.sh
+      - name: "x86 Win32 wave 13 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave13-routes.sh
+      - name: "x86 segment moves, DBT block splitting and late msvcrt routes"
+        run: bash src/xbox-test/app/tests/x86-wave13-cpu-crt.sh
+      - name: "x86 wave 13b runtime fixes (FormatMessage, SEH bounds, entry frame, PATH DLL, DelayLoad, WinVerifyTrust)"
+        run: bash src/xbox-test/app/tests/x86-wave13b-runtime.sh
+      - name: "x86 XAudio2 2.0-2.7 COM stand-in"
+        run: bash src/xbox-test/app/tests/x86-xaudio2.sh
+      - name: "x86 Wine donor dependency route contracts"
+        run: bash src/xbox-test/app/tests/x86-donor-deps-routes.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

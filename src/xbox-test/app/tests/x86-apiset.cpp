@@ -63,6 +63,10 @@ static const std::set<std::string> kMsvcrtOnly = {
     "_wputenv", "_wremove", "_wrmdir", "_wspawnv", "_wspawnve", "_wspawnvp", "_wspawnvpe",
     "_wstat", "_wunlink", "_wutime", "asctime", "bsearch", "fgetwc", "fputwc", "mbstowcs", "perror",
     "rewind", "wcscat", "wcschr", "wcscmp", "wcscpy", "wcsrchr", "wcstombs",
+    // x86_donor_deps_routes.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
+    "___lc_codepage_func", "___lc_collate_cp_func", "___lc_handle_func", "__pctype_func",
+    "__uncaught_exception", "_hypot", "_invalid_parameter", "_scprintf", "_strtoi64",
+    "_strtoui64", "_wfsopen", "cosh", "mbstowcs_s", "sinh",
     // x86_wave9_routes.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
     "_chdir", "_chdrive", "_fcvt", "_gcvt", "_heapmin", "_ltoa", "_makepath", "_msize",
     // x86_wave11_routes.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).

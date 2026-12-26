@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the wave 13 routes (x86_wave13_routes.h). None of the 56 names may be bound by Guest::register_all(),
-// and register_wave13_routes() must add exactly those 56 names and the six ordinals. A second call changes nothing. Each route runs
+// Offline contract test for the wave 13 routes (x86_wave13_routes.h). Guest::register_all() binds all 56 names and six
+// ordinals with their slot counts and calling conventions, and calling register_wave13_routes() again adds nothing. Each route runs
 // with a sentinel just past its arguments and is checked against its result, its last error and the output it writes. Forward
 // targets and the file host are recording stubs, so no file, window, GDI object or shutdown is touched.
 #include <cstdint>
@@ -222,7 +222,7 @@ static void wire_file_host(Rig& r) {
 }
 
 int main() {
-    // ---- register_all binds none of the 56 names, so the wave 13 registration adds exactly 56 names and 6 ordinals ----
+    // ---- register_all binds all 56 names and 6 ordinals, and a second call adds nothing ----
     {
         Memory mem;
         mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X);
@@ -233,27 +233,23 @@ int main() {
         Guest guest(mem, host, reg);
         guest.cur_teb = 0x1000;
         guest.register_all();
-        size_t collisions = 0;
-        for (const Expected& e : expected) {
-            if (reg.map.count({std::string(e.dll), Registry::key_sym(e.name)}) != 0u) {
-                ++collisions;
-                std::printf("FAIL collision: %s!%s is bound by register_all\n", e.dll, e.name);
-            }
-        }
-        CHECK(collisions == 0u);
-        const std::pair<std::string, uint16_t> ordinal_keys[] = {
-            {"oleaut32.dll", 16u}, {"oleaut32.dll", 200u}, {"oleaut32.dll", 201u}, {"oleaut32.dll", 202u},
-            {"oleaut32.dll", 418u}, {"wsock32.dll", 113u},
-        };
-        for (const auto& key : ordinal_keys) CHECK(reg.ordinals.count(key) == 0u);
         const size_t names_before = reg.map.size(), ordinals_before = reg.ordinals.size();
-        register_wave13_routes(guest);
-        CHECK(reg.map.size() == names_before + 56u);
-        CHECK(reg.ordinals.size() == ordinals_before + 6u);
         check_table(reg, "register_all");
+        const std::pair<std::pair<std::string, uint16_t>, const char*> ordinal_targets[] = {
+            {{"oleaut32.dll", 16u}, "SafeArrayDestroy"},
+            {{"oleaut32.dll", 200u}, "GetErrorInfo"},
+            {{"oleaut32.dll", 201u}, "SetErrorInfo"},
+            {{"oleaut32.dll", 202u}, "CreateErrorInfo"},
+            {{"oleaut32.dll", 418u}, "OleLoadPicture"},
+            {{"wsock32.dll", 113u}, "WSACancelBlockingCall"},
+        };
+        for (const auto& entry : ordinal_targets) {
+            CHECK(reg.ordinals.count(entry.first) == 1u);
+            CHECK(reg.ordinals[entry.first] == Registry::key_sym(entry.second));
+        }
         register_wave13_routes(guest);
-        CHECK(reg.map.size() == names_before + 56u);
-        CHECK(reg.ordinals.size() == ordinals_before + 6u);
+        CHECK(reg.map.size() == names_before);
+        CHECK(reg.ordinals.size() == ordinals_before);
     }
 
     // ---- a blank registry gets all 56 names with their argc and conventions, and a second call adds nothing ----

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Builds and runs the Sweep #13 route contract test under ASan and UBSan, then checks that the new header adds no
+# Builds and runs the wave 13 route contract test under ASan and UBSan, then checks that the new header adds no
 # -Wconversion, -Wsign-conversion or -Wshadow diagnostics on gcc and clang. Only diagnostics located in
 # x86_wave13_routes.h count, because the older x86 headers are not -Wconversion clean. A missing compiler fails the script.
 set -euo pipefail

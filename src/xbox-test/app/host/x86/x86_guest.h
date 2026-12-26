@@ -41,6 +41,7 @@
 #include "x86_dsound.h"
 #include "x86_x3daudio.h"
 #include "x86_xact.h"
+#include "x86_xaudio2.h"
 #include "x86_gdi_advapi_ws2.h"
 namespace x86 {
 // Loaded guest DLLs, shared between the loader and the Guest surface. Kept in
@@ -2261,6 +2262,8 @@ inline void register_wave10_routes(Guest& g);  // x86_wave10_routes.h
 inline void register_wave11_routes(Guest& g);  // x86_wave11_routes.h
 inline void register_steam2_routes(Guest& g);  // x86_steam2_routes.h
 inline void register_wave12_routes(Guest& g);  // x86_wave12_routes.h
+inline void register_wave13_routes(Guest& g);  // x86_wave13_routes.h
+inline void register_donor_deps_routes(Guest& g);  // x86_donor_deps_routes.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -2287,6 +2290,7 @@ inline void Guest::register_all() {
     register_dsound(reg, host);
     register_x3daudio(reg);
     xact::register_engine_com(host.com);
+    xaudio2::register_com(host.com);
     register_ws2(reg, host);
     register_castle_and_sys(*this);
     // GDI handles are guest tokens, never native pointers. DIB pixels live in
@@ -4989,6 +4993,8 @@ inline void Guest::register_all() {
             if (result != 0x80040154u) return result;
             const uint32_t engine = xact::cocreate(host.com, c);  // XACT 3.7 engine stand-in, see x86_xact.h
             if (engine != 0x80040154u) return engine;
+            const uint32_t xa2 = xaudio2::cocreate(host.com, c);  // XAudio2 2.0-2.7 stand-in, see x86_xaudio2.h
+            if (xa2 != 0x80040154u) return xa2;
         }
         static const uint8_t clsid_sound8[]={0x3f,0xcc,0x01,0x39,0xb5,0x84,0xa4,0x4f,0xba,0x35,0xaa,0x81,0x72,0xb8,0xa0,0x9b};
         static const uint8_t clsid_sound[]={0x46,0xd9,0xd4,0x47,0xe8,0x62,0xcf,0x11,0x93,0xbc,0x44,0x45,0x53,0x54,0x00,0x00};
@@ -6533,6 +6539,8 @@ inline void Guest::register_all() {
     register_wave11_routes(*this);
     register_steam2_routes(*this);
     register_wave12_routes(*this);
+    register_wave13_routes(*this);
+    register_donor_deps_routes(*this);
     register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
 }
 
@@ -6558,6 +6566,8 @@ inline void Guest::register_all() {
 #ifndef X86_DELAY_WAVE12_INCLUDE
 #include "x86_wave12_routes.h"
 #endif
+#include "x86_wave13_routes.h"
+#include "x86_donor_deps_routes.h"
 #include "x86_ddraw.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"
