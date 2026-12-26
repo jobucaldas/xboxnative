@@ -1129,7 +1129,8 @@ inline void register_castle_and_sys(GuestT& g) {
         return kErrNotConnected;
     });
 
-    // ---- userenv.dll (1 export: reads guest USERPROFILE when configured) ----
+    // ---- userenv.dll (1 export: reads guest USERPROFILE). The harness seeds USERPROFILE to C:\Users\Player,
+    //      so this fails with ERROR_NOT_SUPPORTED only when the guest has unset it. ----
     reg.add("userenv.dll", "GetUserProfileDirectoryW", Conv::Stdcall, 3, [&g, &mem](Cpu& c) -> uint32_t {
         uint32_t out = c.arg(1), size_ptr = c.arg(2);
         if (!can_write(mem, size_ptr, 4)) {

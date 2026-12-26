@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Focused guest contract test: standard NT environment variables, SHFOLDER.DLL
-// routing through LoadLibrary and GetProcAddress, and MessageBox default buttons.
+// Focused guest contract test: standard NT environment variables, msvcrt getenv,
+// harness overrides, SHFOLDER.DLL routing through LoadLibrary and GetProcAddress,
+// and MessageBox default buttons.
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
@@ -17,21 +18,24 @@ static std::u16string wide(const char* s) {
     return out;
 }
 
+static uint32_t invoke(Registry& reg, Memory& mem, Cpu& cpu, const char* dll, const char* name, std::initializer_list<uint32_t> args) {
+    unsigned index = 0; for (uint32_t value : args) mem.w32(cpu.reg[ESP] + 4 + 4 * index++, value);
+    return reg.map.at({dll, Registry::key_sym(name)}).fn(cpu);
+}
+
 int main() {
     Memory mem; mem.map(0x1000, 0x30000, PROT_R | PROT_W); mem.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
     ThunkTable table; Host host; Registry reg; Guest guest(mem, host, reg); guest.cur_teb = 0x1000; guest.register_all();
     Cpu cpu(mem, table); cpu.reg[ESP] = 0x2f000;
     auto call = [&](const char* dll, const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
-        unsigned index = 0; for (uint32_t value : args) mem.w32(cpu.reg[ESP] + 4 + 4 * index++, value);
-        return reg.map.at({dll, Registry::key_sym(name)}).fn(cpu);
+        return invoke(reg, mem, cpu, dll, name, args);
     };
 
     // Standard NT variables, read back through the ANSI and wide routes.
     const std::pair<const char*, const char*> nt[] = {
         {"OS", "Windows_NT"}, {"SystemRoot", "C:\\Windows"}, {"windir", "C:\\Windows"},
         {"ComSpec", "C:\\Windows\\system32\\cmd.exe"}, {"PROCESSOR_ARCHITECTURE", "x86"},
-        {"TEMP", "C:\\Temp"}, {"TMP", "C:\\Temp"}, {"USERPROFILE", "C:\\Users\\Player"},
-        {"APPDATA", "C:\\Users\\Player\\AppData\\Roaming"}};
+        {"USERPROFILE", "C:\\Users\\Player"}, {"APPDATA", "C:\\Users\\Player\\AppData\\Roaming"}};
     for (const auto& var : nt) {
         const uint32_t n = call("kernel32.dll", "GetEnvironmentVariableA", {guest.put_str(var.first), 0x4000, 256});
         CHECK(n == std::strlen(var.second) && mem.read_cstr(0x4000, 256) == var.second);
@@ -50,11 +54,28 @@ int main() {
     }
     for (const auto& var : nt) CHECK(lines.find(std::string(var.first) + "=" + var.second + "\n") != std::string::npos);
 
+    // msvcrt getenv reads the same block: case-insensitive, 0 for missing or null names.
+    CHECK(mem.read_cstr(call("msvcrt.dll", "getenv", {guest.put_str("OS")}), 256) == "Windows_NT");
+    CHECK(mem.read_cstr(call("msvcrt.dll", "getenv", {guest.put_str("os")}), 256) == "Windows_NT");
+    CHECK(call("msvcrt.dll", "getenv", {guest.put_str("NT_ENV_ABSENT")}) == 0);
+    CHECK(call("msvcrt.dll", "getenv", {0}) == 0);
+
     // Set, override and delete still work on a seeded name.
     CHECK(call("kernel32.dll", "SetEnvironmentVariableA", {guest.put_str("OS"), guest.put_str("Custom")}) == 1);
     CHECK(call("kernel32.dll", "GetEnvironmentVariableA", {guest.put_str("os"), 0x4000, 256}) == 6 && mem.read_cstr(0x4000, 256) == "Custom");
+    CHECK(mem.read_cstr(call("msvcrt.dll", "getenv", {guest.put_str("OS")}), 256) == "Custom");
     CHECK(call("kernel32.dll", "SetEnvironmentVariableA", {guest.put_str("OS"), 0}) == 1);
     CHECK(call("kernel32.dll", "GetEnvironmentVariableA", {guest.put_str("OS"), 0x4000, 256}) == 0 && guest.last_error() == 203);
+    CHECK(call("msvcrt.dll", "getenv", {guest.put_str("OS")}) == 0);
+
+    // A harness value set before register_all() is kept; only names it lacks are seeded.
+    Memory mem2; mem2.map(0x1000, 0x30000, PROT_R | PROT_W); mem2.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
+    ThunkTable table2; Host host2; Registry reg2; Guest guest2(mem2, host2, reg2);
+    guest2.guest_environment["os"] = "Harness"; guest2.guest_environment_names["os"] = "OS";
+    guest2.cur_teb = 0x1000; guest2.register_all();
+    Cpu cpu2(mem2, table2); cpu2.reg[ESP] = 0x2f000;
+    CHECK(invoke(reg2, mem2, cpu2, "kernel32.dll", "GetEnvironmentVariableA", {guest2.put_str("OS"), 0x4000, 256}) == 7 && mem2.read_cstr(0x4000, 256) == "Harness");
+    CHECK(invoke(reg2, mem2, cpu2, "kernel32.dll", "GetEnvironmentVariableA", {guest2.put_str("SystemRoot"), 0x4000, 256}) == 10 && mem2.read_cstr(0x4000, 256) == "C:\\Windows");
 
     // shfolder.dll: served as an OS module, with GetProcAddress returning the aliased shell32 thunks.
     CHECK(guest.os_served("shfolder.dll"));
@@ -70,6 +91,11 @@ int main() {
     // The alias reaches the shell32 handler: same arguments, same result.
     CHECK(call("shfolder.dll", "SHGetFolderPathA", {0, 5, 0, 0, 0x4200}) == call("shell32.dll", "SHGetFolderPathA", {0, 5, 0, 0, 0x4200}));
     CHECK(call("shfolder.dll", "SHGetFolderPathW", {0, 5, 0, 0, 0x4200}) == call("shell32.dll", "SHGetFolderPathW", {0, 5, 0, 0, 0x4200}));
+#if !defined(_WIN32)
+    // Off Windows both handlers report E_NOTIMPL without touching the host Shell API.
+    CHECK(call("shfolder.dll", "SHGetFolderPathA", {0, 5, 0, 0, 0x4200}) == 0x80004001u);
+    CHECK(call("shfolder.dll", "SHGetFolderPathW", {0, 5, 0, 0, 0x4200}) == 0x80004001u);
+#endif
 
     // MessageBox returns the default button: uType & 0xF picks the set, MB_DEFBUTTON2/3/4 picks the
     // default within it, and an index past the set falls back to its first button.
@@ -83,6 +109,8 @@ int main() {
         {0x005, 4}, {0x105, 2}, {0x205, 4},                // MB_RETRYCANCEL
         {0x006, 2}, {0x106, 10}, {0x206, 11}, {0x306, 2},  // MB_CANCELTRYCONTINUE
         {0x1000 | 0x10 | 0x101, 2},                        // MB_SYSTEMMODAL and MB_ICONERROR do not count
+        {0x007, 1}, {0x00F, 1}, {0x107, 1},                // kind 7 and above is not a button set: 1
+        {0x401, 1}, {0x403, 6}, {0x506, 2}, {0xF05, 4},    // default index 4 or above falls back to the first button
     };
     for (const Case& k : cases) {
         CHECK(call("user32.dll", "MessageBoxA", {0, guest.put_str("text"), guest.put_str("title"), k.style}) == k.want);

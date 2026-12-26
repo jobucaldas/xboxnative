@@ -429,7 +429,7 @@ struct Guest {
         static const std::pair<const char*, const char*> defaults[] = {
             {"OS", "Windows_NT"}, {"SystemRoot", "C:\\Windows"}, {"windir", "C:\\Windows"},
             {"ComSpec", "C:\\Windows\\system32\\cmd.exe"}, {"PROCESSOR_ARCHITECTURE", "x86"},
-            {"TEMP", "C:\\Temp"}, {"TMP", "C:\\Temp"}, {"USERPROFILE", "C:\\Users\\Player"},
+            {"USERPROFILE", "C:\\Users\\Player"},
             {"APPDATA", "C:\\Users\\Player\\AppData\\Roaming"}};
         for (const auto& item : defaults) {
             const std::string key = env_key(item.first);
@@ -5652,7 +5652,20 @@ inline void Guest::register_all() {
         unsigned long v = std::strtoul(s.c_str(), &e, int(c.arg(2)));
         if (c.arg(1)) mem.w32(c.arg(1), c.arg(0) + uint32_t(e ? e - s.c_str() : 0));
         return uint32_t(v); });
-    reg.add("msvcrt.dll", "getenv", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
+    // Returns a pointer into the ANSI environment block, valid until the next environment change.
+    reg.add("msvcrt.dll", "getenv", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t {
+        if (!c.arg(0)) return 0;
+        const std::string key = env_key(str(c.arg(0)));
+        if (!env_ptr || !guest_environment.count(key)) return 0;
+        for (uint32_t p = env_ptr; ; ) {
+            const std::string entry = mem.read_cstr(p, 32768);
+            if (entry.empty()) break;
+            const size_t eq = entry.find('=');
+            if (eq != std::string::npos && env_key(entry.substr(0, eq)) == key) return p + uint32_t(eq + 1);
+            p += uint32_t(entry.size() + 1);
+        }
+        return 0;
+    });
     reg.add("msvcrt.dll", "clock", Conv::Cdecl, 0, [](Cpu&) -> uint32_t { return 0; });
     reg.add("msvcrt.dll", "time", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t {
         uint32_t v = 1760000000u; if (c.arg(0)) mem.w32(c.arg(0), v); return v; });
