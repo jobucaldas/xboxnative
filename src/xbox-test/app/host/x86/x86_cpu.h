@@ -151,13 +151,19 @@ struct Cpu {
         if (trace_fault_context && timeout_ms >= 500u) heartbeat_due();
     }
     std::function<std::string(uint32_t)> format_eip;
+    // dll!name for a thunk stub (an ordinal keeps its #N name), else format_eip's module label.
+    // Read-only and non-throwing: an address that is not a live stub falls through to format_eip.
+    std::string label_eip(uint32_t at) const {
+        if (const Thunk* t = thunks.at(at)) return t->dll + "!" + t->name;
+        return format_eip ? format_eip(at) : std::string();
+    }
     std::array<uint32_t, 12> recent_eip{};
     unsigned recent_next = 0, recent_count = 0;
     std::string fault_context() const {
         std::string s;
         for (unsigned i = 0; i < recent_count; ++i) {
             uint32_t at = recent_eip[(recent_next + recent_eip.size() - recent_count + i) % recent_eip.size()];
-            std::string label = format_eip ? format_eip(at) : std::string();
+            std::string label = label_eip(at);
             s += i ? " " : "recent x86: ";
             if (label.empty()) { char b[16]; snprintf(b, sizeof b, "0x%08x", at); s += b; }
             else s += label;
@@ -177,7 +183,7 @@ struct Cpu {
             if (!mem.mapped(a) || !mem.mapped(a + 3)) break;
             uint32_t value;
             try { value = mem.r32(a); } catch (const Fault&) { break; }
-            std::string label = format_eip ? format_eip(value) : std::string();
+            std::string label = label_eip(value);
             if (i) s += ' ';
             if (label.empty()) { char b[16]; snprintf(b, sizeof b, "0x%08x", value); s += b; }
             else s += label;

@@ -559,6 +559,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-dbt.sh
       - name: x86 PE32 lifecycle diagnostics (milestones, heartbeat; ASan and UBSan)
         run: bash src/xbox-test/app/tests/x86-heartbeat.sh
+      - name: x86 PE32 thunk stub labels (fault, stack and recent ring; ASan and UBSan)
+        run: bash src/xbox-test/app/tests/x86-thunk-labels.sh
       - name: "Play import gap summary fixture (x64 and x86)"
         run: bash src/xbox-test/app/tests/gap-summary.sh
       - name: "x86 guest surface (mingw CRT program through the interpreter: printf, heap, TLS, VirtualAlloc)"
