@@ -698,6 +698,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-perf-guards.sh
       - name: "x86 VirtualAlloc granularity, release, decommit and re-reserve"
         run: bash src/xbox-test/app/tests/x86-virtual-alloc.sh
+      - name: "x86 file-backed CreateFileMapping and MapViewOfFile"
+        run: bash src/xbox-test/app/tests/x86-file-mapping.sh
       - name: "x86 Win32 wave 6 route contracts"
         run: bash src/xbox-test/app/tests/x86-wave6-routes.sh
       - name: "x86 GDI+, WinMM and MSACM32 route contracts"
