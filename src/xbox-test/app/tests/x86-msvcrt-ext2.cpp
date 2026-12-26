@@ -1189,7 +1189,7 @@ static void test_fd_cycle(Env& e) {
     CHECK(call(e, "_read", Args().u(wfd2).u(kOut).u(8)) == 8u && get_c(e, kOut).substr(0, 8) == "wired-ok");
     CHECK(call(e, "_close", Args().u(wfd2)) == 0u);
     clear_err(e);
-    CHECK(call(e, "_read", Args().u(wfd2).u(kOut).u(4)) == kFail);
+    CHECK(call(e, "_read", Args().u(wfd2).u(kOut).u(4)) == kFail && err(e) == kEbadf);
     CHECK(call(e, "_close", Args().u(wfd2)) == kFail && err(e) == kEbadf);
 }
 

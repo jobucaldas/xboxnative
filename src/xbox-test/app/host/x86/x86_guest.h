@@ -987,15 +987,16 @@ struct Guest {
     // entry in dll_order. DisableThreadLibraryCalls suppresses only DllMain
     // thread notifications; static TLS callbacks still run.
     void dll_thread_mains(Cpu& c, uint32_t reason) {
+        const std::vector<std::string> order = dll_order;
         if (reason == 3) {
-            for (auto it = dll_order.rbegin(); it != dll_order.rend(); ++it) {
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
                 auto dll = dlls.find(*it);
                 auto entry = dll_entries.find(*it);
                 if (dll == dlls.end() || dll->second.disable_thread_library_calls || entry == dll_entries.end()) continue;
                 c.call(entry->second, {dll->second.image.base, reason, 0});
             }
         } else {
-            for (const auto& name : dll_order) {
+            for (const auto& name : order) {
                 auto dll = dlls.find(name);
                 auto entry = dll_entries.find(name);
                 if (dll == dlls.end() || dll->second.disable_thread_library_calls || entry == dll_entries.end()) continue;
@@ -1168,7 +1169,8 @@ struct Guest {
     // without DllMain is skipped; a callback or DllMain fault propagates.
     void run_dll_mains(Cpu& c, uint32_t reason) {
         (void)reason;  // only DLL_PROCESS_ATTACH (1) is dispatched today
-        for (const auto& name : dll_order) {
+        for (size_t i = 0; i < dll_order.size(); ++i) {
+            const std::string name = dll_order[i];
             if (attached[name]) continue;
             attached[name] = true;
             auto dll = dlls.find(name);
@@ -5311,6 +5313,7 @@ inline void Guest::register_all() {
     reg.add("msvcrt.dll", "_lseeki64", Conv::Cdecl, 4, [this](Cpu& c) -> uint32_t { set_last_error(9); c.reg[EDX] = 0xFFFFFFFFu; return 0xFFFFFFFFu; });  // -1LL in EDX:EAX
     reg.add("msvcrt.dll", "_read", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t {
         if (auto r = msvcrt_ext2_read(*this, c, int32_t(c.arg(0)), c.arg(1), c.arg(2))) return uint32_t(*r);
+        if (c.arg(0) > 2 && errno_ptr) mem.w32(errno_ptr, 9);  // EBADF
         return 0xFFFFFFFFu; });
     reg.add("msvcrt.dll", "_write", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t {
         uint32_t fd = c.arg(0), buf = c.arg(1), n = c.arg(2);

@@ -25,7 +25,8 @@ constexpr uint32_t kStack = 0x2f000;
 //   .rdata (RVA 0x2000, file 0x400): 0x00 export dir, 0x30 EAT/names/ordinals, 0x60 strings,
 //                                    0x100 import dir, 0x140 INT, 0x148 IAT, 0x190 DLL name, 0x1A0 hint+name
 static std::vector<uint8_t> make_dll(uint32_t base, uint32_t slot, const std::string& self, const std::string& export_fn,
-                                     const std::string& import_dll, const std::string& import_fn) {
+                                     const std::string& import_dll, const std::string& import_fn,
+                                     uint32_t load_name = 0, uint32_t load_fn_ptr = 0) {
     std::vector<uint8_t> f(0x600, 0);
     auto put = [&f](size_t at, uint32_t v, int n) { for (int i = 0; i < n; ++i) f[at + i] = uint8_t(v >> (8 * i)); };
     auto str = [&f](size_t at, const std::string& s) { std::memcpy(&f[at], s.c_str(), s.size() + 1); };
@@ -43,10 +44,20 @@ static std::vector<uint8_t> make_dll(uint32_t base, uint32_t slot, const std::st
     std::memcpy(&f[sec + 40], ".rdata", 6); put(sec + 40 + 8, 0x200, 4); put(sec + 40 + 12, 0x2000, 4);
     put(sec + 40 + 16, 0x200, 4); put(sec + 40 + 20, 0x400, 4); put(sec + 40 + 36, 0x40000040u, 4);
     const size_t t = 0x200, d = 0x400;
-    const uint8_t code[] = {0xA1, 0, 0, 0, 0, 0x40, 0xA3, 0, 0, 0, 0, 0xA3, 0, 0, 0, 0,
-                            0xB8, 1, 0, 0, 0, 0xC2, 0x0C, 0};  // mov eax,[c]; inc eax; mov [c],eax; mov [slot],eax; mov eax,1; ret 12
-    std::memcpy(&f[t], code, sizeof code);
-    put(t + 1, kCounter, 4); put(t + 7, kCounter, 4); put(t + 12, slot, 4);
+    if (load_name && load_fn_ptr) {
+        // push load_name; call [load_fn_ptr]; mov eax,[c]; inc eax; mov [c],eax; mov [slot],eax; mov eax,1; ret 12
+        const uint8_t loader[] = {0x68, 0, 0, 0, 0, 0xFF, 0x15, 0, 0, 0, 0,
+                                  0xA1, 0, 0, 0, 0, 0x40, 0xA3, 0, 0, 0, 0, 0xA3, 0, 0, 0, 0,
+                                  0xB8, 1, 0, 0, 0, 0xC2, 0x0C, 0};
+        std::memcpy(&f[t], loader, sizeof loader);
+        put(t + 1, load_name, 4); put(t + 7, load_fn_ptr, 4);
+        put(t + 12, kCounter, 4); put(t + 18, kCounter, 4); put(t + 23, slot, 4);
+    } else {
+        const uint8_t code[] = {0xA1, 0, 0, 0, 0, 0x40, 0xA3, 0, 0, 0, 0, 0xA3, 0, 0, 0, 0,
+                                0xB8, 1, 0, 0, 0, 0xC2, 0x0C, 0};  // mov eax,[c]; inc eax; mov [c],eax; mov [slot],eax; mov eax,1; ret 12
+        std::memcpy(&f[t], code, sizeof code);
+        put(t + 1, kCounter, 4); put(t + 7, kCounter, 4); put(t + 12, slot, 4);
+    }
     f[t + 0x40] = 0x31; f[t + 0x41] = 0xC0; f[t + 0x42] = 0xC3;  // xor eax,eax; ret
     put(d + 12, 0x2060, 4); put(d + 16, 1, 4);                   // export dir: name, ordinal base
     put(d + 20, 1, 4); put(d + 24, 1, 4);                        // functions, names
@@ -96,6 +107,41 @@ int main() {
     // Loading an already-loaded module again attaches nothing.
     CHECK(guest.load_guest_dll(&cpu, "top.dll", table) == top && mem.r32(kCounter) == 4);
     CHECK(guest.load_guest_dll(&cpu, "mid.dll", table) == 0x30010000u && mem.r32(kCounter) == 4);
+
+    // (a2) Nested LoadLibraryA from DllMain during both run_dll_mains and run_new_dll_mains.
+    // Force dll_order reallocation by shrinking before each call; each module must attach once.
+    {
+        Memory m2; m2.map(0x1000, 0x30000, PROT_R | PROT_W);
+        ThunkTable t2; map_thunk_page(m2, t2);
+        Host h2; Registry r2;
+        Guest g2(m2, h2, r2); g2.cur_teb = 0x1000;
+        g2.register_all();
+        Cpu c2(m2, t2); c2.reg[ESP] = kStack; c2.fs_base = 0x1000;
+        constexpr uint32_t kLoadFn = 0x2e040, kStr1 = 0x2e050, kStr2 = 0x2e060;
+        constexpr uint32_t kBoot = 0x2e020, kChild1 = 0x2e024, kDyn = 0x2e028, kChild2 = 0x2e02c;
+        const auto ll = r2.map.find({"kernel32.dll", Registry::key_sym("LoadLibraryA")});
+        CHECK(ll != r2.map.end());
+        const uint32_t ll_thunk = t2.add(Thunk{"kernel32.dll", "LoadLibraryA", ll->second.conv, ll->second.argc, ll->second.fn});
+        m2.w32(kLoadFn, ll_thunk);
+        m2.write_bytes(kStr1, "child1.dll", 11);
+        m2.write_bytes(kStr2, "child2.dll", 11);
+        g2.dll_source = [&](const std::string& name) {
+            if (name == "boot.dll") return make_dll(0x31000000u, kBoot, "boot.dll", "bootfn", "", "", kStr1, kLoadFn);
+            if (name == "child1.dll") return make_dll(0x31010000u, kChild1, "child1.dll", "c1fn", "", "");
+            if (name == "dyn.dll") return make_dll(0x31020000u, kDyn, "dyn.dll", "dynfn", "", "", kStr2, kLoadFn);
+            if (name == "child2.dll") return make_dll(0x31030000u, kChild2, "child2.dll", "c2fn", "", "");
+            return std::vector<uint8_t>{};
+        };
+        CHECK(g2.load_guest_dll(nullptr, "boot.dll", t2) == 0x31000000u);
+        g2.dll_order.shrink_to_fit();
+        g2.run_dll_mains(c2, 1);
+        CHECK(m2.r32(kCounter) == 2 && m2.r32(kChild1) == 1 && m2.r32(kBoot) == 2);
+        CHECK((g2.dll_order == std::vector<std::string>{"boot.dll", "child1.dll"}));
+        g2.dll_order.shrink_to_fit();
+        CHECK(g2.load_guest_dll(&c2, "dyn.dll", t2) == 0x31020000u);
+        CHECK(m2.r32(kCounter) == 4 && m2.r32(kChild2) == 3 && m2.r32(kDyn) == 4);
+        CHECK((g2.dll_order == std::vector<std::string>{"boot.dll", "child1.dll", "dyn.dll", "child2.dll"}));
+    }
 
     // (b) legacy msvcrt locale variables are writable data cells, not RX thunks.
     auto cell = [&](const char* name) {
