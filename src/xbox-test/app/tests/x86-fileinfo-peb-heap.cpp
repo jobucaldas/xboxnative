@@ -77,7 +77,7 @@ int main() {
     mem.map(PEB_ADDR, 0x1000, PROT_R | PROT_W);
     mem.map(kReadOnly, 0x1000, PROT_R); mem.map(kPageEnd - 0x1000, 0x1000, PROT_R | PROT_W);
     ThunkTable table; Host host; Registry reg; Guest guest(mem, host, reg); guest.cur_teb = 0x1000;
-    guest.exe_path = "C:\\app\\probe.exe"; guest.cmdline = "probe.exe -x";
+    guest.exe_path = "C:\\app\\probe_img"; guest.cmdline = "probe_img -x";
     guest.register_all();
     Cpu cpu(mem, table); cpu.reg[ESP] = 0x2f000; cpu.fs_base = 0x1000;
     auto call = [&](const char* dll, const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
@@ -133,6 +133,8 @@ int main() {
         CHECK(call(k, "GetVolumeInformationW", {0, 0, 0, 0, 0, 0, 0, 0}) == 1);  // NULL root: the current volume
         CHECK(call(k, "GetVolumeInformationW", {guest.put_wstr(u"C:\\"), 0, 0, 0, 0, 0, fs, 4}) == 0 && error() == 24);
         CHECK(call(k, "GetVolumeInformationW", {guest.put_wstr(u"C:\\"), 0, 0, 0, 0, 0, fs, 5}) == 1);
+        mem.w(fs, 0x7a, 2);  // a zero-length file system name buffer is not written
+        CHECK(call(k, "GetVolumeInformationW", {guest.put_wstr(u"C:\\"), 0, 0, 0, 0, 0, fs, 0}) == 1 && mem.r(fs, 2) == 0x7a);
         CHECK(call(k, "GetVolumeInformationW", {guest.put_wstr(u"Z:\\"), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 3);
         CHECK(call(k, "GetVolumeInformationW", {guest.put_wstr(u"C:"), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 123);
         CHECK(call(k, "GetVolumeInformationW", {guest.put_wstr(u"C:\\"), 0, 0, kReadOnly, 0, 0, 0, 0}) == 0 && error() == 998);
@@ -162,7 +164,7 @@ int main() {
         CHECK(p && mem.r32(PEB_ADDR + 0x10) == p);
         CHECK(mem.r32(p + 0x00) == 0x2A4 && mem.r32(p + 0x04) == 0x2A4 && mem.r32(p + 0x08) == 1);
         CHECK(mem.r32(p + 0x18) == Host::H_STDIN && mem.r32(p + 0x1C) == Host::H_STDOUT && mem.r32(p + 0x20) == Host::H_STDERR);
-        CHECK(text(p + 0x24) == "C:\\app\\" && text(p + 0x38) == "C:\\app\\probe.exe" && text(p + 0x40) == "probe.exe -x");
+        CHECK(text(p + 0x24) == "C:\\app\\" && text(p + 0x38) == "C:\\app\\probe_img" && text(p + 0x40) == "probe_img -x");
         CHECK(guest.env_w_ptr && mem.r32(p + 0x48) == guest.env_w_ptr);
     }
 
@@ -181,7 +183,7 @@ int main() {
         const auto dll = make_pe(kDll, true, main_code, "probe.dll", "probefn", "", "");
         const auto exe = make_pe(kExe, false, entry_code, "", "", "probe.dll", "probefn");
         DllSource source = [&](const std::string& name) { return name == "probe.dll" ? dll : std::vector<uint8_t>{}; };
-        const PlayResult r = run_image(exe, "probe.exe", "probe.exe", nullptr, nullptr, 1000000, source);
+        const PlayResult r = run_image(exe, "probe_img", "probe_img", nullptr, nullptr, 1000000, source);
         if (!r.fault.empty()) std::printf("run_image fault: %s\n", r.fault.c_str());
         CHECK(r.loaded && r.fault.empty() && r.finished && r.exit_code == 1);
     }
@@ -251,6 +253,37 @@ int main() {
             CHECK(moved + want <= Gap::kModule || moved >= Gap::kModule + Gap::kModuleSize);
             CHECK(gm.r32(moved) == 0xabcd && gm.r32(Gap::kModule) == 0x5a4d);
         }
+    }
+
+    // A reallocation the arena cannot hold fails with ERROR_NOT_ENOUGH_MEMORY and leaves the block alone; nothing throws
+    {
+        Memory gm; gm.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X);
+        ThunkTable gt; Host gh; Registry gr; Guest gg(gm, gh, gr); gg.cur_teb = 0x1000; gg.register_all();
+        Cpu gc(gm, gt); gc.reg[ESP] = 0x2f000; gc.fs_base = 0x1000;
+        const uint32_t y = gg.heap.alloc(0x1000);  // the last block of the arena
+        gm.w32(y, 0xfeed); gm.w32(y + 0xffc, 0xbeef);
+        gm.map(gg.heap.mapped_end, 0x1000, PROT_R | PROT_W);  // the pages after the run are taken, and the cap is spent
+        gg.heap.max_mapped = gg.heap.mapped_bytes;
+        auto route = [&](const char* name, Conv conv, std::initializer_list<uint32_t> args) -> uint32_t {
+            auto it = gr.map.find({"kernel32.dll", Registry::key_sym(name)});
+            if (it == gr.map.end()) it = gr.map.find({"msvcrt.dll", Registry::key_sym(name)});
+            CHECK(it != gr.map.end() && it->second.conv == conv && it->second.argc == args.size());
+            if (it == gr.map.end()) return 0xdeadbeefu;
+            unsigned index = 0; for (uint32_t value : args) gm.w32(gc.reg[ESP] + 4 + 4 * index++, value);
+            gm.w32(gc.fs_base + 0x34, 0);
+            return it->second.fn(gc);
+        };
+        const size_t blocks = gg.heap.blocks.size();
+        bool threw = false; uint32_t global = 1, local = 1, crt = 1, global_error = 0, local_error = 0;
+        try {
+            global = route("GlobalReAlloc", Conv::Stdcall, {y, 0x20000, 0x0002});  // GMEM_MOVEABLE
+            global_error = gm.r32(gc.fs_base + 0x34);
+            local = route("LocalReAlloc", Conv::Stdcall, {y, 0x20000, 0x0002});  // LMEM_MOVEABLE
+            local_error = gm.r32(gc.fs_base + 0x34);
+            crt = route("realloc", Conv::Cdecl, {y, 0x20000});
+        } catch (const std::exception&) { threw = true; }
+        CHECK(!threw && global == 0 && global_error == 8 && local == 0 && local_error == 8 && crt == 0);
+        CHECK(gg.heap.size_of(y) == 0x1000 && gg.heap.blocks.size() == blocks && gm.r32(y) == 0xfeed && gm.r32(y + 0xffc) == 0xbeef);
     }
 
     std::printf("x86-fileinfo-peb-heap: %d checks, %d failures\n", checks, failures);

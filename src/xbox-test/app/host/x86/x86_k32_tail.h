@@ -179,7 +179,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
         for (const auto& b : g.heap.blocks) if (b.free && b.size >= need) { fits_free = true; break; }
         if (!fits_free) { g.set_last_error(kErrNotEnoughMemory); return 0; }
     }
-    const uint32_t p = g.heap.realloc(h, bytes);
+    const uint32_t p = g.heap.try_realloc(h, bytes);
     if (!p) { g.set_last_error(kErrNotEnoughMemory); return 0; }
     const uint32_t new_size = g.heap.size_of(p);
     if ((flags & kZeroInit) && new_size > old_size) zero_guest(g.mem, p + old_size, new_size - old_size);
