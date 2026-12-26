@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Offline contract test for the Sweep #10 routes (x86_wave10_routes.h). The 45 names must be bound by register_wave10_routes() with
 // their slot counts and calling conventions, and a name bound earlier is kept. A second call changes nothing. Guest::register_all()
-// must bind none of the 45 under these DLL names. Each route runs with a sentinel just past its arguments and is checked against its
+// binds all 45 under these DLL names. Each route runs with a sentinel just past its arguments and is checked against its
 // result, its last error, the output it writes or the bound route it forwards to. Forward targets are recording stubs, so no window,
 // registry, icon or file is touched.
 #include <cstdint>
@@ -147,7 +147,7 @@ static void stub(Rig& r, const char* dll, const char* name, unsigned argc, uint3
 }
 
 int main() {
-    // ---- against Guest::register_all(): none of the 45 is bound yet, and a second wave10 call adds nothing ----
+    // ---- against Guest::register_all(): all 45 names are already wired, and a second wave10 call adds nothing ----
     {
         Memory mem;
         mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X);
@@ -158,12 +158,14 @@ int main() {
         Guest guest(mem, host, reg);
         guest.cur_teb = 0x1000;
         guest.register_all();
-        for (const Expected& e : expected) CHECK(reg.map.count({std::string(e.dll), Registry::key_sym(e.name)}) == 0);
         const size_t before = reg.map.size();
+        for (const Expected& e : expected) {
+            auto it = reg.map.find({std::string(e.dll), Registry::key_sym(e.name)});
+            CHECK(it != reg.map.end());
+            if (it != reg.map.end()) CHECK(it->second.argc == e.argc && it->second.conv == e.conv);
+        }
         register_wave10_routes(guest);
-        CHECK(reg.map.size() == before + 45u);
-        register_wave10_routes(guest);
-        CHECK(reg.map.size() == before + 45u);
+        CHECK(reg.map.size() == before);
     }
 
     // ---- registration: a blank registry gets all 45 names with their argc and conventions, and a second call adds nothing ----
