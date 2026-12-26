@@ -260,6 +260,11 @@ static void test_throw_info() {
     EXPECT(line.find("type=" + std::string(96, 'A') + "...") != std::string::npos, "type names are capped at 96 bytes");
     EXPECT(line.find(std::string(97, 'A')) == std::string::npos, "type names never exceed 96 bytes");
 
+    const uint32_t no_magic[3] = {0u, 0x10600u, TI};  // a RaiseException with the MSVC code but no throw magic
+    line = trace(0xE06D7363u, 3, no_magic);
+    EXPECT(line.find("first-chance") != std::string::npos && line.find("object=") == std::string::npos &&
+           line.find("type=") == std::string::npos, "0xE06D7363 without the throw magic is logged but not decoded");
+
     const uint32_t two[2] = {0x19930520u, 0x10600u};
     line = trace(0xE06D7363u, 2, two);
     EXPECT(line.find("object=") == std::string::npos, "a throw with fewer than three parameters decodes nothing");

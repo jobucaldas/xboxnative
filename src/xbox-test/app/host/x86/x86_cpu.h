@@ -167,7 +167,7 @@ struct Cpu {
         else
             snprintf(b, sizeof b, "PE32 first-chance exception code=0x%08X eip=0x%08X", code, exception_eip);
         std::string line = b;
-        if (code == 0xE06D7363u && nparams >= 3) line += throw_context(params[1], params[2]);
+        if (code == 0xE06D7363u && nparams >= 3 && params[0] == 0x19930520u) line += throw_context(params[1], params[2]);
         diag(line);
     }
     // Reads a dword only when all four bytes are readable, so it never faults and maps nothing.
@@ -404,7 +404,7 @@ struct Cpu {
     void check_frame16(int64_t lo, uint8_t need) {
         if (lo >= 0 && lo + 16 <= int64_t(Memory::ADDRESS_SPACE_SIZE) && mem.range_accessible(uint32_t(lo), 16, need)) return;
         for (int64_t a = lo; a < lo + 16; ++a) {
-            if (a < 0 || a >= int64_t(Memory::ADDRESS_SPACE_SIZE)) mem.fail(FaultKind::AccessViolation, uint32_t(a), "frame wraps past 4 GiB", need & PROT_W);
+            if (a < 0 || a >= int64_t(Memory::ADDRESS_SPACE_SIZE)) mem.fail(FaultKind::AccessViolation, uint32_t(a), "frame wraps 32-bit stack", need & PROT_W);
             mem.at(uint32_t(a), need, FaultKind::AccessViolation);
         }
     }
