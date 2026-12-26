@@ -445,6 +445,13 @@ static bool stage_steam_provider_x86(uint32_t appid,const std::wstring& exePath,
         if(x86::is_steam_client_path(play_runtime::narrow(target)))x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(target));
         // The staged DLL's own module path is where gbe reads steam_settings (the dll_source serves the same name).
         x86::set_staged_module_path(wrapped?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
+        if(!wrapped) {   // an exe without .bind may still look steamclient.dll up through ActiveProcess
+            const std::wstring clientSource=package+L"steam-provider\\gbe\\steamclient.dll",clientTarget=dir+L"\\steamclient.dll";
+            if(GetFileAttributesW(clientSource.c_str())!=INVALID_FILE_ATTRIBUTES&&SUCCEEDED(CopyFile2(clientSource.c_str(),clientTarget.c_str(),&copy))) {
+                x86::set_staged_module_path("steamclient.dll",play_runtime::narrow(clientTarget));
+                x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(clientTarget));
+            }
+        }
         staged=true;
         return true;
     });

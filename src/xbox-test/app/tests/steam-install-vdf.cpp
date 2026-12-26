@@ -94,6 +94,25 @@ static void parse_rules() {
     CHECK(parse_entries("\"Registry\" { \"HKLM\\\\K\" { \"dword\" { \"A\" \"abc\" \"B\" \"4294967296\" \"C\" \"-1\" \"D\" \"4294967295\" } } }", "x", e));
     CHECK(e.size() == 1 && e[0].name == "D" && e[0].number == 0xFFFFFFFFu);
 
+    // Strict numbers: decimal ("010" is ten) or 0x hex; no sign, no spaces, no bare prefix.
+    CHECK(parse_entries("\"Registry\" { \"HKLM\\\\K\" { \"dword\" { \"A\" \"010\" \"B\" \"-1\" \"C\" \" 5\" \"D\" \"+5\" \"E\" \"0x\" \"F\" \"0XfF\" \"G\" \"1e3\" } } }", "x", e));
+    CHECK(e.size() == 2 && e[0].name == "A" && e[0].number == 10 && e[1].name == "F" && e[1].number == 255);
+
+    // (Default) names the unnamed value, in any case.
+    CHECK(parse_entries("\"Registry\" { \"HKLM\\\\K\" { \"string\" { \"(default)\" \"v\" } \"dword\" { \"(DEFAULT)\" \"3\" } } }", "x", e));
+    CHECK(e.size() == 2 && e[0].name.empty() && e[1].name.empty());
+
+    // An embedded NUL in a name or value drops that entry (UTF-16 input can carry one).
+    const std::string nul = utf16le("\"Registry\" { \"HKLM\\\\K\" { \"string\" { \"A\" \"x") + std::string("\0\0", 2) + utf16le("y\" \"B\" \"ok\" } } }", false);
+    CHECK(parse_entries(nul, "x", e));
+    CHECK(e.size() == 1 && e[0].name == "B");
+
+    // Drive roots keep their separator and do not double it.
+    CHECK(parse_entries("\"Registry\" { \"HKLM\\\\K\" { \"string\" { \"A\" \"%INSTALLDIR%\\\\data\" \"B\" \"%INSTALLDIR%\" } } }", "C:/", e));
+    CHECK(e.size() == 2 && e[0].text == "C:\\data" && e[1].text == "C:\\");
+    CHECK(parse_entries("\"Registry\" { \"HKLM\\\\K\" { \"string\" { \"A\" \"%INSTALLDIR%\\\\data\" } } }", "D:\\Games\\", e));
+    CHECK(e.size() == 1 && e[0].text == "D:\\Games\\data");
+
     // Unknown hive or empty key path: skipped.
     CHECK(parse_entries("\"Registry\" { \"HKEY_CLASSES_ROOT\\\\K\" { \"string\" { \"A\" \"1\" } } \"HKLM\" { \"string\" { \"B\" \"1\" } } }", "x", e));
     CHECK(e.empty());

@@ -44,11 +44,12 @@ static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& provider
         steam_interfaces_txt::write_from_folders_if_missing({exeDir,root},L"steam_api.dll",
             steam_interfaces_txt::settings_beside(std::filesystem::path(candidate)/L"steam_api.dll"));
     }
-    // steamclient.dll in the provider directory means ActiveProcess is published, with or without a .bind section.
+    // A staged steamclient.dll is served and answers ActiveProcess, with or without a .bind section.
     const std::wstring client=candidate+L"\\steamclient.dll";
-    const std::wstring& seeded=steamstub?target:client;
-    if(GetFileAttributesW(seeded.c_str())!=INVALID_FILE_ATTRIBUTES&&x86::is_steam_client_path(play_runtime::narrow(seeded)))
-        x86::set_steam_client_registry(22202u,play_runtime::narrow(seeded));
+    if(GetFileAttributesW(client.c_str())!=INVALID_FILE_ATTRIBUTES) {
+        x86::set_staged_module_path("steamclient.dll",play_runtime::narrow(client));
+        x86::set_steam_client_registry(22202u,play_runtime::narrow(client));
+    }
     x86::set_staged_module_path(steamstub?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
     lp_sink("PRUN PE32 off-device Steam provider staged (fixture account)");
     return true;

@@ -260,7 +260,7 @@ inline DllSource make_steam_dll_source(const DllReader& game, const DllReader& s
             return game?game(name):std::vector<uint8_t>{};
         }
         if(name=="steamclient.dll") {
-            if(owned&&steamstub)return staged?staged(name):std::vector<uint8_t>{};
+            if(owned)return staged?staged(name):std::vector<uint8_t>{};   // empty unless the launcher staged one
             return std::vector<uint8_t>{};
         }
         return fallback?fallback(name):std::vector<uint8_t>{};

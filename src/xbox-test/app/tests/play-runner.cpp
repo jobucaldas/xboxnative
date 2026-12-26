@@ -43,6 +43,7 @@ static FARPROC WINAPI hostProc(HMODULE h,LPCSTR name) {
 #define LoadPackagedLibrary hostPackaged
 #include "../host/wxl_mapper.h"
 #include "../host/mlp_probe.h"
+#include "../steam_install_vdf.h"
 #include "../donors/probe.h"
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
@@ -354,7 +355,8 @@ int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
     wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring root=path;root.resize(root.find_last_of(L"\\/"));
     g_dir=root;
     regb::init(root,logline); // guest registry: <runner dir>\registry.sqlite
-    {const std::wstring installRoot=runner_env(L"PRUN_GAME_ROOT");
+    // game32 goes through play_runner_pe32, which seeds right after its own regb::init.
+    if(std::string(args)!="game32"){const std::wstring installRoot=runner_env(L"PRUN_GAME_ROOT");
      if(!installRoot.empty())steam_install_vdf::seed_from_game_root(installRoot,logline);}
     if(std::string(args)=="game32") {
         wchar_t gameRoot[32768];DWORD n=GetEnvironmentVariableW(L"PRUN_GAME_ROOT",gameRoot,32768);

@@ -15,7 +15,6 @@
 // written is never overwritten. The file is size and nesting bounded, and malformed
 // input is rejected whole.
 #include <algorithm>
-#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -26,6 +25,11 @@
 #include <string>
 #include <system_error>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#include "../uwph/host/reg_builtin.h"
+#endif
 
 namespace steam_install_vdf {
 
@@ -170,23 +174,38 @@ inline std::string expand_installdir(const std::string& value, const std::string
     for (std::size_t i = 0; i < value.size();) {
         bool hit = i + n <= value.size();
         for (std::size_t k = 0; hit && k < n; ++k) hit = lower_ascii(value[i + k]) == tag[k];
-        if (hit) { out += dir; i += n; } else out.push_back(value[i++]);
+        if (hit) {
+            out += dir; i += n;
+            // A drive root already ends in a separator: "C:\" + "\data" stays "C:\data".
+            if (!dir.empty() && dir.back() == '\\' && i < value.size() && (value[i] == '\\' || value[i] == '/')) ++i;
+        } else out.push_back(value[i++]);
     }
     return out;
 }
 
 inline std::string normalize_dir(std::string dir) {
     std::replace(dir.begin(), dir.end(), '/', '\\');
-    while (dir.size() > 1 && dir.back() == '\\') dir.pop_back();
+    while (dir.size() > 1 && dir.back() == '\\' && !(dir.size() == 3 && dir[1] == ':')) dir.pop_back();  // keep "C:\"
     return dir;
 }
 
 inline bool parse_dword(const std::string& text, std::uint32_t& out) {
-    if (text.empty()) return false;
-    errno = 0;
-    char* end = nullptr;
-    const unsigned long long v = std::strtoull(text.c_str(), &end, 0);
-    if (errno || end != text.c_str() + text.size() || v > 0xFFFFFFFFull) return false;
+    // Decimal digits, or 0x/0X and hex digits. No sign, no spaces, "010" is ten.
+    std::size_t i = 0;
+    unsigned base = 10;
+    if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) { base = 16; i = 2; }
+    if (i >= text.size()) return false;
+    unsigned long long v = 0;
+    for (; i < text.size(); ++i) {
+        const char c = text[i];
+        unsigned d;
+        if (c >= '0' && c <= '9') d = unsigned(c - '0');
+        else if (base == 16 && c >= 'a' && c <= 'f') d = unsigned(c - 'a') + 10;
+        else if (base == 16 && c >= 'A' && c <= 'F') d = unsigned(c - 'A') + 10;
+        else return false;
+        v = v * base + d;
+        if (v > 0xFFFFFFFFull) return false;
+    }
     out = std::uint32_t(v);
     return true;
 }
@@ -204,6 +223,8 @@ inline bool split_key(const std::string& path, Hive& hive, std::string& key) {
     return !key.empty();
 }
 
+inline bool has_nul(const std::string& s) { return s.find('\0') != std::string::npos; }
+
 inline void collect_registry(const Node& registry, const std::string& dir, std::vector<Entry>& out) {
     for (const Node& keyBlock : registry.children) {
         if (!keyBlock.is_block) continue;
@@ -215,8 +236,9 @@ inline void collect_registry(const Node& registry, const std::string& dir, std::
             if (!dword && !iequals(typed.key, "string")) continue;
             for (const Node& v : typed.children) {
                 if (v.is_block || out.size() >= kMaxEntries) continue;
+                if (has_nul(v.key) || has_nul(v.value) || has_nul(key)) continue;
                 Entry e;
-                e.hive = hive; e.key = key; e.name = v.key; e.is_dword = dword;
+                e.hive = hive; e.key = key; e.name = iequals(v.key, "(Default)") ? std::string() : v.key; e.is_dword = dword;
                 if (dword) { if (!parse_dword(v.value, e.number)) continue; }
                 else e.text = expand_installdir(v.value, dir);
                 out.push_back(std::move(e));
