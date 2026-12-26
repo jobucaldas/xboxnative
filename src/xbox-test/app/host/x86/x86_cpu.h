@@ -2216,9 +2216,9 @@ struct Cpu {
             case 0x33: setst(1, std::atan2(st(1), st(0))); fpu.pop(); return;  // fpatan
             case 0x34: {  // fxtract: st0 = significand in [1,2), st1 = unbiased exponent
                 Wide v = st(0); int e; Wide m = std::frexp(v, &e); fpu.push(Wide(m * 2)); setst(1, Wide(e - 1)); return; }
-            case 0x35: setst(0, std::fmod(st(0), st(1))); return;  // fprem1 (approximation: one iteration)
-            case 0x36: fpu.top = (fpu.top + 1) & 7; return;  // fdecstp
-            case 0x37: fpu.top = (fpu.top + 7) & 7; return;  // fincstp
+            case 0x35: setst(0, std::remainder(st(0), st(1))); return;  // fprem1 (IEEE remainder, one iteration)
+            case 0x36: fpu.top = (fpu.top + 7) & 7; return;  // fdecstp
+            case 0x37: fpu.top = (fpu.top + 1) & 7; return;  // fincstp
             case 0x38: setst(0, std::fmod(st(0), st(1))); return;  // fprem (one iteration)
             case 0x39: setst(1, st(1) * std::log2(st(0) + 1.0L)); fpu.pop(); return;  // fyl2xp1
             case 0x3a: setst(0, std::sqrt(st(0))); return;   // fsqrt

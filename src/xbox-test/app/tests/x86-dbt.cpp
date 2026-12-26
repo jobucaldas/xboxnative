@@ -4455,6 +4455,43 @@ static void d9_register_forms_differential() {
                 (unsigned long long)cases, (unsigned long long)dispatched);
 }
 
+// Known answers, not only agreement between the two: FINCSTP raises TOP by one and FDECSTP lowers it (push lowers it), both wrapping between 7 and 0, and FPREM1
+// is the IEEE remainder (quotient rounded to nearest) where FPREM truncates it: 7 against 4 gives -1 and 3. Checked in the interpreter and in the translated block.
+static void d9_known_answers() {
+    static RuntimeMachine translated, interpreted;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    const uint32_t regs[8] = {};
+    uint8_t data[3 * PAGE] = {};
+    uint64_t checks = 0;
+    auto run = [&](const Fpu& fpu, const std::vector<uint8_t>& code, int want_top, Wide want_st0) {
+        std::vector<uint8_t> block = code; block.push_back(0xF4);
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) m->cpu.fpu = fpu;
+        const uint64_t native_before = translated.cpu.translated_blocks;
+        const PairRun r = run_pair(translated, interpreted, block, regs, 2, 0);
+        if (r.translated_faulted || r.interpreted_faulted || translated.cpu.translated_blocks == native_before || !translated.cpu.dbt_fallbacks.empty())
+            throw std::runtime_error("D9 known answer: the block faulted or was not translated");
+        for (RuntimeMachine* m : {&translated, &interpreted})
+            if (m->cpu.fpu.top != want_top || m->cpu.fpu.get(0) != want_st0)
+                throw std::runtime_error(std::string("D9 known answer: wrong TOP or ST(0) in the ") + (m == &translated ? "translated block" : "interpreter"));
+        ++checks;
+    };
+    Fpu two; two.push(Wide(10)); two.push(Wide(20));                  // ST(0) = 20, ST(1) = 10, TOP = 6
+    run(two, {0xD9, 0xF7}, 7, Wide(10));                              // FINCSTP: TOP + 1, ST(0) is the older value
+    run(two, {0xD9, 0xF7, 0xD9, 0xF6}, 6, Wide(20));                  // and FDECSTP puts it back
+    run(two, {0xD9, 0xF6, 0xD9, 0xF7}, 6, Wide(20));
+    Fpu low; low.top = 7; low.set(0, Wide(9)); low.top = 0;           // TOP = 0, with 9 in slot 7
+    run(low, {0xD9, 0xF6}, 7, Wide(9));                               // FDECSTP wraps 0 to 7
+    Fpu high; high.top = 0; high.set(0, Wide(3)); high.top = 7;       // TOP = 7, with 3 in slot 0
+    run(high, {0xD9, 0xF7}, 0, Wide(3));                              // FINCSTP wraps 7 to 0
+    Fpu pair; pair.push(Wide(4)); pair.push(Wide(7));                 // ST(0) = 7, ST(1) = 4
+    run(pair, {0xD9, 0xF5}, 6, Wide(-1));                             // FPREM1
+    run(pair, {0xD9, 0xF8}, 6, Wide(3));                              // FPREM
+    std::printf("X86-DBT PASS: FINCSTP, FDECSTP (with TOP wrapping) and FPREM1 against FPREM gave the architectural answers in the interpreter and the translated block (%llu checks)\n",
+                (unsigned long long)checks);
+}
+
 // runtime_xmm_mask names the XMM registers a block keeps in host registers. The general-register forms must add none: 66 0F B6, BE and AF, MOV r16, CWDE, XLATB and
 // LOCK. CVTSI2SS names only its reg field (r/m is a general register or memory) and CVTTSD2SI only its r/m field, when that is a register (reg is the destination).
 // The unprefixed 0F 5A and 0F 5B are XMM forms and are named in full.
@@ -4668,6 +4705,7 @@ int main(int argc, char** argv) {
         xlatb_wraps_like_the_interpreter();
         sweep13_alignment_contract();
         d9_register_forms_differential();
+        d9_known_answers();
         sweep13_xmm_mask_contract();
         sweep13_fallback_contract();
         return 0;

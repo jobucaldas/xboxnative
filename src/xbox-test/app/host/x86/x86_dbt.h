@@ -295,9 +295,10 @@ inline void runtime_x87(RuntimeState* state, uint64_t encoded, uint32_t length) 
         case 0x32: setst(0, std::tan(st(0))); fpu.push(1.0L); return;
         case 0x33: setst(1, std::atan2(st(1), st(0))); fpu.pop(); return;
         case 0x34: { Wide v = st(0); int e; Wide m = std::frexp(v, &e); fpu.push(Wide(m * 2)); setst(1, Wide(e - 1)); return; }
-        case 0x35: case 0x38: setst(0, std::fmod(st(0), st(1))); return;
-        case 0x36: fpu.top = (fpu.top + 1) & 7; return;
-        case 0x37: fpu.top = (fpu.top + 7) & 7; return;
+        case 0x35: setst(0, std::remainder(st(0), st(1))); return;
+        case 0x38: setst(0, std::fmod(st(0), st(1))); return;
+        case 0x36: fpu.top = (fpu.top + 7) & 7; return;
+        case 0x37: fpu.top = (fpu.top + 1) & 7; return;
         case 0x39: setst(1, st(1) * std::log2(st(0) + 1.0L)); fpu.pop(); return;
         case 0x3a: setst(0, std::sqrt(st(0))); return;
         case 0x3b: { Wide s = std::sin(st(0)); fpu.push(std::cos(st(0))); setst(1, s); return; }
