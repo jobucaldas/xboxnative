@@ -247,8 +247,44 @@ struct Guest {
     unsigned heap_serial = 0;
     std::map<uint32_t, uint32_t> heap_handles;  // handle -> arena base
     std::map<uint32_t, uint32_t> critical_section_debug;  // RTL_CRITICAL_SECTION -> debug record
-    std::map<uint32_t, uint32_t> virtual_alloc; // guest addr -> size
-    uint32_t virtual_top = 0x60000000u;  // above the DLL relocation arena (0x38000000-0x60000000)
+    std::map<uint32_t, uint32_t> virtual_alloc; // allocation base -> reserved size; mapped pages inside it are the committed ones
+    // Lowest address the NULL-address VirtualAlloc search starts from: above the DLL relocation arena
+    // (0x38000000-0x60000000), lowered when a region is released so its range is reused.
+    uint32_t virtual_top = 0x60000000u;
+    // Windows reserves in 64 KiB units: a region owns its pages and the tail up to the next 64 KiB boundary.
+    static uint64_t virtual_span_end(uint32_t base, uint32_t size) { return (uint64_t(base) + size + 0xffffu) & ~uint64_t(0xffffu); }
+    std::map<uint32_t, uint32_t>::iterator virtual_region_at(uint32_t addr) {
+        auto it = virtual_alloc.upper_bound(addr);
+        if (it == virtual_alloc.begin()) return virtual_alloc.end();
+        --it;
+        return uint64_t(addr) < uint64_t(it->first) + it->second ? it : virtual_alloc.end();
+    }
+    // True when [base, base+size) touches no tracked region (tail included) and no mapped page.
+    bool virtual_range_free(uint32_t base, uint32_t size) {
+        if (uint64_t(base) + size > Memory::ADDRESS_SPACE_SIZE) return false;
+        auto next = virtual_alloc.upper_bound(base);
+        if (next != virtual_alloc.begin()) { auto prev = next; --prev; if (virtual_span_end(prev->first, prev->second) > base) return false; }
+        if (next != virtual_alloc.end() && uint64_t(next->first) < uint64_t(base) + size) return false;
+        return mem.free_range(base, size);
+    }
+    // First 64 KiB-aligned range of `size` bytes (page multiple) at or above virtual_top; 0 when none is left.
+    uint32_t virtual_find(uint32_t size) {
+        uint64_t span = (uint64_t(size) + 0xffffu) & ~uint64_t(0xffffu), cand = virtual_top;
+        for (;;) {
+            if (cand + span > Memory::ADDRESS_SPACE_SIZE) return 0;
+            auto next = virtual_alloc.upper_bound(uint32_t(cand));
+            if (next != virtual_alloc.begin()) {
+                auto prev = next; --prev;
+                uint64_t e = virtual_span_end(prev->first, prev->second);
+                if (e > cand) { cand = e; continue; }
+            }
+            if (next != virtual_alloc.end() && next->first < cand + span) { cand = virtual_span_end(next->first, next->second); continue; }
+            bool hit = false;
+            for (uint64_t a = cand; a < cand + size && !hit; a += Memory::PAGE)
+                if (mem.mapped(uint32_t(a))) { cand = (a + 0x10000u) & ~uint64_t(0xffffu); hit = true; }
+            if (!hit) return uint32_t(cand);
+        }
+    }
     unsigned next_tls = 0, thread_serial = 0;
     uint64_t tls_used = 1;  // TlsAlloc/FlsAlloc slot bitmap; slot 0 reserved (see TlsAlloc)
     std::map<uint32_t, uint32_t> fls_callbacks;  // FLS index -> guest cleanup callback
@@ -3548,43 +3584,65 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "GlobalFree", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
     // Virtual memory
     reg.add("kernel32.dll", "VirtualAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
-        uint32_t req = c.arg(0), want = (c.arg(1) + 0xfffu) & ~0xfffu, type = c.arg(2), prot = c.arg(3);
-        if (!want) want = 0x1000;
+        uint32_t req = c.arg(0), type = c.arg(2), prot = c.arg(3);
+        uint64_t want64 = (uint64_t(c.arg(1)) + 0xfffu) & ~uint64_t(0xfffu);  // 64-bit: a size near 4 GiB must not wrap to 0
+        if (!want64) want64 = 0x1000;
+        if (want64 >= Memory::ADDRESS_SPACE_SIZE) { set_last_error(8); return 0; }
+        uint32_t want = uint32_t(want64);
         uint8_t access = (prot & 0x01) ? 0 : PROT_R;
         if (prot & (0x04 | 0x08 | 0x40 | 0x80)) access |= PROT_W;
         if (prot & (0x10 | 0x20 | 0x40 | 0x80)) access |= PROT_X;
         if (req) {
             uint32_t base = req & ~0xfffu;
-            bool overlaps_tracked = false;
-            for (const auto& kv : virtual_alloc) {
-                if (base >= kv.first && base < kv.first + kv.second) { overlaps_tracked = true; break; }
-            }
-            if (overlaps_tracked || ((type & 0x3000u) == 0x1000u)) {
-                if (uint64_t(base) + want > Memory::ADDRESS_SPACE_SIZE) return 0;
+            if (uint64_t(base) + want > Memory::ADDRESS_SPACE_SIZE) { set_last_error(487); return 0; }
+            auto region = virtual_region_at(base);
+            if (region != virtual_alloc.end()) {
+                // (Re)commit inside a reservation, including pages an earlier MEM_DECOMMIT dropped.
+                if (uint64_t(base) + want > uint64_t(region->first) + region->second) { set_last_error(487); return 0; }
                 for (uint32_t off = 0; off < want; off += 0x1000u) {
                     if (!mem.mapped(base + off)) mem.map(base + off, 0x1000u, access);
                     else mem.protect(base + off, 0x1000u, access);
                 }
-                if (!overlaps_tracked) virtual_alloc[base] = want;
                 return base;
             }
-            if (type & 0x2000u) {
-                bool free = uint64_t(base) + want <= Memory::ADDRESS_SPACE_SIZE;
-                for (uint32_t off = 0; free && off < want; off += 0x1000u)
-                    if (mem.mapped(base + off)) free = false;
-                if (free) {
-                    mem.map(base, want, access);
-                    virtual_alloc[base] = want;
-                    return base;
+            bool fresh = virtual_range_free(base, want);
+            if ((type & 0x3000u) == 0x1000u || (fresh && (type & 0x2000u))) {
+                for (uint32_t off = 0; off < want; off += 0x1000u) {
+                    if (!mem.mapped(base + off)) mem.map(base + off, 0x1000u, access);
+                    else mem.protect(base + off, 0x1000u, access);
                 }
+                // Only a range this call made from scratch becomes a region VirtualFree may release.
+                if (fresh) virtual_alloc[base] = want;
+                return base;
             }
         }
-        uint32_t p = virtual_top; virtual_top += want;
+        uint32_t p = virtual_find(want);
+        if (!p) { set_last_error(8); return 0; }
         mem.map(p, want, access); virtual_alloc[p] = want;
+        if (p == virtual_top) virtual_top = uint32_t(std::min<uint64_t>(virtual_span_end(p, want), 0xffff0000u));
         return p; });
     reg.add("kernel32.dll", "VirtualFree", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
-        auto it = virtual_alloc.find(c.arg(0)); if (it == virtual_alloc.end()) return 0;
-        virtual_alloc.erase(it); return 1; });
+        uint32_t addr = c.arg(0), size = c.arg(1), type = c.arg(2);
+        auto region = virtual_region_at(addr);
+        if (region == virtual_alloc.end()) { set_last_error(487); return 0; }
+        const uint32_t base = region->first, reserved = region->second;
+        if (type == 0x8000u) {  // MEM_RELEASE: whole allocation, by its base, with dwSize 0
+            if (size || addr != base) { set_last_error(87); return 0; }
+            if (invalidate_dbt) invalidate_dbt(base, reserved);
+            mem.unmap(base, reserved);
+            virtual_alloc.erase(region);
+            virtual_top = std::min(virtual_top, base);
+            return 1;
+        }
+        if (type == 0x4000u) {  // MEM_DECOMMIT: page-aligned sub-range; the reservation stays
+            if (!size && addr != base) { set_last_error(87); return 0; }
+            uint64_t first = size ? (addr & ~0xfffu) : base, end = size ? (uint64_t(addr) + size + 0xfffu) & ~uint64_t(0xfffu) : uint64_t(base) + reserved;
+            if (first < base || end > uint64_t(base) + reserved) { set_last_error(487); return 0; }
+            if (invalidate_dbt) invalidate_dbt(uint32_t(first), uint32_t(end - first));
+            mem.unmap(uint32_t(first), uint32_t(end - first));
+            return 1;
+        }
+        set_last_error(87); return 0; });
     reg.add("kernel32.dll", "VirtualProtect", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
         uint32_t a = c.arg(0) & ~0xfffu, n = (c.arg(1) + 0xfffu) & ~0xfffu, prot = c.arg(2), old = c.arg(3);
         // Page-protection flags (winnt.h): 0x02 READONLY, 0x04 READWRITE,

@@ -683,6 +683,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-msvcrt-ext2.sh
       - name: "x86 DBT page index, VirtualProtect and watchdog guards"
         run: bash src/xbox-test/app/tests/x86-perf-guards.sh
+      - name: "x86 VirtualAlloc granularity, release, decommit and re-reserve"
+        run: bash src/xbox-test/app/tests/x86-virtual-alloc.sh
       - name: "x86 Win32 wave 6 route contracts"
         run: bash src/xbox-test/app/tests/x86-wave6-routes.sh
       - name: "x86 GDI+, WinMM and MSACM32 route contracts"
