@@ -423,6 +423,21 @@ struct Guest {
     uint32_t last_error() const { return mem.r32(cur_teb + 0x34); }
     void set_last_error(uint32_t v) { mem.w32(cur_teb + 0x34, v); }
     std::string env_key(std::string s) const { for(char& ch:s) ch=char(std::tolower((unsigned char)ch)); return s; }
+    // The standard NT variables every Windows process starts with. A name the
+    // harness already set keeps its value; the guest can still change or delete it.
+    void seed_nt_environment() {
+        static const std::pair<const char*, const char*> defaults[] = {
+            {"OS", "Windows_NT"}, {"SystemRoot", "C:\\Windows"}, {"windir", "C:\\Windows"},
+            {"ComSpec", "C:\\Windows\\system32\\cmd.exe"}, {"PROCESSOR_ARCHITECTURE", "x86"},
+            {"TEMP", "C:\\Temp"}, {"TMP", "C:\\Temp"}, {"USERPROFILE", "C:\\Users\\Player"},
+            {"APPDATA", "C:\\Users\\Player\\AppData\\Roaming"}};
+        for (const auto& item : defaults) {
+            const std::string key = env_key(item.first);
+            if (guest_environment.count(key)) continue;
+            guest_environment_names[key] = item.first;
+            guest_environment[key] = item.second;
+        }
+    }
     void rebuild_environment() {
         std::string a; std::u16string w;
         for(const auto& item:guest_environment) { const auto& name=guest_environment_names[item.first];a+=name+"="+item.second; a.push_back(0); for(unsigned char ch:name)w.push_back(ch);w.push_back(u'=');for(unsigned char ch:item.second)w.push_back(ch);w.push_back(0); }
@@ -2438,6 +2453,7 @@ inline void Guest::register_all() {
     startupinfo = heap.alloc(68); mem.write_bytes(startupinfo, std::vector<uint8_t>(68, 0).data(), 68);
     mem.w32(startupinfo, 68);  // cb
     cmdline_ptr = put_str(cmdline.empty() ? exe_path : cmdline);
+    seed_nt_environment();
     rebuild_environment();
     module_name_ptr = put_str(exe_path);
     // Data imports (mingw's win32-threaded CRT startup references msvcrt's
@@ -2655,6 +2671,13 @@ inline void Guest::register_all() {
         (void)c;return 0x80004001u;
 #endif
     });
+    // shfolder.dll exports the same SHGetFolderPath pair as shell32.dll: alias the
+    // shell32 thunks so LoadLibrary("SHFOLDER.DLL") and GetProcAddress resolve.
+    for (const char* symbol : {"SHGetFolderPathA", "SHGetFolderPathW"}) {
+        Thunk alias = reg.map.at({"shell32.dll", Registry::key_sym(symbol)});
+        alias.dll = "shfolder.dll";
+        reg.map[{"shfolder.dll", Registry::key_sym(symbol)}] = alias;
+    }
     reg.add("shell32.dll","SHGetKnownFolderPath",Conv::Stdcall,4,[this](Cpu& c)->uint32_t {
         if(!c.arg(3)){set_last_error(87);return 0x80004003u;}mem.w32(c.arg(3),0);
 #if defined(_WIN32)

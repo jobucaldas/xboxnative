@@ -2446,8 +2446,21 @@ inline void register_win32(Registry& r, Host& h) {
     };
     r.add("user32.dll", "wsprintfA", Conv::Cdecl, 2, [format_wsprintf_a](Cpu& c) -> uint32_t { return format_wsprintf_a(c, "wsprintfA", false); });
     r.add("user32.dll", "wvsprintfA", Conv::Stdcall, 3, [format_wsprintf_a](Cpu& c) -> uint32_t { return format_wsprintf_a(c, "wvsprintfA", true); });
-    auto message_box = [&r, &h, count](const char* name, bool wide) {
-        r.add("user32.dll", name, Conv::Stdcall, 4, [&h, count, name, wide](Cpu& c) -> uint32_t {
+    // The button a MessageBox with this uType reports when nobody presses one:
+    // uType & 0xF picks the button set (IDs in dialog order), uType & 0xF00
+    // (MB_DEFBUTTON2/3/4) picks the default within it, and an index past the set
+    // falls back to its first button.
+    auto default_button = [](uint32_t style) -> uint32_t {
+        static const std::vector<std::vector<uint32_t>> sets = {
+            {1}, {1, 2}, {3, 4, 5}, {6, 7, 2}, {6, 7}, {4, 2}, {2, 10, 11}};
+        const uint32_t kind = style & 0xF;
+        if (kind >= sets.size()) return 1;
+        const auto& ids = sets[kind];
+        const uint32_t index = (style & 0xF00) >> 8;
+        return index < ids.size() ? ids[index] : ids[0];
+    };
+    auto message_box = [&r, &h, count, default_button](const char* name, bool wide) {
+        r.add("user32.dll", name, Conv::Stdcall, 4, [&h, count, name, wide, default_button](Cpu& c) -> uint32_t {
             count(name);
             auto read_wide = [&c](uint32_t address) {
                 std::u16string text;
@@ -2471,7 +2484,7 @@ inline void register_win32(Registry& r, Host& h) {
             line.append(title.begin(), title.end()); line += ": "; line.append(text.begin(), text.end()); line += "\n";
             h.out += line;
             if (h.tee) h.tee(line);
-            return 1;  // IDOK: Play logs rather than opening a desktop dialog.
+            return default_button(c.arg(3));  // Play logs rather than opening a dialog; the default button answers.
         });
     };
     message_box("MessageBoxA", false);
