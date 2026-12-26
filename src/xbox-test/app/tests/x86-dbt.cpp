@@ -736,6 +736,7 @@ static void randomized_runtime_differential() {
         for (uint8_t& b : data) b = uint8_t(rng());
         uint32_t flags = 2u | (rng() & FLAG_MASK); std::vector<uint8_t> code;
         unsigned group = n % 8, target = rng() & 7, form = n % 3;
+        if (group == 6) group = 0;  // /6 is the SAL alias, kept with the interpreter (see new_family_fallback_contract)
         unsigned count = form == 0 ? 1 : unsigned(rng() & 0xff);
         if (form == 0) code = {0xD1, uint8_t(0xC0 | (group << 3) | target)};
         else if (form == 1) code = {0xC1, uint8_t(0xC0 | (group << 3) | target), uint8_t(count)};
@@ -1982,7 +1983,7 @@ static void new_family_fallback_contract() {
         {0xF0, 0xD1, 0x20}, {0xF0, 0x2A, 0x00},                                        // LOCK
         {0x0F, 0x90, 0xC4}, {0x0F, 0x97, 0xC7}, {0x0F, 0x90, 0xC8}, {0x0F, 0x9F, 0xD0}, // SETcc AH, BH, /1, /2
         {0x2A, 0xC4}, {0x2A, 0xE0}, {0x2A, 0xE4},                                      // SUB with AH as r/m or reg
-        {0xD1, 0x00}, {0xD1, 0x08}, {0xD1, 0x18}, {0xD1, 0x30},                        // reserved memory shift groups
+        {0xD1, 0x00}, {0xD1, 0x08}, {0xD1, 0x18}, {0xD1, 0x30}, {0xD1, 0xF0},                        // reserved shift groups (D1 /6 in both forms)
     };
     for (const auto& code : forms) {
         bool fell_back = false;

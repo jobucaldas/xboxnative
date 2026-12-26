@@ -855,6 +855,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
     }
     if (op == 0xC1 || op == 0xD1 || op == 0xD3) {
         uint8_t m = runtime_u8(b, p);
+        if (op == 0xD1 && ((m >> 3) & 7) == 6) throw std::runtime_error("D1 /6 (SAL alias) needs the interpreter");  // both forms
         if ((m >> 6) != 3) {  // only SHL/SHR/SAR r/m32, 1 have a translated memory form
             if (op != 0xD1 || !runtime_is_shift1((m >> 3) & 7)) throw std::runtime_error("unsupported shift form");
             RuntimeAddress a = runtime_address(b, p, m); memory_operand = true;
