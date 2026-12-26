@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the Sweep #13 routes (x86_wave13_routes.h). None of the 57 names may be bound by Guest::register_all(),
-// and register_wave13_routes() must add exactly those 57 names and the six ordinals. A second call changes nothing. Each route runs
+// Offline contract test for the Sweep #13 routes (x86_wave13_routes.h). None of the 56 names may be bound by Guest::register_all(),
+// and register_wave13_routes() must add exactly those 56 names and the six ordinals. A second call changes nothing. Each route runs
 // with a sentinel just past its arguments and is checked against its result, its last error and the output it writes. Forward
 // targets and the file host are recording stubs, so no file, window, GDI object or shutdown is touched.
 #include <cstdint>
@@ -42,7 +42,7 @@ static const Expected expected[] = {
     {"ole32.dll", "CreateClassMoniker", 2, Conv::Stdcall}, {"ole32.dll", "GetRunningObjectTable", 2, Conv::Stdcall},
     {"oleaut32.dll", "SafeArrayDestroy", 1, Conv::Stdcall}, {"oleaut32.dll", "GetErrorInfo", 2, Conv::Stdcall},
     {"oleaut32.dll", "SetErrorInfo", 2, Conv::Stdcall}, {"oleaut32.dll", "CreateErrorInfo", 1, Conv::Stdcall},
-    {"oleaut32.dll", "OleCreatePictureIndirect", 4, Conv::Stdcall},
+    {"oleaut32.dll", "OleLoadPicture", 5, Conv::Stdcall},
     {"powrprof.dll", "ReadPwrScheme", 2, Conv::Stdcall}, {"powrprof.dll", "SetActivePwrScheme", 3, Conv::Stdcall},
     {"shell32.dll", "SHAppBarMessage", 2, Conv::Stdcall},
     {"shlwapi.dll", "PathCanonicalizeA", 2, Conv::Stdcall},
@@ -50,10 +50,9 @@ static const Expected expected[] = {
     {"user32.dll", "GetMenuItemInfoW", 4, Conv::Stdcall}, {"user32.dll", "GetTabbedTextExtentW", 5, Conv::Stdcall},
     {"user32.dll", "LookupIconIdFromDirectory", 2, Conv::Stdcall}, {"user32.dll", "LookupIconIdFromDirectoryEx", 5, Conv::Stdcall},
     {"user32.dll", "SetMenuDefaultItem", 3, Conv::Stdcall},
-    {"wsock32.dll", "WSAIsBlocking", 0, Conv::Stdcall},
     {"x3daudio1_4.dll", "X3DAudioInitialize", 3, Conv::Cdecl}, {"x3daudio1_4.dll", "X3DAudioCalculate", 5, Conv::Cdecl},
 };
-static_assert(sizeof expected / sizeof expected[0] == 57, "57 route names: the Sweep #13 export set");
+static_assert(sizeof expected / sizeof expected[0] == 56, "56 route names: the Sweep #13 export set");
 
 // Guest addresses. The stack sits at kStack. 0x1000 to 0x31000 is mapped read, write and execute.
 constexpr uint32_t kStack = 0x2f000;
@@ -157,7 +156,7 @@ static void stub(Rig& r, const char* dll, const char* name, unsigned argc, uint3
 static unsigned calls(const char* dll, const char* name) { return stubs[std::string(dll) + "!" + name].calls; }
 static const std::vector<uint32_t>& args_of(const char* dll, const char* name) { return stubs[std::string(dll) + "!" + name].args; }
 
-// The 57-name table: every name is bound with its slot count and convention.
+// The 56-name table: every name is bound with its slot count and convention.
 static void check_table(Registry& reg, const char* label) {
     for (const Expected& e : expected) {
         auto it = reg.map.find({std::string(e.dll), Registry::key_sym(e.name)});
@@ -217,7 +216,7 @@ static void wire_file_host(Rig& r) {
 }
 
 int main() {
-    // ---- register_all binds none of the 57 names, so the wave 13 registration adds exactly 57 names and 6 ordinals ----
+    // ---- register_all binds none of the 56 names, so the wave 13 registration adds exactly 56 names and 6 ordinals ----
     {
         Memory mem;
         mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X);
@@ -238,27 +237,27 @@ int main() {
         CHECK(collisions == 0u);
         const std::pair<std::string, uint16_t> ordinal_keys[] = {
             {"oleaut32.dll", 16u}, {"oleaut32.dll", 200u}, {"oleaut32.dll", 201u}, {"oleaut32.dll", 202u},
-            {"oleaut32.dll", 419u}, {"wsock32.dll", 114u},
+            {"oleaut32.dll", 418u}, {"wsock32.dll", 113u},
         };
         for (const auto& key : ordinal_keys) CHECK(reg.ordinals.count(key) == 0u);
         const size_t names_before = reg.map.size(), ordinals_before = reg.ordinals.size();
         register_wave13_routes(guest);
-        CHECK(reg.map.size() == names_before + 57u);
+        CHECK(reg.map.size() == names_before + 56u);
         CHECK(reg.ordinals.size() == ordinals_before + 6u);
         check_table(reg, "register_all");
         register_wave13_routes(guest);
-        CHECK(reg.map.size() == names_before + 57u);
+        CHECK(reg.map.size() == names_before + 56u);
         CHECK(reg.ordinals.size() == ordinals_before + 6u);
     }
 
-    // ---- a blank registry gets all 57 names with their argc and conventions, and a second call adds nothing ----
+    // ---- a blank registry gets all 56 names with their argc and conventions, and a second call adds nothing ----
     {
         Rig r;
         register_wave13_routes(r.guest);
-        CHECK(r.reg.map.size() == 57u);
+        CHECK(r.reg.map.size() == 56u);
         check_table(r.reg, "blank");
         register_wave13_routes(r.guest);
-        CHECK(r.reg.map.size() == 57u);
+        CHECK(r.reg.map.size() == 56u);
     }
 
     // ---- a name bound earlier is kept as it is ----
@@ -266,7 +265,7 @@ int main() {
         Rig r;
         stub(r, "user32.dll", "CharPrevA", 2, 0x33u);
         register_wave13_routes(r.guest);
-        CHECK(r.reg.map.size() == 57u);
+        CHECK(r.reg.map.size() == 56u);
         CHECK(invoke(r, "user32.dll", "CharPrevA", {0x100u, 0x101u}).ret == 0x33u);
     }
 
@@ -423,9 +422,8 @@ int main() {
         CHECK(o.ret == 0u && o.err == kErrCallNotImplemented);
         CHECK(invoke(r, "imagehlp.dll", "MakeSureDirectoryPathExists", {0u}).err == kErrInvalidParameter);
 
-        // imm32 and wsock32 have no state to answer from
+        // imm32 has no IME state to answer from
         CHECK(invoke(r, "imm32.dll", "ImmIsUIMessageW", {0u, 0u, 0u, 0u}).ret == 0u);
-        CHECK(invoke(r, "wsock32.dll", "WSAIsBlocking", {}).ret == 0u);
 
         // kernel32: GetGeoInfoA answers the United States, and the spin count is the field at offset 20
         const uint32_t geo = buf(r, 16);
@@ -473,10 +471,18 @@ int main() {
         r.mem.w32(out, 0xAAu);
         CHECK(invoke(r, "oleaut32.dll", "CreateErrorInfo", {out}).ret == kHrNotImplemented && r.mem.r32(out) == 0u);
         CHECK(invoke(r, "oleaut32.dll", "CreateErrorInfo", {0u}).ret == kHrInvalidArg);
+        // OleLoadPicture: a NULL output is E_POINTER, a writable output is cleared, and an unwritable one is left alone. Ordinal 418 is the same route.
         r.mem.w32(out, 0xAAu);
-        CHECK(invoke(r, "oleaut32.dll", "OleCreatePictureIndirect", {0u, 0u, 0u, out}).ret == kHrNotImplemented);
+        CHECK(invoke(r, "oleaut32.dll", "OleLoadPicture", {0u, 0u, 0u, 0u, out}).ret == kHrNotImplemented);
         CHECK(r.mem.r32(out) == 0u);
-        CHECK(invoke(r, "oleaut32.dll", "OleCreatePictureIndirect", {0u, 0u, 0u, 0u}).ret == kHrInvalidArg);
+        CHECK(invoke(r, "oleaut32.dll", "OleLoadPicture", {0u, 0u, 0u, 0u, 0u}).ret == kHrPointer);
+        CHECK(invoke(r, "oleaut32.dll", "OleLoadPicture", {0u, 0u, 0u, 0u, kUnmapped}).ret == kHrNotImplemented);
+        const std::string ole_load = r.reg.ordinals.at({std::string("oleaut32.dll"), 418u});
+        CHECK(ole_load == Registry::key_sym("OleLoadPicture"));
+        r.mem.w32(out, 0xAAu);
+        CHECK(invoke(r, "oleaut32.dll", ole_load.c_str(), {0u, 0u, 0u, 0u, out}).ret == kHrNotImplemented);
+        CHECK(r.mem.r32(out) == 0u);
+        CHECK(invoke(r, "oleaut32.dll", ole_load.c_str(), {0u, 0u, 0u, 0u, 0u}).ret == kHrPointer);
 
         // powrprof: scheme 0 is the only scheme and is zeroed; the active scheme is set from a readable policy
         const uint32_t policy = buf(r, 144), global = buf(r, 192);
@@ -569,6 +575,19 @@ int main() {
         CHECK(invoke(r, "x3daudio1_4.dll", "X3DAudioInitialize", {1u, 0u, inst}).ret == kHrNotImplemented);
         CHECK(invoke(r, "x3daudio1_4.dll", "X3DAudioCalculate", {0u, 0u, 0u, 0u, 0u}).ret == 0u);
         CHECK(invoke(r, "gdi32.dll", "CreateICW", {0u, 0u, 0u, 0u}).err == kErrCallNotImplemented);
+    }
+
+    // ---- with register_all, ordinal 113 of wsock32 reaches the wave 6 WSACancelBlockingCall route, bound by name ----
+    {
+        Rig r;
+        r.guest.register_all();
+        register_wave13_routes(r.guest);
+        const std::string name = r.reg.ordinals.at({std::string("wsock32.dll"), 113u});
+        CHECK(name == Registry::key_sym("WSACancelBlockingCall"));
+        CHECK(r.reg.map.count({std::string("wsock32.dll"), name}) == 1u);
+        // WSACancelBlockingCall returns SOCKET_ERROR with WSAEINVAL (10022) when no blocking call is in progress.
+        const Outcome o = invoke(r, "wsock32.dll", name.c_str(), {});
+        CHECK(o.ret == 0xFFFFFFFFu && o.err == 10022u);
     }
 
     std::printf("x86-wave13-routes: %d checks, %d failures\n", checks, failures);

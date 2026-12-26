@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Sweep #13 PE32 routes (issue #570): 57 names in 17 DLLs that Guest::register_all() does not bind. They span advapi32, comctl32,
-// dbghelp, gdi32, gdiplus, hid, imagehlp, imm32, kernel32, ole32, oleaut32, powrprof, shell32, shlwapi, user32, wsock32 and
-// x3daudio1_4. register_wave13_routes() skips every name that is already bound, so a second call changes nothing.
+// Sweep #13 PE32 routes (issue #570): 56 names in 16 DLLs that Guest::register_all() does not bind, and one ordinal that maps to a
+// route already bound by name. They span advapi32, comctl32, dbghelp, gdi32, gdiplus, hid, imagehlp, imm32, kernel32, ole32,
+// oleaut32, powrprof, shell32, shlwapi, user32 and x3daudio1_4. register_wave13_routes() skips every name that is already bound, so
+// a second call changes nothing.
 //
 // Calling conventions and dword counts come from the Wine 11.23 headers and export tables. Every name is stdcall, except the
 // x3daudio1_4 names, which are cdecl. A DWORD64 or ULONG64 argument is two dwords. A 64-bit result is returned in EDX:EAX, so EDX
-// is cleared. The ordinals follow the same tables: OleCreatePictureIndirect is oleaut32 ordinal 419, and WSAIsBlocking is
-// wsock32 ordinal 114.
+// is cleared. The ordinals follow the same tables: OleLoadPicture is oleaut32 ordinal 418, and wsock32 ordinal 113 is
+// WSACancelBlockingCall, which the wave 6 routes bind by name.
 //
 // Each route does one of these:
 //  - Does the work: ImageList_Create, ImageList_Destroy and ImageList_ReplaceIcon keep a per-Guest table of image counts.
@@ -38,8 +39,8 @@
 //  - GetTabbedTextExtentW: text is measured in 8 by 16 cells, since no font is held here. Wine measures with the DC's font.
 //  - SymEnumTypes, SymGetModuleBase64, SymGetModuleInfo64, SymGetSymFromAddr64, SymFunctionTableAccess64 and SymGetTypeInfo:
 //    ERROR_MOD_NOT_FOUND, which is what Wine returns for an address with no module.
-//  - OleCreatePictureIndirect is ordinal 419. The brief listed 418, which Wine has no export for.
-//  - WSAIsBlocking is wsock32 ordinal 114. The brief listed 113, which Wine uses for WSACancelBlockingCall.
+//  - OleLoadPicture: a NULL output is E_POINTER here. Wine returns E_NOINTERFACE and does not write the output.
+//    A valid picture request is not implemented here, and it was not checked against Wine.
 //
 // Known limits, each also stated at its route: no mask, image, font, icon, menu, picture, moniker, IME, HID device, security token,
 // symbol module or UNC share exists. Directories are created only through the file host, one at a time, and a UNC root is not
@@ -471,11 +472,11 @@ inline uint32_t create_error_info(Guest& g, Cpu& c) {
     return kHrNotImplemented;
 }
 
-// The picture output is cleared when it is writable. An unwritable output is E_INVALIDARG, and a valid one is not implemented.
-inline uint32_t ole_create_picture_indirect(Guest& g, Cpu& c) {
-    const uint32_t out = c.arg(3u);
-    if (!writable(g.mem, out, 4u)) return kHrInvalidArg;
-    g.mem.w32(out, 0u);
+// The output is cleared when it is writable. A NULL output is E_POINTER, and a valid call is not implemented.
+inline uint32_t ole_load_picture(Guest& g, Cpu& c) {
+    const uint32_t out = c.arg(4u);
+    if (out == 0u) return kHrPointer;
+    if (writable(g.mem, out, 4u)) g.mem.w32(out, 0u);
     return kHrNotImplemented;
 }
 
@@ -716,11 +717,6 @@ inline uint32_t lookup_icon_id_from_directory_ex(Guest& g, Cpu& c) {
 // No menu exists, so the default item is ERROR_INVALID_MENU_HANDLE and FALSE.
 inline uint32_t set_menu_default_item(Guest& g) { return fail(g, kErrInvalidMenuHandle); }
 
-// ---- wsock32.dll ----
-
-// No blocking call is ever in progress, so the answer is FALSE.
-inline uint32_t wsa_is_blocking() { return 0u; }
-
 // ---- x3daudio1_4.dll ----
 
 // The instance block must be writable, and it is 20 bytes. The call forwards to the x3daudio1_7.dll route, which takes the same dwords.
@@ -739,7 +735,7 @@ inline void x3daudio_calculate(Guest& g, Cpu& c) {
 
 }  // namespace wave13
 
-// Registers the 57 route names with their slot counts and calling conventions, and the six ordinals of two DLLs. Names that are already
+// Registers the 56 route names with their slot counts and calling conventions, and six ordinals. Names that are already
 // bound are skipped, and so is an ordinal that is mapped already.
 inline void register_wave13_routes(Guest& g) {
     using wave13::bind_route;
@@ -794,12 +790,12 @@ inline void register_wave13_routes(Guest& g) {
     // ole32.dll (2)
     bind_route(g, Conv::Stdcall, "ole32.dll", "CreateClassMoniker", 2u, [&g](Cpu& c) -> uint32_t { return wave13::create_class_moniker(g, c); });
     bind_route(g, Conv::Stdcall, "ole32.dll", "GetRunningObjectTable", 2u, [&g](Cpu& c) -> uint32_t { return wave13::get_running_object_table(g, c); });
-    // oleaut32.dll (5, by ordinal)
+    // oleaut32.dll (5, each with an ordinal)
     bind_route(g, Conv::Stdcall, "oleaut32.dll", "SafeArrayDestroy", 1u, [](Cpu& c) -> uint32_t { return wave13::safe_array_destroy(c); });
     bind_route(g, Conv::Stdcall, "oleaut32.dll", "GetErrorInfo", 2u, [&g](Cpu& c) -> uint32_t { return wave13::get_error_info(g, c); });
     bind_route(g, Conv::Stdcall, "oleaut32.dll", "SetErrorInfo", 2u, [](Cpu&) -> uint32_t { return wave13::set_error_info(); });
     bind_route(g, Conv::Stdcall, "oleaut32.dll", "CreateErrorInfo", 1u, [&g](Cpu& c) -> uint32_t { return wave13::create_error_info(g, c); });
-    bind_route(g, Conv::Stdcall, "oleaut32.dll", "OleCreatePictureIndirect", 4u, [&g](Cpu& c) -> uint32_t { return wave13::ole_create_picture_indirect(g, c); });
+    bind_route(g, Conv::Stdcall, "oleaut32.dll", "OleLoadPicture", 5u, [&g](Cpu& c) -> uint32_t { return wave13::ole_load_picture(g, c); });
     // powrprof.dll (2)
     bind_route(g, Conv::Stdcall, "powrprof.dll", "ReadPwrScheme", 2u, [&g](Cpu& c) -> uint32_t { return wave13::read_pwr_scheme(g, c); });
     bind_route(g, Conv::Stdcall, "powrprof.dll", "SetActivePwrScheme", 3u, [&g, power](Cpu& c) -> uint32_t { return wave13::set_active_pwr_scheme(g, c, *power); });
@@ -815,8 +811,6 @@ inline void register_wave13_routes(Guest& g) {
     bind_route(g, Conv::Stdcall, "user32.dll", "LookupIconIdFromDirectory", 2u, [&g](Cpu& c) -> uint32_t { return wave13::lookup_icon_id_from_directory(g, c); });
     bind_route(g, Conv::Stdcall, "user32.dll", "LookupIconIdFromDirectoryEx", 5u, [&g](Cpu& c) -> uint32_t { return wave13::lookup_icon_id_from_directory_ex(g, c); });
     bind_route(g, Conv::Stdcall, "user32.dll", "SetMenuDefaultItem", 3u, [&g](Cpu&) -> uint32_t { return wave13::set_menu_default_item(g); });
-    // wsock32.dll (1, by ordinal)
-    bind_route(g, Conv::Stdcall, "wsock32.dll", "WSAIsBlocking", 0u, [](Cpu&) -> uint32_t { return wave13::wsa_is_blocking(); });
     // x3daudio1_4.dll (2, cdecl, forwarded to x3daudio1_7)
     bind_route(g, Conv::Cdecl, "x3daudio1_4.dll", "X3DAudioInitialize", 3u, [&g](Cpu& c) -> uint32_t { return wave13::x3daudio_initialize(g, c); });
     bind_route(g, Conv::Cdecl, "x3daudio1_4.dll", "X3DAudioCalculate", 5u, [&g](Cpu& c) -> uint32_t {
@@ -831,8 +825,8 @@ inline void register_wave13_routes(Guest& g) {
     ordinal("oleaut32.dll", 200u, "GetErrorInfo");
     ordinal("oleaut32.dll", 201u, "SetErrorInfo");
     ordinal("oleaut32.dll", 202u, "CreateErrorInfo");
-    ordinal("oleaut32.dll", 419u, "OleCreatePictureIndirect");
-    ordinal("wsock32.dll", 114u, "WSAIsBlocking");
+    ordinal("oleaut32.dll", 418u, "OleLoadPicture");
+    ordinal("wsock32.dll", 113u, "WSACancelBlockingCall");
 }
 
 }  // namespace x86
