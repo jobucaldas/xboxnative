@@ -15,7 +15,8 @@
 //    ddraw.h, so a refused call never leaves ESP wrong. IDirectDraw has 23 slots and IDirectDraw7 has 30.
 //
 // register_ddraw_routes() overrides earlier ddraw.dll stubs (it uses Registry::add), so call it after the route sets.
-// lpGUID of DirectDrawCreate/DirectDrawCreateEx and dwFlags of DirectDrawEnumerateExA are accepted and ignored.
+// lpGUID of DirectDrawCreate/DirectDrawCreateEx is accepted and ignored. dwFlags of DirectDrawEnumerateExA may only use
+// the three DDENUM_* bits (0x7), which do not change the answer. GetAvailableVidMem needs at least one output pointer.
 // At most 64 objects are alive at once: DirectDrawCreate and DirectDrawCreateEx return E_OUTOFMEMORY past that.
 #pragma once
 #include <cstddef>
@@ -42,6 +43,7 @@ inline constexpr uint32_t e_pointer = 0x80004003u;
 inline constexpr uint32_t e_outofmemory = 0x8007000Eu;
 inline constexpr uint32_t class_e_noaggregation = 0x80040110u;
 
+inline constexpr uint32_t enum_flags_mask = 0x7u;  // DDENUM_ATTACHEDSECONDARYDEVICES | DETACHEDSECONDARYDEVICES | NONDISPLAYDEVICES
 inline constexpr unsigned max_objects = 64;
 inline constexpr uint32_t video_memory = 0x20000000u;         // 512 MiB, total and free
 inline constexpr uint32_t primary_monitor = 0xCE000001u;      // same handle as kD3d9PrimaryMonitor
@@ -135,6 +137,7 @@ inline uint32_t query_interface(Proxy& proxy, Cpu& cpu) {
 
 inline uint32_t get_available_vid_mem(Proxy&, Cpu& cpu) {
     const uint32_t total = cpu.arg(2), avail = cpu.arg(3);
+    if (!total && !avail) return dderr_invalid_params;  // Wine refuses a query with nowhere to answer
     if ((total && !writable(cpu.mem, total, 4)) || (avail && !writable(cpu.mem, avail, 4))) return dderr_invalid_params;
     if (total) cpu.mem.w32(total, video_memory);
     if (avail) cpu.mem.w32(avail, video_memory);
@@ -173,10 +176,10 @@ inline uint32_t direct_draw_create_ex(Guest& g, const std::shared_ptr<State>& st
     const uint32_t out = c.arg(1);
     const bool can_write = writable(g.mem, out, 4);
     if (can_write) g.mem.w32(out, 0);
+    uint8_t iid[16];
+    if (!read_guid(g.mem, c.arg(2), iid) || !guid_is(iid, iid_ddraw7)) return dderr_invalid_params;  // checked before pUnkOuter, as in Wine
     if (c.arg(3)) return class_e_noaggregation;
     if (!can_write) return dderr_invalid_params;
-    uint8_t iid[16];
-    if (!read_guid(g.mem, c.arg(2), iid) || !guid_is(iid, iid_ddraw7)) return dderr_invalid_params;
     const uint32_t guest = make_object(state, g.host.com, c, "IDirectDraw7");
     if (!guest) return e_outofmemory;
     g.mem.w32(out, guest);
@@ -198,8 +201,9 @@ struct DriverStrings {
 
 // DirectDrawEnumerateExA(lpCallback, lpContext, dwFlags): one primary display driver, then done
 inline uint32_t direct_draw_enumerate_ex_a(Guest& g, Cpu& c) {
-    const uint32_t callback = c.arg(0), context = c.arg(1);
+    const uint32_t callback = c.arg(0), context = c.arg(1), flags = c.arg(2);
     if (!callback || !g.mem.range_accessible(callback, 1, PROT_X)) return dderr_invalid_params;
+    if (flags & ~enum_flags_mask) return dderr_invalid_params;  // only the three DDENUM_* bits exist
     DriverStrings strings(g.heap);
     strings.description = g.heap.try_alloc(static_cast<uint32_t>(sizeof driver_description));
     strings.name = g.heap.try_alloc(static_cast<uint32_t>(sizeof driver_name));

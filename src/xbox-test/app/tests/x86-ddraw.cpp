@@ -137,7 +137,7 @@ int main() {
     CHECK(vcall(obj7, 23, {0, total_at, 0}) == 0 && esp_ok);              // a NULL output is skipped
     mem.w32(total_at, sentinel); mem.w32(free_at, sentinel);
     CHECK(vcall(obj7, 23, {0, 0, free_at}) == 0 && esp_ok && mem.r32(total_at) == sentinel && mem.r32(free_at) == 0x20000000u);
-    CHECK(vcall(obj7, 23, {0, 0, 0}) == 0 && esp_ok);
+    CHECK(vcall(obj7, 23, {0, 0, 0}) == hr_invalid && esp_ok);           // nowhere to answer
     mem.w32(total_at, sentinel); mem.w32(free_at, sentinel);
     CHECK(vcall(obj7, 23, {0, total_at, 0x70000000u}) == hr_invalid && esp_ok);   // unmapped: nothing is written
     CHECK(mem.r32(total_at) == sentinel);
@@ -219,6 +219,11 @@ int main() {
     CHECK(gcall(create_ex, {0, out_at, 0x70000000u, 0}) == hr_invalid && esp_ok && mem.r32(out_at) == 0);
     mem.w32(out_at, sentinel);
     CHECK(gcall(create_ex, {0, out_at, iid_at, 0x1234}) == hr_noagg && esp_ok && mem.r32(out_at) == 0);
+    put(iid_at + 0x20, ddraw::iid_ddraw);                                 // the IID is checked before pUnkOuter
+    mem.w32(out_at, sentinel);
+    CHECK(gcall(create_ex, {0, out_at, iid_at + 0x20, 0x1234}) == hr_invalid && esp_ok && mem.r32(out_at) == 0);
+    mem.w32(out_at, sentinel);
+    CHECK(gcall(create_ex, {0, out_at, 0, 0x1234}) == hr_invalid && esp_ok && mem.r32(out_at) == 0);
     CHECK(gcall(create_ex, {0, 0, iid_at, 0}) == hr_invalid && esp_ok);
     CHECK(gcall(create_ex, {0, data_page, iid_at, 0}) == hr_invalid && esp_ok);
     CHECK(gcall(create_ex, {0, 0xFFFFFFFEu, iid_at, 0}) == hr_invalid && esp_ok);
@@ -315,9 +320,14 @@ int main() {
     CHECK(heap_live() == heap_before);                                   // the temporary strings are gone
     CHECK(guest.heap.size_of(mem.r32(rec + 4)) == 0 && guest.heap.size_of(mem.r32(rec + 8)) == 0);
     mem.w32(cb_count, 0);
-    CHECK(gcall(enumerate, {enum_cb, 0, 0x3}) == 0 && esp_ok && mem.r32(cb_count) == 1 && mem.r32(rec + 12) == 0);  // dwFlags is ignored
-    // Callback pointers that cannot run are refused without calling anything or allocating
+    for (uint32_t flags : {0x1u, 0x3u, 0x7u}) {                          // the DDENUM_* bits are accepted and change nothing
+        mem.w32(cb_count, 0);
+        CHECK(gcall(enumerate, {enum_cb, 0, flags}) == 0 && esp_ok && mem.r32(cb_count) == 1 && mem.r32(rec + 12) == 0);
+        CHECK(mem.r32(rec + 16) == kD3d9PrimaryMonitor);
+    }
+    // Callback pointers that cannot run and unknown flag bits are refused without calling anything or allocating
     mem.w32(cb_count, 0);
+    for (uint32_t flags : {0x8u, 0xFu, 0x80000000u}) CHECK(gcall(enumerate, {enum_cb, 0, flags}) == hr_invalid && esp_ok);
     for (uint32_t bad : {0u, 0x70000000u, 0x4000u, data_page}) {
         CHECK(gcall(enumerate, {bad, 0, 0}) == hr_invalid && esp_ok);
     }
