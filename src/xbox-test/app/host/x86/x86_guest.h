@@ -1561,21 +1561,34 @@ struct Guest {
         const uint32_t base=c.arg(0), descriptor=c.arg(1), thunk=c.arg(4);
         const Image* owner=nullptr;
         for(const auto& entry:dlls)if(entry.second.image.base==base){owner=&entry.second.image;break;}
+        // The offset is checked before any subtraction, so a wild address cannot wrap into the image.
         auto inside=[&](uint32_t address,uint32_t size) {
-            return owner&&address>=owner->base&&size<=owner->size-(address-owner->base);
+            if(!owner||address<owner->base)return false;
+            const uint32_t offset=address-owner->base;
+            return offset<=owner->size&&size<=owner->size-offset;
         };
         if(!inside(descriptor,32)||!inside(thunk,4))return 0;
-        const uint32_t name_rva=mem.r32(descriptor+4),iat_rva=mem.r32(descriptor+12),int_rva=mem.r32(descriptor+16);
-        if(!inside(base+name_rva,1)||!iat_rva||!int_rva||thunk<base+iat_rva)return 0;
-        const uint32_t index=(thunk-(base+iat_rva))/4;
-        const uint32_t entry=base+int_rva+index*4;
+        // grAttrs bit 0 set: the addresses are RVAs. Clear: they are VAs, relocated with the image, so they
+        // are guest addresses as stored.
+        const bool rva=mem.r32(descriptor)&1;
+        auto address=[&](uint32_t field) { return rva?base+field:field; };
+        const uint32_t name_field=mem.r32(descriptor+4),iat_field=mem.r32(descriptor+12),int_field=mem.r32(descriptor+16);
+        if(!iat_field||!int_field)return 0;
+        const uint32_t name_addr=address(name_field),iat_addr=address(iat_field),int_addr=address(int_field);
+        if(!inside(name_addr,1)||!inside(iat_addr,4)||!inside(int_addr,4)||thunk<iat_addr)return 0;
+        const uint32_t index=(thunk-iat_addr)/4;
+        const uint32_t entry=int_addr+index*4;
         if(!inside(entry,4))return 0;
         const uint32_t imported=mem.r32(entry);
-        const std::string delayed_name=(imported&0x80000000u)?"#"+std::to_string(imported&0xffffu):str(base+imported+2);
-        if(host.route_trace)host.route_trace("ResolveDelayLoadedAPI module="+str(base+name_rva)+"!"+delayed_name);
-        uint32_t module=load_guest_dll(&c,str(base+name_rva),c.thunks);
+        const bool by_ordinal=imported&0x80000000u;
+        // A by-name thunk points at IMAGE_IMPORT_BY_NAME: an RVA, or a VA in VA form.
+        const uint32_t hint_addr=by_ordinal?0:address(imported);
+        if(!by_ordinal&&!inside(hint_addr,3))return 0;
+        const std::string delayed_name=by_ordinal?"#"+std::to_string(imported&0xffffu):str(hint_addr+2);
+        if(host.route_trace)host.route_trace("ResolveDelayLoadedAPI module="+str(name_addr)+"!"+delayed_name);
+        uint32_t module=load_guest_dll(&c,str(name_addr),c.thunks);
         if(!module)return 0;
-        return get_proc_address(module,imported&0x80000000u?imported&0xffffu:base+imported+2,c.thunks);
+        return get_proc_address(module,by_ordinal?imported&0xffffu:hint_addr+2,c.thunks);
     }
     // Runs DllMain(DLL_PROCESS_ATTACH) for every module of `dll_order` that has
     // an entry and has not been attached yet, in load order (dependencies
