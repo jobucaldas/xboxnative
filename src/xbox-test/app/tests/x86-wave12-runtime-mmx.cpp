@@ -167,6 +167,33 @@ static void test_worker_idle_waits() {
         r.g.in_thread_body = false;
     }
     {
+        // Each capped native slice counts as one wait. Three silent slices, a host signal on the fourth wait and three more
+        // silent slices never reach four in a row, so the body is not parked; a fourth silent slice after that parks it.
+        Rig r;
+        std::vector<uint32_t> slices;
+        uint32_t calls = 0;
+        r.host.native_events.create = [](bool, bool) { return uintptr_t(0x7100); };
+        r.host.native_events.set = [](uintptr_t) {};
+        r.host.native_events.wait_multiple = [&](const uintptr_t*, uint32_t, bool, uint32_t t) { slices.push_back(t); return ++calls == 4 ? 0u : 258u; };
+        const uint32_t ev = r.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+        r.g.in_thread_body = true; r.g.worker_idle_waits = 0; r.host.err.clear();
+        bool parked = false;
+        try {
+            for (int i = 1; i <= 7; ++i) {
+                const uint32_t ret = r.call("kernel32.dll", "WaitForSingleObject", {ev, 30000});
+                EXPECT(ret == (i == 4 ? 0u : 258u), "native wait %d returned %u", i, ret);
+                EXPECT(r.g.worker_idle_waits == (i < 4 ? uint32_t(i) : i == 4 ? 0u : uint32_t(i - 4)), "native wait %d: streak %u", i, r.g.worker_idle_waits);
+            }
+        } catch (const Guest::ThreadPark&) { parked = true; } catch (const Fault&) {}
+        EXPECT(!parked && r.host.err.empty() && slices.size() == 7, "a reset native streak parked the body (%zu waits, note '%s')", slices.size(), r.host.err.c_str());
+        bool capped = !slices.empty();
+        for (uint32_t t : slices) capped &= t == Host::WORKER_PARK_SLICE_MS;
+        EXPECT(capped, "the native waits were not capped at one park slice");
+        try { r.call("kernel32.dll", "WaitForSingleObject", {ev, 30000}); } catch (const Guest::ThreadPark&) { parked = true; } catch (const Fault&) {}
+        EXPECT(parked && r.host.err.find("repeated timed waits") != std::string::npos, "the fourth silent slice did not park the body");
+        r.g.in_thread_body = false;
+    }
+    {
         // ThreadScope keeps one streak per body: it starts at zero and the outer value comes back, even after a park.
         Rig r;
         r.g.worker_idle_waits = 2;
@@ -544,6 +571,10 @@ static void run_mmx_battery(bool dbt) {
     const Cvt cvts[] = {
         {0x2C, 0, 1.9f, -2.9f, 1, -2}, {0x2C, 0, -0.5f, 7.0f, 0, 7}, {0x2D, 0, 1.5f, 2.5f, 2, 2}, {0x2D, 0, -1.5f, -2.5f, -2, -2},
         {0x2D, 3, 1.9f, -2.9f, 1, -2}, {0x2D, 1, 1.1f, -1.1f, 1, -2}, {0x2D, 2, 1.1f, -1.1f, 2, -1},
+        // NaN and out-of-range inputs give the masked integer indefinite, 0x80000000, in both lanes and both forms.
+        {0x2C, 0, __builtin_nanf(""), 1e20f, INT32_MIN, INT32_MIN}, {0x2C, 0, -1e20f, __builtin_nanf(""), INT32_MIN, INT32_MIN},
+        {0x2D, 0, __builtin_nanf(""), 1e20f, INT32_MIN, INT32_MIN}, {0x2D, 0, -1e20f, __builtin_nanf(""), INT32_MIN, INT32_MIN},
+        {0x2C, 0, 1e20f, 5.0f, INT32_MIN, 5}, {0x2D, 0, 7.0f, -1e20f, 7, INT32_MIN},
     };
     for (const Cvt& c : cvts) {
         m.x87_idle(); m.set_mm_raw(0, ~u64(0)); m.cpu.mxcsr = 0x1f80u | (c.rc << 13);

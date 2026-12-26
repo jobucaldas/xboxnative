@@ -20,6 +20,10 @@ if [[ -n $win_cxx ]]; then
   # point into x86_d3d9.h decide this check.
   printf '#include "%s/../host/x86/x86_play.h"\nint main() { return 0; }\n' "$here" > "$tmp/d3d9-windows.cpp"
   "$win_cxx" -std=c++17 -fsyntax-only -Wall -Wextra "$tmp/d3d9-windows.cpp" > "$tmp/d3d9-windows.log" 2>&1 || true
+  # A fatal error (such as a missing header) stops the parse before x86_d3d9.h, so it must not pass vacuously.
+  if grep -E 'fatal error:' "$tmp/d3d9-windows.log"; then
+    echo "x86-wave12-runtime-mmx: the Windows syntax check stopped on a fatal error" >&2; exit 1
+  fi
   if grep -E 'x86_d3d9\.h:[0-9]+:[0-9]+: (error|warning)' "$tmp/d3d9-windows.log"; then
     echo "x86-wave12-runtime-mmx: x86_d3d9.h does not compile cleanly for Windows" >&2; exit 1
   fi

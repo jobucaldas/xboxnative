@@ -364,7 +364,10 @@ struct Guest {
     // Consecutive timed-out non-zero finite waits of the running worker body. A daemon loop such as
     // `while (running) SleepConditionVariableSRW(cv, srw, timeout);` can never be satisfied while its
     // creator waits, so the body is parked once the streak reaches kMaxWorkerIdleWaits. Any acquisition
-    // resets it; zero-timeout polls leave it alone.
+    // resets it; zero-timeout polls leave it alone. A native-event wait in a body is capped at one
+    // Host::WORKER_PARK_SLICE_MS (25 ms) slice, and each capped slice that times out counts as one wait:
+    // a body looping on a never-signaled native event parks after 4 slices (about 100 ms of host silence)
+    // however large its own timeout is, so it cannot hold the single-threaded creator forever.
     uint32_t worker_idle_waits = 0;
     static constexpr uint32_t kMaxWorkerIdleWaits = 4u;
     uint32_t thread_exit_code = 0;
@@ -833,7 +836,8 @@ struct Guest {
     uint32_t wait_acquired(uint32_t r) { if(in_thread_body)worker_idle_waits=0; return r; }
     // A wait that timed out: returns WAIT_TIMEOUT. In a worker body a non-zero finite timeout counts
     // toward the idle streak and parks the body once it reaches kMaxWorkerIdleWaits; a zero-timeout
-    // poll and an INFINITE wait (parked by its caller) are not counted.
+    // poll and an INFINITE wait (parked by its caller) are not counted. A capped native-event slice counts
+    // as one timed-out wait, so a native event the host never signals parks the body after about 100 ms.
     uint32_t wait_timed_out(uint32_t timeout, const char* what) {
         if(in_thread_body&&timeout!=0u&&timeout!=0xffffffffu&&++worker_idle_waits>=kMaxWorkerIdleWaits)park_unsatisfiable_worker(what,true);
         return 258u;
