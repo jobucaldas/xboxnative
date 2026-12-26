@@ -10,13 +10,14 @@
 //  - Does the work: RegConnectRegistryA opens the local root key through RegOpenKeyExA, CopyIcon copies through CopyImage,
 //    CharUpperA uppercases ASCII letters in place, ReleaseStgMedium frees an HGLOBAL through GlobalFree, GetGuiResources counts
 //    the GDI objects the guest tables hold, and X3DAudioInitialize forwards to the x3daudio1_7.dll route.
-//  - Returns the fixed answer of this host, as Wine does without a backend: SymGetOptions reports no options, ImmGetVirtualKey
+//  - Returns the fixed answer of this host, as Wine does without a backend: SymGetOptions reports SYMOPT_UNDNAME, ImmGetVirtualKey
 //    reports VK_PROCESSKEY (no IME context exists), GetClipboardOwner reports no owner, and RasEnumConnectionsA reports none.
 //  - Fails closed with the Win32, HRESULT, GLU or WinINet code for the surface: ERROR_CALL_NOT_IMPLEMENTED where no backend
 //    exists, ERROR_INVALID_HANDLE where no handle of that kind can exist here, and the GLU codes for argument checks.
 //  - Checks every guest range before use. A range that ends past 4 GiB is refused, so a wrapped pointer fails.
 //
-// Known limits. SymGetOptions cannot read the options that SymSetOptions keeps in x86_sweep3_routes.h, so it reports none set.
+// Known limits. SymSetOptions keeps its options in x86_sweep3_routes.h, which this standalone route cannot read, so SymGetOptions
+// reports the initial default SYMOPT_UNDNAME (0x2) and does not reflect a later SymSetOptions call.
 // GLU has no code for an unsupported call, so a valid mipmap or scale request returns GLU_INVALID_OPERATION and writes nothing.
 // No image list, IME context, RAS handle, font resource or window update region is modeled, so those handles are always invalid
 // or the call is not implemented. ReleaseStgMedium frees only an HGLOBAL medium with no pUnkForRelease. File and stream media
@@ -195,8 +196,9 @@ inline uint32_t image_list_get_image_info(Guest& g, Cpu& c) {
 
 // ---- dbghelp.dll ----
 
-// SymSetOptions keeps its options in x86_sweep3_routes.h, which this header cannot read, so this reports the default, none set.
-inline uint32_t sym_get_options() { return 0u; }
+// SymSetOptions keeps its options in x86_sweep3_routes.h, which this header cannot read. This returns SYMOPT_UNDNAME (0x2), the
+// initial dbghelp_options value in Wine's dbghelp.c, which is the default before any SymSetOptions call.
+inline uint32_t sym_get_options() { return 0x2u; }
 
 // ---- gdi32.dll ----
 
@@ -307,13 +309,15 @@ inline uint32_t register_drag_drop(Guest& g, Cpu& c) {
 }
 
 // A STGMEDIUM is 12 bytes: tymed, a union whose first member at offset 4 is hGlobal, and pUnkForRelease at offset 8. An HGLOBAL
-// medium with no pUnkForRelease frees its block through GlobalFree, when the block is live. Other media are left as they are.
+// medium with no pUnkForRelease frees its block through GlobalFree, when the block is live, and then clears tymed to TYMED_NULL so a
+// second release of the same medium cannot free a block the heap has since reused. Other media are left as they are.
 inline uint32_t release_stg_medium(Guest& g, Cpu& c) {
     const uint32_t medium = c.arg(0u);
     if (!readable(g.mem, medium, kStgMediumBytes)) return 0u;
     const uint32_t tymed = g.mem.r32(medium), hglobal = g.mem.r32(medium + 4u), unk = g.mem.r32(medium + 8u);
     if (tymed == kTymedHGlobal && unk == 0u && hglobal != 0u && g.heap.size_of(hglobal) != 0u) {
         call_route(g, c, "kernel32.dll", "GlobalFree", {hglobal});
+        if (writable(g.mem, medium, 4u)) g.mem.w32(medium, 0u);
     }
     return 0u;
 }
@@ -328,7 +332,8 @@ inline uint32_t ras_enum_connections_a(Guest& g, Cpu& c) {
     return 0u;
 }
 
-// No RAS connection handle can exist here, so each one is ERROR_INVALID_HANDLE. RAS reports the error through its return value.
+// No RAS connection handle can exist here, so each one is ERROR_INVALID_HANDLE, which is the MSDN error for an unknown handle.
+// RAS reports the error through its return value. Wine stubs RasGetConnectStatusA to 0 instead, which this does not copy.
 inline uint32_t ras_invalid_handle() { return kErrInvalidHandle; }
 
 // ---- user32.dll ----

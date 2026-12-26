@@ -223,8 +223,8 @@ int main() {
         o = invoke(r, "comctl32.dll", "ImageList_GetImageInfo", {0x10u, 0u, out5[0]});
         CHECK(o.ret == 0u && o.err == kErrInvalidHandle && all_bytes(r, out5[0], 32u, 0u));
 
-        // dbghelp: no options are set in this host.
-        CHECK(invoke(r, "dbghelp.dll", "SymGetOptions", {}).ret == 0u);
+        // dbghelp: the initial default, SYMOPT_UNDNAME, as Wine's dbghelp.c starts with.
+        CHECK(invoke(r, "dbghelp.dll", "SymGetOptions", {}).ret == 0x2u);
 
         // gdi32: font resources and regions are not modeled. DC routes split on whether the DC is known.
         const uint32_t count = buf(r, 4);
@@ -410,6 +410,10 @@ int main() {
         r.mem.w32(medium + 8u, 0u);
         CHECK(invoke(r, "ole32.dll", "ReleaseStgMedium", {medium}).ret == 0u);
         CHECK(stubs["kernel32.dll!GlobalFree"].calls == 1u && stubs["kernel32.dll!GlobalFree"].args == (std::vector<uint32_t>{block}));
+        CHECK(r.mem.r32(medium) == 0u);
+        // The same medium released again is TYMED_NULL now, so GlobalFree is not called a second time.
+        CHECK(invoke(r, "ole32.dll", "ReleaseStgMedium", {medium}).ret == 0u && stubs["kernel32.dll!GlobalFree"].calls == 1u);
+        r.mem.w32(medium, 1u);
         r.mem.w32(medium + 8u, 0x1234u);
         CHECK(invoke(r, "ole32.dll", "ReleaseStgMedium", {medium}).ret == 0u && stubs["kernel32.dll!GlobalFree"].calls == 1u);
         r.mem.w32(medium, 0u);
