@@ -259,13 +259,16 @@ static void check_dc_state() {
     CHECK(invoke(r, "gdi32.dll", "GetBkColor", {kHdcMissing}).ret == 0xFFFFFFFFu);
     CHECK(invoke(r, "gdi32.dll", "GetBkMode", {kHdcMissing}).err == kErrInvalidHandle);
 
-    CHECK(invoke(r, "gdi32.dll", "GetMapMode", {kHdcKnown}).ret == 1u);
+    // GetMapMode fails closed: SetMapMode keeps the mode where this header cannot read it.
+    CHECK(invoke(r, "gdi32.dll", "GetMapMode", {kHdcKnown}).ret == 0u);
+    CHECK(invoke(r, "gdi32.dll", "GetMapMode", {kHdcKnown}).err == kErrNotImplemented);
     CHECK(invoke(r, "gdi32.dll", "GetMapMode", {kHdcMissing}).err == kErrInvalidHandle);
     CHECK(invoke(r, "gdi32.dll", "GetTextAlign", {kHdcKnown}).ret == 0u);
     CHECK(invoke(r, "gdi32.dll", "GetTextAlign", {kHdcMissing}).ret == 0xFFFFFFFFu);
     CHECK(invoke(r, "gdi32.dll", "GetROP2", {kHdcKnown}).ret == 13u);
     CHECK(invoke(r, "gdi32.dll", "GetPolyFillMode", {kHdcKnown}).ret == 1u);
-    CHECK(invoke(r, "gdi32.dll", "GetStretchBltMode", {kHdcKnown}).ret == 1u);
+    CHECK(invoke(r, "gdi32.dll", "GetStretchBltMode", {kHdcKnown}).err == kErrNotImplemented);
+    CHECK(invoke(r, "gdi32.dll", "GetStretchBltMode", {kHdcKnown}).ret == 0u);
     CHECK(invoke(r, "gdi32.dll", "GetNearestColor", {kHdcKnown, 0xFF112233u}).ret == 0x00112233u);
     CHECK(invoke(r, "gdi32.dll", "GetNearestColor", {kHdcMissing, 0u}).ret == 0xFFFFFFFFu);
 
@@ -275,16 +278,27 @@ static void check_dc_state() {
     CHECK(invoke(r, "gdi32.dll", "Rectangle", {kHdcKnown, 0u, 0u, 1u, 1u}).err == kErrNotImplemented);
     CHECK(invoke(r, "gdi32.dll", "GetClipRgn", {kHdcKnown, 0u}).ret == 0xFFFFFFFFu);
     CHECK(invoke(r, "gdi32.dll", "GetCurrentPositionEx", {kHdcKnown, kWrapped}).err == kErrNotImplemented);
+
+    // A fail-closed getter zeroes its output structure when the guest pointer is writable, then fails.
+    const uint32_t pos = buf(r, 16u);
+    r.mem.w32(pos, 0xAAAAAAAAu);
+    r.mem.w32(pos + 4u, 0xAAAAAAAAu);
+    CHECK(invoke(r, "gdi32.dll", "GetCurrentPositionEx", {kHdcKnown, pos}).err == kErrNotImplemented);
+    CHECK(r.mem.r32(pos) == 0u && r.mem.r32(pos + 4u) == 0u);
+    r.mem.w32(pos + 8u, 0xAAAAAAAAu);
+    CHECK(invoke(r, "gdi32.dll", "GetRgnBox", {kHdcKnown, pos}).err == kErrNotImplemented);
+    CHECK(r.mem.r32(pos) == 0u && r.mem.r32(pos + 8u) == 0u);
     CHECK(invoke(r, "gdi32.dll", "SetWindowOrgEx", {kHdcMissing, 0u, 0u, 0u}).err == kErrInvalidHandle);
 
-    // LPtoDP and DPtoLP: the identity, with the array checked.
+    // LPtoDP and DPtoLP fail closed: SetViewportOrgEx and the other mapping setters keep state this header cannot read.
     const uint32_t pts = buf(r, 16u);
     r.mem.w32(pts, 5u);
     r.mem.w32(pts + 4u, 6u);
-    CHECK(invoke(r, "gdi32.dll", "LPtoDP", {kHdcKnown, pts, 2u}).ret == 1u);
-    CHECK(r.mem.r32(pts) == 5u && r.mem.r32(pts + 4u) == 6u);
-    CHECK(invoke(r, "gdi32.dll", "DPtoLP", {kHdcKnown, pts, 5000u}).err == kErrInvalidParameter);
-    CHECK(invoke(r, "gdi32.dll", "LPtoDP", {kHdcKnown, kUnmapped, 2u}).err == kErrNoAccess);
+    CHECK(invoke(r, "gdi32.dll", "LPtoDP", {kHdcKnown, pts, 2u}).ret == 0u);
+    CHECK(invoke(r, "gdi32.dll", "LPtoDP", {kHdcKnown, pts, 2u}).err == kErrNotImplemented);
+    CHECK(r.mem.r32(pts) == 5u && r.mem.r32(pts + 4u) == 6u);  // the points are left as they were
+    CHECK(invoke(r, "gdi32.dll", "DPtoLP", {kHdcKnown, pts, 5000u}).err == kErrNotImplemented);
+    CHECK(invoke(r, "gdi32.dll", "LPtoDP", {kHdcKnown, kUnmapped, 2u}).err == kErrNotImplemented);
     CHECK(invoke(r, "gdi32.dll", "LPtoDP", {kHdcMissing, pts, 2u}).err == kErrInvalidHandle);
 
     // A font on the DC gives its face. A DC with no font has none to report.
@@ -300,6 +314,7 @@ static void check_dc_state() {
     CHECK(invoke(r, "gdi32.dll", "GetTextFaceA", {kHdcKnown, 16u, face}).err == kErrNotImplemented);
 
     r.guest.gdi_objects[kFontHandle].kind = 3u;
+    CHECK(invoke(r, "gdi32.dll", "GetObjectType", {kHdcKnown}).ret == 3u);  // OBJ_DC for a live DC
     CHECK(invoke(r, "gdi32.dll", "GetObjectType", {kFontHandle}).err == kErrNotImplemented);
     CHECK(invoke(r, "gdi32.dll", "GetObjectType", {kWrapped}).err == kErrInvalidHandle);
 }
@@ -389,13 +404,20 @@ static void check_forwards() {
     CHECK(invoke(r, "user32.dll", "InvalidateRgn", {0x1234u, 0x55u, 1u}).ret == 1u);
     CHECK(g_args[0] == 0x1234u && g_args[1] == 0u && g_args[2] == 1u);
 
-    // mouse_event builds one INPUT: type MOUSE, then dx, dy, data, flags, time and extra.
+    // mouse_event(dwFlags, dx, dy, dwData, dwExtraInfo) sends one INPUT through SendInput. The five values are distinct, so a
+    // swapped argument or offset shows up. Each offset is checked against the INPUT layout: type +0, dx +4, dy +8, mouseData
+    // +12, dwFlags +16, time +20, dwExtraInfo +24.
     g_calls = 0;
-    CHECK(invoke(r, "user32.dll", "mouse_event", {3u, 4u, 0u, 1u, 9u}).ret == 0u);
+    CHECK(invoke(r, "user32.dll", "mouse_event", {0x11u, 0x22u, 0x33u, 0x44u, 0x55u}).ret == 0u);
     CHECK(g_calls == 1u && g_args[0] == 1u && g_args[2] == 28u);
     const uint32_t input = g_args[1];
-    CHECK(r.mem.r32(input) == 0u && r.mem.r32(input + 4u) == 3u && r.mem.r32(input + 8u) == 4u);
-    CHECK(r.mem.r32(input + 16u) == 1u && r.mem.r32(input + 20u) == 0u && r.mem.r32(input + 24u) == 9u);
+    CHECK(r.mem.r32(input) == 0u);           // type: INPUT_MOUSE
+    CHECK(r.mem.r32(input + 4u) == 0x22u);   // dx
+    CHECK(r.mem.r32(input + 8u) == 0x33u);   // dy
+    CHECK(r.mem.r32(input + 12u) == 0x44u);  // mouseData
+    CHECK(r.mem.r32(input + 16u) == 0x11u);  // dwFlags
+    CHECK(r.mem.r32(input + 20u) == 0u);     // time
+    CHECK(r.mem.r32(input + 24u) == 0x55u);  // dwExtraInfo
 
     // GetClassNameA narrows the wide name that GetClassNameW writes.
     const uint32_t cls = buf(r, 16u);
@@ -492,18 +514,24 @@ static void check_strings_and_memory() {
     CHECK(invoke(r, "ole32.dll", "CoGetClassObject", {id, 1u, 0u, id, out}).ret == kHrNotImplemented);
     CHECK(r.mem.r32(out) == 0u);
 
-    // GetProcessMemoryInfo: the counters are zero and cb is kept. A small cb, a NULL process and a wrapped buffer fail.
+    // GetProcessMemoryInfo: only the current-process pseudo-handle is accepted. The counters are zero and cb is kept. A small
+    // cb, a foreign or NULL process and a wrapped buffer fail.
     const uint32_t pmc = buf(r, 40u);
     r.mem.w32(pmc, 40u);
     for (uint32_t off = 4u; off < 40u; off += 4u) r.mem.w32(pmc + off, 0xAAAAAAAAu);
-    CHECK(invoke(r, "psapi.dll", "GetProcessMemoryInfo", {1u, pmc, 40u}).ret == 1u);
+    CHECK(invoke(r, "psapi.dll", "GetProcessMemoryInfo", {0xFFFFFFFFu, pmc, 40u}).ret == 1u);
     CHECK(r.mem.r32(pmc) == 40u);
     bool zeroed = true;
     for (uint32_t off = 4u; off < 40u; off += 4u) zeroed = zeroed && r.mem.r32(pmc + off) == 0u;
     CHECK(zeroed);
-    CHECK(invoke(r, "psapi.dll", "GetProcessMemoryInfo", {1u, pmc, 39u}).err == kErrBadLength);
+    CHECK(invoke(r, "psapi.dll", "GetProcessMemoryInfo", {0xFFFFFFFFu, pmc, 39u}).err == kErrBadLength);
     CHECK(invoke(r, "psapi.dll", "GetProcessMemoryInfo", {0u, pmc, 40u}).err == kErrInvalidHandle);
-    CHECK(invoke(r, "psapi.dll", "GetProcessMemoryInfo", {1u, kWrapped, 40u}).err == kErrInvalidParameter);
+    // A foreign handle is refused, and the counters are not written.
+    r.mem.w32(pmc + 4u, 0xAAAAAAAAu);
+    const Outcome foreign = invoke(r, "psapi.dll", "GetProcessMemoryInfo", {0x1234u, pmc, 40u});
+    CHECK(foreign.ret == 0u && foreign.err == kErrInvalidHandle);
+    CHECK(r.mem.r32(pmc + 4u) == 0xAAAAAAAAu);
+    CHECK(invoke(r, "psapi.dll", "GetProcessMemoryInfo", {0xFFFFFFFFu, kWrapped, 40u}).err == kErrInvalidParameter);
 
     // ConvertSidToStringSidA reads S-1-5-32-544 and writes it to a LocalAlloc block.
     const uint32_t sid = buf(r, 16u);

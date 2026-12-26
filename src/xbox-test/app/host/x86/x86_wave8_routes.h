@@ -20,8 +20,8 @@
 //  - Checks every guest range before use. A range that ends past 4 GiB is refused, so a wrapped pointer fails.
 //
 // Known limits. SetMapMode, SetStretchBltMode, SetViewportOrgEx, SetWindowExtEx and the other mapping setters keep their state
-// in x86_gdi_advapi_ws2.h, which this header cannot read. So LPtoDP and DPtoLP are the identity as specified, and GetMapMode and
-// GetStretchBltMode report the defaults even after those setters run. GlobalGetAtomNameA needs GlobalGetAtomNameW, which is
+// in x86_gdi_advapi_ws2.h, which this header cannot read. So GetMapMode, GetStretchBltMode, LPtoDP, DPtoLP and the window and
+// viewport origin and extent routes fail closed rather than return a default that a setter may have changed. GlobalGetAtomNameA needs GlobalGetAtomNameW, which is
 // not bound, so it fails with ERROR_CALL_NOT_IMPLEMENTED. GlobalFindAtomA searches the wide atom table. GlobalAddAtomA (Sweep
 // #6) keeps a separate table, so an atom it adds is not found here. GetTextAlign reports the default because SetTextAlign
 // (Sweep #4) always fails. SetRectRgn, OffsetRgn, GetRgnBox and CreateEllipticRgn have no region model and fail closed.
@@ -51,7 +51,7 @@ constexpr uint32_t kHrNotImplemented = 0x80004001u, kHrInvalidArg = 0x80070057u,
 
 // Return values and DC defaults (winuser.h, wingdi.h, winreg.h, winbase.h).
 constexpr uint32_t kGdiError = 0xFFFFFFFFu, kClrInvalid = 0xFFFFFFFFu, kSpError = 0xFFFFFFFFu;
-constexpr uint32_t kMmText = 1u, kBkOpaque = 2u, kR2CopyPen = 13u, kPolyFillAlternate = 1u, kStretchBlackOnWhite = 1u;
+constexpr uint32_t kBkOpaque = 2u, kR2CopyPen = 13u, kPolyFillAlternate = 1u, kObjDc = 3u, kCurrentProcess = 0xFFFFFFFFu;
 constexpr uint32_t kTaLeftTopNoUpdateCp = 0u, kColorWhite = 0x00FFFFFFu, kCharExtraError = 0x80000000u, kRgnCopy = 5u;
 constexpr uint32_t kKeyAllAccess = 0xF003Fu, kRegSz = 1u, kLangEnglishUs = 0x0409u, kCaretBlinkMs = 530u;
 constexpr uint32_t kCosmeticPen = 0u, kPsTypeMask = 0x000F0000u, kPsStyleMask = 0x0Fu, kBsSolid = 0u;
@@ -377,15 +377,16 @@ inline uint32_t create_accelerator_table_a(Guest& g, Cpu& c) {
     return forward(g, c, "user32.dll", "CreateAcceleratorTableW", {c.arg(0), c.arg(1)});
 }
 
-// mouse_event is SendInput with one MOUSEINPUT, which takes the same flags.
+// mouse_event(dwFlags, dx, dy, dwData, dwExtraInfo) is SendInput with one INPUT whose MOUSEINPUT carries the same values.
+// INPUT is type (+0), dx (+4), dy (+8), mouseData (+12), dwFlags (+16), time (+20) and dwExtraInfo (+24), 28 bytes in all.
 inline uint32_t mouse_event(Guest& g, Cpu& c) {
     const uint32_t input = heap_block(g, kInputSize);
     if (!input) return fail(g, kErrNotEnoughMemory);
     g.mem.w32(input, kInputMouse);
-    g.mem.w32(input + 4u, c.arg(0));
-    g.mem.w32(input + 8u, c.arg(1));
-    g.mem.w32(input + 12u, c.arg(2));
-    g.mem.w32(input + 16u, c.arg(3));
+    g.mem.w32(input + 4u, c.arg(1));
+    g.mem.w32(input + 8u, c.arg(2));
+    g.mem.w32(input + 12u, c.arg(3));
+    g.mem.w32(input + 16u, c.arg(0));
     g.mem.w32(input + 20u, 0u);
     g.mem.w32(input + 24u, c.arg(4));
     forward(g, c, "user32.dll", "SendInput", {1u, input, kInputSize});
@@ -493,13 +494,11 @@ inline uint32_t get_text_face_a(Guest& g, Cpu& c) {
     return chars;
 }
 
-// The mapping is the identity, so a point is its own device point. The array must be readable and writable.
-inline uint32_t map_points(Guest& g, Cpu& c) {
-    const uint32_t hdc = c.arg(0), points = c.arg(1), count = c.arg(2);
-    if (!dc_known(g, hdc)) return bad_handle(g);
-    if (count > kMaxTableEntries) return fail(g, kErrInvalidParameter);
-    if (count != 0u && !writable(g.mem, points, count * kPointSize)) return fail(g, kErrNoAccess);
-    return 1u;
+// Zeroes an output structure the guest can write, so a failed call never leaves stale bytes behind. A bad pointer is skipped.
+inline void zero_out(Guest& g, uint32_t out, uint32_t size) {
+    if (!writable(g.mem, out, size)) return;
+    const std::vector<uint8_t> zero(size, 0u);
+    g.mem.write_bytes(out, zero.data(), size);
 }
 
 // A cosmetic solid pen is CreatePen. Geometric, styled and brush-based pens are not modeled.
@@ -520,8 +519,12 @@ inline uint32_t create_rect_rgn_indirect(Guest& g, Cpu& c) {
     return forward(g, c, "gdi32.dll", "CreateRectRgn", {left, top, right, bottom});
 }
 
-// A region is not modeled, so the handle cannot be read or changed. A known object is an unsupported type, an unknown one is invalid.
-inline uint32_t get_object_type(Guest& g, Cpu& c) { return g.gdi_objects.count(c.arg(0)) ? not_implemented(g) : bad_handle(g); }
+// A live DC is OBJ_DC. Any other known object (a pen, brush, font or bitmap) has no type model here, and an unknown handle is invalid.
+inline uint32_t get_object_type(Guest& g, Cpu& c) {
+    const uint32_t h = c.arg(0);
+    if (dc_known(g, h)) return kObjDc;
+    return g.gdi_objects.count(h) ? not_implemented(g) : bad_handle(g);
+}
 
 // The font path is widened and passed to AddFontResourceW.
 inline uint32_t add_font_resource_a(Guest& g, Cpu& c) {
@@ -599,10 +602,11 @@ inline uint32_t adapters_info_route(Guest& g, Cpu& c) {
     return kErrCallNotImplemented;
 }
 
-// The process memory counters are zeroed. cb is the caller's size, which the call only checks.
+// Only the current-process pseudo-handle is accepted, because no other process is modeled. The counters are zeroed, and cb
+// is the caller's size, which the call only checks.
 inline uint32_t get_process_memory_info(Guest& g, Cpu& c) {
     const uint32_t process = c.arg(0), counters = c.arg(1), cb = c.arg(2);
-    if (process == 0u) return bad_handle(g);
+    if (process != kCurrentProcess) return bad_handle(g);
     if (cb < kPmcSize) return fail(g, kErrBadLength);
     if (!writable(g.mem, counters, kPmcSize)) return fail(g, kErrInvalidParameter);
     for (uint32_t off = 4u; off < kPmcSize; off += 4u) g.mem.w32(counters + off, 0u);
@@ -666,7 +670,7 @@ inline void register_wave8_routes(Guest& g) {
     wave8::bind_route(g, "user32.dll", "DrawFrameControl", 4u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
     wave8::bind_route(g, "user32.dll", "CharNextA", 1u, [&g](Cpu& c) -> uint32_t { return wave8::char_next_a(g, c); });
     // gdi32.dll (58)
-    wave8::bind_route(g, "gdi32.dll", "GetMapMode", 1u, [&g](Cpu& c) -> uint32_t { return wave8::dc_default(g, c.arg(0), wave8::kMmText, 0u); });
+    wave8::bind_route(g, "gdi32.dll", "GetMapMode", 1u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
     wave8::bind_route(g, "gdi32.dll", "AddFontResourceA", 1u, [&g](Cpu& c) -> uint32_t { return wave8::add_font_resource_a(g, c); });
     wave8::bind_route(g, "gdi32.dll", "Rectangle", 5u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
     wave8::bind_route(g, "gdi32.dll", "Ellipse", 5u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
@@ -674,13 +678,13 @@ inline void register_wave8_routes(Guest& g) {
     wave8::bind_route(g, "gdi32.dll", "GetBkColor", 1u, [&g](Cpu& c) -> uint32_t { return wave8::get_bk_color(g, c); });
     wave8::bind_route(g, "gdi32.dll", "GetTextColor", 1u, [&g](Cpu& c) -> uint32_t { return wave8::get_text_color(g, c); });
     wave8::bind_route(g, "gdi32.dll", "GetTextAlign", 1u, [&g](Cpu& c) -> uint32_t { return wave8::dc_default(g, c.arg(0), wave8::kTaLeftTopNoUpdateCp, wave8::kGdiError); });
-    wave8::bind_route(g, "gdi32.dll", "GetCurrentPositionEx", 2u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
-    wave8::bind_route(g, "gdi32.dll", "GetWindowOrgEx", 2u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
-    wave8::bind_route(g, "gdi32.dll", "GetWindowExtEx", 2u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
-    wave8::bind_route(g, "gdi32.dll", "GetViewportOrgEx", 2u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
-    wave8::bind_route(g, "gdi32.dll", "GetViewportExtEx", 2u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "GetCurrentPositionEx", 2u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(1), 8u); return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "GetWindowOrgEx", 2u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(1), 8u); return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "GetWindowExtEx", 2u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(1), 8u); return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "GetViewportOrgEx", 2u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(1), 8u); return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "GetViewportExtEx", 2u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(1), 8u); return wave8::no_state(g, c.arg(0)); });
     wave8::bind_route(g, "gdi32.dll", "GetClipRgn", 2u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0), wave8::kGdiError); });
-    wave8::bind_route(g, "gdi32.dll", "GetRgnBox", 2u, [&g](Cpu&) -> uint32_t { return wave8::not_implemented(g); });
+    wave8::bind_route(g, "gdi32.dll", "GetRgnBox", 2u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(1), 16u); return wave8::not_implemented(g); });
     wave8::bind_route(g, "gdi32.dll", "CreateRectRgnIndirect", 1u, [&g](Cpu& c) -> uint32_t { return wave8::create_rect_rgn_indirect(g, c); });
     wave8::bind_route(g, "gdi32.dll", "CreateEllipticRgn", 4u, [&g](Cpu&) -> uint32_t { return wave8::not_implemented(g); });
     wave8::bind_route(g, "gdi32.dll", "SetRectRgn", 5u, [&g](Cpu&) -> uint32_t { return wave8::not_implemented(g); });
@@ -693,16 +697,16 @@ inline void register_wave8_routes(Guest& g) {
     wave8::bind_route(g, "gdi32.dll", "GetPolyFillMode", 1u, [&g](Cpu& c) -> uint32_t { return wave8::dc_default(g, c.arg(0), wave8::kPolyFillAlternate, 0u); });
     wave8::bind_route(g, "gdi32.dll", "SetTextCharacterExtra", 2u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0), wave8::kCharExtraError); });
     wave8::bind_route(g, "gdi32.dll", "SetTextJustification", 3u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
-    wave8::bind_route(g, "gdi32.dll", "GetStretchBltMode", 1u, [&g](Cpu& c) -> uint32_t { return wave8::dc_default(g, c.arg(0), wave8::kStretchBlackOnWhite, 0u); });
+    wave8::bind_route(g, "gdi32.dll", "GetStretchBltMode", 1u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
     wave8::bind_route(g, "gdi32.dll", "GetObjectType", 1u, [&g](Cpu& c) -> uint32_t { return wave8::get_object_type(g, c); });
     wave8::bind_route(g, "gdi32.dll", "GetNearestColor", 2u, [&g](Cpu& c) -> uint32_t {
         return wave8::dc_known(g, c.arg(0)) ? (c.arg(1) & 0x00FFFFFFu) : wave8::bad_handle(g, wave8::kClrInvalid);
     });
-    wave8::bind_route(g, "gdi32.dll", "SetWindowOrgEx", 4u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
-    wave8::bind_route(g, "gdi32.dll", "OffsetWindowOrgEx", 4u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
-    wave8::bind_route(g, "gdi32.dll", "SetBrushOrgEx", 4u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
-    wave8::bind_route(g, "gdi32.dll", "LPtoDP", 3u, [&g](Cpu& c) -> uint32_t { return wave8::map_points(g, c); });
-    wave8::bind_route(g, "gdi32.dll", "DPtoLP", 3u, [&g](Cpu& c) -> uint32_t { return wave8::map_points(g, c); });
+    wave8::bind_route(g, "gdi32.dll", "SetWindowOrgEx", 4u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(3), 8u); return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "OffsetWindowOrgEx", 4u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(3), 8u); return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "SetBrushOrgEx", 4u, [&g](Cpu& c) -> uint32_t { wave8::zero_out(g, c.arg(3), 8u); return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "LPtoDP", 3u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
+    wave8::bind_route(g, "gdi32.dll", "DPtoLP", 3u, [&g](Cpu& c) -> uint32_t { return wave8::no_state(g, c.arg(0)); });
     wave8::bind_route(g, "gdi32.dll", "ExtCreatePen", 5u, [&g](Cpu& c) -> uint32_t { return wave8::ext_create_pen(g, c); });
     wave8::bind_route(g, "gdi32.dll", "CreateHatchBrush", 2u, [&g](Cpu&) -> uint32_t { return wave8::not_implemented(g); });
     wave8::bind_route(g, "gdi32.dll", "CreateDIBPatternBrushPt", 2u, [&g](Cpu&) -> uint32_t { return wave8::not_implemented(g); });
