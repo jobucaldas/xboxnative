@@ -1839,6 +1839,9 @@ inline void register_msvcrt_ext2_routes(Guest& g);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_read(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu& c, int32_t fd);  // x86_msvcrt_ext2.h
+inline void register_wave6_routes(Guest& g);  // x86_wave6_routes.h
+inline void register_wave6_media_routes(Guest& g);  // x86_wave6_media_routes.h
+inline void register_msvcrt_ext3_routes(Guest& g);  // x86_msvcrt_ext3.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -3046,15 +3049,26 @@ inline void Guest::register_all() {
             frames.push_back({frame,handler});frame=next;
         }
         if(!found)throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: target frame is not on the guest SEH chain");
-        // Does this unwind leave the handler dispatch_exception is running? Then recovery code
-        // must not return into that dead call(), so the host frames are abandoned below. A
-        // target inside the handler's own stack (a local unwind) just resumes in place.
-        const bool crosses_seh=c.in_seh_handler()&&(!target||target>=c.seh_frames.back().esp);
-        const uint32_t host_floor=crosses_seh?c.seh_frames.back().outer_call_esp:(c.call_entry_esps.empty()?0u:c.call_entry_esps.back());
-        if(target&&host_floor&&target>=host_floor)
-            throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: cannot unwind across a host callback frame");
+        // Which live call() frames does this unwind leave? A handler call of dispatch_exception (its
+        // entry ESP is the dispatch scratch) is guest code run on the host's behalf and is abandoned
+        // with its dispatch, so recovery code never returns into that dead call(). That includes a
+        // handler that raised again and unwound past both dispatches. Any other call() is a host
+        // callback whose C++ frame cannot be abandoned: refused. A target inside the handler's own
+        // stack (a local unwind) leaves nothing and just resumes in place. target==0 leaves the
+        // innermost dispatch only.
+        size_t left=0; uint32_t host_entry=0;
+        if(!target)left=c.in_seh_handler()?1:0;
+        else for(size_t i=c.call_entry_esps.size();i--;){
+            const uint32_t entry=c.call_entry_esps[i];
+            if(target<entry)break;
+            if(left<c.seh_frames.size()&&entry==c.seh_frames[c.seh_frames.size()-1-left].esp){++left;continue;}
+            host_entry=entry;break;
+        }
+        if(host_entry)
+            throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: cannot unwind across a host callback frame (target "+Cpu::hex32(target)+", host call entry "+Cpu::hex32(host_entry)+")");
         // Record/CONTEXT/dispatcher live on the guest stack below the handler frames, not the heap.
         uint32_t scratch=(saved_esp-256-832)&~15u;
+        if(scratch<saved_esp)c.grow_stack(scratch,832);  // nested dispatches can leave it below the committed limit
         if(!mem.range_accessible(scratch,832,PROT_W))throw Fault(FaultKind::AccessViolation,c.eip,scratch,"RtlUnwind: no guest stack for unwind scratch");
         uint32_t own_record=scratch+752,context=scratch,dispatcher=scratch+716;
         for(uint32_t i=0;i!=832;i+=4)mem.w32(scratch+i,0);
@@ -3077,7 +3091,7 @@ inline void Guest::register_all() {
         mem.w32(c.fs_base,target?target:0xffffffffu);c.reg[EAX]=return_value;
         // stdcall return state: the 4 arguments are popped and the callee-saved registers are the caller's.
         c.resume_at(target_ip?target_ip:return_eip,caller_esp);
-        if(crosses_seh)throw Cpu::SehTransfer{};
+        if(left)throw Cpu::SehTransfer{unsigned(left-1)};
         return 0;
     };
     reg.add("kernel32.dll","RtlUnwind",Conv::Stdcall,4,rtl_unwind);
@@ -3119,7 +3133,8 @@ inline void Guest::register_all() {
     // A handler that continues restores the CONTEXT; one that unwinds already moved EIP/ESP.
     auto raise_guest = [](Cpu& c, uint32_t code, uint32_t flags, uint32_t nparams, const uint32_t* params, uint32_t return_eip, uint32_t caller_esp) -> uint32_t {
         if (c.dispatch_exception(code, flags, return_eip, nparams, params, caller_esp)) { c.host_transfer_requested = true; return 0; }
-        throw Fault(FaultKind::Unsupported, return_eip, code, "unhandled guest exception " + Cpu::hex32(code) + " (no FS:[0] handler or top-level filter continued it)");
+        throw Fault(FaultKind::Unsupported, return_eip, code, "unhandled guest exception " + Cpu::hex32(code) + " (no FS:[0] handler or top-level filter continued it; "
+                    + std::to_string(c.seh_walked) + " handlers returned CONTINUE_SEARCH, last " + Cpu::hex32(c.seh_last_handler) + ")");
     };
     reg.add("kernel32.dll", "RaiseException", Conv::Stdcall, 4, [this, raise_guest](Cpu& c) -> uint32_t {
         uint32_t code = c.arg(0), flags = c.arg(1) & 1u, n = c.arg(2), args = c.arg(3), params[15] = {};
@@ -3579,8 +3594,13 @@ inline void Guest::register_all() {
         if (prot & 0x04 || prot & 0x08 || prot & 0x40 || prot & 0x80) p |= PROT_W;
         if (prot & 0x10 || prot & 0x20 || prot & 0x40 || prot & 0x80) p |= PROT_X;
         if (!n) n = 0x1000;
+        // lpflOldProtect is the first page's real protection: a fixed READWRITE
+        // answer turns a guest's restore of an RX page into a real change that
+        // drops X and invalidates its code. Copy-on-write reads as WRITECOPY.
+        uint8_t was = mem.protect_of(a), x = was & PROT_X;
+        uint32_t old_prot = (was & PROT_W) ? (x ? 0x40u : 0x04u) : (was & PROT_COW) ? (x ? 0x80u : 0x08u) : (x ? 0x20u : 0x02u);
         try { mem.protect(a, n, p); } catch (...) { set_last_error(487); return 0; }
-        if (old) mem.w32(old, 0x04);
+        if (old) mem.w32(old, old_prot);
         return 1; });
     reg.add("kernel32.dll", "VirtualQuery", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
         uint32_t a = c.arg(0), p = c.arg(1); if (!p) return 0;
@@ -5551,8 +5571,17 @@ inline void Guest::register_all() {
     // API. Keep every channel disabled: no host logging is fabricated, and the
     // header's -1 tells Wine's debug macros not to format a line.
     const uint32_t wine_debug_empty = put_str("");
-    reg.add("ntdll.dll", "__wine_dbg_get_channel_flags", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("ntdll.dll", "__wine_dbg_header", Conv::Cdecl, 3, [](Cpu&) -> uint32_t { return uint32_t(-1); });
+    // Wine's macros test the channel's flags byte inline and only call in while
+    // it still holds the lazy-init bit (0x80) it is compiled with. Like ntdll
+    // under WINEDEBUG=-all, store the resolved 0 so later checks skip the call
+    // and the argument formatting.
+    auto quiet_channel = [this](uint32_t channel) {
+        if (channel && mem.range_accessible(channel, 1, PROT_R) && mem.range_accessible(channel, 1, PROT_W) && (mem.r8(channel) & 0x80u))
+            mem.w8(channel, 0);
+        return 0u;
+    };
+    reg.add("ntdll.dll", "__wine_dbg_get_channel_flags", Conv::Cdecl, 1, [quiet_channel](Cpu& c) -> uint32_t { return quiet_channel(c.arg(0)); });
+    reg.add("ntdll.dll", "__wine_dbg_header", Conv::Cdecl, 3, [quiet_channel](Cpu& c) -> uint32_t { quiet_channel(c.arg(1)); return uint32_t(-1); });
     reg.add("ntdll.dll", "__wine_dbg_output", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
     reg.add("ntdll.dll", "__wine_dbg_strdup", Conv::Cdecl, 1, [wine_debug_empty](Cpu&) -> uint32_t { return wine_debug_empty; });
 
@@ -5839,6 +5868,9 @@ inline void Guest::register_all() {
     register_msvcrt_ext_routes(*this);
     register_wave5_routes(*this);
     register_msvcrt_ext2_routes(*this);
+    register_wave6_routes(*this);
+    register_wave6_media_routes(*this);
+    register_msvcrt_ext3_routes(*this);
 }
 
 }
@@ -5853,3 +5885,8 @@ inline void Guest::register_all() {
 #include "x86_msvcrt_ext.h"
 #include "x86_wave5_routes.h"
 #include "x86_msvcrt_ext2.h"
+#include "x86_wave6_routes.h"
+#include "x86_wave6_media_routes.h"
+#ifndef X86_DELAY_EXT3_INCLUDE
+#include "x86_msvcrt_ext3.h"
+#endif
