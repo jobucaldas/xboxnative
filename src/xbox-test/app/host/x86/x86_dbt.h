@@ -1026,7 +1026,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             runtime_emit_page_protection(out, prot);
             exit_dynamic_store(true, true);
         };
-        // POP m32 at an FS: address. The address is formed from the registers before ESP moves, as the interpreter does.
+        // POP m32 at a computed or FS: address. The address is formed from the registers before ESP moves, as the interpreter does.
         auto emit_pop_memory = [&](const RuntimeAddress& a, bool segment) {
             runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             emit_address(a, segment); check_memory(true, true, 4); mark_memory(true, 4);
@@ -1173,9 +1173,11 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         } else if (op == 0x8F) {
             uint8_t m = runtime_u8(guest, p); RuntimeAddress a;
             if ((m >> 3) & 7) throw std::runtime_error("unsupported pop group");
-            runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
-            if ((m >> 6) != 3) { a = runtime_address(guest, p, m); runtime_emit_guest_stack_address(out); out.rex(14, 0, 11); out.b(0x8B); out.modrm(0, 14, 3); runtime_emit_guest_stack_adjust(out, false); if (!runtime_fixed_absolute(a)) throw std::runtime_error("unsupported translated pop memory form"); out.rex(14, 0, 12); out.b(0x89); out.modrm(2, 14, 4); out.b(0x24); out.d(a.displacement); touch_static(a, 4); }
-            else { runtime_emit_guest_pop_reg(out, m & 7); }
+            if ((m >> 6) != 3) { a = runtime_address(guest, p, m); emit_pop_memory(a, false); }  // checks PROT_W and leaves the block on a store into code
+            else {
+                runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
+                runtime_emit_guest_pop_reg(out, m & 7);
+            }
         } else if (op == 0xC2 || op == 0xC3) {
             uint32_t cleanup = op == 0xC2 ? runtime_u8(guest, p) | (uint32_t(runtime_u8(guest, p)) << 8) : 0;
             runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);

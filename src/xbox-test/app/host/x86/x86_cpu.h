@@ -310,14 +310,17 @@ struct Cpu {
         }
     }
     std::string dbt_fallback_key(uint32_t pc, const char* reason) const {
-        uint8_t bytes[4] = {};
+        uint8_t bytes[8] = {};
         unsigned available = 0;
         try {
             for (; available != sizeof bytes; ++available) bytes[available] = mem.fetch8(pc + available);
         } catch (...) {}
         unsigned prefix = 0;
-        while (prefix < available && (bytes[prefix] == 0x66 || bytes[prefix] == 0xf2 || bytes[prefix] == 0xf3 ||
-                                      bytes[prefix] == 0x64 || bytes[prefix] == 0x65 || bytes[prefix] == 0xf0)) ++prefix;
+        auto legacy_prefix = [](uint8_t b) {
+            return b == 0x66 || b == 0x67 || b == 0xf0 || b == 0xf2 || b == 0xf3 || b == 0x64 || b == 0x65 ||
+                   b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e;
+        };
+        while (prefix < available && legacy_prefix(bytes[prefix])) ++prefix;
         unsigned opcode = prefix < available ? bytes[prefix] : 0;
         unsigned opcode_bytes = 1;
         if (opcode == 0x0f && prefix + 1 < available) { opcode = (opcode << 8) | bytes[prefix + 1]; opcode_bytes = 2; }
@@ -327,8 +330,14 @@ struct Cpu {
             (opcode >= 0x80 && opcode <= 0x8f) || opcode == 0xc0 || opcode == 0xc1 ||
             (opcode >= 0xd0 && opcode <= 0xd3) || opcode == 0xf6 || opcode == 0xf7 ||
             opcode == 0xfe || opcode == 0xff;
-        char key[128];
-        int n = snprintf(key, sizeof key, "opcode=%04x", opcode);
+        char key[160];
+        int n = 0;
+        if (prefix) {  // the prefix bytes, in order, ahead of the opcode
+            n += snprintf(key, sizeof key, "prefix=");
+            for (unsigned i = 0; i != prefix; ++i) n += snprintf(key + n, sizeof key - size_t(n), "%02x", bytes[i]);
+            n += snprintf(key + n, sizeof key - size_t(n), " ");
+        }
+        n += snprintf(key + n, sizeof key - size_t(n), "opcode=%04x", opcode);
         if (modrm && prefix + opcode_bytes < available)
             n += snprintf(key + n, sizeof key - size_t(n), " /%u", (bytes[prefix + opcode_bytes] >> 3) & 7);
         snprintf(key + n, sizeof key - size_t(n), " reason=%s", reason);
@@ -337,7 +346,7 @@ struct Cpu {
 
     // --- host-facing helpers (thunk handlers) ---
     uint32_t arg(unsigned i) const { return mem.r32(reg[ESP] + 4 + 4 * i); }  // valid inside a thunk handler
-    void push(uint32_t v) { reg[ESP] -= 4; mem.w32(reg[ESP], v); }
+    void push(uint32_t v) { mem.w32(reg[ESP] - 4, v); reg[ESP] -= 4; }
     uint32_t pop() { uint32_t v = mem.r32(reg[ESP]); reg[ESP] += 4; return v; }
     void push16(uint16_t v) { mem.w(reg[ESP] - 2, v, 2); reg[ESP] -= 2; }
     uint16_t pop16() { uint16_t v = uint16_t(mem.r(reg[ESP], 2)); reg[ESP] += 2; return v; }
@@ -931,9 +940,10 @@ struct Cpu {
         case 0x88: case 0x89: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); wr(r, sz, getreg(modrm_reg, sz)); return; }
         case 0x8A: case 0x8B: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); setreg(modrm_reg, sz, rd(r, sz)); return; }
         case 0x8D: { Rm r = modrm(); if (r.isreg) unsupported("lea reg"); setreg(modrm_reg, n, r.ea); return; }
-        case 0x8F: { Rm r = modrm(); if (modrm_reg) unsupported("8f /n");
+        case 0x8F: {  // a memory destination is written before ESP moves, so a fault leaves ESP alone; POP ESP keeps x86 semantics
+            Rm r = modrm(); if (modrm_reg) unsupported("8f /n");
             if (r.isreg) { uint32_t v = n == 2 ? pop16() : pop(); wr(r, n, v); }
-            else { uint32_t v = mem.r(reg[ESP], n); wr(r, n, v); reg[ESP] += n; }  // ESP moves only after the store
+            else { uint32_t v = mem.r(reg[ESP], n); wr(r, n, v); reg[ESP] += n; }
             return; }
         case 0x90: return;  // nop / pause
         case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: { uint32_t a = getreg(0, n), b = getreg(op & 7, n); setreg(0, n, b); setreg(op & 7, n, a); return; }

@@ -2128,8 +2128,8 @@ static void word_and_fs_fault_differential() {
     translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
     static const uint8_t word_reads[] = {0x8B, 0x39, 0x3B, 0x85, 0x83};
     static const uint8_t word_writes[] = {0x89, 0xC7, 0x83};
-    for (unsigned n = 0; n != 12000; ++n) {
-        const unsigned form = n % 12;
+    for (unsigned n = 0; n != 13000; ++n) {
+        const unsigned form = n % 13;
         uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
         uint32_t regs[8];
         for (uint32_t& r : regs) r = uint32_t(rng());
@@ -2165,7 +2165,8 @@ static void word_and_fs_fault_differential() {
         case 8: prot[2] = 0; fs_rm(0x8F, 0, fine); break;                                                                          // POP stack slot unreadable
         case 9: prot[1] = 0; code = {0xFF}; { const auto tail = plain_operand(rng, 6, regs, target); code.insert(code.end(), tail.begin(), tail.end()); } break;
         case 10: prot[2] = PROT_R; code = {0xFF}; { const auto tail = plain_operand(rng, 6, regs, fine); code.insert(code.end(), tail.begin(), tail.end()); } break;
-        default: { const bool store = (rng() & 1) != 0; prot[1] = store ? uint8_t(PROT_R) : uint8_t(0); word(store ? 0x89 : 0x8B, DATA + PAGE - 1); } break;  // straddles into page 1
+        case 11: { const bool store = (rng() & 1) != 0; prot[1] = store ? uint8_t(PROT_R) : uint8_t(0); word(store ? 0x89 : 0x8B, DATA + PAGE - 1); } break;  // straddles into page 1
+        default: prot[1] = PROT_R; code = {0x8F}; { const auto tail = plain_operand(rng, 0, regs, target); code.insert(code.end(), tail.begin(), tail.end()); } break;  // plain POP m32 into a read-only page
         }
         code.push_back(0xF4);
         for (uint8_t& b : data) b = uint8_t(rng());
@@ -2176,11 +2177,11 @@ static void word_and_fs_fault_differential() {
             throw std::runtime_error("word or FS: access to an inaccessible page did not fault like the interpreter");
         if (pair_state_differs(translated, interpreted, prot))
             throw std::runtime_error("word or FS: fault left registers, flags or memory different from the interpreter");
-        if ((form == 5 || form == 9) && (translated.cpu.reg[ESP] != initial_esp || interpreted.cpu.reg[ESP] != initial_esp))
-            throw std::runtime_error("PUSH whose source faulted moved ESP");
+        if (form >= 5 && form != 11 && (translated.cpu.reg[ESP] != initial_esp || interpreted.cpu.reg[ESP] != initial_esp))
+            throw std::runtime_error("PUSH or POP that faulted moved ESP");
         ++cases;
     }
-    std::printf("X86-DBT PASS: word and FS: operands on inaccessible pages faulted like the interpreter, and a faulting PUSH source left ESP alone (%llu cases)\n",
+    std::printf("X86-DBT PASS: word and FS: operands on inaccessible pages faulted like the interpreter, and a faulting PUSH or POP left ESP alone (%llu cases)\n",
                 (unsigned long long)cases);
 }
 
@@ -2190,9 +2191,9 @@ static void word_and_fs_dispatch_differential() {
     static RuntimeMachine translated, interpreted;
     std::mt19937 rng(0x57464453u); uint8_t data[3 * PAGE]; uint64_t cases = 0, code_stores = 0;
     translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
-    for (unsigned n = 0; n != 18000; ++n) {
-        const unsigned form = n % 9;
-        const bool executable = ((n / 9) & 1) != 0;
+    for (unsigned n = 0; n != 20000; ++n) {
+        const unsigned form = n % 10;
+        const bool executable = ((n / 10) & 1) != 0;
         uint8_t prot[3] = {PROT_R | PROT_W, uint8_t(PROT_R | PROT_W | (executable ? PROT_X : 0)), PROT_R | PROT_W};
         uint32_t regs[8];
         for (uint32_t& r : regs) r = word_edge_value(rng);
@@ -2227,7 +2228,10 @@ static void word_and_fs_dispatch_differential() {
         case 5: fs_rm(0x8B, uint8_t(rng() & 7), target); writes_page1 = false; break;
         case 6: fs_rm(0xFF, 6, fine); break;                                          // PUSH fs:[page 0]; the stack is in page 1
         case 7: { code = {0xFF}; const auto tail = plain_operand(rng, 6, regs, fine); code.insert(code.end(), tail.begin(), tail.end()); break; }
-        default: regs[ESP] = DATA + 2 * PAGE + 0x100 + 4 * uint32_t(rng() % 0x100); fs_rm(0x8F, 0, target); break;  // POP fs:[page 1]
+        case 8: regs[ESP] = DATA + 2 * PAGE + 0x100 + 4 * uint32_t(rng() % 0x100); fs_rm(0x8F, 0, target); break;  // POP fs:[page 1]
+        default: {  // POP [page 1] without a prefix, at a fixed address or through EBX
+            regs[ESP] = DATA + 2 * PAGE + 0x100 + 4 * uint32_t(rng() % 0x100); code = {0x8F};
+            const auto tail = plain_operand(rng, 0, regs, target); code.insert(code.end(), tail.begin(), tail.end()); break; }
         }
         code.push_back(0xF4);
         for (uint8_t& b : data) b = uint8_t(rng());
@@ -2285,10 +2289,13 @@ static void word_and_fs_fallback_contract() {
     }
     static RuntimeMachine m;
     const std::pair<std::vector<uint8_t>, const char*> keys[] = {
-        {with_tail({0x64, 0xFF, 0x15}), "opcode=00ff /2 reason=r"}, {with_tail({0x65, 0x8B, 0x05}), "opcode=008b /0 reason=r"},
-        {{0xF0, 0x01, 0x08}, "opcode=0001 /1 reason=r"}, {with_tail({0x64, 0xA1}), "opcode=00a1 reason=r"},
-        {{0x66, 0xF0, 0x64, 0x01, 0x08}, "opcode=0001 reason=r"},  // three stacked prefixes leave no byte for the ModRM digit
-        {{0x64, 0x65, 0x8F, 0x00}, "opcode=008f /0 reason=r"},
+        {with_tail({0x64, 0xFF, 0x15}), "prefix=64 opcode=00ff /2 reason=r"}, {with_tail({0x65, 0x8B, 0x05}), "prefix=65 opcode=008b /0 reason=r"},
+        {{0xF0, 0x01, 0x08}, "prefix=f0 opcode=0001 /1 reason=r"}, {with_tail({0x64, 0xA1}), "prefix=64 opcode=00a1 reason=r"},
+        {with_tail({0x66, 0x89, 0x05}), "prefix=66 opcode=0089 /0 reason=r"}, {{0xF3, 0x0F, 0xAF, 0xC8}, "prefix=f3 opcode=0faf /1 reason=r"},
+        {{0x66, 0xF0, 0x64, 0x01, 0x08}, "prefix=66f064 opcode=0001 /1 reason=r"},  // stacked prefixes keep their order
+        {{0x64, 0x65, 0x8F, 0x00}, "prefix=6465 opcode=008f /0 reason=r"},
+        {{0x2E, 0x3E, 0x67, 0x66, 0x89, 0x00}, "prefix=2e3e6766 opcode=0089 /0 reason=r"}, {{0x36, 0x26, 0x8B, 0x00}, "prefix=3626 opcode=008b /0 reason=r"},
+        {with_tail({0x8B, 0x05}), "opcode=008b /0 reason=r"}, {{0x0F, 0xAF, 0xC0}, "opcode=0faf /0 reason=r"}, {{0x90}, "opcode=0090 reason=r"},  // unprefixed
     };
     for (const auto& entry : keys) {
         m.load(entry.first);
@@ -2305,8 +2312,8 @@ static void word_and_fs_fallback_contract() {
     run.memory.write_bytes(DATA, pointer, 4);
     const uint8_t zero[4] = {}; run.memory.write_bytes(DATA + 0x100, zero, 4);
     run.cpu.reg[ECX] = 0x1234; run.cpu.run(CODE + uint32_t(program.size() - 1));
-    if (run.cpu.dbt_fallbacks["opcode=008b /0 reason=unsupported DBT opcode"] != 1 ||
-        run.cpu.dbt_fallbacks["opcode=0001 /1 reason=unsupported DBT opcode"] != 1 || run.memory.r32(DATA + 0x100) != 0x1234u)
+    if (run.cpu.dbt_fallbacks["prefix=65 opcode=008b /0 reason=unsupported DBT opcode"] != 1 ||
+        run.cpu.dbt_fallbacks["prefix=f0 opcode=0001 /1 reason=unsupported DBT opcode"] != 1 || run.memory.r32(DATA + 0x100) != 0x1234u)
         throw std::runtime_error("dispatcher did not record and interpret the GS: and LOCK fallbacks");
     std::printf("X86-DBT PASS: FS:, GS:, LOCK, stacked-prefix and unsupported 66 forms fell back (%zu forms), and the fallback key names the real opcode\n", forms.size());
 }
