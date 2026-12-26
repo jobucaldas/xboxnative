@@ -1544,15 +1544,17 @@ struct Guest {
         if (host.route_trace) host.route_trace("LoadLibraryEx data " + lower);
         if (image_base) { auto exe = modules.find(lower); if (exe != modules.end() && exe->second == image_base) return image_base; }
         if (os_served(lower)) return os_module_handle(lower, c.thunks);
-        if (data_modules.size() >= 64) { set_last_error(8); return 0; }  // ERROR_NOT_ENOUGH_MEMORY
         std::vector<uint8_t> bytes = dll_source ? dll_source(lower) : std::vector<uint8_t>{};
         if (bytes.empty()) { set_last_error(126); return 0; }
         Dll view;
         try { view = load_dll_data(mem, bytes); }
-        catch (const std::exception&) { set_last_error(193); return 0; }  // ERROR_BAD_EXE_FORMAT
+        catch (const std::exception& e) {
+            set_last_error(std::string(e.what()).find("no free base") != std::string::npos ? 8u : 193u);
+            return 0;
+        }
         view.host_name = lower;
         const uint32_t base = view.image.base;
-        if (!data_modules.emplace(base, std::move(view)).second) { set_last_error(8); return 0; }
+        data_modules[base] = std::move(view);
         return base | ((flags & 0x42u) ? 1u : 0u) | ((flags & 0x20u) ? 2u : 0u);
     }
     uint32_t resolve_delay_loaded(Cpu& c) {

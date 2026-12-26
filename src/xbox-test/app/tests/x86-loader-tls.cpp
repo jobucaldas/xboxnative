@@ -156,6 +156,21 @@ int main() {
         CHECK(call("kernel32.dll", "FreeLibrary", {exclusive}) == 1);
         CHECK(mem.r32(kCounter) == 0 && guest.data_modules.empty() && guest.dlls.empty());
 
+        // Filling the datafile view arena returns ERROR_NOT_ENOUGH_MEMORY (8); freeing recovers a slot.
+        std::vector<uint32_t> views;
+        for (int i = 0; i < 45; ++i) {
+            const uint32_t v = call("kernel32.dll", "LoadLibraryExA", {guest.put_str("res.dll"), 0, 0x2});
+            if (!v) break;
+            views.push_back(v);
+        }
+        CHECK(!views.empty() && views.size() < 45);
+        CHECK(mem.r32(cpu.fs_base + 0x34) == 8u);
+        for (uint32_t v : views) CHECK(call("kernel32.dll", "FreeLibrary", {v}) == 1);
+        const uint32_t again = call("kernel32.dll", "LoadLibraryExA", {guest.put_str("res.dll"), 0, 0x2});
+        CHECK(again && (again & 3u) == 1u);
+        CHECK(call("kernel32.dll", "FreeLibrary", {again}) == 1);
+        CHECK(guest.data_modules.empty());
+
         // A plain LoadLibraryEx still attaches: dependency first, then the module itself, whole-handle resources too.
         const uint32_t plain = call("kernel32.dll", "LoadLibraryExA", {guest.put_str("res.dll"), 0, 0});
         CHECK(plain == 0x30000000u && mem.r32(kCounter) == 2 && guest.dlls.count("dep.dll") == 1);
