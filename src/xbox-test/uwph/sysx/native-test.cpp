@@ -50,6 +50,44 @@ int main(int argc, char** argv) {
         CHECK(ipv4(address, dotted) == dotted + 11 && !wcscmp(dotted, L"192.168.1.2"));
         CHECK(sysx_native::resolve("ntdll.dll", "EtwEventWrite") && sysx_native::resolve("ntdll.dll", "RtlIpv6AddressToStringW"));
     }
+    {   // A guest-shipped dbgcore.dll's ntdll natives: queries are the real exports; raw file creation and device control are refused.
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        for (const char* name : {"NtQuerySystemInformation", "NtQueryVirtualMemory", "NtGetNextThread"})
+            CHECK(sysx_native::resolve("ntdll.dll", name) == reinterpret_cast<uintptr_t>(GetProcAddress(ntdll, name)));
+        auto query_memory = api<LONG (NTAPI*)(HANDLE, PVOID, int, PVOID, SIZE_T, SIZE_T*)>("ntdll.dll", "NtQueryVirtualMemory");
+        auto query_system = api<LONG (NTAPI*)(int, PVOID, ULONG, PULONG)>("ntdll.dll", "NtQuerySystemInformation");
+        auto next_thread = api<LONG (NTAPI*)(HANDLE, HANDLE, ULONG, ULONG, ULONG, HANDLE*)>("ntdll.dll", "NtGetNextThread");
+        MEMORY_BASIC_INFORMATION region{}; SIZE_T region_size = 0;
+        CHECK(query_memory(GetCurrentProcess(), reinterpret_cast<PVOID>(&region), 0 /* MemoryBasicInformation */, &region, sizeof region, &region_size) == 0);
+        CHECK(region_size == sizeof region && region.State == MEM_COMMIT);
+        BYTE basic[0x40]{}; ULONG basic_size = 0;   // SYSTEM_BASIC_INFORMATION is checked for its exact size
+        CHECK(query_system(0 /* SystemBasicInformation */, basic, sizeof basic, &basic_size) == 0 && basic_size > 0);
+        HANDLE thread = nullptr;
+        CHECK(next_thread(GetCurrentProcess(), nullptr, THREAD_QUERY_LIMITED_INFORMATION, 0, 0, &thread) == 0 && thread);
+        CloseHandle(thread);
+        auto create_file = api<LONG (NTAPI*)(HANDLE*, ULONG, void*, sysx_native::IoStatus*, void*, ULONG, ULONG, ULONG, ULONG, void*, ULONG)>("ntdll.dll", "NtCreateFile");
+        auto device_control = api<LONG (NTAPI*)(HANDLE, HANDLE, void*, void*, sysx_native::IoStatus*, ULONG, void*, ULONG, void*, ULONG)>("ntdll.dll", "NtDeviceIoControlFile");
+        CHECK(create_file && device_control);
+        CHECK(reinterpret_cast<uintptr_t>(create_file) != reinterpret_cast<uintptr_t>(GetProcAddress(ntdll, "NtCreateFile")));
+        CHECK(reinterpret_cast<uintptr_t>(device_control) != reinterpret_cast<uintptr_t>(GetProcAddress(ntdll, "NtDeviceIoControlFile")));
+        HANDLE file = reinterpret_cast<HANDLE>(1);
+        sysx_native::IoStatus io{}; io.information = 99;
+        CHECK(create_file(&file, GENERIC_WRITE, nullptr, &io, nullptr, 0, 0, 5, 0, nullptr, 0) == static_cast<LONG>(0xC0000022));
+        CHECK(io.status == static_cast<LONG>(0xC0000022) && io.information == 0 && file == reinterpret_cast<HANDLE>(1));
+        io.information = 99;
+        CHECK(device_control(nullptr, nullptr, nullptr, nullptr, &io, 0, nullptr, 0, nullptr, 0) == static_cast<LONG>(0xC00000BB));
+        CHECK(io.status == static_cast<LONG>(0xC00000BB) && io.information == 0);
+        CHECK(create_file(nullptr, 0, nullptr, nullptr, nullptr, 0, 0, 0, 0, nullptr, 0) == static_cast<LONG>(0xC0000022));
+        // No token is adjusted: nothing is held to enable, no state comes back, and Release ignores what it is given.
+        auto acquire = api<LONG (NTAPI*)(PULONG, ULONG, ULONG, PVOID*)>("ntdll.dll", "RtlAcquirePrivilege");
+        auto release = api<LONG (NTAPI*)(PVOID)>("ntdll.dll", "RtlReleasePrivilege");
+        CHECK(acquire && release);
+        ULONG privilege = 20 /* SE_DEBUG_PRIVILEGE */; PVOID state = reinterpret_cast<PVOID>(1);
+        CHECK(acquire(&privilege, 1, 0, &state) == static_cast<LONG>(0xC0000061) && state == nullptr);
+        CHECK(acquire(&privilege, 1, 0, nullptr) == static_cast<LONG>(0xC0000061));
+        CHECK(release(nullptr) == 0 && release(reinterpret_cast<PVOID>(0x1000)) == 0);
+        CHECK(!sysx_native::resolve("kernel32.dll", "NtCreateFile") && !sysx_native::resolve("ntdll.dll", "NtDeleteFile"));
+    }
 #ifdef SYSX_NATIVE_TEST
     sysx_native::proc_resolver = hide_one_export;
     CHECK(!sysx_native::resolve("dbghelp.dll", "SymLoadModuleEx"));

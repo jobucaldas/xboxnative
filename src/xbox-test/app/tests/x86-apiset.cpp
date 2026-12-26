@@ -35,7 +35,15 @@ static const std::set<std::string> kMsvcrtOnly = {
     "_malloc", "__p__commode", "__p___initenv", "__p__iob", "__p___mb_cur_max", "__set_app_type",
     "_unlock", "__wgetmainargs", "_beginthreadex",
     "_aligned_free", "_aligned_malloc", "_close", "_endthreadex", "_setjmp3", "_strdup",
-    "_ultoa", "longjmp", "sin"};
+    "_ultoa", "longjmp", "sin",
+    // x86_msvcrt_ext.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
+    "??2@yapaxi@z", "??3@yaxpax@z", "?terminate@@yaxxz", "__cxxframehandler", "__dllonexit",
+    "_ciacos", "_ciasin", "_ciatan", "_ciatan2", "_cicos", "_ciexp", "_cifmod", "_cilog",
+    "_cipow", "_cisin", "_cisqrt", "_clearfp", "_controlfp", "_finite", "_isnan", "_itoa",
+    "_purecall", "_strdate", "_strtime", "_tempnam", "_vsnwprintf", "_xcptfilter", "atof",
+    "ceil", "floor", "frexp", "isalnum", "isalpha", "isdigit", "isleadbyte", "isspace",
+    "iswalpha", "iswdigit", "iswpunct", "iswspace", "isxdigit", "ldexp", "modf", "rand",
+    "srand", "sscanf", "strtod"};
 
 // Served names that must stay unresolved for ABI/layout reasons, including lconv.
 static const std::set<std::string> kServedAbiSensitive = {"time", "_filelengthi64", "_lseeki64", "localeconv"};

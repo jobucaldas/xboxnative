@@ -10,6 +10,7 @@
 // instead of being silently stubbed. That is deliberate: a milestone subset is
 // never mistaken for general Win32 support.
 #pragma once
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -19,6 +20,7 @@
 #include <map>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 #include <string>
 #include <thread>
@@ -117,6 +119,7 @@ struct GuestHeap {
         mapped_end = a + want;
     }
     uint32_t alloc(uint32_t n) {
+        if (n > 0x7ffffff0u) throw std::runtime_error("PE32 heap allocation exceeds limit");
         if (!n) n = 1;
         n = (n + 7u) & ~7u;
         for (size_t i = 0; i < blocks.size(); ++i) {
@@ -129,11 +132,15 @@ struct GuestHeap {
             return a;
         }
         if (!top) top = base;
+        if (uint64_t(top) + n > 0x7ff00000ull) throw std::runtime_error("PE32 heap exhausted");
         map_upto(top + n);
         uint32_t a = top;
         blocks.push_back(Block{a, n, false});
         top = a + n;
         return a;
+    }
+    uint32_t try_alloc(uint32_t n) {
+        try { return alloc(n); } catch (const std::exception&) { return 0; }
     }
     uint32_t size_of(uint32_t addr) const {
         for (const Block& b : blocks) if (!b.free && b.addr == addr) return b.size;
@@ -158,6 +165,9 @@ struct GuestHeap {
         if (old) mem.write_bytes(p, mem.read_bytes(addr, old < n ? old : n).data(), old < n ? old : n);
         if (addr) release(addr);
         return p;
+    }
+    uint32_t try_realloc(uint32_t addr, uint32_t n) {
+        try { return realloc(addr, n); } catch (const std::exception&) { return 0; }
     }
 };
 
@@ -567,6 +577,7 @@ struct Guest {
     // XAudio/DirectSound callbacks can wake a wait; mutexes and semaphores
     // remain synchronous guest-state checks.
     uint32_t sync_wait(Cpu& c, uint32_t h, uint32_t timeout) {
+        c.wait_heartbeat(timeout);
         auto it=sync_handles.find(h); if(it==sync_handles.end())return 0xffffffffu; auto& o=sync_objects[it->second];
         uint32_t tid=c.fs_base?c.mem.r32(c.fs_base+0x24):0u; if(!tid)tid=1u;
         if(o.kind==SyncKind::Event&&o.native_event&&native_event_backend_active()){
@@ -598,7 +609,7 @@ struct Guest {
         Clock::time_point deadline{};
         if(timeout!=0xffffffffu) deadline=Clock::now()+std::chrono::milliseconds(timeout);
         if(validate_only&&!count)return 0u;
-        if(!validate_only)run_pending_threads(c);
+        if(!validate_only){run_pending_threads(c);c.wait_heartbeat(timeout);}
         if(!count){
             if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
             sleep_until(deadline);
@@ -1769,6 +1780,8 @@ inline void register_k32_tail(Guest& g);  // x86_k32_tail.h
 inline void register_u32_tail(Guest& g);  // x86_u32_tail.h
 inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
 inline void register_sweep3_routes(Guest& g);  // x86_sweep3_routes.h
+inline void register_wave4_routes(Guest& g);  // x86_wave4_routes.h
+inline void register_msvcrt_ext_routes(Guest& g);  // x86_msvcrt_ext.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -2605,20 +2618,28 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "IsDBCSLeadByte", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0; });
     // (hModule, lpFilename, nSize): arg(0) is the module handle, not the buffer.
     // The main module (NULL or the exe base) is the exe name; a staged Steam DLL
-    // reports its full staged path. Any other module keeps the exe answer.
-    auto module_file_name = [this](uint32_t module) -> const std::string& {
-        if (module && module != image_base)
+    // reports its full staged path; a guest DLL reports its file under the exe's directory (the rule the
+    // loader list uses). Any other module keeps the exe answer.
+    auto module_file_name = [this](uint32_t module) -> std::string {
+        if (module && module != image_base) {
             for (const auto& kv : modules) {
                 if (kv.second != module) continue;
                 auto path = module_paths.find(kv.first);
                 if (path != module_paths.end()) return path->second;
             }
+            for (const auto& d : dlls)
+                if (d.second.image.base == module) {
+                    std::string full = exe_path.substr(0, exe_path.find_last_of("\\/") + 1) + d.first;
+                    std::replace(full.begin(), full.end(), '/', '\\');
+                    return full;
+                }
+        }
         return exe_path;
     };
     reg.add("kernel32.dll", "GetModuleFileNameA", Conv::Stdcall, 3, [this,module_file_name](Cpu& c) -> uint32_t {
         uint32_t buf = c.arg(1), n = c.arg(2); if (!buf) return 0;
         if (!n) { set_last_error(122); return 0; }  // ERROR_INSUFFICIENT_BUFFER
-        const std::string& file = module_file_name(c.arg(0));
+        const std::string file = module_file_name(c.arg(0));
         bool fits = uint32_t(file.size()) < n;
         uint32_t put = fits ? uint32_t(file.size()) : n - 1;
         mem.write_bytes(buf, file.data(), put); mem.w8(buf + put, 0);
@@ -2705,7 +2726,7 @@ inline void Guest::register_all() {
     // part of the caller's interval while it runs (Bugbot 4561794148).
     auto guest_sleep = [this](Cpu& c) -> uint32_t {
         uint32_t timeout=c.arg(0); auto deadline=Clock::now()+std::chrono::milliseconds(timeout);
-        run_pending_threads(c); if(timeout) sleep_until(deadline); run_pending_threads(c); return 0;  // the second run fires timers due during the sleep
+        run_pending_threads(c); c.wait_heartbeat(timeout); if(timeout) sleep_until(deadline); run_pending_threads(c); return 0;  // the second run fires timers due during the sleep
     };
     reg.add("kernel32.dll", "Sleep", Conv::Stdcall, 1, guest_sleep);
     reg.add("kernel32.dll", "SleepEx", Conv::Stdcall, 2, [guest_sleep](Cpu& c) -> uint32_t {
@@ -2752,6 +2773,7 @@ inline void Guest::register_all() {
     // This process is alive and never signals: a wait on it times out; an infinite one cannot complete (fail closed).
     auto wait_self=[this](Cpu& c,uint32_t timeout,Clock::time_point deadline)->uint32_t{
         if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: infinite wait on this process");
+        c.wait_heartbeat(timeout);
         if(timeout)sleep_until(deadline);
         return 258u; };
     reg.add("kernel32.dll", "WaitForSingleObject", Conv::Stdcall, 2, [this,wait_self](Cpu& c) -> uint32_t {
@@ -3390,11 +3412,13 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "HeapDestroy", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap_handles.erase(c.arg(0)); return 1; });
     reg.add("kernel32.dll", "HeapAlloc", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
         uint32_t n = c.arg(2); if (!n) n = 1;
-        uint32_t p = heap.alloc(n);
+        uint32_t p = heap.try_alloc(n);
+        if (!p) { set_last_error(8); return 0; }
         if (c.arg(1) & 8) { auto z = std::vector<uint8_t>(n, 0); mem.write_bytes(p, z.data(), n); }  // HEAP_ZERO_MEMORY
         return p; });
     reg.add("kernel32.dll", "HeapFree", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { heap.release(c.arg(2)); return 1; });
-    reg.add("kernel32.dll", "HeapReAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t { return heap.realloc(c.arg(2), c.arg(3)); });
+    reg.add("kernel32.dll", "HeapReAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
+        uint32_t p = heap.try_realloc(c.arg(2), c.arg(3)); if (!p) set_last_error(8); return p; });
     reg.add("kernel32.dll", "HeapSize", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return heap.size_of(c.arg(2)); });
     // Guest heap keeps no walkable block list: a NULL block validates the heap, an address must be a live allocation.
     reg.add("kernel32.dll", "HeapValidate", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
@@ -3429,9 +3453,11 @@ inline void Guest::register_all() {
         if (returned) mem.w32(returned, 4);
         set_last_error(0); return 1;
     });
-    reg.add("kernel32.dll", "LocalAlloc", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t { return heap.alloc(c.arg(1)); });
+    reg.add("kernel32.dll", "LocalAlloc", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
+        uint32_t p = heap.try_alloc(c.arg(1)); if (!p) set_last_error(8); return p; });
     reg.add("kernel32.dll", "LocalFree", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
-    reg.add("kernel32.dll", "GlobalAlloc", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t { return heap.alloc(c.arg(1)); });
+    reg.add("kernel32.dll", "GlobalAlloc", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
+        uint32_t p = heap.try_alloc(c.arg(1)); if (!p) set_last_error(8); return p; });
     reg.add("kernel32.dll", "GlobalFree", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
     // Virtual memory
     reg.add("kernel32.dll", "VirtualAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
@@ -4279,10 +4305,10 @@ inline void Guest::register_all() {
     reg.add("ole32.dll","OleUninitialize",Conv::Stdcall,0,[this](Cpu&)->uint32_t {
         uint32_t tid=mem.r32(cur_teb+0x24);if(!tid)tid=1;auto it=com_apartments.find(tid);if(it!=com_apartments.end()&&!--it->second.second)com_apartments.erase(it);return 0;
     });
-    reg.add("ole32.dll","CoTaskMemAlloc",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { return heap.alloc(c.arg(0)); });
+    reg.add("ole32.dll","CoTaskMemAlloc",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { return heap.try_alloc(c.arg(0)); });
     reg.add("ole32.dll","CoTaskMemFree",Conv::Stdcall,1,[this](Cpu& c)->uint32_t { if(c.arg(0)&&heap.size_of(c.arg(0)))heap.release(c.arg(0));return 0; });
     reg.add("ole32.dll","CoTaskMemRealloc",Conv::Stdcall,2,[this](Cpu& c)->uint32_t {
-        uint32_t old=c.arg(0),size=c.arg(1);if(!old)return size?heap.alloc(size):0;if(!heap.size_of(old))return 0;if(!size){heap.release(old);return 0;}return heap.realloc(old,size);
+        uint32_t old=c.arg(0),size=c.arg(1);if(!old)return size?heap.try_alloc(size):0;if(!heap.size_of(old))return 0;if(!size){heap.release(old);return 0;}return heap.try_realloc(old,size);
     });
     reg.add("ole32.dll","CoCreateGuid",Conv::Stdcall,1,[this](Cpu& c)->uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0x80004003u;}uint8_t bytes[16]{};if(!host.random_bytes||!host.random_bytes(bytes,16))return 0x80004001u;bytes[7]=uint8_t((bytes[7]&0x0f)|0x40);bytes[8]=uint8_t((bytes[8]&0x3f)|0x80);mem.write_bytes(c.arg(0),bytes,16);return 0;
@@ -5736,6 +5762,8 @@ inline void Guest::register_all() {
     // Keep all route registration inside register_all() so preseed_os_modules
     // snapshots the complete kernel32 export table.
     register_sweep3_routes(*this);
+    register_wave4_routes(*this);
+    register_msvcrt_ext_routes(*this);
 }
 
 }
@@ -5746,3 +5774,5 @@ inline void Guest::register_all() {
 #include "x86_u32_tail.h"
 #include "x86_d3dx_gaps.h"
 #include "x86_sweep3_routes.h"
+#include "x86_wave4_routes.h"
+#include "x86_msvcrt_ext.h"

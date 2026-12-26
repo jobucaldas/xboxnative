@@ -344,6 +344,43 @@ static __attribute__((noinline)) void test_owned_input_clip_routes(){
  check(ToAscii('A',0x801e,ks,&ch,0)==0&&ch==0xbeef); // key break returns 0 without overwriting *lpChar
  check(ToAsciiEx(VK_F1,0x3b,ks,&ch,0,0)==0);
 }
+// GetKeyboardLayoutList/LoadKeyboardLayoutA/UnloadKeyboardLayout, keybd_event, BringWindowToTop,
+// GetDlgItemTextW; the Wine-comparable results were probed against Wine 11.23.
+static __attribute__((noinline)) void test_layout_key_dialog_routes(){
+ HKL list[2]={(HKL)1,(HKL)1};
+ check(GetKeyboardLayoutList(0,0)==1);
+ check(GetKeyboardLayoutList(2,list)==1&&list[0]==GetKeyboardLayout(0)&&list[1]==(HKL)1);
+ SetLastError(0);check(GetKeyboardLayoutList(1,0)==0&&GetLastError()==ERROR_INVALID_PARAMETER);
+ check(LoadKeyboardLayoutA("00000409",0)==GetKeyboardLayout(0));
+ SetLastError(0);check(!LoadKeyboardLayoutA("00000407",0)&&GetLastError()==ERROR_INVALID_PARAMETER);
+ SetLastError(0);check(!LoadKeyboardLayoutA(0,0)&&GetLastError()==ERROR_INVALID_PARAMETER);
+ SetLastError(0);check(!UnloadKeyboardLayout(GetKeyboardLayout(0))&&GetLastError()==ERROR_ACCESS_DENIED);
+ SetLastError(0);check(!UnloadKeyboardLayout((HKL)(ULONG_PTR)0x12340000)&&GetLastError()==ERROR_INVALID_KEYBOARD_HANDLE);
+ // keybd_event reaches the key table like SendInput, down and up.
+ check(!(GetAsyncKeyState('C')&0x8000));
+ keybd_event('C',0,0,0);check(GetAsyncKeyState('C')&0x8000);
+ keybd_event('C',0,KEYEVENTF_KEYUP,0);check(!(GetAsyncKeyState('C')&0x8000));
+ WNDCLASSW wc={};wc.lpfnWndProc=DefWindowProcW;wc.lpszClassName=L"u32czx";check(RegisterClassW(&wc));
+ HWND a=CreateWindowExW(0,L"u32czx",L"a",0,0,0,10,10,0,0,0,0),b=CreateWindowExW(0,L"u32czx",L"b",0,0,0,10,10,0,0,0,0);
+ HWND p=CreateWindowExW(0,L"u32czx",L"p",0,0,0,10,10,0,0,0,0);
+ HWND k1=CreateWindowExW(0,L"u32czx",L"hello",WS_CHILD,0,0,5,5,p,(HMENU)7,0,0),k2=CreateWindowExW(0,L"u32czx",L"x",WS_CHILD,0,0,5,5,p,(HMENU)8,0,0);
+ check(a&&b&&p&&k1&&k2);
+ // Siblings run newest first; BringWindowToTop moves a window to the front of its own siblings only.
+ check(GetTopWindow(0)==p&&GetTopWindow(p)==k2);
+ check(BringWindowToTop(a)&&GetTopWindow(0)==a&&GetWindow(a,GW_HWNDNEXT)==p&&GetTopWindow(p)==k2);
+ check(BringWindowToTop(k1)&&GetTopWindow(p)==k1&&GetWindow(k1,GW_HWNDNEXT)==k2&&GetTopWindow(0)==a);
+ check(BringWindowToTop(k1)&&GetTopWindow(p)==k1);
+ SetLastError(0);check(!BringWindowToTop(0)&&GetLastError()==ERROR_INVALID_WINDOW_HANDLE);
+ SetLastError(0);check(!BringWindowToTop((HWND)(ULONG_PTR)0x12340)&&GetLastError()==ERROR_INVALID_WINDOW_HANDLE);
+ WCHAR t[8];
+ for(auto& c:t)c=L'Z';check(GetDlgItemTextW(p,7,t,8)==5&&wstreq(t,L"hello"));
+ for(auto& c:t)c=L'Z';check(GetDlgItemTextW(p,7,t,3)==2&&wstreq(t,L"he"));
+ for(auto& c:t)c=L'Z';check(GetDlgItemTextW(p,7,t,1)==0&&t[0]==0);
+ for(auto& c:t)c=L'Z';check(GetDlgItemTextW(p,7,t,0)==0&&t[0]==L'Z');
+ for(auto& c:t)c=L'Z';check(GetDlgItemTextW(p,99,t,8)==0&&t[0]==0);
+ for(auto& c:t)c=L'Z';SetLastError(0);check(GetDlgItemTextW((HWND)(ULONG_PTR)0x12340,7,t,8)==0&&t[0]==0&&GetLastError()==ERROR_INVALID_WINDOW_HANDLE);
+ check(DestroyWindow(p)&&DestroyWindow(a)&&DestroyWindow(b)&&UnregisterClassW(L"u32czx",0));
+}
 static __attribute__((noinline)) void test_owned_resource_msgbox_routes(HMODULE u32cMod){
  // LoadStringA + MessageBoxIndirectA + MessageBoxTimeoutA/W using in-memory PE32+ image
  alignas(4) static unsigned char pe[1024];
@@ -843,6 +880,7 @@ extern "C" DWORD WINAPI u32c_entry(){
   check(u32cMod!=nullptr);
   test_owned_window_routes(u32cMod);
   test_owned_input_clip_routes();
+  test_layout_key_dialog_routes();
   test_owned_resource_msgbox_routes(u32cMod);
  }
  check(DestroyWindow(h2));check(UnregisterClassW(wc2.lpszClassName,0));

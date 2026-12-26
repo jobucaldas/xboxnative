@@ -35,3 +35,13 @@ takes precedence, which is how a real driver (issue #176) replaces these stubs.
 `bash src/xbox-test/uwph/opengl32/runtime-test.sh` (after `app/tests/play-runtime.sh`) runs a guest through Play's
 production loader; `app/tests/play-sdl3-gl.sh` runs an SDL3 GL program that loads the library and then reports the
 missing pixel formats as BLOCKED.
+
+## Classic GL 1.1 exports
+
+`resolve()` serves every `gl*` export of Wine 10's `opengl32.spec` (`gl11.h`, 337 names) as a call with no
+current context, which is the only state this backend has. Wine 10's `null_opengl_funcs` makes each of them
+do nothing and return 0 (`glGetString` returns NULL; `glGetIntegerv` and `glGenTextures` leave their outputs
+untouched), except `glGetError`, which reports `GL_INVALID_OPERATION`. Before this, only the `wgl*` names
+resolved, so any guest that imported a `gl*` function directly (not through `wglGetProcAddress`) stopped at
+an unresolved static import even though it would never get a context. Extension and post-1.1 functions are
+not exports and stay unresolved.

@@ -84,6 +84,44 @@ static DWORD WINAPI check_thread(void*) {
             CHECK(!context() && !dc());
         }
     }
+    // Classic GL 1.1 exports with no current context: every name Wine exports resolves here
+    // too, and the calls do nothing and return 0 on both sides (glGetError: GL_INVALID_OPERATION).
+    for (const char* gl : opengl32_core::classic_gl_names)
+        CHECK(GetProcAddress(module, gl) && opengl32_core::resolve("opengl32.dll", gl));
+    auto exercise = [&](auto find) {
+        using GetString = const unsigned char* (WINAPI*)(unsigned);
+        using GetError = unsigned (WINAPI*)();
+        using IsEnabled = unsigned char (WINAPI*)(unsigned);
+        using GetInts = void (WINAPI*)(unsigned, int*);
+        using GenTextures = void (WINAPI*)(int, unsigned*);
+        using ClearColor = void (WINAPI*)(float, float, float, float);
+        using ClearDepth = void (WINAPI*)(double);
+        using Viewport = void (WINAPI*)(int, int, int, int);
+        using Flush = void (WINAPI*)();
+        auto get_string = reinterpret_cast<GetString>(find("glGetString"));
+        auto get_error = reinterpret_cast<GetError>(find("glGetError"));
+        auto is_enabled = reinterpret_cast<IsEnabled>(find("glIsEnabled"));
+        auto get_ints = reinterpret_cast<GetInts>(find("glGetIntegerv"));
+        auto gen_textures = reinterpret_cast<GenTextures>(find("glGenTextures"));
+        auto clear_color = reinterpret_cast<ClearColor>(find("glClearColor"));
+        auto clear_depth = reinterpret_cast<ClearDepth>(find("glClearDepth"));
+        auto viewport = reinterpret_cast<Viewport>(find("glViewport"));
+        auto flush = reinterpret_cast<Flush>(find("glFlush"));
+        if (!get_string || !get_error || !is_enabled || !get_ints || !gen_textures || !clear_color ||
+            !clear_depth || !viewport || !flush) return false;
+        int ints[4] = {7, 8, 9, 10};
+        unsigned texture = 0x55;
+        clear_color(1.f, 2.f, 3.f, 4.f);
+        clear_depth(0.5);
+        viewport(0, 0, 640, 480);
+        flush();
+        gen_textures(1, &texture);
+        get_ints(0x0BA2 /* GL_VIEWPORT */, ints);
+        return !get_string(0x1F02 /* GL_VERSION */) && get_error() == 0x0502 /* GL_INVALID_OPERATION */ && !is_enabled(0x0BE2 /* GL_BLEND */) &&
+               texture == 0x55 && ints[0] == 7 && ints[1] == 8 && ints[2] == 9 && ints[3] == 10;
+    };
+    CHECK(exercise([&](const char* name) { return reinterpret_cast<uintptr_t>(GetProcAddress(module, name)); }));
+    CHECK(exercise([](const char* name) { return opengl32_core::resolve("OPENGL32.DLL", name); }));
     FreeLibrary(module);
     return 0;
 }
@@ -100,6 +138,15 @@ int main() {
     CHECK(!opengl32_core::resolve("opengl32.dll", "wglgetcurrentdc"));
     CHECK(!opengl32_core::resolve("opengl32.dll", "#1"));
     CHECK(!opengl32_core::resolve("opengl32.dll", "wglCreateContextAttribsARB"));
+    // Post-1.1 functions are not exports: only wglGetProcAddress could serve them.
+    CHECK(!opengl32_core::resolve("opengl32.dll", "glGenBuffers") && !opengl32_core::resolve("opengl32.dll", "glCreateShader"));
+    CHECK(!opengl32_core::resolve("opengl32.dll", "glgetstring") && !opengl32_core::resolve("gdi32.dll", "glGetString"));
+    // The unresolved imports one guest reported: all classic GL 1.1.
+    const char* reported[] = {"glBindTexture", "glBlendFunc", "glClear", "glClearColor", "glClearDepth", "glColorMask",
+        "glCopyTexSubImage2D", "glDeleteTextures", "glDepthFunc", "glDepthMask", "glDepthRange", "glDisable",
+        "glDrawElements", "glEnable", "glFlush", "glGenTextures", "glGetIntegerv", "glGetString", "glGetTexImage",
+        "glPixelStorei", "glPolygonMode", "glScissor", "glTexImage2D", "glTexParameteri", "glTexSubImage2D", "glViewport"};
+    for (auto name : reported) CHECK(opengl32_core::resolve("OPENGL32.dll", name));
 
     std::puts("OPENGL32 OFFDEVICE PASS no-context queries/extension lookup/creation/binding/deletion, two threads, Wine differential, last error, resolver isolation");
 }

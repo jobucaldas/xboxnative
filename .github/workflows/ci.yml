@@ -170,6 +170,7 @@ jobs:
           set -e
           bash src/tools/build-wine-donors.sh --dry-run
           bash src/xbox-test/app/tests/x86-vc100-policy.sh
+          bash src/xbox-test/app/tests/x86-vc90-policy.sh
           bash src/tools/fetch-boxedwine.sh --dry-run
           bash src/tools/build-mesa-d3d12.sh --dry-run
           bash src/tools/tests/test_build_mesa_d3d12.sh
@@ -555,6 +556,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-core.sh
       - name: x86 dynamic binary translation spike (randomized interpreter comparison)
         run: bash src/xbox-test/app/tests/x86-dbt.sh
+      - name: x86 PE32 lifecycle diagnostics (milestones, heartbeat; ASan and UBSan)
+        run: bash src/xbox-test/app/tests/x86-heartbeat.sh
       - name: "Play import gap summary fixture (x64 and x86)"
         run: bash src/xbox-test/app/tests/gap-summary.sh
       - name: "x86 guest surface (mingw CRT program through the interpreter: printf, heap, TLS, VirtualAlloc)"
@@ -653,4 +656,12 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-sweep3-routes.sh
       - name: "x86 d3dx9 donor ole32 and gdi32 route contracts"
         run: bash src/xbox-test/app/tests/x86-d3dx-gaps.sh
+      - name: "PE layout and IL-only CLR alignment rules"
+        run: bash src/xbox-test/app/tests/pe-layout.sh
+      - name: "x86 Qt5 plugin discovery and module path contracts"
+        run: bash src/xbox-test/app/tests/x86-qt-discovery.sh
+      - name: "x86 sweep 4 batch 1 Win32 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave4-routes.sh
+      - name: "x86 msvcrt extension and x87 intrinsic route contracts"
+        run: bash src/xbox-test/app/tests/x86-msvcrt-ext.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

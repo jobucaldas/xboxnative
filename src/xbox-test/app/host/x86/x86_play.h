@@ -422,7 +422,13 @@ inline void play_file_call(Host::FileCall& q) {
         if(q.operation==Host::FileCall::Operation::CreateDirectoryA){SetLastError(ERROR_SUCCESS);q.succeeded=CreateDirectoryA(q.path_a.c_str(),nullptr)!=FALSE;if(!q.succeeded)failed();}
         else if(q.operation==Host::FileCall::Operation::DeleteA){SetLastError(ERROR_SUCCESS);q.succeeded=DeleteFileA(q.path_a.c_str())!=FALSE;if(!q.succeeded)failed();}
         else if(q.operation==Host::FileCall::Operation::DeleteW){std::wstring p(q.path_w.begin(),q.path_w.end());SetLastError(ERROR_SUCCESS);q.succeeded=DeleteFileW(p.c_str())!=FALSE;if(!q.succeeded)failed();}
-        else if(q.args[1]){using Fn=BOOL(WINAPI*)(LPCSTR,GET_FILEEX_INFO_LEVELS,LPVOID);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","GetFileAttributesExA");WIN32_FILE_ATTRIBUTE_DATA d{};SetLastError(ERROR_SUCCESS);q.succeeded=fn&&fn(q.path_a.c_str(),GET_FILEEX_INFO_LEVELS(q.args[0]),&d);q.data.resize(sizeof(d));memcpy(q.data.data(),&d,sizeof(d));if(!q.succeeded)failed();}
+        else if(q.args[1]){using Fn=BOOL(WINAPI*)(LPCWSTR,GET_FILEEX_INFO_LEVELS,LPVOID);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","GetFileAttributesExW");  // the file route has no GetFileAttributesExA, so widen the ACP path
+        SetLastError(ERROR_SUCCESS);
+        int need=MultiByteToWideChar(CP_ACP,0,q.path_a.c_str(),-1,nullptr,0);
+        std::wstring wide(need>0?size_t(need):0,L'\0');
+        int conv=need>0?MultiByteToWideChar(CP_ACP,0,q.path_a.c_str(),-1,wide.data(),need):0;
+        if(conv<=0){q.data.clear();q.succeeded=false;failed();break;}
+        WIN32_FILE_ATTRIBUTE_DATA d{};SetLastError(ERROR_SUCCESS);q.succeeded=fn&&fn(wide.c_str(),GET_FILEEX_INFO_LEVELS(q.args[0]),&d);q.data.resize(sizeof(d));memcpy(q.data.data(),&d,sizeof(d));if(!q.succeeded)failed();}
         else {using Fn=DWORD(WINAPI*)(LPCSTR);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","GetFileAttributesA");SetLastError(ERROR_SUCCESS);q.value=fn?fn(q.path_a.c_str()):INVALID_FILE_ATTRIBUTES;q.succeeded=q.value!=INVALID_FILE_ATTRIBUTES;if(!q.succeeded)failed();}break;}
     case Host::FileCall::Kind::Seek:{using Fn=DWORD(WINAPI*)(HANDLE,LONG,PLONG,DWORD);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","SetFilePointer");LONG high=LONG(q.args[1]);SetLastError(ERROR_SUCCESS);DWORD low=fn?fn((HANDLE)(uintptr_t)q.handle,LONG(q.args[0]),q.args[3]?&high:nullptr,q.args[2]):INVALID_SET_FILE_POINTER;q.value=low;q.args[1]=DWORD(high);q.error=GetLastError();q.succeeded=low!=INVALID_SET_FILE_POINTER||q.error==ERROR_SUCCESS;break;}
     case Host::FileCall::Kind::SeekEx:{using Fn=BOOL(WINAPI*)(HANDLE,LARGE_INTEGER,PLARGE_INTEGER,DWORD);auto fn=(Fn)kernel32_core::resolve_file("kernel32.dll","SetFilePointerEx");LARGE_INTEGER distance{},position{};distance.QuadPart=q.distance;SetLastError(ERROR_SUCCESS);q.succeeded=fn&&fn((HANDLE)(uintptr_t)q.handle,distance,q.args[0]?&position:nullptr,q.method)!=FALSE;q.error=fn?GetLastError():ERROR_PROC_NOT_FOUND;if(q.succeeded)q.position=position.QuadPart;break;}
@@ -741,6 +747,11 @@ inline void install_nls_host(Host& host) {
     };
 }
 #endif
+// GetModuleFileName(NULL) names the full path: a bare file name would leave the guest's application
+// directory (Qt's plugin and qt.conf lookups) to resolve against whatever the working directory is.
+inline std::string guest_exe_path(const std::string& app_root, const std::string& name) {
+    return app_root.empty() || name.find_first_of("\\/") != std::string::npos ? name : app_root + "\\" + name;
+}
 inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string& name, const std::string& cmdline,
                             const std::function<void(const std::string&)>& tee = nullptr,
                             const std::function<void(const PlayResult&)>& on_loaded = nullptr,
@@ -780,7 +791,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         install_nls_host(host);
 #endif
         Guest guest(mem, host, reg);
-        guest.exe_path = name;
+        guest.exe_path = guest_exe_path(host.app_root, name);
         guest.cmdline = cmdline.empty() ? name : cmdline;
         guest.dll_source = dll_source;
         guest.register_all();
@@ -840,6 +851,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         r.dbt_reason = !mem.base() ? "Memory::base()==nullptr" : dbt_requested ? "LocalState\\x86dbt.txt" : dbt_env_requested ? "X86_DBT=1" : "not-requested";
         cpu.limit = instruction_limit;
         cpu.trace_fault_context = trace_fault_context;
+        cpu.diag = host.diag;
         cpu.format_eip = [&guest, &img](uint32_t eip) {
             for (const auto& module : guest.modules) {
                 if (module.first == "__top__") continue;  // loader sentinel; the exe is also registered under its own name
@@ -895,6 +907,12 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         }
         // DllMain(DLL_PROCESS_ATTACH) for every loaded guest DLL, in load
         // order — after the thunk page and TEB/PEB exist, before the entry.
+        cpu.phase = "dllmains";
+        if (cpu.diag) {
+            char m[96];
+            snprintf(m, sizeof m, "PE32 phase=dllmains count=%zu", guest.dll_order.size());
+            cpu.diag(m);
+        }
         try { guest.run_dll_mains(cpu, 1); } catch (const Fault& f) {
             if (!cpu.exited) { record_fault(f); r.instructions = cpu.executed;
                 r.translated_blocks = cpu.translated_blocks; r.interpreted_blocks = cpu.interpreted_blocks;
@@ -904,6 +922,13 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         // process-attach callback, then its entry point.
         guest.sync_ldr();  // the attached DLLs now carry LDRP_PROCESS_ATTACH_CALLED
         if (on_loaded) on_loaded(r);
+        cpu.phase = "entry";
+        if (cpu.diag) {
+            char m[160];
+            snprintf(m, sizeof m, "PE32 phase=entry base=0x%08x entry=0x%08x imports=%u bound=%u relocs=%u",
+                     r.base, r.entry, r.imports, r.bound, r.relocations);
+            cpu.diag(m);
+        }
         try {
             if (guest.tls_images.empty()) run_entry(cpu, img);
             else {

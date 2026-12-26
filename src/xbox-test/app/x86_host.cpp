@@ -105,7 +105,8 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         if(summary.size()>480)summary.resize(480);
         log(summary.c_str());
     };
-    auto configure=[&bindings,&exe_dir](x86::Host& host) {
+    auto configure=[&bindings,&exe_dir,log](x86::Host& host) {
+        if(log)host.diag=[log](const std::string& line){log(line.c_str());};
         // UTF-8, as the guest-side path matching and utf8_to_utf16 expect; a char(c & 0xff) cast would corrupt non-ASCII directories.
         const int utf8Bytes=WideCharToMultiByte(CP_UTF8,0,exe_dir.c_str(),int(exe_dir.size()),nullptr,0,nullptr,nullptr);
         if(utf8Bytes>0){std::string root(size_t(utf8Bytes),'\0');WideCharToMultiByte(CP_UTF8,0,exe_dir.c_str(),int(exe_dir.size()),root.data(),utf8Bytes,nullptr,nullptr);host.app_root+=root;}

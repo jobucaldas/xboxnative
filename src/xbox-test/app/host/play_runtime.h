@@ -501,6 +501,7 @@ static uintptr_t exported(Module& module,const char* name,WORD ordinal) {
         if(!recursive)*pendingExportLookup=true;
     }
     auto& image=module.image;
+    if(image.ilOnlyPe32) return 0;   // PE32 headers: no native exports to read
     if(auto p=mlp::asset_export(image,name,ordinal)) return p;
     auto nt=(IMAGE_NT_HEADERS64*)(image.base+((IMAGE_DOS_HEADER*)image.base)->e_lfanew);
     auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
@@ -1660,7 +1661,7 @@ static void set_steam_provider(const std::wstring& path) { steamProvider=path; }
 // Whether a mapped image exports this name. Reads the export table only; it
 // never binds or executes anything, so it is safe before initialization.
 static bool exported_any(const wxl::Image& image,const char* name) {
-    if(!image.base || !name) return false;
+    if(!image.base || !name || image.ilOnlyPe32) return false;
     auto nt=(IMAGE_NT_HEADERS64*)(image.base+((IMAGE_DOS_HEADER*)image.base)->e_lfanew);
     auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if(!dir.Size || !image.valid(dir.VirtualAddress,dir.Size) || dir.Size<sizeof(IMAGE_EXPORT_DIRECTORY)) return false;
@@ -1836,6 +1837,7 @@ static void signedClientCode() {
 static uintptr_t signedClientImport(const char*,const char*,WORD) { return (uintptr_t)&signedClientCode; }
 static bool redirectExports(Module& client,Module& emulated) {
     auto& image=client.image;
+    if(image.ilOnlyPe32)return false;
     auto nt=(IMAGE_NT_HEADERS64*)(image.base+((IMAGE_DOS_HEADER*)image.base)->e_lfanew);
     auto dir=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
     if(!image.valid(dir.VirtualAddress,dir.Size)||dir.Size<sizeof(IMAGE_EXPORT_DIRECTORY))return false;
@@ -1886,6 +1888,8 @@ static Module* signedClientModule() {
 static bool prepare(Module& m) {
     if(m.prepared) return true;
     auto& image=m.image;
+    // IL-only PE32 data image: no TLS, no unwind table, no x86 entry to prepare.
+    if(image.ilOnlyPe32) {m.prepared=true;return true;}
     auto nt=(IMAGE_NT_HEADERS64*)(image.base+((IMAGE_DOS_HEADER*)image.base)->e_lfanew);
     auto td=nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
     if(td.Size) {
@@ -2661,6 +2665,11 @@ static uintptr_t resolve(const char* dll,const char* name,WORD ordinal) {
     // D3D12: the device entry point and the helpers a D3D12 guest imports. Every
     // other d3d12.dll export (layered device, GetBehaviorValue) falls through to
     // the system route in mlp, which loads the console's own d3d12.dll.
+    // The SDK's d3d12.lib imports the first two by ordinal (101, 102), so a guest
+    // linked against it asks for them with no name; without this it would reach
+    // the native exports and bypass the hooks below.
+    if(key=="d3d12.dll" && !name && ordinal==101) name="D3D12CreateDevice";
+    if(key=="d3d12.dll" && !name && ordinal==102) name="D3D12GetDebugInterface";
     if(key=="d3d12.dll" && name) {
         if(!strcmp(name,"D3D12CreateDevice")) {record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return (uintptr_t)&createD3D12Device;}
         if(!strcmp(name,"D3D12GetDebugInterface")) {record_gap(dll,name,ordinal,gap_summary::Outcome::routed);return (uintptr_t)&d3d12GetDebugInterface;}

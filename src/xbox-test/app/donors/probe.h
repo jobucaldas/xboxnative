@@ -24,6 +24,7 @@ static uintptr_t resolve(const char* dll,const char* name,WORD ordinal);
 inline uintptr_t exported(const char* dll,const char* name,WORD ordinal) {
     auto it=images.find(dll);if(it==images.end())return 0;
     auto& image=*it->second;
+    if(image.ilOnlyPe32)return 0;
     if(auto p=mlp::asset_export(image,name,ordinal))return p;
     // The pinned version/shcore PEs contain kernel32/advapi32 forwarders.
     auto nt=(IMAGE_NT_HEADERS64*)(image.base+((IMAGE_DOS_HEADER*)image.base)->e_lfanew);

@@ -3,7 +3,7 @@
 # build-wine-donors.sh [outdir] [--dry-run]
 # Builds the Wine "donor" PE DLLs (avrt, dinput8, hid, psapi, setupapi, shcore, version) from the pinned Wine source tarball
 # (`wine-src` in deps.pin, SHA-256 verified) with mingw-w64. Only those DLLs and the import libraries they need are built.
-# Also builds VC100/VC110/VC120 CRT and D3DX9 donors for PE32 games into <outdir>/runtime/x86/ and Wine's C++ runtime DLLs
+# Also builds VC90/VC100/VC110/VC120 CRT and D3DX9 donors for PE32 games into <outdir>/runtime/x86/ and Wine's C++ runtime DLLs
 # (msvcp140 family, concrt140) into <outdir>/runtime/: launcher Play maps them for
 # games that do not ship their own copy, as an installed VC++ redistributable serves them on Windows.
 # d3dcompiler_47 goes into <outdir>/graphics/: the HLSL compiler xgameFinal.exe statically imports (D3DCompile,
@@ -21,7 +21,7 @@ out=${out:-$root/out/wine-donors}
 DLLS=(avrt dinput8 hid psapi setupapi shcore version)
 GRAPHICS=(d3dcompiler_47)
 RUNTIME=(vcruntime140 msvcp140 msvcp140_1 msvcp140_2 msvcp140_atomic_wait msvcp140_codecvt_ids concrt140)
-RUNTIME_X86=(msvcr100 msvcp100 msvcr110 msvcp110 msvcr120 msvcp120 vcruntime140 msvcp140 concrt140 version)
+RUNTIME_X86=(msvcr100 msvcp100 msvcr90 msvcp90 msvcr110 msvcp110 msvcr120 msvcp120 vcruntime140 msvcp140 concrt140 version)
 D3DX9_X86=(d3dx9_24 d3dx9_25 d3dx9_26 d3dx9_27 d3dx9_28 d3dx9_29 d3dx9_30 d3dx9_31 d3dx9_32 d3dx9_33 d3dx9_34 d3dx9_35 d3dx9_36 d3dx9_37 d3dx9_38 d3dx9_39 d3dx9_40 d3dx9_41 d3dx9_42 d3dx9_43)
 D3DX9_DEPS_X86=(d3dcompiler_47 d3dxof ucrtbase)
 read -r _ url sha < <(grep -E '^wine-src[[:space:]]' "$root/deps.pin") || { echo "wine-src missing from deps.pin" >&2; exit 2; }
@@ -81,7 +81,7 @@ make -j"${JOBS:-$(nproc)}" "${targets[@]}" >make.log 2>&1 || { tail -30 make.log
 for d in "${DLLS[@]}"; do cp "dlls/$d/x86_64-windows/$d.dll" "$out/$d.dll"; done
 for d in "${GRAPHICS[@]}"; do cp "dlls/$d/x86_64-windows/$d.dll" "$out/graphics/$d.dll"; done
 for d in "${RUNTIME[@]}"; do cp "dlls/$d/x86_64-windows/$d.dll" "$out/runtime/$d.dll"; done
-# VC100/VC110/VC120 are built separately as i386 PE: Wine's configure output cannot
+# VC90/VC100/VC110/VC120 are built separately as i386 PE: Wine's configure output cannot
 # mix the 32-bit target into the x86_64 build tree.
 bld32=$work/build-i386; mkdir -p "$bld32"; cd "$bld32"
 [[ -f $bld32/.configured ]] || { CROSSCC=i686-w64-mingw32-gcc "$src/configure" --enable-archs=i386 \

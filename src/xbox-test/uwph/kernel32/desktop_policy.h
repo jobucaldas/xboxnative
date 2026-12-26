@@ -12,8 +12,13 @@
 //  - shell32 item ID lists: the only list issued is a special folder's path
 //    (SHGetSpecialFolderLocation); SHGetPathFromIDList reads it back and refuses
 //    every other list. SHGetMalloc is the allocator those lists are freed with.
+//    ILFree (#155) and ILCreateFromPathA (#189) are imported by ordinal.
+//  - imm32, comdlg32, winmm, gdiplus: no IME, file dialog, MCI device or GDI+ drawing exists.
+//    ImmIsUIMessageA and the file dialogs answer FALSE (cancelled), mciSendStringA an MCI
+//    error, and GdiplusStartup/Shutdown hand out a token and take it back.
 #include <windows.h>
 #include <appmodel.h>
+#include <atomic>
 #include <cstring>
 #include "../shell32/special_folder.h"
 namespace desktop_policy {
@@ -52,7 +57,48 @@ inline UINT WINAPI drag_query_file_a(HANDLE,UINT,LPSTR out,UINT size) {
 inline void* WINAPI browse_for_folder_w(void*) {return nullptr;}   // as if cancelled
 inline HRESULT WINAPI open_folder_and_select_items(const void*,UINT,const void*,DWORD) {return E_NOTIMPL;}   // no shell window to show the selection in
 inline BOOL WINAPI notify_icon_w(DWORD,void*) {SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
-inline uintptr_t resolve(const char* dll,const char* name) {
+// imm32: no IME exists and none of its messages is ever issued, so none is a UI message to forward.
+inline BOOL WINAPI imm_is_ui_message_a(HWND,UINT,WPARAM,LPARAM) {return FALSE;}
+// comdlg32: no file dialog can be shown, so every request ends as a cancelled one: FALSE, and
+// CommDlgExtendedError reports 0 (no dialog error). The OPENFILENAME is not touched.
+inline BOOL WINAPI file_name_dialog_w(void*) {return FALSE;}
+inline DWORD WINAPI comdlg_extended_error() {return 0;}
+// winmm MCI: no MCI device or driver exists. The error is MCIERR_UNSUPPORTED_FUNCTION
+// (MCIERR_BASE 256 + 18, mciapi.h; this header builds without mmsystem.h), and the return
+// string is emptied as winmm does before it runs a command.
+inline DWORD WINAPI mci_send_string_a(LPCSTR,LPSTR out,UINT size,HWND) {
+    if(out&&size)out[0]=0;
+    return 274;
+}
+// GDI+ start and stop (Wine 10 gdiplus.c): a version 1 or 2 request succeeds with a token. The
+// background thread hooks only exist when asked for, and take effect on nothing. Nothing is
+// tracked, so Shutdown accepts any token.
+struct GdiplusStartupInput {UINT32 version;void* debugCallback;BOOL suppressBackgroundThread,suppressExternalCodecs;};
+struct GdiplusStartupOutput {void* notificationHook,*notificationUnhook;};
+static_assert(sizeof(GdiplusStartupInput)==24&&sizeof(GdiplusStartupOutput)==16,"GDI+ startup structures, x64 layout");
+inline int WINAPI gdiplus_notification_hook(ULONG_PTR* token) {return token?0:2;}   // Ok, InvalidParameter
+inline void WINAPI gdiplus_notification_unhook(ULONG_PTR) {}
+inline int WINAPI gdiplus_startup(ULONG_PTR* token,const GdiplusStartupInput* input,GdiplusStartupOutput* output) {
+    if(!token||!input)return 2;                           // InvalidParameter
+    if(input->version<1||input->version>2)return 17;      // UnsupportedGdiplusVersion
+    if(input->suppressBackgroundThread) {
+        if(!output)return 2;
+        output->notificationHook=reinterpret_cast<void*>(&gdiplus_notification_hook);
+        output->notificationUnhook=reinterpret_cast<void*>(&gdiplus_notification_unhook);
+    }
+    static std::atomic<ULONG_PTR> issued{0};
+    *token=++issued;
+    return 0;                                             // Ok
+}
+inline ULONG WINAPI gdiplus_shutdown(ULONG_PTR) {return 0;}   // Wine returns 0, which native also leaves in the register
+// shell32 imports by ordinal (Wine 10 shell32.spec): #155 ILFree, #189 ILCreateFromPathA.
+inline uintptr_t resolve_shell_ordinal(WORD ordinal) {
+    if(ordinal==155)return (uintptr_t)&shell_pidl::il_free;
+    if(ordinal==189)return (uintptr_t)&shell_pidl::il_create_from_path_a;
+    return 0;
+}
+inline uintptr_t resolve(const char* dll,const char* name,WORD ordinal=0) {
+    if(dll&&!name)return !_stricmp(dll,"shell32.dll")?resolve_shell_ordinal(ordinal):0;
     if(!dll||!name)return 0;
     const bool appcore=!_stricmp(dll,"kernel.appcore.dll")||!_strnicmp(dll,"api-ms-win-appmodel-runtime-",28);
     if(appcore) {
@@ -71,6 +117,20 @@ inline uintptr_t resolve(const char* dll,const char* name) {
         if(!strcmp(name,"SHOpenFolderAndSelectItems"))return (uintptr_t)&open_folder_and_select_items;
         if(!strcmp(name,"Shell_NotifyIconW"))return (uintptr_t)&notify_icon_w;
         return shell_folder::resolvePidl(name);
+    }
+    if(!_stricmp(dll,"imm32.dll")) {
+        if(!strcmp(name,"ImmIsUIMessageA"))return (uintptr_t)&imm_is_ui_message_a;
+    }
+    if(!_stricmp(dll,"comdlg32.dll")) {
+        if(!strcmp(name,"GetOpenFileNameW")||!strcmp(name,"GetSaveFileNameW"))return (uintptr_t)&file_name_dialog_w;
+        if(!strcmp(name,"CommDlgExtendedError"))return (uintptr_t)&comdlg_extended_error;
+    }
+    if(!_stricmp(dll,"winmm.dll")) {
+        if(!strcmp(name,"mciSendStringA"))return (uintptr_t)&mci_send_string_a;
+    }
+    if(!_stricmp(dll,"gdiplus.dll")) {
+        if(!strcmp(name,"GdiplusStartup"))return (uintptr_t)&gdiplus_startup;
+        if(!strcmp(name,"GdiplusShutdown"))return (uintptr_t)&gdiplus_shutdown;
     }
     if(!_stricmp(dll,"ktmw32.dll")) {
         if(!strcmp(name,"CreateTransaction"))return (uintptr_t)&create_transaction;

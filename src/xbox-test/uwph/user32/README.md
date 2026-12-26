@@ -168,3 +168,15 @@ message-box wrappers (`MessageBoxIndirectA/W`, `MessageBoxTimeoutA/W` routing
 through `uwph_u32c_set_message_box` when registered). Run
 `tests/run-owned-routes-test.sh` on host C++ to test menu state, resource
 parsing, and placement/rect logic without Windows headers.
+
+## Keyboard layouts, `keybd_event`, `BringWindowToTop`, `GetDlgItemTextW`
+
+One fixed en-US layout exists (`GetKeyboardLayout` is `0x04090409`, name `00000409`) and it is the system
+default. `GetKeyboardLayoutList` reports it (count 1, as Wine does; a null list with room is refused with
+`ERROR_INVALID_PARAMETER`). `LoadKeyboardLayoutA` returns its handle for `00000409` only and fails with
+`ERROR_INVALID_PARAMETER` for any other name. `UnloadKeyboardLayout` always fails: `ERROR_ACCESS_DENIED` for
+the default layout, `ERROR_INVALID_KEYBOARD_HANDLE` for any other handle. `keybd_event` is one keyboard
+`SendInput` entry. `BringWindowToTop` moves a window to the front of its siblings (child windows among
+their parent's children, top-level windows among the desktop's); it does not activate the window. An
+invalid handle is `FALSE` with `ERROR_INVALID_WINDOW_HANDLE`. `GetDlgItemTextW` is the wide form of
+`GetDlgItemTextA`: a missing dialog or control clears the buffer and returns 0.

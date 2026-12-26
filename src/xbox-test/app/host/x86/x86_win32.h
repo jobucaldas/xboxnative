@@ -322,6 +322,7 @@ struct Host {
     struct GlMap { uint32_t address = 0, size = 0, buffer = 0; uintptr_t offset = 0; bool writable = false; };
     std::string out, err;                         // captured stdout/stderr bytes
     std::function<void(const std::string&)> tee;  // optional live sink
+    std::function<void(const std::string&)> diag; // optional PE32 lifecycle lines (milestones, heartbeats); not guest output
     std::string app_root;  // the app's directory in UTF-8, no trailing separator (configure() sets it from the host exe directory); empty = unknown
     std::function<NlsResponse(const NlsRequest&)> nls_call;
     std::function<void(FileCall&)> file_call;     // Play's native kernel32 file layer

@@ -340,3 +340,9 @@ EXPORTS
  EnumChildWindows=c_EnumChildWindows
  GetShellWindow=c_GetShellWindow
  DrawTextA=c_DrawTextA
+ GetKeyboardLayoutList=c_GetKeyboardLayoutList
+ LoadKeyboardLayoutA=c_LoadKeyboardLayoutA
+ UnloadKeyboardLayout=c_UnloadKeyboardLayout
+ BringWindowToTop=c_BringWindowToTop
+ GetDlgItemTextW=c_GetDlgItemTextW
+ keybd_event=c_keybd_event

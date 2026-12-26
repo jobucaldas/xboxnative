@@ -20,7 +20,7 @@ int main() {
         CHECK(is_vc110_vc120_dll(dll));
         CHECK(is_x86_runtime_dll(dll));
     }
-    CHECK(!is_x86_runtime_dll("msvcr90.dll"));
+    CHECK(!is_x86_runtime_dll("msvcr80.dll"));
     CHECK(!is_x86_runtime_dll("msvcr1000.dll"));
 
     std::vector<std::string> logged;
@@ -43,7 +43,7 @@ int main() {
     CHECK(gameCalls == 1 && runtimeCalls == 0);
     CHECK(source("msvcp100.dll") == runtimeBytes);   // runtime/x86 fallback
     CHECK(gameCalls == 2 && runtimeCalls == 1);
-    CHECK(source("msvcr90.dll").empty());            // not a donor, never read
+    CHECK(source("msvcr80.dll").empty());            // not a donor, never read
     CHECK(gameCalls == 2 && runtimeCalls == 1);
     CHECK(logged.size() == 2);
     if (logged.size() == 2) {
