@@ -186,10 +186,75 @@ static void test_seh() {
     }
 }
 
+// Faulting 66 stack writes leave ESP where it was; 66 forms with SP, the register ModRM and the
+// DBT fallback; cli through SEH with STATUS_PRIVILEGED_INSTRUCTION.
+static void test_faults_and_forms() {
+    const uint32_t base = Machine::STACK + 0x800;
+    const Bytes marker = cat({{0xC7, 0x05}, le32(Machine::DATA + 0x50), {0x42, 0x00, 0x00, 0x00}});  // mov dword [DATA+50h],42h
+    {  // 66 8F to an unmapped address: the store faults, ESP stays put
+        Machine m; m.mem.w32(base, 0x1234u);
+        m.load(cat({{0x66, 0x8F}, {0x05}, le32(0x40000)}), base);
+        Raised r = run_fault(m);
+        EXPECT(r.any && r.kind == FaultKind::AccessViolation && m.cpu.reg[ESP] == base,
+               "66 8F unmapped: kind %d esp %08x want %08x", int(r.kind), m.cpu.reg[ESP], base);
+    }
+    {  // 66 8F to a read-only page: the store faults, ESP stays put
+        Machine m; m.mem.map(0x40000, Memory::PAGE, PROT_R); m.mem.w32(base, 0x1234u);
+        m.load(cat({{0x66, 0x8F}, {0x05}, le32(0x40000)}), base);
+        Raised r = run_fault(m);
+        EXPECT(r.any && r.kind == FaultKind::AccessViolation && m.cpu.reg[ESP] == base,
+               "66 8F read-only: kind %d esp %08x want %08x", int(r.kind), m.cpu.reg[ESP], base);
+    }
+    {  // 66 50 onto a read-only stack page: the push faults, ESP stays put
+        Machine m; m.mem.map(0x40000, Memory::PAGE, PROT_R); m.cpu.reg[EAX] = 0xA1B2C3D4u;
+        m.load({0x66, 0x50}, 0x40100);
+        Raised r = run_fault(m);
+        EXPECT(r.any && r.kind == FaultKind::AccessViolation && m.cpu.reg[ESP] == 0x40100u,
+               "66 50 read-only stack: kind %d esp %08x", int(r.kind), m.cpu.reg[ESP]);
+    }
+    {  // 66 54 pushes SP as it was before the decrement
+        Machine m; m.load({0x66, 0x54}, base);
+        EXPECT(m.stopped_at(2) && m.cpu.reg[ESP] == base - 2 && m.mem.r(base - 2, 2) == (base & 0xFFFFu),
+               "66 54 push sp: esp %08x word %04x", m.cpu.reg[ESP], m.mem.r(base - 2, 2));
+    }
+    {  // 66 5C pops into SP: the popped word replaces the low half of SP
+        Machine m; m.mem.w32(base, 0x1234u);
+        m.load({0x66, 0x5C}, base);
+        EXPECT(m.stopped_at(2) && m.cpu.reg[ESP] == ((base & 0xFFFF0000u) | 0x1234u),
+               "66 5C pop sp: esp %08x", m.cpu.reg[ESP]);
+    }
+    {  // 66 8F C0 pops into AX and keeps the upper half of EAX
+        Machine m; m.cpu.reg[EAX] = 0xFFFF0000u; m.mem.w32(base, 0x5678u);
+        m.load({0x66, 0x8F, 0xC0}, base);
+        EXPECT(m.stopped_at(3) && m.cpu.reg[ESP] == base + 2 && m.cpu.reg[EAX] == 0xFFFF5678u,
+               "66 8F C0 pop ax: esp %08x eax %08x", m.cpu.reg[ESP], m.cpu.reg[EAX]);
+    }
+    {  // 66 FF F0 pushes AX and leaves EAX whole
+        Machine m; m.cpu.reg[EAX] = 0xABCD1234u;
+        m.load({0x66, 0xFF, 0xF0}, base);
+        EXPECT(m.stopped_at(3) && m.cpu.reg[ESP] == base - 2 && m.mem.r(base - 2, 2) == 0x1234u && m.cpu.reg[EAX] == 0xABCD1234u,
+               "66 FF F0 push ax: esp %08x eax %08x", m.cpu.reg[ESP], m.cpu.reg[EAX]);
+    }
+    {  // cli is privileged: caught through SEH as STATUS_PRIVILEGED_INSTRUCTION, resumed after its byte
+        Machine m; m.seh(seh_handler(0xC0000096u, 1));
+        m.load(cat({{0xFA}, marker}), Machine::TOP);
+        EXPECT(m.stopped_at(11) && m.caught() == 0xC0000096u && m.mem.r32(Machine::DATA + 0x60) == Machine::CODE
+               && m.mem.r32(Machine::DATA + 0x50) == 0x42u,
+               "cli caught: code %08x address %08x marker %08x", m.caught(), m.mem.r32(Machine::DATA + 0x60), m.mem.r32(Machine::DATA + 0x50));
+    }
+    {  // 66 FF 35 with the DBT on when the 4-GiB reservation exists; the translator must fall back to the interpreter
+        Machine m; m.cpu.dbt_enabled = m.mem.base() != nullptr;
+        m.load(cat({{0x66, 0xFF, 0x35}, le32(Machine::DATA)}), base);
+        EXPECT(m.stopped_at(7) && m.cpu.reg[ESP] == base - 2 && m.mem.r(base - 2, 2) == 0x5566u,
+               "66 FF 35 (DBT %s): esp %08x word %04x", m.cpu.dbt_enabled ? "on" : "off", m.cpu.reg[ESP], m.mem.r(base - 2, 2));
+    }
+}
+
 int main() {
     test_pushes();
     test_pops();
     test_seh();
+    test_faults_and_forms();
     if (failures) { std::printf("x86-push16-seh: %d of %d checks failed\n", failures, checks); return 1; }
     std::printf("x86-push16-seh: %d checks passed\n", checks);
     return 0;

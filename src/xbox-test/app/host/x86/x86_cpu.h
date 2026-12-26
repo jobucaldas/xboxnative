@@ -931,7 +931,10 @@ struct Cpu {
         case 0x88: case 0x89: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); wr(r, sz, getreg(modrm_reg, sz)); return; }
         case 0x8A: case 0x8B: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); setreg(modrm_reg, sz, rd(r, sz)); return; }
         case 0x8D: { Rm r = modrm(); if (r.isreg) unsupported("lea reg"); setreg(modrm_reg, n, r.ea); return; }
-        case 0x8F: { Rm r = modrm(); if (modrm_reg) unsupported("8f /n"); uint32_t v = n == 2 ? pop16() : pop(); wr(r, n, v); return; }
+        case 0x8F: { Rm r = modrm(); if (modrm_reg) unsupported("8f /n");
+            if (r.isreg) { uint32_t v = n == 2 ? pop16() : pop(); wr(r, n, v); }
+            else { uint32_t v = mem.r(reg[ESP], n); wr(r, n, v); reg[ESP] += n; }  // ESP moves only after the store
+            return; }
         case 0x90: return;  // nop / pause
         case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: { uint32_t a = getreg(0, n), b = getreg(op & 7, n); setreg(0, n, b); setreg(op & 7, n, a); return; }
         case 0x98: if (n == 4) reg[EAX] = sx(reg[EAX], 2); else setreg(0, 2, sx(reg[EAX], 1)); return;
