@@ -811,9 +811,14 @@ inline void register_k32_tail(Guest& g) {
         return dst;
     });
     reg.add("kernel32.dll", "lstrlenA", Conv::Stdcall, 1, [&g](Cpu& c) -> uint32_t {
+        // Windows answers 0 for a string it cannot read, so an unreadable byte ends the walk without a fault.
         const uint32_t p = c.arg(0);
         if (!p) return 0;
-        return uint32_t(g.str(p).size());
+        for (uint64_t n = 0; uint64_t(p) + n < 0x100000000ull; ++n) {
+            if (!g.mem.range_accessible(uint32_t(p + n), 1, PROT_R)) return 0;
+            if (g.mem.r8(uint32_t(p + n)) == 0) return uint32_t(n);
+        }
+        return 0;
     });
 
     // --- Time & timezone ---

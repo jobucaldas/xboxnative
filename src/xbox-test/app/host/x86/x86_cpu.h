@@ -415,6 +415,7 @@ struct Cpu {
         if (exited) return 0;
         if (depth >= 64) throw Fault(FaultKind::Unsupported, eip, fn, "guest callback nesting too deep");
         uint32_t saved_eip = eip, saved_esp = reg[ESP], keep[8]; memcpy(keep, reg, sizeof keep);
+        eflags &= ~uint32_t(DF);  // the ABI hands every callee DF clear; an SEH handler's CONTEXT keeps the faulting eflags
         // Guest code a host call runs (a DllMain under LoadLibrary) is not a stalled host call:
         // the watchdog stays quiet until it returns, and the dispatch loop's heartbeat covers it.
         struct GuestTime {
@@ -477,8 +478,15 @@ struct Cpu {
         unsigned walked = 0; uint32_t last_handler = 0;
         try {
             reg[ESP] = scratch;  // handler frames grow below the record/CONTEXT, never over them
-            uint32_t frame = mem.r32(fs_base);
+            // A corrupt chain stops the walk: the original fault is then reported, not a read fault from the stub.
+            const bool teb_readable = mem.range_accessible(fs_base, 12, PROT_R);
+            const uint32_t stack_base = teb_readable ? mem.r32(fs_base + 4) : 0, stack_limit = teb_readable ? mem.r32(fs_base + 8) : 0;
+            uint32_t frame = teb_readable ? mem.r32(fs_base) : 0xffffffffu, prev_frame = 0;
             for (unsigned count = 0; count != 1024 && frame != 0xffffffffu; ++count) {
+                if (frame == 0 || (frame & 3u) != 0 || (count != 0 && frame <= prev_frame)) break;
+                if (stack_base > stack_limit && (frame < stack_limit || frame > stack_base - 8)) break;
+                if (!mem.range_accessible(frame, 8, PROT_R)) break;
+                prev_frame = frame;
                 uint32_t next = mem.r32(frame), handler = mem.r32(frame + 4);
                 if (!handler) break;
                 mem.w32(dispatcher + 0, exception_eip); mem.w32(dispatcher + 12, frame);
@@ -1104,9 +1112,10 @@ struct Cpu {
             if (repeat && !reg[ECX]) break;
             if (op <= 0xA7) {  // movs copies; cmps compares and sets flags only
                 // A segment override applies to DS:ESI only; ES:EDI is fixed.
-                uint32_t a = mem.r(reg[ESI] + seg, sz), b = mem.r(reg[EDI], sz);
+                // movs never reads [EDI], so a store to a read-only page faults as a write.
+                uint32_t a = mem.r(reg[ESI] + seg, sz);
                 if (op <= 0xA5) mem.w(reg[EDI], a, sz);
-                else alu(7, a, b, sz);  // cmps: sub for flags only
+                else alu(7, a, mem.r(reg[EDI], sz), sz);  // cmps: sub for flags only
                 reg[ESI] += step; reg[EDI] += step;
             } else if (op <= 0xAB) { mem.w(reg[EDI], getreg(0, sz), sz); reg[EDI] += step; }
             else if (op <= 0xAD) { setreg(0, sz, mem.r(reg[ESI] + seg, sz)); reg[ESI] += step; }

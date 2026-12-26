@@ -955,6 +955,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
             cpu.diag = [lock, sink](const std::string& s) { std::lock_guard<std::mutex> g(*lock); sink(s); };
             watchdog.emplace(cpu.watch, cpu.diag);
         }
+        if (img.zero_exec_pages > 0 && cpu.diag) cpu.diag("PE32 warning: " + std::to_string(img.zero_exec_pages) + " all-zero 4 KiB pages in executable sections");
         cpu.format_eip = [&guest, &img](uint32_t eip) {
             for (const auto& module : guest.modules) {
                 if (module.first == "__top__") continue;  // loader sentinel; the exe is also registered under its own name
@@ -1042,7 +1043,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
             if (guest.tls_images.empty()) run_entry(cpu, img);
             else {
                 if (img.tls.present) guest.tls_callbacks_call_image(cpu, img, 1 /*DLL_PROCESS_ATTACH*/);
-                uint32_t result = cpu.call(img.entry, {PEB_ADDR});
+                uint32_t result = call_entry_point(cpu, img);
                 if (!cpu.exited) { cpu.exited = true; cpu.exit_code = result; }
             }
             r.finished = cpu.exited;

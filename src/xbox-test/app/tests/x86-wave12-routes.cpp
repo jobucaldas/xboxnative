@@ -369,7 +369,7 @@ int main() {
         o = invoke(r, "kernel32.dll", "SetDllDirectoryW", {0u});
         CHECK(o.ret == 1u);
         o = invoke(r, "kernel32.dll", "SetDllDirectoryW", {wide});
-        CHECK(o.ret == 0u && o.err == kErrCallNotImplemented);
+        CHECK(o.ret == 1u);
         o = invoke(r, "kernel32.dll", "SetDllDirectoryW", {kUnmapped});
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
         o = invoke(r, "kernel32.dll", "SetHandleInformation", {0x1234u, 1u, 0u});

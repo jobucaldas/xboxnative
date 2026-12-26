@@ -253,6 +253,7 @@ struct Guest {
     bool in_exe_image(uint32_t p) const { return p >= image_base && p - image_base < (image_size ? image_size : 0x1000000u); }
     std::map<std::string, std::string> guest_environment;
     std::map<std::string, std::string> guest_environment_names;
+    std::string dll_directory;  // SetDllDirectory: an extra DLL search directory, empty when none
     struct ResourceRef { uint32_t module=0, data=0, size=0; };
     std::map<uint32_t,ResourceRef> resource_handles;
     uint32_t resource_serial=0;
@@ -1721,6 +1722,49 @@ struct Guest {
         if (dt != reg.data.end()) return dt->second;
         return 0;
     }
+    // A DLL search directory as a lowercase '/'-separated path under the app root, or empty when it is the app root
+    // itself, lies outside it, or has an unsafe component ("..", a reserved name, a stream).
+    std::string app_relative_dir(std::string dir) const {
+        auto norm = [](std::string s) {
+            for (auto& ch : s) ch = ch == '\\' ? '/' : char(std::tolower((unsigned char)ch));
+            while (!s.empty() && s.back() == '/') s.pop_back();
+            return s;
+        };
+        dir = norm(dir);
+        const std::string root = norm(host.app_root);
+        if (dir.find(':') != std::string::npos) {
+            if (root.empty() || dir.size() <= root.size() || dir.compare(0, root.size(), root) != 0 || dir[root.size()] != '/') return {};
+            dir = dir.substr(root.size() + 1);
+        } else if (dir.empty() || dir[0] == '/') return {};
+        std::string rel;
+        for (size_t at = 0; at <= dir.size();) {
+            size_t end = dir.find('/', at); if (end == std::string::npos) end = dir.size();
+            const std::string part = dir.substr(at, end - at); at = end + 1;
+            if (part.empty() || part == ".") continue;
+            if (!is_safe_dll_component(part)) return {};
+            rel += (rel.empty() ? "" : "/") + part;
+        }
+        return rel;
+    }
+    // A bare DLL name that the app root lacks is looked up in the SetDllDirectory directory, then in each PATH entry
+    // of the guest environment, only where that directory is inside the app root. On a hit `lower` becomes the nested key.
+    std::vector<uint8_t> search_dll_dirs(std::string& lower) {
+        std::vector<std::string> dirs;
+        if (!dll_directory.empty()) dirs.push_back(dll_directory);
+        auto path = guest_environment.find("path");
+        if (path != guest_environment.end())
+            for (size_t at = 0; at <= path->second.size();) {
+                size_t end = path->second.find(';', at); if (end == std::string::npos) end = path->second.size();
+                dirs.push_back(path->second.substr(at, end - at)); at = end + 1;
+            }
+        for (const auto& dir : dirs) {
+            const std::string rel = app_relative_dir(dir);
+            if (rel.empty()) continue;
+            std::vector<uint8_t> bytes = dll_source(rel + "/" + lower);
+            if (!bytes.empty()) { lower = rel + "/" + lower; return bytes; }
+        }
+        return {};
+    }
     uint32_t load_guest_dll(Cpu* cpu, const std::string& requested, ThunkTable& table) {
         std::string lower = dll_key(requested);
         if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
@@ -1744,6 +1788,7 @@ struct Guest {
         if (os_served(lower)) return os_module_handle(lower, table);
         if (external.empty() && !dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         std::vector<uint8_t> bytes = external.empty() ? dll_source(lower) : std::move(external);
+        if (bytes.empty() && lower.find_first_of("/:") == std::string::npos) bytes = search_dll_dirs(lower);
         if (bytes.empty()) { set_last_error(126); return 0; }
         const size_t first_new = dll_order.size();  // load_dll appends the dependencies it maps past this point
         try {
@@ -1852,7 +1897,9 @@ struct Guest {
         if(host.route_trace)host.route_trace("ResolveDelayLoadedAPI module="+str(name_addr)+"!"+delayed_name);
         uint32_t module=load_guest_dll(&c,str(name_addr),c.thunks);
         if(!module)return 0;
-        return get_proc_address(module,by_ordinal?imported&0xffffu:hint_addr+2,c.thunks);
+        const uint32_t proc=get_proc_address(module,by_ordinal?imported&0xffffu:hint_addr+2,c.thunks);
+        if(proc&&mem.range_accessible(thunk,4,PROT_W))mem.w32(thunk,proc);  // later calls through the IAT slot skip the helper
+        return proc;
     }
     // Runs DllMain(DLL_PROCESS_ATTACH) for every module of `dll_order` that has
     // an entry and has not been attached yet, in load order (dependencies
@@ -3389,10 +3436,73 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "DecodePointer", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return encode_ptr(c.arg(0)); });
     reg.add("kernel32.dll", "EncodeSystemPointer", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return encode_ptr(c.arg(0)); });
     reg.add("kernel32.dll", "DecodeSystemPointer", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return encode_ptr(c.arg(0)); });
-    // FormatMessage: no message tables; a caller must handle the failure, as
-    // on Windows when no message is found.
-    reg.add("kernel32.dll", "FormatMessageA", Conv::Stdcall, 7, [this](Cpu&) -> uint32_t { set_last_error(15100); return 0; });
-    reg.add("kernel32.dll", "FormatMessageW", Conv::Stdcall, 7, [this](Cpu&) -> uint32_t { set_last_error(15100); return 0; });
+    // FormatMessage: FROM_STRING and FROM_SYSTEM only (no inserts, no message tables). Any other source is
+    // ERROR_RESOURCE_LANG_NOT_FOUND, as on Windows when no message is found.
+    auto format_message = [this](Cpu& c, bool wide) -> uint32_t {
+        const uint32_t flags = c.arg(0), source = c.arg(1), id = c.arg(2), buffer = c.arg(4), size = c.arg(5);
+        if (!buffer) { set_last_error(87); return 0; }
+        const bool allocate = (flags & 0x100u) != 0;
+        if (allocate) {
+            if (!mem.range_accessible(buffer, 4, PROT_W)) { set_last_error(87); return 0; }
+            mem.w32(buffer, 0);  // a later failure leaves the caller's pointer NULL
+        }
+        std::u16string text;
+        if (flags & 0x400u) {  // FORMAT_MESSAGE_FROM_STRING
+            bool read = false;
+            if (wide) read = castle_sys::read_wstr_checked(mem, source, text);
+            else {
+                std::string narrow;
+                read = castle_sys::read_cstr_checked(mem, source, narrow);
+                for (unsigned char ch : narrow) text.push_back(char16_t(ch));
+            }
+            if (!read) { set_last_error(87); return 0; }
+        } else if (flags & 0x1000u) {  // FORMAT_MESSAGE_FROM_SYSTEM
+            static const std::map<uint32_t, const char*> known = {
+                {0, "The operation completed successfully."}, {2, "The system cannot find the file specified."},
+                {3, "The system cannot find the path specified."}, {5, "Access is denied."},
+                {6, "The handle is invalid."}, {8, "Not enough memory resources are available to process this command."},
+                {13, "The data is invalid."}, {50, "The request is not supported."},
+                {87, "The parameter is incorrect."}, {122, "The data area passed to a system call is too small."},
+                {126, "The specified module could not be found."}, {127, "The specified procedure could not be found."},
+                {183, "Cannot create a file when that file already exists."}, {259, "No more data is available."},
+                {998, "Invalid access to memory location."}, {1400, "Invalid window handle."},
+            };
+            std::string narrow;
+            auto it = known.find(id);
+            if (it != known.end()) narrow = std::string(it->second) + "\r\n";
+            else { char unknown[40]; snprintf(unknown, sizeof unknown, "Unknown error 0x%08X.\r\n", id); narrow = unknown; }
+            for (unsigned char ch : narrow) text.push_back(char16_t(ch));
+        } else { set_last_error(15100); return 0; }
+        const uint32_t char_size = wide ? 2u : 1u, len = uint32_t(text.size()), need_chars = len + 1;
+        auto put = [&](uint32_t at) {
+            for (uint32_t i = 0; i <= len; ++i) {
+                const uint32_t ch = i < len ? uint32_t(text[i]) : 0u;
+                if (wide) mem.w(at + i * 2, ch, 2); else mem.w8(at + i, uint8_t(ch));
+            }
+        };
+        if (allocate) {
+            const uint64_t bytes = uint64_t(std::max<uint32_t>(size, need_chars)) * char_size;
+            const uint32_t ptr = bytes > 0xffffffffull ? 0u : heap.try_alloc(uint32_t(bytes));
+            if (!ptr) { set_last_error(8); return 0; }
+            put(ptr);
+            mem.w32(buffer, ptr);
+            return len;
+        }
+        if (size < need_chars) { set_last_error(122); return 0; }
+        const uint64_t bytes = uint64_t(need_chars) * char_size;
+        if (bytes > 0xffffffffull || !mem.range_accessible(buffer, uint32_t(bytes), PROT_W)) { set_last_error(998); return 0; }
+        put(buffer);
+        return len;
+    };
+    reg.add("kernel32.dll", "FormatMessageA", Conv::Stdcall, 7, [format_message](Cpu& c) -> uint32_t { return format_message(c, false); });
+    reg.add("kernel32.dll", "FormatMessageW", Conv::Stdcall, 7, [format_message](Cpu& c) -> uint32_t { return format_message(c, true); });
+    // SetDllDirectoryA records the extra directory load_guest_dll searches for a bare DLL name; NULL clears it.
+    reg.add("kernel32.dll", "SetDllDirectoryA", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
+        std::string dir;
+        if (c.arg(0) && !castle_sys::read_cstr_checked(mem, c.arg(0), dir, 32768)) { set_last_error(87); return 0; }
+        dll_directory = dir;
+        return 1;
+    });
     // BY_HANDLE_FILE_INFORMATION (52 bytes): the host answers size and times for a file handle; the attributes, volume
     // serial and file index are fixed, stable values (the file index is the guest handle, so it is per open, not per file).
     // A console handle is ERROR_INVALID_FUNCTION and an unknown one ERROR_INVALID_HANDLE, as for GetFileInformationByHandleEx.
