@@ -1534,6 +1534,10 @@ static void hot_byte_fallback_contract() {
         {0x32, 0xC4}, {0x32, 0xE0}, {0x1A, 0xC4}, {0x1A, 0xE0}, {0x86, 0xC4}, {0x86, 0xE0},  // AH..BH
         {0xF7, 0xF8},                                                  // IDIV is not translated
         {0x66, 0x0F, 0x57, 0xC0},                                      // 66-prefixed XORPD is not translated
+        {0x66, 0x32, 0xC0}, {0xF2, 0x32, 0xC0}, {0xF3, 0x32, 0xC0},  // prefixed XOR r8, r/m8
+        {0x66, 0x1A, 0xC0}, {0xF2, 0x1A, 0xC0}, {0xF3, 0x1A, 0xC0},  // prefixed SBB r8, r/m8
+        {0x66, 0x86, 0xC0}, {0xF2, 0x86, 0xC0}, {0xF3, 0x86, 0xC0},  // prefixed XCHG r/m8, r8
+        {0xF2, 0x0F, 0x57, 0xC0}, {0xF3, 0x0F, 0x57, 0xC0},          // F2/F3-prefixed XORPS
     };
     for (const auto& code : forms) {
         bool fell_back = false;
@@ -1685,7 +1689,10 @@ static void div32_fault_differential() {
     translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
     for (unsigned n = 0; n != 5000; ++n) {
         const uint32_t divisor = n % 3 == 0 ? 0u : uint32_t(rng());
-        const uint32_t high = divisor ? uint32_t(divisor + uint64_t(rng()) % (0x100000000ull - divisor)) : uint32_t(rng());
+        // n & 2 pins EDX to the divisor, the boundary where the quotient reaches 2^32 (or the divisor is zero).
+        const bool equal = (n & 2) != 0;
+        uint32_t high = divisor ? uint32_t(divisor + uint64_t(rng()) % (0x100000000ull - divisor)) : uint32_t(rng());
+        if (equal) high = divisor;
         const bool memory = n & 1;
         uint32_t regs[8];
         for (uint32_t& r : regs) r = uint32_t(rng());
@@ -1697,7 +1704,7 @@ static void div32_fault_differential() {
             for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t((DATA + 0x800) >> (8 * k)));
         } else {
             uint8_t rm = uint8_t(rng() & 7);
-            if (rm == EDX) rm = EBX;
+            if (rm == EDX && !equal) rm = EBX;  // DIV EDX is only generated as the EDX == divisor boundary
             code.push_back(uint8_t(0xC0 | (6 << 3) | rm));
             regs[rm] = divisor;
         }
@@ -1752,6 +1759,53 @@ static void randomized_xorps_differential() {
                 (unsigned long long)cases);
 }
 
+// Reads from unmapped memory fault like the interpreter: same address, no register, XMM or flag change.
+static void unmapped_read_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x554E4D52u); uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 5000; ++n) {
+        const unsigned form = n % 3;  // 0: XOR r8, m8   1: SBB r8, m8   2: XORPS xmm, m128
+        const bool absolute = (n >> 2) & 1;
+        // DATA + 3 * PAGE is past the three mapped DATA pages, so every access here is unmapped.
+        const uint32_t address = DATA + 3 * PAGE + (form == 2 ? 16 * uint32_t(rng() % (PAGE / 16)) : uint32_t(rng() % PAGE));
+        const uint8_t field = form == 2 ? uint8_t(rng() & 7) : uint8_t(rng() & 3);
+        std::vector<uint8_t> code = form == 0 ? std::vector<uint8_t>{0x32} : form == 1 ? std::vector<uint8_t>{0x1A} : std::vector<uint8_t>{0x0F, 0x57};
+        uint32_t regs[8]; uint32_t xmm[8][4];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        for (auto& row : xmm) for (uint32_t& r : row) r = uint32_t(rng());
+        if (absolute) {
+            code.push_back(uint8_t((field << 3) | 5));
+            for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(address >> (8 * k)));
+        } else {
+            regs[EBX] = address; code.push_back(uint8_t((field << 3) | 3));
+        }
+        code.push_back(0xF4);
+        const uint32_t flags = 2u | (rng() & FLAG_MASK);
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm);
+            m->cpu.eflags = flags;
+        }
+        bool translated_faulted = false, interpreted_faulted = false;
+        uint32_t translated_addr = 0, interpreted_addr = 0;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        try { translated.cpu.run(stop); } catch (const Fault& f) { translated_faulted = true; translated_addr = f.addr; }
+        try { interpreted.cpu.run(stop); } catch (const Fault& f) { interpreted_faulted = true; interpreted_addr = f.addr; }
+        if (!translated_faulted || !interpreted_faulted || translated_addr != address || interpreted_addr != address)
+            throw std::runtime_error("read from unmapped memory did not fault like the interpreter");
+        if (std::memcmp(translated.cpu.reg, regs, sizeof regs) || std::memcmp(interpreted.cpu.reg, regs, sizeof regs) ||
+            std::memcmp(translated.cpu.xmm.r, xmm, sizeof xmm) || std::memcmp(interpreted.cpu.xmm.r, xmm, sizeof xmm) ||
+            ((translated.cpu.eflags ^ flags) & FLAG_MASK) || ((interpreted.cpu.eflags ^ flags) & FLAG_MASK))
+            throw std::runtime_error("read fault from unmapped memory changed a register, an XMM register or a flag");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: XOR/SBB r8, m8 and XORPS reads from unmapped memory faulted like the interpreter with no state change (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -1798,6 +1852,7 @@ int main(int argc, char** argv) {
         randomized_div32_differential();
         div32_fault_differential();
         randomized_xorps_differential();
+        unmapped_read_fault_differential();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;
