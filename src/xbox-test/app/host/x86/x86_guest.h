@@ -1578,23 +1578,43 @@ struct Guest {
         }
         return module_key(requested);
     }
-    // The bytes of an external DLL the guest file layer can read: a validated
-    // absolute path under %TEMP%, %TMP% or %LOCALAPPDATA%, opened read-only and
-    // at most 64 MiB. Empty when the folder is not allowed, the file is absent or
-    // unreadable, or its size is out of range; the caller then falls back to the
-    // file-name lookup.
+    // The bytes of an external DLL the guest file layer can read: the validated
+    // key of an absolute path under %TEMP%, %TMP% or %LOCALAPPDATA% (so a name
+    // without an extension reads its ".dll" file, as the key does). Every folder
+    // below the allowed root (trusted, not checked) down to the leaf must exist and carry no
+    // reparse point (a junction or symbolic link refuses the read), and the leaf
+    // must be a file, not a folder. The leaf is opened read-only with
+    // FILE_FLAG_OPEN_REPARSE_POINT, at most 64 MiB. Not detected: a hard link to a
+    // file elsewhere, which needs a file-index check this layer does not make.
+    // Empty when refused, absent, unreadable or out of range; the caller then
+    // falls back to the file-name lookup.
     std::vector<uint8_t> read_external_dll(const std::string& requested) {
         constexpr uint64_t max_bytes = uint64_t(64) << 20;
         const std::string key = external_dll_key(requested);
         if (key.empty() || !host.file_call) return {};
-        bool allowed = false;
+        size_t root_len = 0;  // the shortest allowed root that holds the key: the checks below start under it
         for (const char* var : {"TEMP", "TMP", "LOCALAPPDATA"}) {
             const char* dir = std::getenv(var);
-            if (dir && external_dll_under(key, external_dir_key(dir))) allowed = true;
+            const std::string root = dir ? external_dir_key(dir) : std::string();
+            if (external_dll_under(key, root) && (root_len == 0 || root.size() < root_len)) root_len = root.size();
         }
-        if (!allowed) return {};
+        if (root_len == 0) return {};
+        std::string win = key;  // same length: only the separators change
+        for (auto& c : win) if (c == '/') c = '\\';
+        // FILE_ATTRIBUTE_REPARSE_POINT (0x400) refuses; a folder on the way is a folder (0x10), the leaf is not.
+        auto plain = [this](const std::string& path, bool folder) {
+            Host::FileCall attributes(Host::FileCall::Kind::AttributesA);
+            attributes.path_a = path;
+            if (!call_file(attributes)) return false;
+            const uint32_t bits = uint32_t(attributes.value);
+            if (bits & 0x400u) return false;
+            return ((bits & 0x10u) != 0) == folder;
+        };
+        for (size_t sep = win.find('\\', root_len + 1); sep != std::string::npos; sep = win.find('\\', sep + 1))
+            if (!plain(win.substr(0, sep), true)) return {};
+        if (!plain(win, false)) return {};
         std::u16string path;
-        for (char c : requested) path.push_back(c == '/' ? u'\\' : char16_t((unsigned char)c));
+        for (char c : win) path.push_back(char16_t((unsigned char)c));
         Host::FileCall create(Host::FileCall::Kind::CreateW);
         create.path_w = path;
         create.args[0] = 0x80000000u;  // GENERIC_READ
@@ -1635,6 +1655,8 @@ struct Guest {
     uint32_t module_by_name(const std::string& name, ThunkTable& table) {
         std::string n = dll_key(name);
         if (n.empty()) { set_last_error(126); return 0; }
+        // The running executable named by its full path answers its base outside the app root too, as load_guest_dll does.
+        if (image_base && n.find(':') != std::string::npos && n == external_dll_key(exe_path)) return image_base;
         auto it = modules.find(n);
         if (it != modules.end()) return it->second;
         auto d = dlls.find(n);

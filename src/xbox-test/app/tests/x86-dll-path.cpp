@@ -75,8 +75,9 @@ static void external_dll_checks() {
     setenv("LOCALAPPDATA", "C:\\Users\\tester\\AppData\\Local", 1);
     const std::string temp = "C:\\Users\\tester\\AppData\\Local\\Temp\\";
     const std::string ext = temp + "mrt1.tmp\\foo.dll";
-    auto wide = [](const std::string& s) { std::u16string w; for (char c : s) w.push_back(char16_t((unsigned char)c)); return w; };
+    auto wide = [](const std::string& s) { std::u16string w; for (char c : s) w.push_back(char16_t(c >= 'A' && c <= 'Z' ? c + 32 : (unsigned char)c)); return w; };  // NTFS names are case-blind; keys are lowercase
     std::map<std::u16string, std::vector<uint8_t>> disk;  // the host's files, by the path the guest passes
+    std::map<std::u16string, uint32_t> attrs;             // attributes the test sets on a path (a reparse point, a folder)
     disk[wide(ext)] = export_dll(0x30040000u, "foo.dll", "helper.dll");
     disk[wide(temp + "msvcr100.dll")] = export_dll(0x30090000u, "msvcr100.dll", "");
     disk[wide("C:\\Windows\\System32\\bar.dll")] = export_dll(0x30070000u, "bar.dll", "");
@@ -94,8 +95,10 @@ static void external_dll_checks() {
     host.file_call = [&](Host::FileCall& q) {
         q.succeeded = false; q.error = 2;
         if (q.kind == Host::FileCall::Kind::CreateW) {
-            opened.push_back(q.path_w);
-            auto file = disk.find(q.path_w);
+            std::u16string p = q.path_w;  // NTFS names are case-blind, as wide() treats them
+            for (auto& c : p) if (c >= u'A' && c <= u'Z') c = char16_t(c + 32);
+            opened.push_back(p);
+            auto file = disk.find(p);
             if (file == disk.end()) return;
             handles.push_back(file->second);
             q.value = handles.size(); q.succeeded = true;
@@ -106,6 +109,14 @@ static void external_dll_checks() {
             const auto& bytes = handles.at(q.handle - 1);
             const size_t n = std::min<size_t>(q.args[0], bytes.size());
             q.data.assign(bytes.begin(), bytes.begin() + n); q.args[1] = uint32_t(n); q.succeeded = true;
+        } else if (q.kind == Host::FileCall::Kind::AttributesA) {
+            const std::u16string p = wide(q.path_a);
+            bool parent = false;  // a folder holding files on disk
+            for (const auto& d : disk) parent = parent || (d.first.size() > p.size() && d.first.compare(0, p.size(), p) == 0 && d.first[p.size()] == u'\\');
+            auto set = attrs.find(p);
+            if (set != attrs.end()) { q.value = set->second; q.succeeded = true; }
+            else if (disk.count(p)) { q.value = 0x20; q.succeeded = true; }  // FILE_ATTRIBUTE_ARCHIVE: a file
+            else if (parent) { q.value = 0x10; q.succeeded = true; }        // FILE_ATTRIBUTE_DIRECTORY
         } else if (q.kind == Host::FileCall::Kind::Close) q.succeeded = true;
     };
     Memory mem; mem.map(0x1000, 0x30000, PROT_R | PROT_W);
@@ -157,10 +168,34 @@ static void external_dll_checks() {
 
     // 5. A missing file in an allowed folder, or a file outside the allowed folders, falls back to dll_source by file name.
     CHECK(guest.load_guest_dll(&cpu, temp + "missing\\baz.dll", table) == 0x30080000u);
-    CHECK(opened_path(temp + "missing\\baz.dll") && asked.back() == "baz.dll");
+    CHECK(!opened_path(temp + "missing\\baz.dll") && asked.back() == "baz.dll");  // no such folder: refused before any open
     const uint32_t outside = guest.load_guest_dll(&cpu, "C:\\Windows\\System32\\bar.dll", table);
     CHECK(outside == 0x30060000u && !opened_path("C:\\Windows\\System32\\bar.dll"));
     CHECK(guest.module_by_name("bar.dll", table) == outside);
+
+    // 6. An extensionless external path reads the ".dll" file of that name, not the app root's same-named DLL.
+    disk[wide(temp + "mrt2\\foo.dll")] = export_dll(0x300B0000u, "foo.dll", "");
+    sources["foo.dll"] = export_dll(0x300C0000u, "foo.dll", "");  // the app root's copy: reached only by a fallback
+    const uint32_t extensionless = guest.load_guest_dll(&cpu, temp + "mrt2\\foo", table);
+    CHECK(extensionless == 0x300B0000u && guest.dlls.count("c:/users/tester/appdata/local/temp/mrt2/foo.dll") == 1);
+    CHECK(std::find(asked.begin(), asked.end(), "foo.dll") == asked.end());
+
+    // 7. A reparse point on the way to the file or on the file itself, and a folder at the leaf, refuse the read: nothing opens.
+    disk[wide(temp + "junction\\jn.dll")] = export_dll(0x300D0000u, "jn.dll", "");
+    attrs[wide(temp + "junction")] = 0x410u;     // a folder that is a reparse point (0x400 | 0x10)
+    disk[wide(temp + "linked.dll")] = export_dll(0x300E0000u, "linked.dll", "");
+    attrs[wide(temp + "linked.dll")] = 0x420u;   // a file that is a reparse point (symbolic link)
+    attrs[wide(temp + "folder.dll")] = 0x10u;    // a folder named like a DLL
+    for (const char* refused_path : {"junction\\jn.dll", "linked.dll", "folder.dll"})
+        CHECK(guest.load_guest_dll(&cpu, temp + refused_path, table) == 0 && guest.last_error() == 126);
+    CHECK(!opened_path(temp + "junction\\jn.dll") && !opened_path(temp + "linked.dll") && !opened_path(temp + "folder.dll"));
+    CHECK(guest.dlls.count("jn.dll") == 0 && guest.dlls.count("linked.dll") == 0);
+
+    // 8. The main image's own full path answers its base outside the app root, by GetModuleHandle and LoadLibrary alike.
+    guest.image_base = 0x400000u;
+    guest.exe_path = "D:\\Tools\\main.exe";
+    CHECK(guest.module_by_name("D:\\Tools\\main.exe", table) == 0x400000u);
+    CHECK(guest.load_guest_dll(&cpu, "d:/tools/MAIN.EXE", table) == 0x400000u);
 }
 
 int main() {
