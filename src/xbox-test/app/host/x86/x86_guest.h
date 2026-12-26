@@ -350,7 +350,7 @@ struct Guest {
     std::map<int32_t, uint32_t> std_handles{{-10, Host::H_STDIN}, {-11, Host::H_STDOUT}, {-12, Host::H_STDERR}};
     std::map<uint32_t, uint64_t> find_handles;         // guest search handle -> native find HANDLE
     std::map<uint32_t, std::pair<uint32_t, uint32_t>> com_apartments; // guest thread id -> model, init count
-    struct GdiObject { uint32_t kind=0, width=0, height=0, bits=0, bpp=0, color=0; bool top_down=true, stock=false; uint32_t pitch=0;
+    struct GdiObject { uint32_t kind=0, width=0, height=0, bits=0, bpp=0, color=0; bool top_down=true, stock=false; uint32_t pitch=0, masks[3]{0x7c00u,0x03e0u,0x001fu};  // 16bpp BI_BITFIELDS masks (555 unless a DIB says otherwise)
         // Fonts (kind 3) keep the logical LOGFONT fields verbatim; width/height hold the rasterizer cell size.
         int32_t lf_height=0, lf_width=0, escapement=0, orientation=0; uint32_t weight=0, charset=0, out_precision=0, clip_precision=0, quality=0, pitch_family=0;
         bool italic=false, underline=false, strikeout=false; std::u16string face{}; };
@@ -1998,14 +1998,25 @@ inline void Guest::register_all() {
         uint32_t info=c.arg(1); if(!info||c.arg(2)>1||c.arg(4)){set_last_error(c.arg(4)?50:87);return 0;}
         uint32_t w=c.mem.r32(info+4), raw_h=c.mem.r32(info+8), planes=c.mem.r(info+12,2), bpp=c.mem.r(info+14,2), compression=c.mem.r32(info+16);
         int32_t signed_h=int32_t(raw_h);if(!planes||(compression!=0&&compression!=3)||!(bpp==1||bpp==4||bpp==8||bpp==16||bpp==24||bpp==32)){set_last_error(87);return 0;}
-        if (compression==3 && (bpp!=32 || c.mem.r32(info+40)!=0x00ff0000u || c.mem.r32(info+44)!=0x0000ff00u || c.mem.r32(info+48)!=0x000000ffu)) { set_last_error(87); return 0; }
-        // <=8bpp: the color table follows the header, biClrUsed entries (0 means 1 << bpp). DIB_PAL_COLORS
-        // entries are 16-bit palette indices. The table must lie in readable guest memory.
+        // BI_BITFIELDS: 32bpp takes the 888 masks; 16bpp takes its own, each contiguous, within 16 bits and
+        // disjoint, as parse_dib checks them. The masks are stored on the object after it is made.
+        uint32_t masks[3]={0, 0, 0};
+        if (compression==3) {
+            for (uint32_t k=0;k<3;++k) masks[k]=c.mem.r32(info+40+4*k);
+            auto contiguous=[](uint32_t m)->bool { if(!m) return false; while(!(m&1u)) m>>=1; return (m&(m+1u))==0; };
+            const bool valid = bpp==32 ? (masks[0]==0x00ff0000u && masks[1]==0x0000ff00u && masks[2]==0x000000ffu)
+                : (bpp==16 && !((masks[0]|masks[1]|masks[2])&~0xffffu) && contiguous(masks[0]) && contiguous(masks[1]) && contiguous(masks[2]) &&
+                   !(masks[0]&masks[1]) && !(masks[0]&masks[2]) && !(masks[1]&masks[2]));
+            if (!valid) { set_last_error(87); return 0; }
+        }
+        // <=8bpp: the color table follows the header. biClrUsed above 1 << bpp is clamped to it, as Wine 11 does;
+        // 0 also means 1 << bpp. DIB_PAL_COLORS entries are 16-bit palette indices. The table must be readable.
         if (bpp <= 8) {
-            const uint32_t header_size = c.mem.r32(info), used = c.mem.r32(info+32), entries = used ? used : 1u << bpp, entry_size = c.arg(2) ? 2u : 4u;
-            if (header_size < 40 || used > (1u << bpp) || uint64_t(info) + header_size + uint64_t(entries) * entry_size > 0x100000000ull || !c.mem.range_accessible(info+header_size, entries*entry_size, PROT_R)) { set_last_error(87); return 0; }
+            const uint32_t header_size = c.mem.r32(info), max_entries = 1u << bpp, used = c.mem.r32(info+32), entries = used && used < max_entries ? used : max_entries, entry_size = c.arg(2) ? 2u : 4u;
+            if (header_size < 40 || uint64_t(info) + header_size + uint64_t(entries) * entry_size > 0x100000000ull || !c.mem.range_accessible(info+header_size, entries*entry_size, PROT_R)) { set_last_error(87); return 0; }
         }
         uint32_t h=make_bitmap(w,uint32_t(signed_h<0?-int64_t(signed_h):signed_h),bpp,signed_h<0);
+        if (h && compression==3) for (uint32_t k=0;k<3;++k) gdi_objects[h].masks[k]=masks[k];
         if(h&&c.arg(3)) c.mem.w32(c.arg(3),gdi_objects[h].bits);
         return h;
     });
@@ -2053,10 +2064,15 @@ inline void Guest::register_all() {
         if (i==gdi_objects.end() || i->second.kind!=1 || !info || c.arg(6)>1 || start>i->second.height) { set_last_error(87); return 0; }
         auto& o=i->second; if (start+lines>o.height) lines=o.height-start;
         uint32_t requested_bpp=c.mem.r(info+14,2), requested_compression=c.mem.r32(info+16);
-        const bool bitfields=!requested_bpp||requested_compression==3;  // a requery of BI_BITFIELDS keeps the masks
+        // biBitCount 0 asks for the object's own format: 16 and 32bpp report BI_BITFIELDS, the rest BI_RGB.
+        // An explicit BI_BITFIELDS requery keeps the masks.
+        const bool bitfields=requested_bpp ? requested_compression==3 : (o.bpp==16||o.bpp==32);
         c.mem.w32(info+4,o.width); c.mem.w32(info+8,o.top_down?-int32_t(o.height):int32_t(o.height)); c.mem.w(info+12,1,2); c.mem.w(info+14,uint16_t(requested_bpp?requested_bpp:o.bpp),2); c.mem.w32(info+16,bitfields?3:0);
         if (!bits || !lines) {
-            if (bitfields && o.bpp==32) { c.mem.w32(info+40,0x00ff0000); c.mem.w32(info+44,0x0000ff00); c.mem.w32(info+48,0x000000ff); }
+            if (bitfields && (o.bpp==16||o.bpp==32)) {  // 32bpp is always 888; 16bpp reports the object's masks
+                const uint32_t fixed32[3]={0x00ff0000u,0x0000ff00u,0x000000ffu};
+                for (uint32_t k=0;k<3;++k) c.mem.w32(info+40+4*k, o.bpp==16 ? o.masks[k] : fixed32[k]);
+            }
             return lines;
         }
         if (o.bpp!=32 || requested_bpp!=32) { set_last_error(87); return 0; }

@@ -121,12 +121,14 @@ struct Cpu {
     struct DiagBudget { unsigned left = 64; bool noted = false; };
     DiagBudget debug_text_budget, exception_budget;
     bool diag_enabled() const { return trace_fault_context && diag; }
-    void diag_budgeted(DiagBudget& budget, const std::string& line) {
-        if (!diag_enabled()) return;
-        if (budget.left) { --budget.left; diag(line); return; }
+    // True when one more line of this category may be emitted. Past the budget, the first refusal says so once.
+    bool diag_admit(DiagBudget& budget) {
+        if (!diag_enabled()) return false;
+        if (budget.left) { --budget.left; return true; }
         if (!budget.noted) { budget.noted = true; diag("PE32 diagnostics: further lines of this kind suppressed (rate limit)"); }
+        return false;
     }
-    // Guest debug text as one trace-safe line: printable ASCII kept, other units escaped as \xNN or
+    // Guest debug text as one trace-safe line: printable ASCII kept, backslash and other units escaped as \xNN or
     // \uNNNN, at most 512 units then "...". Unreadable memory reads as <unreadable>; never faults.
     std::string debug_text(uint32_t p, bool wide) {
         const uint32_t unit = wide ? 2u : 1u;
@@ -136,7 +138,7 @@ struct Cpu {
                 if (uint64_t(p) + uint64_t(i + 1) * unit > 0x100000000ull) break;  // stop at the top of the address space
                 const uint32_t u = wide ? mem.r(p + 2 * i, 2) : mem.r8(p + i);
                 if (!u) return out;
-                if (u >= 0x20 && u < 0x7f) { out.push_back(char(u)); continue; }
+                if (u >= 0x20 && u < 0x7f && u != '\\') { out.push_back(char(u)); continue; }
                 char e[12];
                 if (u <= 0xff) snprintf(e, sizeof e, "\\x%02x", u); else snprintf(e, sizeof e, "\\u%04x", u);
                 out += e;
@@ -146,8 +148,8 @@ struct Cpu {
         return out;
     }
     void trace_debug_string(uint32_t p, bool wide) {
-        if (!diag_enabled() || !p) return;
-        diag_budgeted(debug_text_budget, std::string(wide ? "PE32 OutputDebugStringW: " : "PE32 OutputDebugStringA: ") + debug_text(p, wide));
+        if (!p || !diag_admit(debug_text_budget)) return;  // budget first: a suppressed call reads no guest memory
+        diag(std::string(wide ? "PE32 OutputDebugStringW: " : "PE32 OutputDebugStringA: ") + debug_text(p, wide));
     }
     // Only this process exists, so every accepted handle is the calling process. The exit line is
     // unbudgeted: the process ends with it.
@@ -157,13 +159,13 @@ struct Cpu {
     }
     // First-chance: the exception before any handler runs. Access violations add the access and address.
     void trace_first_chance(uint32_t code, uint32_t exception_eip, uint32_t nparams, const uint32_t* params) {
-        if (!diag_enabled()) return;
+        if (!diag_admit(exception_budget)) return;
         char b[200];
         if (code == 0xC0000005u && nparams >= 2)
             snprintf(b, sizeof b, "PE32 first-chance exception code=0x%08X eip=0x%08X access=%s address=0x%08X", code, exception_eip, params[0] ? "write" : "read", params[1]);
         else
             snprintf(b, sizeof b, "PE32 first-chance exception code=0x%08X eip=0x%08X", code, exception_eip);
-        diag_budgeted(exception_budget, b);
+        diag(b);
     }
     // int 0x29 is the __fastfail trap, its code in ECX. The interpreter stops there, so the line is unbudgeted.
     void trace_int_vector() {

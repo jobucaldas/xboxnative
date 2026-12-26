@@ -24,6 +24,16 @@ size_t count_prefix(const std::vector<std::string>& lines, const std::string& pr
     for (const auto& line : lines) if (line.compare(0, prefix.size(), prefix) == 0) ++n;
     return n;
 }
+size_t count_containing(const std::vector<std::string>& lines, const std::string& needle) {
+    size_t n = 0;
+    for (const auto& line : lines) if (line.find(needle) != std::string::npos) ++n;
+    return n;
+}
+size_t count_exact(const std::vector<std::string>& lines, const std::string& text) {
+    size_t n = 0;
+    for (const auto& line : lines) if (line == text) ++n;
+    return n;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -43,7 +53,7 @@ int main(int argc, char** argv) {
 
     if (mode == "dib" || mode == "quiet") {
         check(result.finished && result.exit_code == 0, "DIB fixture finished with exit 0");
-        check(out.find("checks=23 fails=0") != std::string::npos,
+        check(out.find("checks=28 fails=0") != std::string::npos,
               "CreateDIBSection depth, stride, color table, rejection and cap checks all pass");
         check(out.find("FAIL ") == std::string::npos, "no guest check reported FAIL");
     }
@@ -51,6 +61,11 @@ int main(int argc, char** argv) {
         check(has(diag, "PE32 OutputDebugStringA: dbg\\x01tab\\x09end\\x0a"), "ANSI debug text escapes control characters");
         check(has(diag, "PE32 OutputDebugStringW: wide\\x7f\\xe9\\u3042"), "wide debug text escapes non-ASCII units");
         check(has(diag, "PE32 OutputDebugStringA: " + std::string(512, 'A') + "..."), "debug text stops at 512 units with an ellipsis");
+        check(has(diag, "PE32 OutputDebugStringA: a\\x5cb"), "backslash is escaped as \\x5c");
+        check(has(diag, "PE32 OutputDebugStringA: <unreadable>") && has(diag, "PE32 OutputDebugStringW: <unreadable>"),
+              "unmapped ANSI and wide pointers trace as <unreadable> without faulting");
+        check(count_containing(diag, "<unreadable>") == 2, "the unreadable call past the budget traces nothing");
+        check(count_exact(diag, "PE32 OutputDebugStringA: ") == 0, "a NULL pointer traces nothing");
         check(count_prefix(diag, "PE32 OutputDebugString") == 64, "debug text lines stop at the 64-line budget");
         check(count_prefix(diag, "PE32 diagnostics: further lines") == 1, "exactly one suppression note after the budget");
         check(has(diag, "PE32 first-chance exception code=0xE0000001 eip=0x"), "RaiseException logged first-chance before its filter resumed");

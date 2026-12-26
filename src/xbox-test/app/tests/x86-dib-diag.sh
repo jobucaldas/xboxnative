@@ -51,6 +51,7 @@ IMP void* WINAPI CreateDIBSection(void*, const void*, u32, void**, void*, u32);
 IMP int WINAPI GetObjectA(void*, int, void*);
 IMP int WINAPI GetDIBits(void*, void*, u32, u32, void*, void*, u32);
 IMP int WINAPI DeleteObject(void*);
+IMP void* WINAPI CreatePatternBrush(void*);
 
 #if MODE == 0
 typedef struct { u32 size; i32 width, height; u16 planes, bpp; u32 compression, image_size; i32 xppm, yppm; u32 clr_used, clr_important; } hdr_t;
@@ -80,7 +81,9 @@ static void good(const char* tag, void* dc, i32 w, i32 h, u32 bpp, u32 usage, u3
     if (ok) { volatile u8* last = (volatile u8*)bits + stride * (u32)abs_h - 1; *last = 0x5a; }
     zero(&q, sizeof q); q.h.size = 40;
     GetDIBits(dc, hb, 0, 0, 0, &q, 0);
-    ok = ok && q.h.height == h && q.h.bpp == (u16)bpp;
+    ok = ok && q.h.height == h && q.h.bpp == (u16)bpp && q.h.compression == ((bpp == 16 || bpp == 32) ? 3u : 0u);
+    if (bpp == 32) ok = ok && q.masks[0] == 0x00ff0000u && q.masks[1] == 0x0000ff00u && q.masks[2] == 0x000000ffu;
+    if (bpp == 16) ok = ok && q.masks[0] == 0x7c00u && q.masks[1] == 0x03e0u && q.masks[2] == 0x001fu;
     if (hb) DeleteObject(hb);
     check(ok, tag);
 }
@@ -101,13 +104,48 @@ static void dib_checks(void) {
     bitmap_t bm; zero(&bm, sizeof bm);
     check(cb && GetObjectA(cb, sizeof bm, &bm) == (int)sizeof bm && bm.width_bytes == 12 && bm.bpp == 32,
           "CreateCompatibleBitmap keeps 32bpp with 12-byte rows");
+    void* brush = cb ? CreatePatternBrush(cb) : 0;
+    check(brush != 0, "CreatePatternBrush accepts a 32bpp bitmap");
+    if (brush) DeleteObject(brush);
     if (cb) DeleteObject(cb);
+    {
+        info_t in; void* bits = 0;
+        zero(&in, sizeof in); in.h.size = 40; in.h.width = 3; in.h.height = 2; in.h.planes = 1; in.h.bpp = 8;
+        void* d8 = CreateDIBSection(dc, &in, 0, &bits, 0, 0);
+        void* p8 = d8 ? CreatePatternBrush(d8) : 0;
+        u32 err = GetLastError();
+        if (p8) DeleteObject(p8);
+        if (d8) DeleteObject(d8);
+        check(d8 && !p8 && err == 120, "CreatePatternBrush fails cleanly on an 8bpp DIB");
+    }
+    {
+        info_t in; bitmap_t bm; query_t q; void* bits = 0;
+        zero(&in, sizeof in); in.h.size = 40; in.h.width = 3; in.h.height = -2; in.h.planes = 1; in.h.bpp = 16; in.h.compression = 3;
+        in.colors[0] = 0xf800u; in.colors[1] = 0x07e0u; in.colors[2] = 0x001fu;
+        void* hb = CreateDIBSection(dc, &in, 0, &bits, 0, 0);
+        zero(&bm, sizeof bm); zero(&q, sizeof q); q.h.size = 40;
+        int ok = hb && bits && GetObjectA(hb, sizeof bm, &bm) == (int)sizeof bm && bm.width_bytes == 8 && bm.bpp == 16;
+        if (ok) { GetDIBits(dc, hb, 0, 0, 0, &q, 0); ok = q.h.compression == 3 && q.masks[0] == 0xf800u && q.masks[1] == 0x07e0u && q.masks[2] == 0x001fu; }
+        if (hb) DeleteObject(hb);
+        check(ok, "16bpp BI_BITFIELDS keeps its 565 masks and reports them on query");
+    }
+    {
+        info_t in; void* bits = 0;
+        zero(&in, sizeof in); in.h.size = 40; in.h.width = 3; in.h.height = 2; in.h.planes = 1; in.h.bpp = 16; in.h.compression = 3;
+        in.colors[0] = 0xf800u; in.colors[1] = 0x0800u; in.colors[2] = 0x001fu;
+        void* hb = CreateDIBSection(dc, &in, 0, &bits, 0, 0);
+        u32 err = GetLastError();
+        if (hb) DeleteObject(hb);
+        check(!hb && err == 87, "16bpp BI_BITFIELDS with overlapping masks rejected");
+    }
     good("1bpp top-down 5x3, stride 4", dc, 5, -3, 1, 0, 0, 4);
     good("1bpp bottom-up 33x2 rounds to 8 bytes", dc, 33, 2, 1, 0, 0, 8);
     good("4bpp bottom-up 9x2, stride 8", dc, 9, 2, 4, 0, 0, 8);
     good("8bpp bottom-up 7x4, stride 8, 256-entry table", dc, 7, 4, 8, 0, 0, 8);
     good("8bpp biClrUsed 4 entries, stride 4", dc, 3, -2, 8, 0, 4, 4);
     good("8bpp DIB_PAL_COLORS, stride 4", dc, 3, -2, 8, 1, 0, 4);
+    good("4bpp biClrUsed 17 clamps to 16, stride 8", dc, 9, 2, 4, 0, 17, 8);
+    good("8bpp biClrUsed 257 clamps to 256, stride 4", dc, 3, -2, 8, 0, 257, 4);
     good("16bpp top-down 3x2, stride 8", dc, 3, -2, 16, 0, 0, 8);
     good("16bpp bottom-up 5x2, stride 12", dc, 5, 2, 16, 0, 0, 12);
     good("24bpp bottom-up 5x2, stride 16", dc, 5, 2, 24, 0, 0, 16);
@@ -121,7 +159,6 @@ static void dib_checks(void) {
     bad("negative width rejected", dc, -4, 4, 8, 0, 0, 40);
     bad("INT_MIN height rejected", dc, 4, (i32)0x80000000u, 32, 0, 0, 40);
     bad("16384x16384 at 32bpp over the size cap", dc, 16384, 16384, 32, 0, 0, 40);
-    bad("8bpp biClrUsed 257 over 1 << bpp rejected", dc, 3, 2, 8, 0, 257, 40);
     bad("usage 2 rejected", dc, 3, 2, 8, 2, 0, 40);
     bad("8bpp header under 40 bytes rejected", dc, 3, 2, 8, 0, 0, 12);
 }
@@ -129,13 +166,19 @@ static void dib_checks(void) {
 static long WINAPI keep_going(void* p) { (void)p; return -1; }  /* EXCEPTION_CONTINUE_EXECUTION */
 static void debug_text(void) {
     static const char ansi[] = "dbg\x01tab\tend\n";
+    static const char slash[] = "a\\b";
     static const u16 wide[] = {'w', 'i', 'd', 'e', 0x7f, 0xe9, 0x3042, 0};
     static char longtext[601];
     OutputDebugStringA(ansi);
     OutputDebugStringW(wide);
     fill(longtext, 'A', 600);
     OutputDebugStringA(longtext);
+    OutputDebugStringA(slash);
+    OutputDebugStringA(0);                      /* NULL: traces nothing */
+    OutputDebugStringA((const char*)0x10);      /* unmapped: <unreadable>, no fault */
+    OutputDebugStringW((const u16*)0x10);
     for (u32 i = 0; i < 100; ++i) OutputDebugStringA("spam");
+    OutputDebugStringA((const char*)0x10);      /* past the budget: suppressed before any read */
 }
 
 void __attribute__((stdcall)) fixture_start(void) {
