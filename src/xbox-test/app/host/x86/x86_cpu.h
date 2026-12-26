@@ -601,7 +601,7 @@ struct Cpu {
                                 opcode == 0x8F || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xC9 || opcode == 0xE8 ||
                                 (opcode == 0xFF && (((bytes[pc + 1] >> 3) & 7) == 2 || ((bytes[pc + 1] >> 3) & 7) == 6)))
                                 needs_prot = true;
-                            if (memory && memory_write) needs_generation = true;
+                            if ((memory && memory_write) || (opcode == 0xFF && ((bytes[pc + 1] >> 3) & 7) == 2)) needs_generation = true;  // CALL r/m32 stores its return address
                             if (memory && absolute_memory) may_fault = true;
                             if (memory && absolute_memory) {
                                 uint8_t need = memory_write ? PROT_W : PROT_R;
@@ -623,7 +623,8 @@ struct Cpu {
                             }
                             starts.emplace_back(pc, opcode);
                             pc += len;
-                            if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
+                            if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB ||
+                                (opcode == 0xFF && (((bytes[pc - len + 1] >> 3) & 7) == 2 || ((bytes[pc - len + 1] >> 3) & 7) == 4))) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
                         uint32_t code_first_page = eip >> 12, code_last_page = uint32_t((uint64_t(eip) + pc - 1) >> 12);

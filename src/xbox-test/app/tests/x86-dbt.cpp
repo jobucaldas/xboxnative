@@ -968,13 +968,13 @@ static void unsupported_entry_tracks_straddled_page() {
     m.memory.map(CODE + PAGE, PAGE, PROT_R | PROT_W);
     m.cpu.dbt_enabled = true;
     const uint32_t at = CODE + PAGE - 1;
-    patch_code(m, at, {0x66}); patch_code(m, CODE + PAGE, {0x90, 0xF4});
+    patch_code(m, at, {0x66}); patch_code(m, CODE + PAGE, {0x98, 0xF4});  // 66 98 is CBW, which the DBT leaves to the interpreter
     run_from(m, at, CODE + PAGE + 1);
-    if (!m.cpu.dbt_unsupported.count(at)) throw std::runtime_error("straddling 66 90 was not cached as unsupported");
+    if (!m.cpu.dbt_unsupported.count(at)) throw std::runtime_error("straddling 66 98 was not cached as unsupported");
     m.cpu.invalidate_dbt_range(CODE + PAGE, 1);
     if (m.cpu.dbt_unsupported.count(at)) throw std::runtime_error("invalidating the second page kept the entry");
     run_from(m, at, CODE + PAGE + 1);
-    if (!m.cpu.dbt_unsupported.count(at)) throw std::runtime_error("straddling 66 90 was not re-cached");
+    if (!m.cpu.dbt_unsupported.count(at)) throw std::runtime_error("straddling 66 98 was not re-cached");
     patch_code(m, CODE + PAGE, {0x0F, 0x6E, 0xC0, 0xF4});
     const uint64_t before = m.cpu.translated_blocks;
     m.cpu.reg[EAX] = 0x1234;
@@ -2318,6 +2318,267 @@ static void word_and_fs_fallback_contract() {
     std::printf("X86-DBT PASS: FS:, GS:, LOCK, stacked-prefix and unsupported 66 forms fell back (%zu forms), and the fallback key names the real opcode\n", forms.size());
 }
 
+// Sweep #9: JMP/CALL r/m32 (register, memory and ESP-relative targets), 66 90, 0F 1F /0, CDQ, TEST AL imm8, OR/ADD r8 r/m8,
+// MUL r/m32, MOVQ m64 xmm and MOVDQU against the interpreter with random incoming flags (AF included), 5000 cases per form.
+static void randomized_sweep9_differential() {
+    std::mt19937 rng(0x53393044u); uint8_t data[3 * PAGE];
+    enum : unsigned { JMP_REG, JMP_MEM, CALL_REG, CALL_MEM, CALL_ESP, NOP66, NOP0F_REG, NOP0F_MEM, CDQ, TEST_AL, OR8, ADD8,
+                      MUL_REG, MUL_MEM, MOVQ, MOVDQU_REG, MOVDQU_MEM, FORMS };
+    uint64_t cases[FORMS] = {};
+    for (unsigned form = 0; form != FORMS; ++form) {
+        for (unsigned n = 0; n != 5000; ++n) {
+            uint32_t regs[8], xmm[8][4];
+            for (uint32_t& r : regs) r = (rng() & 1) ? edge_value(rng) : uint32_t(rng());
+            for (auto& row : xmm) for (uint32_t& r : row) r = uint32_t(rng());
+            for (uint8_t& b : data) b = uint8_t(rng());
+            regs[ESP] = DATA + PAGE + 0x100 + 4 * uint32_t(rng() % 0x100);  // the stack and [esp+disp] stay inside page 1
+            std::vector<uint8_t> code; bool vector_form = false;
+            auto reg_form = [&](uint8_t field, unsigned rm_mask) { code.push_back(uint8_t(0xC0 | (field << 3) | (rng() & rm_mask))); };
+            auto mem_form = [&](uint8_t field) { const auto tail = address_bytes(rng, field, regs); code.insert(code.end(), tail.begin(), tail.end()); };
+            switch (form) {
+            case JMP_REG: code = {0xFF}; reg_form(4, 7); break;
+            case JMP_MEM: code = {0xFF}; mem_form(4); break;
+            case CALL_REG: code = {0xFF}; reg_form(2, 7); break;
+            case CALL_MEM: code = {0xFF}; mem_form(2); break;
+            case CALL_ESP:  // [esp], [esp+disp8], [esp+disp32] and [esp-4], the slot the call overwrites: the target is read before ESP moves
+                switch (rng() % 4) {
+                case 0: code = {0xFF, 0x14, 0x24}; break;
+                case 1: code = {0xFF, 0x54, 0x24, uint8_t(rng())}; break;
+                case 2: code = {0xFF, 0x94, 0x24}; append32(code, uint32_t(int32_t(rng() % 0x300) - 0x100)); break;
+                default: code = {0xFF, 0x54, 0x24, 0xFC}; break;
+                }
+                break;
+            case NOP66: code = {0x66, 0x90}; break;
+            case NOP0F_REG: code = {0x0F, 0x1F}; reg_form(0, 7); break;
+            case NOP0F_MEM:  // the operand is never read, so wild addresses must not fault
+                switch (rng() % 4) {
+                case 0: code = {0x0F, 0x1F}; mem_form(0); break;
+                case 1: code = {0x0F, 0x1F, 0x05}; append32(code, uint32_t(rng())); break;
+                case 2: code = {0x0F, 0x1F, 0x84, 0x00}; append32(code, uint32_t(rng())); break;
+                default: code = {0x0F, 0x1F, 0x44, 0x00, 0x00}; break;
+                }
+                break;
+            case CDQ: code = {0x99}; break;
+            case TEST_AL: code = {0xA8, uint8_t(rng())}; break;
+            case OR8: case ADD8: {
+                code = {uint8_t(form == OR8 ? 0x0A : 0x02)};
+                const uint8_t field = uint8_t(rng() & 3);  // AL..BL only
+                if (rng() & 1) reg_form(field, 3); else mem_form(field);
+                break; }
+            case MUL_REG: code = {0xF7}; reg_form(4, 7); break;
+            case MUL_MEM: code = {0xF7}; mem_form(4); break;
+            case MOVQ: code = {0x66, 0x0F, 0xD6}; mem_form(uint8_t(rng() & 7)); vector_form = true; break;
+            case MOVDQU_REG: code = {0xF3, 0x0F, 0x7F}; reg_form(uint8_t(rng() & 7), 7); vector_form = true; break;
+            default: code = {0xF3, 0x0F, 0x7F}; mem_form(uint8_t(rng() & 7)); vector_form = true; break;  // any alignment, page straddles included
+            }
+            runtime_compare(code, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, cases[form], FLAG_MASK, vector_form ? xmm : nullptr);
+        }
+    }
+    std::printf("X86-DBT PASS: JMP/CALL r/m32, 66 90, 0F 1F /0, CDQ, TEST AL imm8, OR/ADD r8, MUL r/m32, MOVQ m64 and MOVDQU matched the interpreter "
+                "(jmp=%llu/%llu call=%llu/%llu/%llu nop=%llu/%llu/%llu cdq=%llu test=%llu or8=%llu add8=%llu mul=%llu/%llu movq=%llu movdqu=%llu/%llu)\n",
+                (unsigned long long)cases[JMP_REG], (unsigned long long)cases[JMP_MEM], (unsigned long long)cases[CALL_REG],
+                (unsigned long long)cases[CALL_MEM], (unsigned long long)cases[CALL_ESP], (unsigned long long)cases[NOP66],
+                (unsigned long long)cases[NOP0F_REG], (unsigned long long)cases[NOP0F_MEM], (unsigned long long)cases[CDQ],
+                (unsigned long long)cases[TEST_AL], (unsigned long long)cases[OR8], (unsigned long long)cases[ADD8],
+                (unsigned long long)cases[MUL_REG], (unsigned long long)cases[MUL_MEM], (unsigned long long)cases[MOVQ],
+                (unsigned long long)cases[MOVDQU_REG], (unsigned long long)cases[MOVDQU_MEM]);
+}
+
+// FF /4 and FF /2 end the block with exit_opcode 0xFF and never fall back, and a repeated target is found through
+// dbt_inline_cache. Each loop runs the indirect transfer four times: JMP and CALL, register and memory source.
+static void indirect_branch_dispatch_contract() {
+    static RuntimeMachine translated, interpreted;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    const uint32_t entry = CODE + 0x40;
+    for (unsigned form = 0; form != 4; ++form) {  // jmp eax, call eax, jmp [ebx], call [ebx]
+        const bool call = (form & 1) != 0, memory = (form & 2) != 0;
+        std::vector<uint8_t> code(0x44, 0xCC);
+        size_t at = 0;
+        auto emit = [&](std::initializer_list<uint8_t> bytes) { for (uint8_t b : bytes) code[at++] = b; };
+        emit({uint8_t(memory ? 0xBB : 0xB8)}); { std::vector<uint8_t> imm; append32(imm, memory ? DATA : entry); emit({imm[0], imm[1], imm[2], imm[3]}); }
+        const uint8_t modrm = uint8_t((call ? 0x10 : 0x20) | (memory ? 3 : 0xC0));  // FF /2 or /4 on [ebx] or eax
+        emit({0xFF, modrm});
+        uint32_t stop;
+        if (call) { emit({0x49, 0x75, 0xF6, 0xF4}); stop = CODE + 0xA; code[0x40] = 0xC3; }  // return point: dec ecx; jnz CODE; hlt, and entry is RET
+        else { code[0x40] = 0x49; code[0x41] = 0x75; code[0x42] = 0xBD; code[0x43] = 0xF4; stop = CODE + 0x43; }  // entry: dec ecx; jnz CODE; hlt
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->load(code); m->cpu.clear_dbt_cache(); m->cpu.dbt_fallbacks.clear();
+            m->cpu.reg[ECX] = 4; m->cpu.reg[ESP] = DATA + 0x800;
+            uint8_t pointer[4]; for (unsigned k = 0; k != 4; ++k) pointer[k] = uint8_t(entry >> (8 * k));
+            m->memory.write_bytes(DATA, pointer, 4);
+        }
+        const uint64_t interpreted_before = translated.cpu.interpreted_blocks;
+        translated.cpu.run(stop); interpreted.cpu.run(stop);
+        if (translated.cpu.eip != stop || interpreted.cpu.eip != stop || std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof translated.cpu.reg) ||
+            translated.cpu.reg[ECX] != 0 || translated.cpu.reg[ESP] != DATA + 0x800)
+            throw std::runtime_error("indirect JMP/CALL loop differed from the interpreter");
+        if (!translated.cpu.dbt_fallbacks.empty() || translated.cpu.interpreted_blocks != interpreted_before)
+            throw std::runtime_error("FF /4 or FF /2 fell back to the interpreter instead of translating");
+        const auto head = translated.cpu.dbt_cache.find(CODE);
+        if (head == translated.cpu.dbt_cache.end() || head->second.exit_opcode != 0xFF || head->second.interpreter_boundary)
+            throw std::runtime_error("FF /4 or FF /2 did not end its block with exit_opcode 0xFF");
+        const auto target = translated.cpu.dbt_cache.find(entry);
+        const dbt::RuntimeBlock* cached = translated.cpu.dbt_inline_cache[entry & 3];
+        if (target == translated.cpu.dbt_cache.end() || cached != &target->second)
+            throw std::runtime_error("the indirect target was not found through dbt_inline_cache");
+    }
+    std::printf("X86-DBT PASS: FF /4 and FF /2, register and memory source, translated without fallback and hit dbt_inline_cache\n");
+}
+
+// An unreadable JMP/CALL source, an unwritable CALL stack slot, read-only, straddling and unmapped MOVQ/MOVDQU stores, and an
+// unreadable OR/ADD r8, MUL source must fault like the interpreter with no state change, and a faulting CALL must leave ESP alone.
+static void sweep9_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x53394641u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 12000; ++n) {
+        const unsigned form = n % 12;
+        uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+        uint32_t regs[8], xmm[8][4];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        for (auto& row : xmm) for (uint32_t& r : row) r = uint32_t(rng());
+        regs[ESP] = DATA + 2 * PAGE + 0x100 + 4 * uint32_t(rng() % 0x100);  // the stack is page 2
+        const uint32_t target = DATA + PAGE + uint32_t(rng() % (PAGE - 16));  // page 1 is the faulting page
+        const uint32_t fine = DATA + 4 * uint32_t(rng() % 0x200);             // an accessible dword in page 0
+        const uint8_t xmm_field = uint8_t(rng() & 7), byte_field = uint8_t(rng() & 3);
+        uint32_t expected = 0;  // the interpreter's fault address when it is a plain access
+        std::vector<uint8_t> code;
+        auto operand = [&](std::vector<uint8_t> head, uint8_t field, uint32_t address) {
+            code = std::move(head); const auto tail = plain_operand(rng, field, regs, address); code.insert(code.end(), tail.begin(), tail.end());
+        };
+        switch (form) {
+        case 0: prot[1] = 0; operand({0xFF}, 4, target); expected = target; break;                          // JMP source unreadable
+        case 1: prot[1] = 0; operand({0xFF}, 2, target); expected = target; break;                          // CALL source unreadable
+        case 2: prot[2] = PROT_R; operand({0xFF}, 2, fine); expected = regs[ESP] - 4; break;                // CALL stack slot unwritable
+        case 3: prot[1] = 0; regs[ESP] = DATA + 2 * PAGE + 0x10; code = {0xFF, 0x54, 0x24, 0xC0}; expected = regs[ESP] - 0x40; break;  // CALL [esp-0x40], stack slot writable
+        case 4: prot[1] = PROT_R; operand({0x66, 0x0F, 0xD6}, xmm_field, target); expected = target; break;  // MOVQ to a read-only page
+        case 5: prot[1] = PROT_R; operand({0x66, 0x0F, 0xD6}, xmm_field, DATA + PAGE - 4); break;           // MOVQ straddling into it
+        case 6: { const uint32_t address = DATA + 3 * PAGE + uint32_t(rng() % (PAGE - 16)); operand({0x66, 0x0F, 0xD6}, xmm_field, address); expected = address; break; }  // unmapped
+        case 7: prot[1] = PROT_R; operand({0xF3, 0x0F, 0x7F}, xmm_field, target); expected = target; break;  // MOVDQU to a read-only page
+        case 8: prot[1] = PROT_R; operand({0xF3, 0x0F, 0x7F}, xmm_field, DATA + PAGE - 8); break;           // MOVDQU straddling into it
+        case 9: { const uint32_t address = DATA + 3 * PAGE + uint32_t(rng() % (PAGE - 16)); operand({0xF3, 0x0F, 0x7F}, xmm_field, address); expected = address; break; }  // unmapped
+        case 10: prot[1] = 0; operand({rng() & 1 ? uint8_t(0x0A) : uint8_t(0x02)}, byte_field, target); expected = target; break;  // OR/ADD r8, unreadable m8
+        default: prot[1] = 0; operand({0xF7}, 4, target); expected = target; break;                          // MUL unreadable m32
+        }
+        code.push_back(0xF4);
+        const uint32_t initial_esp = regs[ESP];
+        for (uint8_t& b : data) b = uint8_t(rng());
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm);
+        const PairRun run = run_pair(translated, interpreted, code, regs, uint32_t(2u | (rng() & FLAG_MASK)), 0);
+        if (!run.translated_faulted || !run.interpreted_faulted || run.translated_addr != run.interpreted_addr ||
+            (expected && run.translated_addr != expected))
+            throw std::runtime_error("sweep 9: access to an inaccessible page did not fault like the interpreter (form " + std::to_string(form) + ")");
+        if (pair_state_differs(translated, interpreted, prot) ||
+            std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof xmm) || std::memcmp(translated.cpu.xmm.r, xmm, sizeof xmm))
+            throw std::runtime_error("sweep 9: fault left registers, flags, XMM or memory different from the interpreter (form " + std::to_string(form) + ")");
+        if (form < 4 && (translated.cpu.reg[ESP] != initial_esp || interpreted.cpu.reg[ESP] != initial_esp))
+            throw std::runtime_error("a faulting CALL or JMP moved ESP");
+        if (form != 5 && form != 8)
+            for (unsigned i = 0; i != 3; ++i)
+                if ((prot[i] & PROT_R) && std::memcmp(translated.memory.base() + DATA + i * PAGE, data + i * PAGE, PAGE))
+                    throw std::runtime_error("sweep 9: a faulting instruction modified memory");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: unreadable JMP/CALL sources, unwritable CALL stacks, read-only, straddling and unmapped MOVQ/MOVDQU stores and unreadable OR/ADD/MUL sources faulted like the interpreter, and ESP stayed put (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// CALL r/m32, MOVQ m64 and MOVDQU m128 through the dispatcher: no interpreter fallback, the interpreter's registers, flags, XMM,
+// memory and EIP, and a store into a PROT_X page advances that page's generation like the interpreter's write.
+static void sweep9_dispatch_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x53394453u); uint8_t data[3 * PAGE]; uint64_t cases = 0, code_stores = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 15000; ++n) {
+        const unsigned form = n % 5;  // 0 CALL reg, 1 CALL [mem], 2 CALL [esp+disp8], 3 MOVQ m64, 4 MOVDQU m128
+        const bool executable = ((n / 5) & 1) != 0;
+        uint8_t prot[3] = {PROT_R | PROT_W, uint8_t(PROT_R | PROT_W | (executable ? PROT_X : 0)), PROT_R | PROT_W};
+        uint32_t regs[8], xmm[8][4];
+        for (uint32_t& r : regs) r = word_edge_value(rng);
+        for (auto& row : xmm) for (uint32_t& r : row) r = uint32_t(rng());
+        for (uint8_t& b : data) b = uint8_t(rng());
+        regs[ESP] = DATA + PAGE + 0x100 + 4 * uint32_t(rng() % 0x1c0);        // page 1, so a CALL can store into code
+        const uint32_t target = DATA + PAGE + uint32_t(rng() % (PAGE - 16));  // store target in page 1, any alignment
+        const uint32_t fine = DATA + 4 * uint32_t(rng() % 0x200);             // CALL source in page 0
+        const uint8_t xmm_field = uint8_t(rng() & 7), d8 = uint8_t(rng());
+        static const uint8_t call_regs[] = {0, 1, 2, 3, 5, 6, 7};              // not ESP: its value is no code address
+        const uint8_t call_reg = call_regs[rng() % 7];
+        std::vector<uint8_t> code;
+        auto operand = [&](std::vector<uint8_t> head, uint8_t field, uint32_t address) {
+            code = std::move(head); const auto tail = plain_operand(rng, field, regs, address); code.insert(code.end(), tail.begin(), tail.end());
+        };
+        switch (form) {
+        case 0: code = {0xFF, uint8_t(0xD0 | call_reg)}; break;
+        case 1: operand({0xFF}, 2, fine); break;
+        case 2: code = {0xFF, 0x54, 0x24, d8}; break;
+        case 3: operand({0x66, 0x0F, 0xD6}, xmm_field, target); break;
+        default: operand({0xF3, 0x0F, 0x7F}, xmm_field, target); break;
+        }
+        code.push_back(0xF4);
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);  // every CALL lands on the HLT
+        if (form == 0) regs[call_reg] = stop;
+        else if (form == 1) std::memcpy(data + (fine - DATA), &stop, 4);
+        else if (form == 2) std::memcpy(data + (regs[ESP] + sext8(d8) - DATA), &stop, 4);
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm);
+        const uint32_t generation_before = translated.memory.page_generation(DATA + PAGE);
+        const uint32_t interpreted_generation_before = interpreted.memory.page_generation(DATA + PAGE);
+        const uint64_t native_before = translated.cpu.translated_blocks, interpreted_before = translated.cpu.interpreted_blocks;
+        const PairRun run = run_pair(translated, interpreted, code, regs, uint32_t(2u | (rng() & FLAG_MASK)), 0);
+        if (run.translated_faulted || run.interpreted_faulted) throw std::runtime_error("sweep 9: access to accessible memory faulted");
+        if (translated.cpu.translated_blocks == native_before || translated.cpu.interpreted_blocks != interpreted_before ||
+            !translated.cpu.dbt_fallbacks.empty())
+            throw std::runtime_error("sweep 9: CALL, MOVQ or MOVDQU fell back to the interpreter instead of translating (form " + std::to_string(form) + ")");
+        if (pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip ||
+            std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof xmm))
+            throw std::runtime_error("sweep 9: CALL, MOVQ or MOVDQU differed from the interpreter (form " + std::to_string(form) + ")");
+        if (executable) {
+            const bool translated_moved = translated.memory.page_generation(DATA + PAGE) != generation_before;
+            const bool interpreted_moved = interpreted.memory.page_generation(DATA + PAGE) != interpreted_generation_before;
+            if (!translated_moved || !interpreted_moved)
+                throw std::runtime_error(std::string("store into a PROT_X page did not advance the page generation (form ") +
+                                         std::to_string(form) + (translated_moved ? "" : ", translated") + (interpreted_moved ? "" : ", interpreter") + ")");
+            ++code_stores;
+        }
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: CALL r/m32, MOVQ m64 and MOVDQU m128 translated and matched the interpreter, including %llu stores into PROT_X pages (%llu cases)\n",
+                (unsigned long long)code_stores, (unsigned long long)cases);
+}
+
+// Prefixed, segment-overridden, LOCKed, far, high-byte and register-only forms of the Sweep #9 opcodes must fall back to the interpreter.
+static void sweep9_fallback_contract() {
+    const std::vector<std::vector<uint8_t>> forms = {
+        {0x66, 0xFF, 0xE0}, {0x66, 0xFF, 0xD0}, {0x66, 0xFF, 0x20}, {0x66, 0xFF, 0x10}, {0xF2, 0xFF, 0xE0}, {0xF3, 0xFF, 0xD0},  // 66/F2/F3 JMP, CALL
+        {0x64, 0xFF, 0x20}, {0x64, 0xFF, 0x10}, {0x65, 0xFF, 0x20}, {0x65, 0xFF, 0x10}, {0xF0, 0xFF, 0x20},                   // FS:, GS:, LOCK
+        {0xFF, 0x18}, {0xFF, 0x28}, {0xFF, 0xD8}, {0xFF, 0xF8},                                                              // FF /3, /5, /7: far transfers and a reserved group
+        {0xF3, 0x90}, {0xF2, 0x90}, {0x64, 0x90}, {0x65, 0x90}, {0xF0, 0x90},                                                // PAUSE and other prefixed NOPs
+        {0x66, 0x0F, 0x1F, 0x00}, {0xF3, 0x0F, 0x1F, 0x00}, {0xF2, 0x0F, 0x1F, 0x00}, {0x64, 0x0F, 0x1F, 0x00}, {0x0F, 0x1F, 0x08}, {0x0F, 0x1F, 0xF8},  // 0F 1F
+        {0x66, 0x99}, {0xF3, 0x99}, {0xF2, 0x99}, {0x64, 0x99}, {0x65, 0x99},                                                // CWD and prefixed CDQ
+        {0x66, 0xA8, 0x01}, {0xF3, 0xA8, 0x01}, {0x64, 0xA8, 0x01},                                                          // prefixed TEST AL
+        {0x66, 0x0A, 0xC1}, {0x66, 0x02, 0xC1}, {0xF3, 0x0A, 0xC1}, {0xF2, 0x02, 0xC1}, {0x64, 0x0A, 0x00}, {0xF0, 0x0A, 0x00}, {0xF0, 0x02, 0x00},  // prefixed OR/ADD r8
+        {0x0A, 0xE0}, {0x0A, 0xC4}, {0x0A, 0xFF}, {0x0A, 0x20}, {0x02, 0xE0}, {0x02, 0xC4}, {0x02, 0xFF}, {0x02, 0x20},      // AH..BH as reg or r/m
+        {0x66, 0xF7, 0xE0}, {0xF3, 0xF7, 0xE0}, {0xF2, 0xF7, 0x20}, {0x64, 0xF7, 0x20}, {0xF0, 0xF7, 0x20}, {0xF6, 0xE0}, {0xF7, 0xE8},  // prefixed MUL, MUL r/m8, one-operand IMUL
+        {0x66, 0x0F, 0xD6, 0xC1}, {0xF2, 0x0F, 0xD6, 0x00}, {0xF3, 0x0F, 0xD6, 0x00}, {0x0F, 0xD6, 0x00},  // MOVQ register form, wrong prefix
+        {0x66, 0x64, 0x0F, 0xD6, 0x00}, {0xF0, 0x66, 0x0F, 0xD6, 0x00},                                                     // stacked prefixes on MOVQ
+        {0xF2, 0x0F, 0x7F, 0x00}, {0x64, 0xF3, 0x0F, 0x7F, 0x00}, {0xF3, 0x66, 0x0F, 0x7F, 0x00}, {0xF3, 0x64, 0x0F, 0x7F, 0x00}, {0xF0, 0xF3, 0x0F, 0x7F, 0x00},  // MOVDQU prefixes
+    };
+    for (size_t i = 0; i != forms.size(); ++i) {
+        bool fell_back = false;
+        try { (void)dbt::runtime_translate(forms[i], CODE); } catch (const std::runtime_error&) { fell_back = true; }
+        if (!fell_back) throw std::runtime_error("sweep 9: prefixed, segment, LOCK, far, high-byte or register-only form " + std::to_string(i) + " was translated");
+    }
+    // End to end: CWD (66 99) is interpreted and still correct.
+    static RuntimeMachine m;
+    m.cpu.dbt_enabled = true; m.cpu.clear_dbt_cache(); m.cpu.dbt_fallbacks.clear();
+    m.load({0x66, 0x99, 0xF4}); m.cpu.reg[EAX] = 0x00008000u; m.cpu.reg[EDX] = 0x12340000u;
+    m.cpu.run(CODE + 2);
+    if (m.cpu.reg[EDX] != 0x1234ffffu || m.cpu.dbt_fallbacks.empty())
+        throw std::runtime_error("66 99 was not interpreted as CWD");
+    std::printf("X86-DBT PASS: prefixed, segment, LOCK, far, AH..BH and register-only forms of the Sweep #9 opcodes fell back (%zu forms)\n", forms.size());
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -2374,6 +2635,11 @@ int main(int argc, char** argv) {
         word_and_fs_fault_differential();
         word_and_fs_dispatch_differential();
         word_and_fs_fallback_contract();
+        randomized_sweep9_differential();
+        indirect_branch_dispatch_contract();
+        sweep9_fault_differential();
+        sweep9_dispatch_differential();
+        sweep9_fallback_contract();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;
