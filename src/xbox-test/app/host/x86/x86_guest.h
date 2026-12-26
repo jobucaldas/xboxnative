@@ -307,7 +307,7 @@ struct Guest {
     std::map<uint32_t, FileMapping> mappings;
     std::map<std::u16string, uint32_t> mapping_names;
     std::map<uint32_t, FileView> file_views;          // view base -> view
-    uint32_t mapping_serial = 0;
+    uint32_t mapping_serial = 0, file_view_hint = 0x64000000u;  // lowest address a new view may take (rewound by unmap)
     // Thread bodies CreateThread recorded (handle, start, param); each body
     // runs at the guest's first blocking wait (see the CreateThread comment).
     // The handle rides along so the body's exit code can be recorded under the
@@ -347,6 +347,7 @@ struct Guest {
     std::map<uint32_t, WakeQueue> condition_queues, address_queues;
     std::map<uint32_t, uint32_t> init_once_context;  // INIT_ONCE word -> context of its completed init
     std::map<uint32_t, uint64_t> file_handles;         // guest handle -> Play host HANDLE
+    std::set<uint32_t> writable_file_handles;          // guest file handles opened with write access (file mappings need one)
     uint32_t error_mode = 0;                           // SetErrorMode: the process error mode, returned as the previous mode
     std::map<uint32_t, uint32_t> version_text;         // VerQueryValueA text block address -> narrow copy in the guest heap
     std::map<int32_t, uint32_t> std_handles{{-10, Host::H_STDIN}, {-11, Host::H_STDOUT}, {-12, Host::H_STDERR}};
@@ -569,26 +570,27 @@ struct Guest {
         if(!call_file(q)){error=q.error?q.error:120;return false;}
         size=(uint64_t(q.args[1])<<32)|uint32_t(q.value); return true;
     }
-    // Reads up to `len` bytes at `pos`; a short result means end of file.
-    bool file_read_at(uint64_t native, uint64_t pos, uint32_t len, std::vector<uint8_t>& out, uint32_t& error) {
-        int64_t old=0,at=0; out.clear();
-        if(!file_seek(native,0,1,old,error)||!file_seek(native,int64_t(pos),0,at,error)) return false;
-        bool ok=true;
-        while(out.size()<len) {
-            const uint32_t want=std::min<uint32_t>(uint32_t(len-out.size()),1u<<24);
+    // Reads up to `len` bytes at `pos` straight into `dst`; got < len means end of file. The file position is restored.
+    bool file_read_at(uint64_t native, uint64_t pos, uint32_t len, uint8_t* dst, uint32_t& got, uint32_t& error) {
+        int64_t old=0,at=0; got=0;
+        if(!file_seek(native,0,1,old,error)) return false;
+        bool ok=file_seek(native,int64_t(pos),0,at,error);
+        while(ok&&got<len) {
+            const uint32_t want=std::min<uint32_t>(len-got,1u<<24);
             Host::FileCall q{Host::FileCall::Kind::Read}; q.handle=native; q.args[0]=want;
             if(!call_file(q)){error=q.error?q.error:120;ok=false;break;}
             if(!q.args[1]||q.args[1]>want||q.data.size()<q.args[1]) break;
-            out.insert(out.end(),q.data.begin(),q.data.begin()+q.args[1]);
+            std::copy(q.data.begin(),q.data.begin()+q.args[1],dst+got); got+=q.args[1];
             if(q.args[1]<want) break;
         }
         uint32_t ignored=0; file_seek(native,old,0,at,ignored); return ok;
     }
+    // Writes `len` bytes at `pos`. The file position is restored.
     bool file_write_at(uint64_t native, uint64_t pos, const uint8_t* bytes, uint32_t len, uint32_t& error) {
         int64_t old=0,at=0;
-        if(!file_seek(native,0,1,old,error)||!file_seek(native,int64_t(pos),0,at,error)) return false;
-        bool ok=true;
-        for(uint32_t done=0;done<len&&ok;) {
+        if(!file_seek(native,0,1,old,error)) return false;
+        bool ok=file_seek(native,int64_t(pos),0,at,error);
+        for(uint32_t done=0;ok&&done<len;) {
             const uint32_t n=std::min<uint32_t>(len-done,1u<<24);
             Host::FileCall q{Host::FileCall::Kind::Write}; q.handle=native; q.data.assign(bytes+done,bytes+done+n);
             if(!call_file(q)||q.args[0]!=n){error=q.error?q.error:5;ok=false;break;}
@@ -596,12 +598,17 @@ struct Guest {
         }
         uint32_t ignored=0; file_seek(native,old,0,at,ignored); return ok;
     }
-    // CreateFileMapping over a file the guest opened. The mapping is capped at 256 MiB; a read-only or copy-on-write mapping
-    // cannot outgrow its file, a writable one extends the file as Windows does. The file is read once, here.
+    // Host bytes held by live mappings (file-backed ones are copied whole at creation; pagefile ones fill in on write).
+    static constexpr uint64_t kMappingHostCap = 0x10000000ull;
+    uint64_t mapping_host_bytes() const { uint64_t n=0; for(const auto& [id,m]:mappings) n+=m.data.size(); return n; }
+    // CreateFileMapping over a file the guest opened. The mapping copies the file into host memory once, here (the guest may
+    // close its handle afterwards); live mappings share a 256 MiB budget. A read-only or copy-on-write mapping cannot outgrow
+    // its file, a writable one extends the file as Windows does and needs a handle opened for writing.
     uint32_t create_file_mapping(Cpu& c, bool wide) {
         const uint32_t protect=c.arg(2)&0xffu; const uint64_t native=file_handles[c.arg(0)];
         const bool writable=protect==0x04||protect==0x40;
         if(protect!=0x02&&protect!=0x04&&protect!=0x08&&protect!=0x20&&protect!=0x40){set_last_error(87);return 0;}
+        if(writable&&!writable_file_handles.count(c.arg(0))){set_last_error(5);return 0;}  // ERROR_ACCESS_DENIED
         const std::u16string name=c.arg(5)?sync_name(c.arg(5),wide):std::u16string();
         if(!name.empty()) {
             auto it=mapping_names.find(name);
@@ -611,12 +618,11 @@ struct Guest {
         uint32_t error=0; uint64_t file_size=0, size=(uint64_t(c.arg(3))<<32)|c.arg(4);
         if(!file_size_of(native,file_size,error)){set_last_error(error);return 0;}
         if(!size){ if(!file_size){set_last_error(1006);return 0;} size=file_size; }  // ERROR_FILE_INVALID
-        if(size>0x10000000ull||(size>file_size&&!writable)){set_last_error(8);return 0;}
-        std::vector<uint8_t> bytes;
-        if(!file_read_at(native,0,uint32_t(std::min(size,file_size)),bytes,error)){set_last_error(error);return 0;}
-        if(size>file_size){ const uint8_t zero=0; if(!file_write_at(native,size-1,&zero,1,error)){set_last_error(error);return 0;} }
+        if(size>kMappingHostCap||mapping_host_bytes()+size>kMappingHostCap||(size>file_size&&!writable)){set_last_error(8);return 0;}
         const uint32_t id=++mapping_serial; FileMapping m; m.size=uint32_t(size); m.protect=protect; m.name=name; m.file=c.arg(0);
-        m.data.assign(size,0); std::copy(bytes.begin(),bytes.end(),m.data.begin());
+        m.data.assign(size,0); uint32_t got=0;  // the file is read straight into the mapping, past EOF stays zero
+        if(!file_read_at(native,0,uint32_t(std::min(size,file_size)),m.data.data(),got,error)){set_last_error(error);return 0;}
+        if(size>file_size){ const uint8_t zero=0; if(!file_write_at(native,size-1,&zero,1,error)){set_last_error(error);return 0;} }
         mappings[id]=std::move(m);
         if(!name.empty()) mapping_names[name]=id;
         set_last_error(0); return add_mapping_handle(id);
@@ -662,41 +668,55 @@ struct Guest {
         const uint32_t size=c.arg(4)?c.arg(4):m.size-offset;
         if(uint64_t(offset)+size>m.size){set_last_error(87);return 0;}
         if(m.view) throw Fault(FaultKind::Unsupported,c.eip,c.eip,"MapViewOfFile: a second view of one mapping would need shared pages");
-        const uint64_t span=(uint64_t(size)+0xfffu)&~uint64_t(0xfff);
+        const uint64_t span=(uint64_t(size)+0xffffu)&~uint64_t(0xffff);
         uint32_t at=base;
         if(base){ if((base&0xffffu)||!mem.free_range(base,size)){set_last_error(487);return 0;} }
-        else { at=(section_top+0xffffu)&~0xffffu; if(uint64_t(at)+span>0xfffff000ull){set_last_error(8);return 0;} section_top=uint32_t(at+span); }
+        else {
+            // First fit in [0x64000000, 0x7FFC0000), 64 KiB steps from the lowest address that may be free, wrapping once;
+            // the arena ends below the 0x7FFD0000 runtime pages, and freed views are reused.
+            constexpr uint32_t lo=0x64000000u, hi=0x7FFC0000u; uint64_t found=0; bool ok=false;
+            for(int pass=0;pass<2&&!ok;++pass) {
+                const uint64_t from=pass?lo:std::max<uint64_t>(file_view_hint,lo), to=pass?std::min<uint64_t>(file_view_hint,hi):hi;
+                for(uint64_t a=(from+0xffffu)&~uint64_t(0xffff);a+span<=to&&!ok;a+=0x10000u) if(mem.free_range(uint32_t(a),uint32_t(span))){found=a;ok=true;}
+            }
+            if(!ok){set_last_error(8);return 0;}
+            at=uint32_t(found); file_view_hint=uint32_t(found+span);
+            if(found+span>section_top) section_top=uint32_t(found+span);  // views stay below section_top, as NtUnmapViewOfSection expects
+        }
         mem.map(at,size,PROT_R|PROT_W);
         if(!m.data.empty()) mem.write_bytes(at,m.data.data()+offset,size);  // a file-backed mapping zero-fills past EOF
         if(exec) { mem.protect(at,size,uint8_t(PROT_R|PROT_X|((write||copy)?PROT_W:0))); if(invalidate_dbt) invalidate_dbt(at,size); }
         else if(!write&&!copy) mem.protect(at,size,PROT_R);
         m.view=at; file_views[at]=FileView{id,size,offset,copy,write}; set_last_error(0); return at;
     }
-    // Writes [from, from+len) of a shared writable view back to the mapping and, for a file-backed one whose file handle is
-    // still open, to the file. The file keeps its length: bytes beyond the mapping size are never written.
+    // Compares [from, from+len) of a shared writable view with the mapping's copy and writes only the modified runs, to the
+    // copy and, while the file handle is still open, to the file. Bytes the guest did not touch are never written, so a
+    // WriteFile made since the mapping was created survives. The file keeps its length (the mapping size bounds the view).
     bool flush_view(uint32_t at, const FileView& v, uint32_t from, uint32_t len) {
         FileMapping& m=mappings[v.id];
         if(v.copy||!v.write||!len||!(mem.protect_of(at)&PROT_W)) return true;
         if(m.data.empty()) m.data.assign(m.size,0);
-        const auto bytes=mem.read_bytes(from,len); std::copy(bytes.begin(),bytes.end(),m.data.begin()+v.offset+(from-at));
-        auto f=file_handles.find(m.file); uint32_t error=0;
-        if(!m.file||f==file_handles.end()) return true;
-        if(!file_write_at(f->second,uint64_t(v.offset)+(from-at),bytes.data(),len,error)){set_last_error(error);return false;}
-        return true;
+        const auto bytes=mem.read_bytes(from,len); uint8_t* copy=m.data.data()+v.offset+(from-at);
+        auto f=file_handles.find(m.file); const bool to_file=m.file&&f!=file_handles.end(); bool ok=true;
+        for(uint32_t i=0;i<len;) {
+            if(bytes[i]==copy[i]){++i;continue;}
+            uint32_t j=i; while(j<len&&bytes[j]!=copy[j]) ++j;
+            uint32_t error=0;
+            if(to_file&&!file_write_at(f->second,uint64_t(v.offset)+(from-at)+i,bytes.data()+i,j-i,error)){set_last_error(error);ok=false;}
+            else std::copy(bytes.begin()+i,bytes.begin()+j,copy+i);
+            i=j;
+        }
+        return ok;
     }
-    // A shared view writes its pages back to the mapping; a copy-on-write view does not.
+    // A shared view writes its modified bytes back; a copy-on-write view does not.
     void unmap_view(uint32_t at) {
         const FileView v=file_views[at]; FileMapping& m=mappings[v.id];
-        if(!v.copy&&(mem.protect_of(at)&PROT_W)) {
-            if(m.data.empty()) m.data.assign(m.size,0);
-            const auto bytes=mem.read_bytes(at,v.size); std::copy(bytes.begin(),bytes.end(),m.data.begin()+v.offset);
-            auto f=file_handles.find(m.file); uint32_t error=0;
-            if(m.file&&v.write&&f!=file_handles.end()) file_write_at(f->second,v.offset,bytes.data(),v.size,error);
-        }
+        flush_view(at,v,at,v.size);
         if(invalidate_dbt) invalidate_dbt(at,v.size);
         mem.unmap(at,v.size); m.view=0; file_views.erase(at); drop_mapping(v.id);
+        file_view_hint=std::min(file_view_hint,at);
     }
-    uint32_t add_file_handle(uint64_t native) { uint32_t h=0x50000000u+(++file_serial); file_handles[h]=native; return h; }
+    uint32_t add_file_handle(uint64_t native, bool writable=false) { uint32_t h=0x50000000u+(++file_serial); file_handles[h]=native; if(writable)writable_file_handles.insert(h); return h; }
     bool call_file(Host::FileCall& call) { if(!host.file_call){call.error=120;return false;} host.file_call(call); return call.succeeded; }
     static std::string trim_profile(std::string s) {
         size_t a=s.find_first_not_of(" \t\r\n"), b=s.find_last_not_of(" \t\r\n");
@@ -4775,14 +4795,14 @@ inline void Guest::register_all() {
         const uint32_t writes=0x40000000u|0x10000000u|0x02000000u|0x00000002u|0x00000004u|0x00000010u|0x00000100u|0x00010000u;
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileA",narrow_path(q.path_a)))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
-        if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value); });
+        if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x50000006u)!=0); });
     reg.add("kernel32.dll", "CreateFileW", Conv::Stdcall, 7, [this,guard_file](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0xffffffffu;}Host::FileCall q{Host::FileCall::Kind::CreateW}; q.path_w=wstr(c.arg(0));
         q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5);
         const uint32_t writes=0x40000000u|0x10000000u|0x02000000u|0x00000002u|0x00000004u|0x00000010u|0x00000100u|0x00010000u;
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileW",q.path_w))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
-        if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value); });
+        if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x50000006u)!=0); });
     reg.add("kernel32.dll", "ReadFile", Conv::Stdcall, 5, [this,native_file](Cpu& c) -> uint32_t {
         // Windows has no ReadFile size cap: a whole-file read of a module over
         // 16 MiB must succeed. The host read goes in 16 MiB chunks until EOF.
@@ -5135,7 +5155,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "SetConsoleCtrlHandler", Conv::Stdcall, 2, [](Cpu&) -> uint32_t { return 1; });
     reg.add("kernel32.dll", "FlushFileBuffers", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 1; });
     reg.add("kernel32.dll", "CloseHandle", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
-        auto it=file_handles.find(c.arg(0));if(it!=file_handles.end()){Host::FileCall q{Host::FileCall::Kind::Close};q.handle=it->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}file_handles.erase(it);return 1;}
+        auto it=file_handles.find(c.arg(0));if(it!=file_handles.end()){Host::FileCall q{Host::FileCall::Kind::Close};q.handle=it->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}file_handles.erase(it);writable_file_handles.erase(c.arg(0));return 1;}
         auto find=find_handles.find(c.arg(0));if(find!=find_handles.end()){Host::FileCall q{Host::FileCall::Kind::FindClose};q.handle=find->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}find_handles.erase(find);return 1;}
         if(process_handles.erase(c.arg(0)))return 1;
         if(close_mapping(c.arg(0)))return 1;
@@ -5214,7 +5234,7 @@ inline void Guest::register_all() {
             Host::FileCall cl{Host::FileCall::Kind::Close};cl.handle=q.value;call_file(cl);
             set_last_error(0);return 1;
         }
-        set_last_error(0);return add_file_handle(q.value); };
+        set_last_error(0);return add_file_handle(q.value,writes); };
     reg.add("kernel32.dll", "OpenFile", Conv::Stdcall, 3, [open_legacy](Cpu& c) -> uint32_t { return open_legacy("OpenFile",c.arg(0),c.arg(1),c.arg(2)); });
     reg.add("kernel32.dll", "LZOpenFileA", Conv::Stdcall, 3, [open_legacy](Cpu& c) -> uint32_t { return open_legacy("LZOpenFileA",c.arg(0),c.arg(1),c.arg(2)); });
     // _lclose and LZClose close a guest file handle through the CloseHandle host call.
@@ -5223,7 +5243,7 @@ inline void Guest::register_all() {
         if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}  // HFILE_ERROR
         Host::FileCall q{Host::FileCall::Kind::Close};q.handle=it->second;
         if(!call_file(q)){set_last_error(q.error?q.error:120);return 0xffffffffu;}
-        file_handles.erase(it);return 0; };
+        file_handles.erase(it);writable_file_handles.erase(h);return 0; };
     reg.add("kernel32.dll", "_lclose", Conv::Stdcall, 1, [lclose](Cpu& c) -> uint32_t { return lclose(c.arg(0)); });
     reg.add("kernel32.dll", "LZClose", Conv::Stdcall, 1, [lclose](Cpu& c) -> uint32_t { lclose(c.arg(0)); return 0; });
     // Uncompressed LZCopy: streams chunks until EOF, refuses LZSS-compressed streams with LZERROR_UNKNOWNALG (-8), and returns distinct LZERROR_* codes.

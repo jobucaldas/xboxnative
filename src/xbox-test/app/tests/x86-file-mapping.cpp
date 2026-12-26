@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Off-device regression checks for file-backed CreateFileMapping/MapViewOfFile: read-only map, offset and
 // partial views, FILE_MAP_COPY isolation, write-back on FlushViewOfFile and UnmapViewOfFile, the 0-byte
-// file and invalid handle/offset errors, and that pagefile mappings still work. Built with ASan and UBSan
+// file and invalid handle/offset errors, dirty-run write-back that spares concurrent file writes, file position
+// preservation, view address reuse, the read-only handle check and the aggregate mapping cap, and that pagefile
+// mappings still work. Built with ASan and UBSan
 // by x86-file-mapping.sh. The host file layer is an in-memory file with a real file position.
 #include <algorithm>
 #include <cstdio>
@@ -27,6 +29,7 @@ static constexpr uint32_t G = 0x10000;  // allocation granularity
 struct Env {
     Memory mem; ThunkTable table; Host host; Registry reg; Guest guest{mem, host, reg}; Cpu cpu{mem, table};
     std::map<uint64_t, std::vector<uint8_t>> files; std::map<uint64_t, uint64_t> pos;
+    unsigned writes = 0;  // host Write calls
     std::vector<std::pair<uint32_t, uint32_t>> invalidated;
     Env() {
         guest.register_all();
@@ -47,6 +50,7 @@ struct Env {
                 q.data.assign(f.begin() + std::min<uint64_t>(p, f.size()), f.begin() + std::min<uint64_t>(p, f.size()) + n);
                 q.args[1] = n; p += n; q.succeeded = true; break; }
             case Host::FileCall::Kind::Write:
+                ++writes;
                 if (p + q.data.size() > f.size()) f.resize(p + q.data.size());
                 std::copy(q.data.begin(), q.data.end(), f.begin() + p);
                 q.args[0] = uint32_t(q.data.size()); p += q.data.size(); q.succeeded = true; break;
@@ -54,9 +58,14 @@ struct Env {
             }
         };
     }
-    uint32_t add_file(std::vector<uint8_t> bytes) {
+    uint32_t add_file(std::vector<uint8_t> bytes, bool writable = true) {
         const uint64_t native = 0x1000 + files.size(); files[native] = std::move(bytes); pos[native] = 0;
-        return guest.add_file_handle(native);
+        return guest.add_file_handle(native, writable);
+    }
+    // A write the guest made through its own handle since the mapping was created: it moves the file position.
+    void guest_write(uint32_t h, uint64_t offset, uint8_t value) {
+        auto& f = files.at(native(h)); if (f.size() <= offset) f.resize(offset + 1);
+        f[offset] = value; pos[native(h)] = offset + 1;
     }
     uint32_t call(const char* name, std::initializer_list<uint32_t> args) {
         unsigned i = 0;
@@ -197,12 +206,92 @@ static void test_errors() {
     EXPECT(n3 != 0, "OpenFileMapping on a file-backed mapping failed (%u)", e.err());
 }
 
+// A guest write to an offset the view never touched survives UnmapViewOfFile and FlushViewOfFile, only the
+// modified bytes are written back, an unmodified view writes nothing, and the file position is left alone.
+static void test_dirty_runs() {
+    Env e; auto data = pattern(0x20000);
+    const uint32_t f = e.add_file(data), m = e.create(f, P_RW, 0);
+    EXPECT(m != 0, "RW mapping failed (%u)", e.err());
+    EXPECT(e.pos[e.native(f)] == 0, "CreateFileMapping moved the file position");
+    uint32_t v = e.map(m, F_WRITE);
+    e.guest_write(f, 200, 0x77); data[200] = 0x77;
+    const uint64_t cursor = e.pos[e.native(f)];
+    EXPECT(e.call("flushviewoffile", {v, 0}) == 1 && e.writes == 0, "flush of an unmodified view wrote to the file (%u writes)", e.writes);
+    e.mem.w8(v + 3, 0xaa); data[3] = 0xaa;
+    EXPECT(e.call("flushviewoffile", {v, 0}) == 1, "flush failed (%u)", e.err());
+    EXPECT(e.writes == 1 && e.files[e.native(f)][3] == 0xaa && e.files[e.native(f)][200] == 0x77, "flush wrote more than the modified run (%u writes)", e.writes);
+    EXPECT(e.pos[e.native(f)] == cursor, "FlushViewOfFile moved the file position");
+    e.mem.w8(v + 0x10000, 0xbb); e.mem.w8(v + 0x10001, 0xbc); e.mem.w8(v + 0x1ffff, 0xcc);
+    data[0x10000] = 0xbb; data[0x10001] = 0xbc; data[0x1ffff] = 0xcc;
+    e.guest_write(f, 201, 0x78); data[201] = 0x78;
+    const unsigned before = e.writes;
+    EXPECT(e.call("unmapviewoffile", {v}) == 1, "unmap");
+    EXPECT(e.writes == before + 2, "unmap wrote %u runs, want 2", e.writes - before);
+    EXPECT(e.files[e.native(f)] == data, "unmap clobbered a concurrent write or lost a modified run");
+    EXPECT(e.pos[e.native(f)] == 202, "UnmapViewOfFile moved the file position");
+    // A view nothing wrote to costs no host write.
+    v = e.map(m, F_WRITE); const unsigned idle = e.writes;
+    EXPECT(e.call("unmapviewoffile", {v}) == 1 && e.writes == idle, "unmodified view wrote to the file");
+    // The copy the next view starts from holds the bytes that were written back.
+    v = e.map(m, F_READ); EXPECT(v && e.mem.r8(v + 3) == 0xaa && e.mem.r8(v + 0x1ffff) == 0xcc, "next view lost the written-back bytes");
+    e.call("unmapviewoffile", {v});
+}
+
+// Views are placed below 0x7FFD0000, a freed address is reused, and a full arena is ERROR_NOT_ENOUGH_MEMORY.
+static void test_view_arena() {
+    Env e; const uint32_t m = e.create(e.add_file(pattern(0x2000)), P_RO, 0);
+    const uint32_t first = e.map(m, F_READ); EXPECT(first == 0x64000000u, "first view at 0x%x", first);
+    EXPECT(e.call("unmapviewoffile", {first}) == 1, "unmap");
+    for (unsigned i = 0; i < 8000; ++i) {
+        const uint32_t v = e.map(m, F_READ);
+        if (v != first) { EXPECT(false, "cycle %u: view 0x%x, want reuse of 0x%x (error %u)", i, v, first, e.err()); return; }
+        if (e.call("unmapviewoffile", {v}) != 1) { EXPECT(false, "cycle %u: unmap failed", i); return; }
+    }
+    // Fill the arena with live views: every one is below 0x7FFD0000 and the first miss is ERROR_NOT_ENOUGH_MEMORY.
+    std::vector<uint32_t> views; uint32_t top = 0;
+    for (unsigned i = 0; i < 7500; ++i) {
+        const uint32_t mi = e.create(INVALID, P_RO, 0x1000); if (!mi) { EXPECT(false, "pagefile mapping %u failed", i); break; }
+        const uint32_t v = e.map(mi, F_READ);
+        if (!v) { EXPECT(e.err() == 8, "full arena: error %u (want 8)", e.err()); break; }
+        EXPECT(v + 0x1000 <= 0x7FFC0000u && v >= 0x64000000u, "view 0x%x outside the arena", v); top = std::max(top, v);
+        views.push_back(v);
+    }
+    EXPECT(views.size() > 6000 && views.size() < 7500, "arena held %zu views", views.size());
+    EXPECT(top < 0x7FFC0000u, "a view reached the runtime pages (0x%x)", top);
+    // Unmapping one view frees its slot for the next request.
+    if (!views.empty()) {
+        EXPECT(e.call("unmapviewoffile", {views[3]}) == 1, "unmap");
+        const uint32_t mi = e.create(INVALID, P_RO, 0x1000), v = e.map(mi, F_READ);
+        EXPECT(v == views[3], "freed slot 0x%x not reused (got 0x%x, error %u)", views[3], v, e.err());
+    }
+}
+
+// A writable mapping needs a handle opened for writing; live mappings share a 256 MiB budget.
+static void test_access_and_cap() {
+    Env e; const uint32_t ro = e.add_file(pattern(0x1000), false);
+    EXPECT(e.create(ro, P_RW, 0) == 0 && e.err() == 5, "RW mapping on a read-only handle: error %u (want 5)", e.err());
+    EXPECT(e.create(ro, P_XRW, 0) == 0 && e.err() == 5, "XRW mapping on a read-only handle: error %u (want 5)", e.err());
+    EXPECT(e.create(ro, P_RO, 0) != 0 && e.create(ro, P_WC, 0) != 0 && e.create(ro, P_XR, 0) != 0, "read-only protections must work on a read-only handle");
+    // The three mappings above hold 12 KiB; two just-under-128 MiB ones leave 4 KiB of the budget.
+    const uint32_t a = e.add_file(std::vector<uint8_t>(0x8000000 - 0x2000, 1)), b = e.add_file(std::vector<uint8_t>(0x8000000 - 0x2000, 2));
+    const uint32_t ma = e.create(a, P_RO, 0), mb = e.create(b, P_RO, 0);
+    EXPECT(ma != 0 && mb != 0, "two 128 MiB mappings failed (%u)", e.err());
+    const uint32_t c = e.add_file(pattern(0x2000));
+    EXPECT(e.create(c, P_RW, 0) == 0 && e.err() == 8, "mapping over the aggregate cap: error %u (want 8)", e.err());
+    EXPECT(e.files[e.native(c)].size() == 0x2000 && e.writes == 0, "a refused mapping changed the file");
+    e.call("closehandle", {ma});
+    EXPECT(e.create(c, P_RW, 0) != 0, "closing a mapping did not release its budget (%u)", e.err());
+}
+
 int main() {
     test_read_only();
     test_offset_and_partial();
     test_copy_on_write();
     test_write_back();
     test_errors();
+    test_dirty_runs();
+    test_view_arena();
+    test_access_and_cap();
     if (failures) { printf("x86-file-mapping: %d failure(s)\n", failures); return 1; }
     printf("x86-file-mapping: ok\n");
     return 0;
