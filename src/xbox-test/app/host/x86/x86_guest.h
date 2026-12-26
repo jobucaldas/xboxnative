@@ -1198,11 +1198,12 @@ struct Guest {
         return dll == "kernel32.dll" || dll == "ntdll.dll" || dll == "msvcrt.dll" || registry_serves(dll);
     }
     // PEB.Ldr: rebuilds the three module lists from the loader's tables. The
-    // executable comes first, then the OS-served modules that have an image (in
-    // the order they were first asked for), then guest DLLs in load order, so
-    // InInitializationOrder (everything but the executable) lists a DLL after
-    // the DLLs it imports. A harness that never ran init_process has no Ldr
-    // region and nothing is written.
+    // executable comes first, then the OS-served modules that have an image
+    // (ordered by base address: ntdll.dll, kernel32.dll, then lazily mapped OS
+    // modules), then guest DLLs in load order, so InInitializationOrder
+    // (everything but the executable) lists a DLL after the DLLs it imports.
+    // A harness that never ran init_process has no Ldr region and nothing is
+    // written.
     Ldr ldr;
     void sync_ldr() {
         if (!mem.mapped(LDR_ADDR)) return;
@@ -1241,7 +1242,7 @@ struct Guest {
             auto path = module_paths.find(name);
             LdrModule m;
             m.init_rank = rank++;
-            m.base_name = utf8_to_utf16(name);
+            m.base_name = utf8_to_utf16(base_of(name));
             m.full_name = utf8_to_utf16(path != module_paths.end() ? path->second : dir + name);
             m.base = dll->second.image.base; m.size = dll->second.image.size;
             m.entry = dll->second.image.entry_rva ? dll->second.image.entry : 0;
@@ -1261,11 +1262,27 @@ struct Guest {
         auto it = os_modules.find(dll);
         if (it != os_modules.end()) return it->second;
         uint32_t h = kOsModuleBase + uint32_t(os_modules.size()) * kOsModuleStride;
+        // A guest DLL that preferred this slot keeps it; the pseudo-module
+        // takes the next free one instead of colliding with the image.
+        while (!mem.free_range(h, kOsModuleStride)) {
+            if (h >= 0xFFFF0000u - kOsModuleStride) throw std::runtime_error("x86 OS module address space exhausted");
+            h += kOsModuleStride;
+        }
         map_os_module_image(dll, h, table);
         os_modules[dll] = h;
         add_module(dll, h);  // GetModuleHandleA("ntdll.dll") answers it too
         sync_ldr();
         return h;
+    }
+    // Windows lists ntdll.dll and kernel32.dll right after the executable
+    // (InLoadOrder indices 1 and 2) before any imported DLL maps. Startup
+    // code walks the list and reads kernel32's export directory at index 2,
+    // so the runner calls this before mapping the statically imported DLLs:
+    // both pseudo-images then hold their bases, and a DLL preferring one of
+    // those bases relocates.
+    void preseed_os_modules(ThunkTable& table) {
+        os_module_handle("ntdll.dll", table);
+        os_module_handle("kernel32.dll", table);
     }
     // The GetModuleHandleA/W/ExW lookup (MSDN GetModuleHandleA): case-insensitive;
     // a name without an extension gets ".dll" appended, and a trailing "." means
@@ -1282,12 +1299,37 @@ struct Guest {
         else if (n.find('.') == std::string::npos) n += ".dll";
         return n;
     }
+    // A path under the app root ("platforms\qwindows.dll", or that path made
+    // absolute with the app root) keeps its sub-directory in the key
+    // ("platforms/qwindows.dll"); the host sees the same key. Empty = rejected.
+    std::string dll_key(const std::string& requested) const {
+        DllPath path = classify_dll_path(requested, host.app_root);
+        if (path.kind == DllPath::Rejected) return {};
+        return path.kind == DllPath::Nested ? path.key : module_key(requested);
+    }
+    // The loaded nested module a bare file name answers to: the earliest loaded
+    // one whose file name is `name`, or dlls.end(). The loader hands a bare name
+    // to the first module that carries it, so a freed alias passes to the next.
+    std::map<std::string, Dll>::iterator nested_with_basename(const std::string& name) {
+        auto best = dlls.end();
+        for (auto d = dlls.begin(); d != dlls.end(); ++d) {
+            const size_t slash = d->first.rfind('/');
+            if (slash == std::string::npos || d->first.compare(slash + 1, std::string::npos, name) != 0) continue;
+            if (best == dlls.end() || d->second.map_index < best->second.map_index) best = d;
+        }
+        return best;
+    }
     uint32_t module_by_name(const std::string& name, ThunkTable& table) {
-        std::string n = module_key(name);
+        std::string n = dll_key(name);
+        if (n.empty()) { set_last_error(126); return 0; }
         auto it = modules.find(n);
         if (it != modules.end()) return it->second;
         auto d = dlls.find(n);
         if (d != dlls.end()) return d->second.image.base;
+        if (n.find('/') == std::string::npos) {
+            auto nested = nested_with_basename(n);
+            if (nested != dlls.end()) return nested->second.image.base;
+        }
         if (os_served(n)) return os_module_handle(n, table);
         set_last_error(126);  // ERROR_MOD_NOT_FOUND
         return 0;
@@ -1321,9 +1363,13 @@ struct Guest {
         return 0;
     }
     uint32_t load_guest_dll(Cpu* cpu, const std::string& requested, ThunkTable& table) {
-        std::string lower = module_key(requested);
+        std::string lower = dll_key(requested);
+        if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         if (host.route_trace) host.route_trace("LoadLibrary " + lower);
         auto it = dlls.find(lower);
+        // A bare name answers to a loaded nested module of that file name, as on Windows:
+        // same base, one more reference, no second read from the host.
+        if (it == dlls.end() && lower.find('/') == std::string::npos) it = nested_with_basename(lower);
         if (it != dlls.end()) { it->second.refs++; sync_ldr(); return it->second.image.base; }
         if (os_served(lower)) return os_module_handle(lower, table);
         if (!dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
@@ -1347,6 +1393,15 @@ struct Guest {
         uint32_t base = dlls[lower].image.base;
         dll_order.push_back(lower);
         add_module(lower, base);  // GetModuleHandleW must find LoadLibrary'd DLLs
+        size_t slash = lower.rfind('/');
+        if (slash != std::string::npos) {  // a nested module also answers to its file name, as on Windows
+            modules.emplace(lower.substr(slash + 1), base);
+            if (!host.app_root.empty()) {
+                std::string full = host.app_root + "\\" + lower;
+                std::replace(full.begin(), full.end(), '/', '\\');
+                module_paths[lower] = full;
+            }
+        }
         // AddressOfEntryPoint == 0 means no entry point (a resource-only or
         // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
         // the decision tests the RVA (Bugbot 4559749424).
@@ -1441,13 +1496,22 @@ struct Guest {
             mem.unmap(base, size);
             // Keep slot indices stable; a NULL entry means the DLL is gone.
             std::replace(tls_images.begin(), tls_images.end(), &it->second.image, static_cast<Image*>(nullptr));
+            std::vector<std::string> bare_names;  // bare names this module answered to (its file name, or a nested basename)
             for (auto module = modules.begin(); module != modules.end();) {
-                if (module->second == base) module = modules.erase(module); else ++module;
+                if (module->second == base) {
+                    if (module->first.find('/') == std::string::npos) bare_names.push_back(module->first);
+                    module = modules.erase(module);
+                } else ++module;
             }
             dll_entries.erase(it->first);
             attached.erase(it->first);
             dll_order.erase(std::remove(dll_order.begin(), dll_order.end(), it->first), dll_order.end());
             dlls.erase(it);
+            // A bare name the freed module carried passes to the next loaded module of that file name.
+            for (const auto& name : bare_names) {
+                auto heir = nested_with_basename(name);
+                if (heir != dlls.end()) modules[name] = heir->second.image.base;
+            }
             sync_ldr();
             return true;
         }
@@ -1704,6 +1768,7 @@ inline void register_qt_and_misc_routes(Guest& g);  // x86_qt_and_misc_routes.h
 inline void register_k32_tail(Guest& g);  // x86_k32_tail.h
 inline void register_u32_tail(Guest& g);  // x86_u32_tail.h
 inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
+inline void register_sweep3_routes(Guest& g);  // x86_sweep3_routes.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -4297,10 +4362,17 @@ inline void Guest::register_all() {
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
         if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value); });
     reg.add("kernel32.dll", "ReadFile", Conv::Stdcall, 5, [this,native_file](Cpu& c) -> uint32_t {
-        uint32_t n=c.arg(2),out=c.arg(3); if(n>(1u<<24)||!out||c.arg(4)){set_last_error(87);return 0;}
-        Host::FileCall q{Host::FileCall::Kind::Read};if(!native_file(c.arg(0),q))return 0;q.args[0]=n;
-        if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}
-        if(q.args[1]>n||q.data.size()<q.args[1]){set_last_error(87);return 0;}if(q.args[1])mem.write_bytes(c.arg(1),q.data.data(),q.args[1]);if(out)mem.w32(out,q.args[1]);return 1; });
+        // Windows has no ReadFile size cap: a whole-file read of a module over
+        // 16 MiB must succeed. The host read goes in 16 MiB chunks until EOF.
+        uint32_t n=c.arg(2),out=c.arg(3),done=0; if(!out||c.arg(4)||uint64_t(c.arg(1))+n>(1ull<<32)){set_last_error(87);return 0;}
+        do {
+        const uint32_t want=std::min(n-done,1u<<24);
+        Host::FileCall q{Host::FileCall::Kind::Read};if(!native_file(c.arg(0),q))return 0;q.args[0]=want;
+        if(!call_file(q)){if(done){mem.w32(out,done);return 1;}set_last_error(q.error?q.error:120);return 0;}
+        if(q.args[1]>want||q.data.size()<q.args[1]){set_last_error(87);return 0;}if(q.args[1])mem.write_bytes(c.arg(1)+done,q.data.data(),q.args[1]);
+        done+=q.args[1];if(q.args[1]<want)break;
+        } while(done<n);
+        mem.w32(out,done);return 1; });
     reg.add("kernel32.dll", "GetFileSize", Conv::Stdcall, 2, [this,native_file](Cpu& c) -> uint32_t {
         Host::FileCall q{Host::FileCall::Kind::Size};if(!native_file(c.arg(0),q))return 0xffffffffu;q.args[0]=c.arg(1)!=0;
         if(!call_file(q)){set_last_error(q.error?q.error:120);return 0xffffffffu;}if(c.arg(1))mem.w32(c.arg(1),q.args[1]);set_last_error(0);return uint32_t(q.value); });
@@ -5329,6 +5401,12 @@ inline void Guest::register_all() {
         if (c.arg(0)) { mem.w32(c.arg(0), 0x00A8B800u); mem.w32(c.arg(0) + 4, 0x01DC0000u); } return 0; });
     reg.add("ntdll.dll", "NtQueryInformationFile", Conv::Stdcall, 5, [](Cpu&) -> uint32_t { return 0xC0000008u; });  // invalid handle
     reg.add("ntdll.dll", "NtRaiseHardError", Conv::Stdcall, 6, [this](Cpu& c) -> uint32_t { do_exit(c, 3); return 0; });
+    // NtSetInformationThread(handle, class, info, length). ThreadHideFromDebugger (0x11) takes no buffer:
+    // NULL/0 succeeds (no debugger here, so nothing to hide from), anything else is STATUS_INFO_LENGTH_MISMATCH.
+    // Other classes have no thread state behind them here: STATUS_NOT_IMPLEMENTED, never a silent success.
+    reg.add("ntdll.dll", "NtSetInformationThread", Conv::Stdcall, 4, [](Cpu& c) -> uint32_t {
+        if (c.arg(1) != 0x11) return 0xC0000002u;
+        return c.arg(2) || c.arg(3) ? 0xC0000004u : 0u; });
     reg.add("ntdll.dll", "RtlDllShutdownInProgress", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 0; });
     // RtlWaitOnAddress(address, compare, size, timeout): STATUS_SUCCESS once the bytes differ from compare or a
     // wake arrives, STATUS_TIMEOUT (0x102) when the timeout passes first. size is 1, 2, 4 or 8; timeout is a
@@ -5655,6 +5733,9 @@ inline void Guest::register_all() {
     register_k32_tail(*this);
     register_u32_tail(*this);
     register_d3dx_gaps(*this);
+    // Keep all route registration inside register_all() so preseed_os_modules
+    // snapshots the complete kernel32 export table.
+    register_sweep3_routes(*this);
 }
 
 }
@@ -5664,3 +5745,4 @@ inline void Guest::register_all() {
 #include "x86_k32_tail.h"
 #include "x86_u32_tail.h"
 #include "x86_d3dx_gaps.h"
+#include "x86_sweep3_routes.h"

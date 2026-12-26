@@ -48,7 +48,7 @@ x86_64-w64-mingw32-dlltool -d "$work/atoms.def" -l "$work/atoms.a"
 # Static CRT: the runner has no Windows runtime beside these images.
 "$CXX" -DUNICODE -D_UNICODE "${thread_flags[@]}" -shared -static -static-libgcc -static-libstdc++ \
   -O1 -fno-exceptions -fno-rtti -o "$work/uwph-u32c.dll" "$here/core.cpp" "$here/core.def"
-"$CXX" -DUNICODE -D_UNICODE -c -Os -fno-stack-protector -fno-exceptions -fno-rtti \
+"$CXX" -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -c -Os -fno-stack-protector -fno-exceptions -fno-rtti \
   "$here/test.cpp" -o "$work/test.obj"
 # Same image flags the launcher maps: no CRT, app container, unwind data on.
 "$LINK" /nodefaultlib /entry:u32c_entry /subsystem:windows,6.02 /appcontainer \

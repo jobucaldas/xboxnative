@@ -62,30 +62,19 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
     };
     x86::DllSource vcSource=x86::make_vc110_vc120_source(gameDlls,runtimeDlls,donorOrigin);
     x86::DllSource siblingSource=[&](const std::string& name) {
-        std::string lower=name; for(auto& c:lower) if(c>='A'&&c<='Z') c+=32;
-        if(lower.empty()||lower.find_first_of("\\/:")!=std::string::npos||lower.find("..")!=std::string::npos)
-            return std::vector<uint8_t>{};
-        if(lower.rfind("api-ms-win-",0)==0||lower.rfind("ext-ms-win-",0)==0)
-            return std::vector<uint8_t>{};
-        if(lower=="steam_api.dll"||lower=="steamclient.dll"||lower=="steamclient64.dll")
-            return std::vector<uint8_t>{};
-        if(x86::is_x86_runtime_dll(lower)||x86::is_d3dx9_donor_dll(lower))
-            return std::vector<uint8_t>{};
-        // Never shadow host-served Windows system modules with app-local copies.
-        static const char* const kSystemDlls[]={
-            "advapi32.dll","avrt.dll","bcrypt.dll","cfgmgr32.dll","comctl32.dll","comdlg32.dll",
-            "crypt32.dll","d3d10.dll","d3d10_1.dll","d3d10core.dll","d3d11.dll","d3d12.dll",
-            "d3d9.dll","dbghelp.dll","dinput8.dll","dsound.dll","dwmapi.dll","dxgi.dll",
-            "gdi32.dll","glu32.dll","hid.dll","imm32.dll","iphlpapi.dll","kernel32.dll",
-            "kernelbase.dll","mpr.dll","msvcrt.dll","netapi32.dll","ntdll.dll","ole32.dll",
-            "oleaut32.dll","opengl32.dll","psapi.dll","rpcrt4.dll","secur32.dll","setupapi.dll",
-            "shcore.dll","shell32.dll","shlwapi.dll","ucrtbase.dll","user32.dll","usp10.dll",
-            "version.dll","winhttp.dll","wininet.dll","winmm.dll","wldap32.dll","ws2_32.dll",
-            "wsock32.dll","wtsapi32.dll","xinput1_3.dll","xinput1_4.dll","xinput9_1_0.dll",
-        };
-        for(const char* sys:kSystemDlls) if(lower==sys) return std::vector<uint8_t>{};
-        auto bytes=gameDlls(name);
-        if(!bytes.empty()) donorOrigin(name,"game dir");
+        const std::string rel=x86::app_local_dll_path(name);
+        if(rel.empty())return std::vector<uint8_t>{};
+        // Confine to the app root: no component of the path (a bare name is one component) may be a reparse point.
+        std::wstring path=exe_dir;
+        for(size_t at=0;at<=rel.size();) {
+            size_t end=rel.find('/',at); if(end==std::string::npos)end=rel.size();
+            path+=L"\\"+std::wstring(rel.begin()+at,rel.begin()+end); at=end+1;
+            WIN32_FILE_ATTRIBUTE_DATA attributes{};
+            if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&attributes)||(attributes.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
+                return std::vector<uint8_t>{};
+        }
+        auto bytes=readPe32Dll(path);
+        if(!bytes.empty()) donorOrigin(rel.c_str(),"game dir");
         return bytes;
     };
     x86::DllSource baseSource=[vcSource,siblingSource](const std::string& name) {
@@ -116,7 +105,11 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         if(summary.size()>480)summary.resize(480);
         log(summary.c_str());
     };
-    auto configure=[&bindings](x86::Host& host) {
+    auto configure=[&bindings,&exe_dir](x86::Host& host) {
+        // UTF-8, as the guest-side path matching and utf8_to_utf16 expect; a char(c & 0xff) cast would corrupt non-ASCII directories.
+        const int utf8Bytes=WideCharToMultiByte(CP_UTF8,0,exe_dir.c_str(),int(exe_dir.size()),nullptr,0,nullptr,nullptr);
+        if(utf8Bytes>0){std::string root(size_t(utf8Bytes),'\0');WideCharToMultiByte(CP_UTF8,0,exe_dir.c_str(),int(exe_dir.size()),root.data(),utf8Bytes,nullptr,nullptr);host.app_root+=root;}
+        while(!host.app_root.empty()&&(host.app_root.back()=='\\'||host.app_root.back()=='/'))host.app_root.pop_back();
         host.registry_call=[a=bindings.ansi,w=bindings.wide,close=bindings.close_key](x86::Host::RegistryCall& q) {
             auto key=reinterpret_cast<HKEY>(q.handle);
             std::wstring sub(q.subkey.begin(),q.subkey.end()),name(q.name.begin(),q.name.end());

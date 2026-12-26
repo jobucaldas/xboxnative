@@ -2265,7 +2265,10 @@ static void test_fixture(const char* path) {
         if (base) EXPECT(r.img.relocations > 0 && r.img.base == base, "relocated run must apply relocations");
     }
     RunResult miss = run_fixture(file, 0, true);   // an unresolved import is a named, explicit fault on first call
-    EXPECT(!miss.completed && miss.fault.find("unresolved import msvcrt.dll!strlen") != std::string::npos, "unresolved import fault: '%s'", miss.fault.c_str());
+    // The image spells strlen's DLL as its import table does: msvcrt.dll on classic MinGW, the
+    // UCRT API-set contract on llvm-mingw UCRT (served by msvcrt.dll, so the entry omitted above).
+    const bool only_strlen = miss.img.unresolved.size() == 1 && (miss.img.unresolved[0] == "msvcrt.dll!strlen" || miss.img.unresolved[0] == "api-ms-win-crt-string-l1-1-0.dll!strlen");
+    EXPECT(only_strlen && !miss.completed && miss.fault.find("unresolved import " + miss.img.unresolved[0]) != std::string::npos, "unresolved import fault: '%s'", miss.fault.c_str());
 }
 
 #include "x86-core-stage2.h"

@@ -93,6 +93,12 @@ int main(){
  mem.map(0x31000,0x1000,PROT_R|PROT_W|PROT_X);
  auto code=[&](uint32_t at,std::initializer_list<uint8_t> bytes){for(uint8_t b:bytes)mem.w8(at++,b);};
  auto ntcall=[&](const char* n,std::initializer_list<uint32_t> a){unsigned i=0;for(uint32_t v:a)mem.w32(cpu.reg[ESP]+4+4*i++,v);return reg.map.at({"ntdll.dll",n}).fn(cpu);};
+ // NtSetInformationThread: a resolvable stdcall/4 export; ThreadHideFromDebugger (0x11) succeeds only with no buffer.
+ CHECK(reg.map.at({"ntdll.dll","ntsetinformationthread"}).argc==4);
+ CHECK(ntcall("ntsetinformationthread",{0xfffffffeu,0x11,0,0})==0);
+ CHECK(ntcall("ntsetinformationthread",{0xfffffffeu,0x11,0x3000,4})==0xC0000004u);
+ CHECK(ntcall("ntsetinformationthread",{0xfffffffeu,0x11,0,4})==0xC0000004u);
+ CHECK(ntcall("ntsetinformationthread",{0xfffffffeu,0,0x3000,4})==0xC0000002u);
  auto body=[&](uint32_t at,uint32_t arg,uint32_t thunk){code(at,{0x68});mem.w32(at+1,arg);code(at+5,{0xb8});mem.w32(at+6,thunk);code(at+10,{0xff,0xd0,0x31,0xc0,0xc2,0x04,0x00});};
  const uint32_t workCb=0x31000,timerCb=0x31010,initCb=0x31020,waitCb=0x31040,workCount=0x31800,timerCount=0x31804,initCount=0x31808,waitCount=0x31828;
  code(workCb,{0xff,0x05,0x00,0x18,0x03,0x00,0xc3});code(timerCb,{0xff,0x05,0x04,0x18,0x03,0x00,0xc3});code(waitCb,{0xff,0x05,0x28,0x18,0x03,0x00,0xc3});

@@ -784,6 +784,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         guest.cmdline = cmdline.empty() ? name : cmdline;
         guest.dll_source = dll_source;
         guest.register_all();
+        guest.preseed_os_modules(table);  // ntdll.dll and kernel32.dll hold their bases before any DLL maps
         // The top image loads ONCE, through load_dll: it maps at the preferred
         // ImageBase when free (an exe's normal case) and only relocates when
         // something already holds that range. Loading it here as well would

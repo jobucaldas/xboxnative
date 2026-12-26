@@ -302,6 +302,93 @@ inline bool is_d3dx9_donor_dll(const std::string& name) {
     std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
     return is_d3dx9_dll(lower)||lower=="d3dcompiler_47.dll"||lower=="d3dxof.dll"||lower=="ucrtbase.dll";
 }
+// Windows system modules the host serves itself; an app-local copy never shadows them.
+inline bool is_host_served_system_dll(const std::string& lower) {
+    static const char* const kSystemDlls[]={
+        "advapi32.dll","avrt.dll","bcrypt.dll","cfgmgr32.dll","comctl32.dll","comdlg32.dll",
+        "crypt32.dll","d3d10.dll","d3d10_1.dll","d3d10core.dll","d3d11.dll","d3d12.dll",
+        "d3d9.dll","dbghelp.dll","dinput8.dll","dsound.dll","dwmapi.dll","dxgi.dll",
+        "gdi32.dll","glu32.dll","hid.dll","imm32.dll","iphlpapi.dll","kernel32.dll",
+        "kernelbase.dll","mpr.dll","msvcrt.dll","netapi32.dll","ntdll.dll","ole32.dll",
+        "oleaut32.dll","opengl32.dll","psapi.dll","rpcrt4.dll","secur32.dll","setupapi.dll",
+        "shcore.dll","shell32.dll","shlwapi.dll","ucrtbase.dll","user32.dll","usp10.dll",
+        "version.dll","winhttp.dll","wininet.dll","winmm.dll","wldap32.dll","ws2_32.dll",
+        "wsock32.dll","wtsapi32.dll","xinput1_3.dll","xinput1_4.dll","xinput9_1_0.dll",
+    };
+    for(const char* sys:kSystemDlls) if(lower==sys) return true;
+    return false;
+}
+// File names an app-local directory may never supply (API sets, Steam, donors, host-served system modules).
+inline bool is_app_local_dll_blocked(const std::string& leaf) {
+    std::string lower=leaf; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
+    return lower.rfind("api-ms-win-",0)==0||lower.rfind("ext-ms-win-",0)==0||lower=="steam_api.dll"||
+           lower.rfind("steamclient",0)==0||is_x86_runtime_dll(lower)||is_d3dx9_donor_dll(lower)||
+           is_host_served_system_dll(lower);
+}
+// One file or directory name the Windows loader keeps as written: no trailing dot or
+// space (the loader strips them, so "x.dll " would name "x.dll"), no forbidden or
+// non-ASCII character, and no reserved device name. The device test drops trailing
+// spaces before the first dot, so "nul .dll" is NUL too.
+inline bool is_safe_dll_component(const std::string& part) {
+    if (part.empty()||part==".."||part.back()=='.'||part.back()==' ') return false;
+    for (unsigned char c:part) if (c<0x20||c>=0x7f||std::string("<>\"|?*:").find(char(c))!=std::string::npos) return false;
+    std::string stem=part.substr(0,part.find('.'));
+    while (!stem.empty()&&stem.back()==' ') stem.pop_back();
+    for (auto& c:stem) if (c>='A'&&c<='Z') c+=32;
+    if (stem=="con"||stem=="prn"||stem=="aux"||stem=="nul"||stem=="conin$"||stem=="conout$"||
+        ((stem.rfind("com",0)==0||stem.rfind("lpt",0)==0)&&stem.size()==4&&stem[3]>='1'&&stem[3]<='9')) return false;
+    return true;
+}
+// How a guest LoadLibrary/GetModuleHandle name relates to the app root.
+//   Bare     a plain file name (or a path whose only part is the file): looked up by file name.
+//   Nested   a path under the app root; `key` is its lowercase '/'-separated relative form ("platforms/qwindows.dll").
+//   External an absolute path outside the app root: looked up by file name only, as before.
+//   Rejected traversal, UNC/device, drive-relative, stream (':'), reserved or unsafe components.
+struct DllPath { enum Kind { Bare, Nested, External, Rejected } kind; std::string key; };
+inline DllPath classify_dll_path(const std::string& requested, const std::string& app_root) {
+    const DllPath rejected{DllPath::Rejected,{}};
+    if (requested.find_first_of("\\/")==std::string::npos) {
+        if (requested.find(':')!=std::string::npos) return rejected;
+        if (!requested.empty()&&!is_safe_dll_component(requested)) return rejected;  // "" stays a plain not-found
+        return {DllPath::Bare,{}};
+    }
+    auto norm=[](std::string s){ for(auto& c:s){ if(c=='/')c='\\'; else if(c>='A'&&c<='Z')c+=32; } return s; };
+    std::string s=norm(requested), rest=s;
+    if (s.rfind("\\\\",0)==0) return rejected;  // UNC and \\?\ device paths
+    if (s.size()>=2&&s[1]==':') {
+        if (s.size()<3||s[2]!='\\'||s[0]<'a'||s[0]>'z') return rejected;  // drive-relative or malformed
+        std::string root=norm(app_root); while(!root.empty()&&root.back()=='\\')root.pop_back();
+        if (root.empty()||s.compare(0,root.size(),root)!=0||s.size()<=root.size()||s[root.size()]!='\\')
+            return {DllPath::External,{}};
+        rest=s.substr(root.size()+1);
+    } else if (s[0]=='\\') return rejected;  // rooted without a drive
+    if (rest.empty()||rest.back()=='\\') return rejected;  // names a directory
+    std::vector<std::string> parts;
+    for (size_t at=0;at<=rest.size();) {
+        size_t end=rest.find('\\',at); if(end==std::string::npos)end=rest.size();
+        std::string part=rest.substr(at,end-at); at=end+1;
+        if (part.empty()||part==".") continue;
+        if (!is_safe_dll_component(part)) return rejected;
+        parts.push_back(part);
+    }
+    if (parts.empty()) return rejected;
+    if (parts.size()==1) return {DllPath::Bare,{}};
+    if (parts.back().find('.')==std::string::npos) parts.back()+=".dll";
+    std::string key;
+    for (const auto& part:parts) key+=(key.empty()?"":"/")+part;
+    return {DllPath::Nested,key};
+}
+// The app-root-relative path ('/'-separated, lowercase) a host may read for a DLL
+// request, or empty when the request or its file name is not allowed app-local.
+inline std::string app_local_dll_path(const std::string& name) {
+    DllPath path=classify_dll_path(name,{});
+    std::string rel;
+    if (path.kind==DllPath::Nested) rel=path.key;
+    else if (path.kind==DllPath::Bare&&name.find_first_of("\\/:")==std::string::npos&&name.find("..")==std::string::npos) rel=name;
+    if (rel.empty()) return {};
+    for(auto& c:rel)if(c>='A'&&c<='Z')c+=32;
+    return is_app_local_dll_blocked(rel.substr(rel.rfind('/')==std::string::npos?0:rel.rfind('/')+1))?std::string():rel;
+}
 inline DllSource make_d3dx9_source(const DllReader& game, const DllReader& runtime,
                                    const DllSource& fallback, const DllOriginLogger& log = nullptr) {
     return [game,runtime,fallback,log](const std::string& name) {

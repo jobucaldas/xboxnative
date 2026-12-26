@@ -52,6 +52,10 @@ static LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM p){
  if(m==WM_MOVE)++moveMessages;
  return DefWindowProcW(h,m,w,p);
 }static LRESULT CALLBACK ansiProc(HWND h,UINT m,WPARAM w,LPARAM p){return DefWindowProcA(h,m,w,p);}
+// Procedures that record the buffer they were handed, for CallWindowProcA pass-through checks.
+static LPARAM recordedParam;
+static LRESULT CALLBACK recordW(HWND,UINT,WPARAM,LPARAM p){recordedParam=p;return 0x57;}
+static LRESULT CALLBACK recordA(HWND,UINT,WPARAM,LPARAM p){recordedParam=p;return 0x41;}
 static bool testBoxCalled,testBoxTextOk,testBoxCapOk;
 static UINT testBoxFlags;
 static int WINAPI testBoxPresenter(LPCWSTR t,LPCWSTR c,UINT tp){
@@ -408,6 +412,11 @@ extern "C" DWORD WINAPI u32c_entry(){
  ATOM a=RegisterClassExW(&wc);check(a!=0);
  check(!RegisterClassExW(&wc)&&GetLastError()==ERROR_CLASS_ALREADY_EXISTS);
  WNDCLASSEXW info={};info.cbSize=sizeof(info);check(GetClassInfoExW(0,L"u32cclass",&info)&&info.cbWndExtra==16&&info.lpfnWndProc==proc);
+ {HWND edit=CreateWindowExW(0,L"EDIT",L"",WS_CHILD,0,0,8,8,0,0,0,0);check(edit&&DestroyWindow(edit));check(GetClassInfoExW(0,L"Button",&info)&&(info.style&CS_GLOBALCLASS));SetLastError(0);check(!CreateWindowExW(0,L"u32cnoclass",L"",0,0,0,1,1,0,0,0,0)&&GetLastError()==ERROR_CANNOT_FIND_WND_CLASS);} // predefined system classes exist
+ {HWND lower=CreateWindowExW(0,L"edit",L"",WS_CHILD,0,0,8,8,0,0,0,0),upper=CreateWindowExW(0,L"BUTTON",L"",WS_CHILD,0,0,8,8,0,0,0,0);check(lower&&DestroyWindow(lower));check(upper&&DestroyWindow(upper));} // class names are case-insensitive
+ {HWND dlg=CreateWindowExW(0,MAKEINTATOM(0x8002),L"",WS_CHILD,0,0,8,8,0,0,0,0),menu=CreateWindowExW(0,MAKEINTATOM(0x8000),L"",WS_CHILD,0,0,8,8,0,0,0,0);check(dlg&&DestroyWindow(dlg));check(menu&&DestroyWindow(menu));} // #32770 and #32768 by fixed atom
+ {WNDCLASSEXW dup={};dup.cbSize=sizeof(dup);dup.lpfnWndProc=proc;dup.lpszClassName=L"Edit";SetLastError(0);check(!RegisterClassExW(&dup)&&GetLastError()==ERROR_CLASS_ALREADY_EXISTS);}
+ {SetLastError(0);check(!UnregisterClassW(L"Edit",0)&&GetLastError()==ERROR_CLASS_DOES_NOT_EXIST);HWND again=CreateWindowExW(0,L"Edit",L"",WS_CHILD,0,0,8,8,0,0,0,0);check(again&&DestroyWindow(again));} // predefined classes cannot be unregistered
  HWND h=CreateWindowExW(0,MAKEINTATOM(a),L"first",WS_VISIBLE,23,47,320,240,0,0,0,(void*)0x12345678);
  check(h&&created==1);check(GetWindowLongPtrW(h,GWLP_USERDATA)==(LONG_PTR)0x1234567887654321ULL);
  check(SetWindowLongPtrW(h,GWLP_USERDATA,7)==(LONG_PTR)0x1234567887654321ULL);check(GetWindowLongPtrW(h,GWLP_USERDATA)==7);
@@ -421,6 +430,18 @@ extern "C" DWORD WINAPI u32c_entry(){
  check(RemovePropW(h,L"CaseSensitive")== (HANDLE)0x1234);check(!GetPropW(h,L"CaseSensitive"));
  check(SetWindowLongPtrW(h,GWLP_WNDPROC,(LONG_PTR)subclass)==(LONG_PTR)proc);check(SendMessageW(h,WM_APP,0,0)==42);check(GetWindowLongPtrW(h,GWLP_WNDPROC)==(LONG_PTR)subclass);
  SetLastError(0);check(!GetWindowLongA(h,GWLP_WNDPROC)&&GetLastError()==ERROR_INVALID_INDEX);
+ // CallWindowProcA: a null procedure returns 0; the caller's ANSI buffer reaches each procedure unchanged (Wine 11.23), DefWindowProcA converts itself.
+ check(CallWindowProcA(nullptr,h,WM_APP,0,0)==0);
+ check(CallWindowProcA(DefWindowProcA,h,WM_SETTEXT,0,(LPARAM)"abc")==TRUE&&CallWindowProcA(DefWindowProcA,h,WM_GETTEXTLENGTH,0,0)==3);
+ check(CallWindowProcW(DefWindowProcW,h,WM_SETTEXT,0,(LPARAM)L"ab")==TRUE&&CallWindowProcW(DefWindowProcW,h,WM_GETTEXTLENGTH,0,0)==2);
+ {const char ansi[]="abc";
+  WNDCLASSA ca={};ca.lpfnWndProc=ansiProc;ca.lpszClassName="u32cCwpAnsi";check(RegisterClassA(&ca));
+  HWND ah=CreateWindowExA(0,"u32cCwpAnsi","",0,0,0,10,10,0,0,0,0);check(ah);
+  check(CallWindowProcA(recordW,ah,WM_APP+1,0,(LPARAM)ansi)==0x57&&recordedParam==(LPARAM)ansi); // ANSI window, Unicode procedure
+  check(SetWindowLongPtrW(ah,GWLP_WNDPROC,(LONG_PTR)recordW)!=0);                                // ANSI window subclassed with a Unicode procedure
+  check(CallWindowProcA(recordW,ah,WM_APP+2,0,(LPARAM)ansi)==0x57&&recordedParam==(LPARAM)ansi);
+  check(CallWindowProcA(recordA,h,WM_APP+1,0,(LPARAM)ansi)==0x41&&recordedParam==(LPARAM)ansi);  // Unicode window, ANSI procedure
+  check(DestroyWindow(ah));check(UnregisterClassA("u32cCwpAnsi",0));}
  HWND child=CreateWindowExW(0,wc.lpszClassName,L"child",WS_CHILD|WS_VISIBLE,2,3,10,20,h,(HMENU)77,0,(void*)0x12345678);check(child&&GetParent(child)==h&&GetDlgItem(h,77)==child);check(SetDlgItemTextW(h,77,L"child text"));
  check(GetAncestor(child,GA_PARENT)==h&&GetAncestor(child,GA_ROOT)==h&&GetAncestor(child,GA_ROOTOWNER)==h&&GetAncestor(h,GA_PARENT)==GetDesktopWindow()&&GetAncestor(h,GA_ROOT)==h);
  {MSG dm={};dm.hwnd=child;check(!IsDialogMessageW(h,&dm));SetLastError(0);check(!CreateDialogParamW(0,MAKEINTRESOURCEW(1),h,nullptr,0)&&GetLastError()==ERROR_NOT_SUPPORTED);check(!CheckDlgButton(h,9999,BST_CHECKED)&&IsDlgButtonChecked(h,9999)==0);}

@@ -406,10 +406,14 @@ struct Cpu {
                         size_t pc = 0; uint8_t last_opcode = 0; bool interpreter_boundary = false, may_fault = false;
                         bool needs_prot = false, needs_generation = false;
                         while (pc < 64) {
-                            while (bytes.size() <= pc + 5) bytes.push_back(mem.fetch8(eip + uint32_t(bytes.size())));
+                            // Prefetch the 15-byte architectural maximum: 0x83 /r with SIB+disp32+imm8 is 8 bytes.
+                            // A fault past the instruction's own bytes only ends the prefetch.
+                            while (bytes.size() < pc + 15) {
+                                try { bytes.push_back(mem.fetch8(eip + uint32_t(bytes.size()))); }
+                                catch (const Fault&) { if (bytes.size() <= pc) throw; break; }
+                            }
                             uint32_t ea = 0; bool memory = false, absolute_memory = false, memory_write = false;
                             uint8_t memory_size = 0, opcode = bytes[pc]; last_opcode = opcode;
-                            if (!pc && (opcode == 0x74 || opcode == 0x75)) throw std::runtime_error("dispatch standalone conditional branch in interpreter");
                             size_t len;
                             try { len = dbt::runtime_instruction(bytes, pc, ea, memory, absolute_memory, memory_write, memory_size); }
                             catch (const std::runtime_error&) { if (!pc) throw; interpreter_boundary = true; break; }
@@ -439,7 +443,7 @@ struct Cpu {
                                 }
                             }
                             pc += len;
-                            if (opcode == 0x74 || opcode == 0x75 || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
+                            if ((opcode >= 0x70 && opcode <= 0x7F) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
                         uint32_t code_first_page = eip >> 12, code_last_page = (eip + uint32_t(pc) - 1) >> 12;

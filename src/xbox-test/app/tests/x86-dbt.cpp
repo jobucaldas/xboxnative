@@ -479,7 +479,7 @@ static void partial_block_differential() {
     std::mt19937 rng(0x50415254u);
     for (unsigned n = 0; n != 5000; ++n) {
         std::vector<uint8_t> code = {0xB8, uint8_t(rng()), uint8_t(rng()), uint8_t(rng()), uint8_t(rng()),
-                                     0x90, 0x83, 0xC0, 0x02, 0xF4};
+                                     0xF8, 0x83, 0xC0, 0x02, 0xF4};  // clc: still an interpreter boundary
         translated.load(code); interpreted.load(code);
         translated.cpu.clear_dbt_cache(); interpreted.cpu.clear_dbt_cache();
         translated.cpu.translated_blocks = translated.cpu.interpreted_blocks = 0;
@@ -1017,6 +1017,176 @@ static void transient_store_refusal_is_retried() {
     std::printf("X86-DBT PASS: transient absolute-store refusal is retried after the page changes\n");
 }
 
+// Edge values for carry, overflow, sign and zero, mixed with full-width noise.
+static uint32_t edge_value(std::mt19937& rng) {
+    static const uint32_t edges[] = {0u, 1u, 0x7fu, 0x80u, 0xffu, 0x7fffffffu, 0x80000000u, 0xffffffffu};
+    return (rng() & 1) ? edges[rng() % 8] : uint32_t(rng());
+}
+// ModRM, SIB and displacement bytes for a memory operand. The address stays inside DATA, and the
+// base and index registers it uses are written into regs so runtime_compare sees the same operand.
+static std::vector<uint8_t> address_bytes(std::mt19937& rng, uint8_t field, uint32_t regs[8]) {
+    static const uint8_t bases[] = {0, 1, 2, 3, 5, 6, 7};  // no ESP: rm 4 always means a SIB byte follows
+    std::vector<uint8_t> out;
+    auto disp32 = [&](uint32_t d) { for (unsigned k = 0; k != 4; ++k) out.push_back(uint8_t(d >> (8 * k))); };
+    const uint8_t base = bases[rng() % 7];
+    switch (rng() % 4) {
+    case 0: out.push_back(uint8_t((field << 3) | 5)); disp32(DATA + rng() % (3 * PAGE - 16)); break;  // [disp32]
+    case 1: regs[base] = DATA + 0x400; out.push_back(uint8_t(0x80 | (field << 3) | base)); disp32(rng() % 0x400); break;  // [base+disp32]
+    case 2: regs[base] = DATA + 0x400; out.push_back(uint8_t(0x40 | (field << 3) | base)); out.push_back(uint8_t(rng() % 0x80)); break;  // [base+disp8]
+    default: {  // [base+index*scale+disp32]
+        uint8_t index = base;
+        while (index == base) index = bases[rng() % 7];
+        regs[base] = DATA + 0x400; regs[index] = 0;
+        out.push_back(uint8_t(0x84 | (field << 3))); out.push_back(uint8_t(((rng() & 3) << 6) | (index << 3) | base));
+        disp32(rng() % 0x400);
+        break;
+    }
+    }
+    return out;
+}
+// Opcodes emitted for the hot Sweep #3 fallbacks: NOP, MOV r/m32 imm32, ALU eAX imm32, MOV moffs32,
+// Jcc rel8, low-byte MOV, and 0x83 with SIB+disp32 memory operands.
+static void randomized_hot_opcode_differential() {
+    std::mt19937 rng(0x484f5443u); uint8_t data[3 * PAGE];
+    uint64_t nop_cases = 0, mov_imm_cases = 0, eax_cases = 0, moffs_cases = 0, jcc_cases = 0, byte_cases = 0, group83_cases = 0;
+    auto fresh = [&](uint32_t regs[8]) {
+        for (unsigned i = 0; i != 8; ++i) regs[i] = (rng() & 1) ? edge_value(rng) : uint32_t(rng());
+        for (uint8_t& b : data) b = uint8_t(rng());
+    };
+    auto push_imm32 = [](std::vector<uint8_t>& code, uint32_t imm) { for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(imm >> (8 * k))); };
+    for (unsigned n = 0; n != 5000; ++n) {  // 0x90, one to three in a row
+        uint32_t regs[8]; fresh(regs);
+        const unsigned count = 1 + n % 3;
+        std::vector<uint8_t> code(count, uint8_t(0x90));
+        runtime_compare(code, count, rng, regs, 2u | (rng() & FLAG_MASK), data, nop_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // MOV r/m32, imm32 (C7 /0), register and memory forms
+        uint32_t regs[8]; fresh(regs);
+        std::vector<uint8_t> code = {0xC7};
+        if (n & 1) code.push_back(uint8_t(0xC0 | (rng() & 7)));
+        else { auto address = address_bytes(rng, 0, regs); code.insert(code.end(), address.begin(), address.end()); }
+        push_imm32(code, edge_value(rng));
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, mov_imm_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // ADD/OR/ADC/SBB/AND/SUB/XOR/CMP eAX, imm32
+        uint32_t regs[8]; fresh(regs); regs[EAX] = edge_value(rng);
+        std::vector<uint8_t> code = {uint8_t((n % 8) * 8 + 5)};
+        push_imm32(code, edge_value(rng));
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, eax_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // MOV eAX, moffs32 and MOV moffs32, eAX
+        uint32_t regs[8]; fresh(regs);
+        std::vector<uint8_t> code = {uint8_t(n & 1 ? 0xA3 : 0xA1)};
+        push_imm32(code, DATA + rng() % (3 * PAGE - 4));
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, moffs_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // Jcc rel8, every condition, taken and not taken
+        uint32_t regs[8]; fresh(regs);
+        std::vector<uint8_t> code = {uint8_t(0x70 | (n & 15)), uint8_t(rng())};
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, jcc_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // MOV r/m8, r8 and MOV r8, r/m8 on AL..BL
+        uint32_t regs[8]; fresh(regs);
+        const uint8_t reg = uint8_t(rng() & 3);
+        std::vector<uint8_t> code = {uint8_t(n & 1 ? 0x8A : 0x88)};
+        if (n & 2) code.push_back(uint8_t(0xC0 | (reg << 3) | (rng() & 3)));
+        else { auto address = address_bytes(rng, reg, regs); code.insert(code.end(), address.begin(), address.end()); }
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, byte_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // 0x83 group forms with SIB+disp32 memory operands and imm8
+        uint32_t regs[8]; fresh(regs);
+        std::vector<uint8_t> code = {0x83};
+        auto address = address_bytes(rng, uint8_t(n & 7), regs);
+        code.insert(code.end(), address.begin(), address.end());
+        code.push_back(uint8_t(rng()));
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, group83_cases);
+    }
+    std::printf("X86-DBT PASS: 0x90, mov r/m32 imm32, eAX imm32 ALU, moffs32, jcc rel8, low-byte mov and 0x83 SIB+disp32 matched interpreter (nop=%llu mov=%llu eax=%llu moffs=%llu jcc=%llu byte=%llu group83=%llu)\n",
+                (unsigned long long)nop_cases, (unsigned long long)mov_imm_cases, (unsigned long long)eax_cases,
+                (unsigned long long)moffs_cases, (unsigned long long)jcc_cases, (unsigned long long)byte_cases,
+                (unsigned long long)group83_cases);
+}
+// 0x83 /7 with SIB+disp32+imm8 is 8 bytes: it must translate at block start rather than fall back as truncated.
+static void long_form_block_is_translated() {
+    RuntimeMachine translated, interpreted;
+    const std::vector<uint8_t> code = {0x83, 0xBC, 0x23, 0x00, 0x04, 0x00, 0x00, 0x05, 0xF4};  // cmp dword [ebx+0x400], 5; hlt
+    translated.load(code); interpreted.load(code);
+    translated.cpu.reg[EBX] = interpreted.cpu.reg[EBX] = DATA;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    translated.cpu.run(CODE + 8); interpreted.cpu.run(CODE + 8);
+    if (translated.cpu.translated_blocks != 1 || translated.cpu.interpreted_blocks != 0 || !translated.cpu.dbt_fallbacks.empty() ||
+        std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof translated.cpu.reg) ||
+        translated.cpu.eflags != interpreted.cpu.eflags || translated.cpu.eip != interpreted.cpu.eip)
+        throw std::runtime_error("cmp with SIB+disp32+imm8 fell back instead of translating");
+    std::printf("X86-DBT PASS: 8-byte cmp with SIB+disp32+imm8 translated at block start\n");
+}
+// A block that starts at a conditional branch is translated, and AH..BH byte moves reach the interpreter.
+static void standalone_jcc_and_high_byte_fallback() {
+    RuntimeMachine translated, interpreted;
+    const std::vector<uint8_t> jcc = {0x31, 0xC0, 0xEB, 0x00, 0x74, 0x02, 0x90, 0x90, 0xBB, 0x07, 0, 0, 0, 0xF4};
+    translated.load(jcc); interpreted.load(jcc);
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    translated.cpu.run(CODE + 13); interpreted.cpu.run(CODE + 13);
+    if (translated.cpu.reg[EBX] != 7 || std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof translated.cpu.reg) ||
+        translated.cpu.eflags != interpreted.cpu.eflags || translated.cpu.eip != interpreted.cpu.eip ||
+        translated.cpu.dbt_cache.find(CODE + 4) == translated.cpu.dbt_cache.end())
+        throw std::runtime_error("standalone jz block was not translated");
+    RuntimeMachine high_translated, high_interpreted;
+    const std::vector<uint8_t> high = {0xBB, 0x11, 0x22, 0x33, 0x44, 0xB8, 0x55, 0x66, 0x77, 0x88,
+                                       0x88, 0xDC, 0x8A, 0xC4, 0xF4};  // mov ah,bl; mov al,ah
+    high_translated.load(high); high_interpreted.load(high);
+    high_translated.cpu.dbt_enabled = true; high_interpreted.cpu.dbt_enabled = false;
+    high_translated.cpu.run(CODE + 14); high_interpreted.cpu.run(CODE + 14);
+    if (high_translated.cpu.reg[EAX] != 0x88771111u || std::memcmp(high_translated.cpu.reg, high_interpreted.cpu.reg, sizeof high_translated.cpu.reg) ||
+        high_translated.cpu.eflags != high_interpreted.cpu.eflags || high_translated.cpu.eip != high_interpreted.cpu.eip ||
+        high_translated.cpu.dbt_fallbacks.empty())
+        throw std::runtime_error("AH..BH byte moves differed from the interpreter");
+    std::printf("X86-DBT PASS: standalone jz block translated and AH..BH byte moves matched the interpreter\n");
+}
+
+// A translated store through a register or absolute address into a read-only page must fault like the interpreter.
+static void readonly_store_faults_like_interpreter() {
+    const std::vector<std::vector<uint8_t>> stores = {
+        {0xC7, 0x03, 0x05, 0, 0, 0, 0xF4},                          // mov [ebx], 5
+        {0x88, 0x03, 0xF4},                                         // mov [ebx], al
+        {0xA3, 0x00, 0x10, 0x02, 0x00, 0xF4},                       // mov [0x21000], eax
+        {0xC7, 0x05, 0x00, 0x10, 0x02, 0x00, 0x05, 0, 0, 0, 0xF4},  // mov [0x21000], 5
+        {0x88, 0x05, 0x00, 0x10, 0x02, 0x00, 0xF4},                 // mov [0x21000], al
+    };
+    for (const auto& code : stores) {
+        RuntimeMachine translated, interpreted;
+        translated.load(code); interpreted.load(code);
+        translated.memory.protect(DATA + PAGE, PAGE, PROT_R); interpreted.memory.protect(DATA + PAGE, PAGE, PROT_R);
+        translated.cpu.reg[EBX] = interpreted.cpu.reg[EBX] = DATA + PAGE;
+        translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        bool translated_faulted = false, interpreted_faulted = false;
+        uint32_t translated_addr = 0, interpreted_addr = 0; bool translated_write = false, interpreted_write = false;
+        try { translated.cpu.run(stop); } catch (const Fault& f) { translated_faulted = true; translated_addr = f.addr; translated_write = f.write; }
+        try { interpreted.cpu.run(stop); } catch (const Fault& f) { interpreted_faulted = true; interpreted_addr = f.addr; interpreted_write = f.write; }
+        if (!translated_faulted || !interpreted_faulted || translated_addr != interpreted_addr ||
+            translated_write != interpreted_write || !translated_write || translated_addr != DATA + PAGE)
+            throw std::runtime_error("translated store to a read-only page did not fault like the interpreter");
+    }
+    // Verify moffs32 (0xA1/0xA3) at a high address (>= 0x80000000) does not sign-extend.
+    RuntimeMachine high_t, high_i;
+    const std::vector<uint8_t> high_code = {
+        0xB8, 0x78, 0x56, 0x34, 0x12,
+        0xA3, 0x00, 0x00, 0x00, 0x80,
+        0x31, 0xC0,
+        0xA1, 0x00, 0x00, 0x00, 0x80,
+        0xF4,
+    };
+    high_t.load(high_code); high_i.load(high_code);
+    high_t.memory.map(0x80000000u, PAGE, PROT_R | PROT_W); high_i.memory.map(0x80000000u, PAGE, PROT_R | PROT_W);
+    high_t.cpu.dbt_enabled = true; high_i.cpu.dbt_enabled = false;
+    high_t.cpu.run(CODE + uint32_t(high_code.size() - 1)); high_i.cpu.run(CODE + uint32_t(high_code.size() - 1));
+    if (high_t.cpu.reg[EAX] != 0x12345678u || high_i.cpu.reg[EAX] != 0x12345678u ||
+        high_t.memory.r32(0x80000000u) != 0x12345678u || high_t.cpu.eflags != high_i.cpu.eflags)
+        throw std::runtime_error("high-address moffs32 load/store differed from interpreter");
+    std::printf("X86-DBT PASS: translated stores to read-only memory and high-address moffs32 matched the interpreter\n");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -1036,6 +1206,10 @@ int main(int argc, char** argv) {
         mid_block_fault_recovers_xmm();
         aligned_sse_memory_alignment();
         randomized_runtime_differential();
+        randomized_hot_opcode_differential();
+        long_form_block_is_translated();
+        standalone_jcc_and_high_byte_fallback();
+        readonly_store_faults_like_interpreter();
         byte_register_unary_differential();
         faulted_sse_convert_restores_host_mxcsr();
         fault_reports_write_access();
