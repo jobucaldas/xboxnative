@@ -50,12 +50,13 @@ constexpr uint32_t kMmioErrCannotOpen = 259u;   // MMIOERR_BASE (256) + 3
 constexpr uint32_t kMmioFailed = 0xffffffffu;   // (LONG)-1, the failure value of mmioRead and mmioSeek
 constexpr uint32_t kAcmErrNotPossible = 512u;   // ACMERR_BASE (512) + 0
 constexpr uint32_t kMidiMapper = 0xffffffffu;   // MIDI_MAPPER, (UINT)-1
-constexpr uint32_t kMmioInfoSize = 64u, kMmioErrRetOffset = 12u, kMmCkInfoSize = 20u;
+constexpr uint32_t kMmioInfoSize = 72u, kMmioErrRetOffset = 12u, kMmCkInfoSize = 20u;  // sizeof(MMIOINFO) is 72 on 32-bit
 
 // Limits. Every guest and host size is checked against one of these before it is used.
 constexpr uint32_t kMaxBlock = 0x10000000u;       // largest GdipAlloc block
 constexpr uint32_t kMaxDim = 0x4000u;             // largest bitmap width or height
 constexpr uint32_t kMaxBitmapBytes = 0x1000000u;  // 16 MiB of ARGB pixels for one bitmap
+constexpr uint64_t kLiveBitmapBudget = 64u * 1024u * 1024u;  // ARGB bytes that live bitmaps may hold at once
 constexpr uint32_t kMaxFamilyChars = 256u;        // longest family name that is read
 constexpr uint32_t kMaxStruct = 0x100u;           // largest caller structure that a MIDI, ACM or MMIO call zeroes
 constexpr uint32_t kFirstHandle = 0x74000010u, kHandleStep = 0x10u;
@@ -93,10 +94,31 @@ inline uint32_t load_le32(const std::vector<uint8_t>& bytes, size_t at) {
 }
 
 // Host state. A handle is an opaque guest value that only this table resolves.
+// Bytes of live bitmap pixels. A bitmap takes its reservation when it is made and gives it back in its destructor. The
+// destructor runs once, when the last owner (an image entry or a graphics object) lets go, so no bytes are returned twice.
+struct Ledger {
+    uint64_t live_bytes = 0u;
+};
 struct Bitmap {
+    Bitmap() = default;
+    Bitmap(const Bitmap&) = delete;
+    Bitmap& operator=(const Bitmap&) = delete;
+    ~Bitmap() {
+        if (ledger) ledger->live_bytes -= reserved;
+    }
+    std::shared_ptr<Ledger> ledger;
+    uint64_t reserved = 0u;
     uint32_t width = 0u, height = 0u;
     std::vector<uint32_t> pixels;  // row-major ARGB, width * height entries
 };
+// Takes `bytes` from the live budget for `bmp`. False when the budget cannot cover them, and nothing is taken then.
+inline bool reserve_bitmap(const std::shared_ptr<Ledger>& ledger, Bitmap& bmp, uint64_t bytes) {
+    if (bytes > kLiveBitmapBudget || ledger->live_bytes > kLiveBitmapBudget - bytes) return false;
+    ledger->live_bytes += bytes;
+    bmp.ledger = ledger;
+    bmp.reserved = bytes;
+    return true;
+}
 struct Graphics {
     std::shared_ptr<Bitmap> target;
     uint32_t text_hint = 0u;
@@ -113,7 +135,9 @@ struct Brush {
     uint32_t argb = 0u;
 };
 struct State {
+    std::shared_ptr<Ledger> ledger = std::make_shared<Ledger>();
     uint32_t next = kFirstHandle;
+    bool exhausted = false;
     std::map<uint32_t, std::shared_ptr<Bitmap>> images;
     std::map<uint32_t, Graphics> graphics;
     std::map<uint32_t, Family> families;
@@ -122,9 +146,12 @@ struct State {
     uint32_t sans_serif = 0u;   // generic sans-serif family handle, 0 when none is open
     uint32_t typographic = 0u;  // generic typographic string format handle, 0 until it is asked for
     std::set<uint32_t> blocks;  // GdipAlloc blocks the guest still owns
+    // The next handle, or 0 once the 32-bit handle space is used up. The last valid handle is issued once and never wraps.
     uint32_t handle() {
+        if (exhausted) return 0u;
         const uint32_t h = next;
-        next += kHandleStep;
+        if (next > 0xffffffffu - kHandleStep) exhausted = true;
+        else next += kHandleStep;
         return h;
     }
 };
@@ -207,6 +234,7 @@ inline uint32_t gdip_create_bitmap_from_scan0(Guest& g, State& st, Cpu& c) {
     }
     return host_step([&]() -> uint32_t {
         auto bmp = std::make_shared<Bitmap>();
+        if (!reserve_bitmap(st.ledger, *bmp, uint64_t(w) * uint64_t(h) * 4u)) return kGpOutOfMemory;
         bmp->width = w;
         bmp->height = h;
         bmp->pixels.assign(size_t(w) * size_t(h), 0u);
@@ -218,6 +246,7 @@ inline uint32_t gdip_create_bitmap_from_scan0(Guest& g, State& st, Cpu& c) {
             }
         }
         const uint32_t id = st.handle();
+        if (id == 0u) return kGpOutOfMemory;
         st.images[id] = bmp;
         g.mem.w32(out, id);
         return kGpOk;
@@ -232,8 +261,14 @@ inline uint32_t gdip_clone_image(Guest& g, State& st, Cpu& c) {
     if (!src || !writable(g.mem, out, 4)) return kGpInvalidParameter;
     const std::shared_ptr<Bitmap> origin = *src;
     return host_step([&]() -> uint32_t {
+        auto copy = std::make_shared<Bitmap>();
+        if (!reserve_bitmap(st.ledger, *copy, uint64_t(origin->width) * uint64_t(origin->height) * 4u)) return kGpOutOfMemory;
+        copy->width = origin->width;
+        copy->height = origin->height;
+        copy->pixels = origin->pixels;
         const uint32_t id = st.handle();
-        st.images[id] = std::make_shared<Bitmap>(*origin);
+        if (id == 0u) return kGpOutOfMemory;
+        st.images[id] = copy;
         g.mem.w32(out, id);
         return kGpOk;
     });
@@ -279,6 +314,7 @@ inline uint32_t gdip_get_image_graphics_context(Guest& g, State& st, Cpu& c) {
     const std::shared_ptr<Bitmap> target = *img;
     return host_step([&]() -> uint32_t {
         const uint32_t id = st.handle();
+        if (id == 0u) return kGpOutOfMemory;
         st.graphics[id] = Graphics{target, 0u};
         g.mem.w32(out, id);
         return kGpOk;
@@ -294,7 +330,12 @@ inline uint32_t gdip_draw_image_rect_i(State& st, Cpu& c) {
     if (!gfx || !img || w <= 0 || h <= 0) return kGpInvalidParameter;
     return host_step([&]() -> uint32_t {
         Bitmap& dst = *gfx->target;
-        const Bitmap source = **img;
+        const Bitmap& source = **img;
+        // Only a draw onto the image's own graphics needs a snapshot, so that no pixel written earlier in the call is read back.
+        // Any other source is read in place.
+        std::vector<uint32_t> snapshot;
+        if (img->get() == gfx->target.get()) snapshot = source.pixels;
+        const std::vector<uint32_t>& pixels = snapshot.empty() ? source.pixels : snapshot;
         const int64_t x0 = x, y0 = y, dw = w, dh = h;
         const int64_t i0 = std::max<int64_t>(0, -x0), i1 = std::min<int64_t>(dw, int64_t(dst.width) - x0);
         const int64_t j0 = std::max<int64_t>(0, -y0), j1 = std::min<int64_t>(dh, int64_t(dst.height) - y0);
@@ -303,7 +344,7 @@ inline uint32_t gdip_draw_image_rect_i(State& st, Cpu& c) {
             for (int64_t i = i0; i < i1; ++i) {
                 const uint64_t sx = uint64_t(i) * uint64_t(source.width) / uint64_t(dw);
                 dst.pixels[size_t(y0 + j) * dst.width + size_t(x0 + i)] =
-                    source.pixels[size_t(sy) * source.width + size_t(sx)];
+                    pixels[size_t(sy) * source.width + size_t(sx)];
             }
         }
         return kGpOk;
@@ -328,6 +369,7 @@ inline uint32_t gdip_get_generic_sans_serif(Guest& g, State& st, Cpu& c) {
     return host_step([&]() -> uint32_t {
         if (st.sans_serif == 0u) {
             const uint32_t id = st.handle();
+            if (id == 0u) return kGpOutOfMemory;
             st.families[id] = Family{true};
             st.sans_serif = id;
         }
@@ -356,6 +398,7 @@ inline uint32_t gdip_create_font(Guest& g, State& st, Cpu& c) {
         return kGpInvalidParameter;
     return host_step([&]() -> uint32_t {
         const uint32_t id = st.handle();
+        if (id == 0u) return kGpOutOfMemory;
         st.fonts[id] = Font{size, style, unit};
         g.mem.w32(out, id);
         return kGpOk;
@@ -368,6 +411,7 @@ inline uint32_t gdip_create_solid_fill(Guest& g, State& st, Cpu& c) {
     if (!writable(g.mem, out, 4)) return kGpInvalidParameter;
     return host_step([&]() -> uint32_t {
         const uint32_t id = st.handle();
+        if (id == 0u) return kGpOutOfMemory;
         st.brushes[id] = Brush{argb};
         g.mem.w32(out, id);
         return kGpOk;
@@ -380,6 +424,7 @@ inline uint32_t gdip_get_generic_typographic(Guest& g, State& st, Cpu& c) {
     clear_out(g.mem, out);
     if (!writable(g.mem, out, 4)) return kGpInvalidParameter;
     if (st.typographic == 0u) st.typographic = st.handle();
+    if (st.typographic == 0u) return kGpOutOfMemory;
     g.mem.w32(out, st.typographic);
     return kGpOk;
 }

@@ -46,7 +46,7 @@ static_assert(sizeof expected / sizeof expected[0] == 52, "sweep 6 is 52 names")
 constexpr uint32_t kStack = 0x2f000;
 constexpr uint32_t kSentinel = 0xdeadbeefu;
 constexpr uint32_t kUnmapped = 0x40000000u, kInvalid = 0xffffffffu, kHandle = 0x1234u;
-constexpr uint32_t kGpOk = 0u, kGpInvalid = 2u, kGpNotImplemented = 6u, kGpFamilyNotFound = 14u;
+constexpr uint32_t kGpOk = 0u, kGpInvalid = 2u, kGpOutOfMemory = 3u, kGpNotImplemented = 6u, kGpFamilyNotFound = 14u;
 constexpr uint32_t kArgb = 0x0026200Au, kArgbRgb = 0x00022009u;
 constexpr uint32_t kMmsysBadDevice = 2u, kMmsysInvalHandle = 5u, kMmsysNoDriver = 6u, kMmsysInvalParam = 11u;
 constexpr uint32_t kMmsysBadErrNum = 9u, kMmioCannotOpen = 259u, kMmioFailed = 0xffffffffu, kAcmNotPossible = 512u;
@@ -235,6 +235,41 @@ int main() {
     CHECK(call(kGdip, "GdipDisposeImage", {0u}) == kGpInvalid);
     CHECK(call(kGdip, "GdipGetImageWidth", {clone, wout}) == kGpInvalid);
 
+    // ---- live bitmap budget: 64 MiB of ARGB pixels. The bytes come back when the last owner of a bitmap lets go. ----
+    {
+        const uint32_t big_out = buf(4);
+        uint32_t big[3] = {0u, 0u, 0u};
+        for (uint32_t i = 0; i < 3; ++i) {
+            CHECK(call(kGdip, "GdipCreateBitmapFromScan0", {2048u, 2048u, 0u, kArgb, 0u, big_out}) == kGpOk);
+            big[i] = mem.r32(big_out);
+        }
+        // Three 16 MiB bitmaps hold 48 MiB, so a fourth is over the budget, with the small bitmaps above still counted.
+        mem.w32(big_out, kSentinel);
+        CHECK(call(kGdip, "GdipCreateBitmapFromScan0", {2048u, 2048u, 0u, kArgb, 0u, big_out}) == kGpOutOfMemory);
+        CHECK(mem.r32(big_out) == 0u);
+        // A graphics object keeps its bitmap alive, so disposing the image does not give the bytes back.
+        const uint32_t big_gfx_out = buf(4);
+        CHECK(call(kGdip, "GdipGetImageGraphicsContext", {big[0], big_gfx_out}) == kGpOk);
+        const uint32_t big_gfx = mem.r32(big_gfx_out);
+        CHECK(call(kGdip, "GdipDisposeImage", {big[0]}) == kGpOk);
+        CHECK(call(kGdip, "GdipCreateBitmapFromScan0", {2048u, 2048u, 0u, kArgb, 0u, big_out}) == kGpOutOfMemory);
+        // Deleting the graphics object releases the last owner, so a 16 MiB bitmap fits again.
+        CHECK(call(kGdip, "GdipDeleteGraphics", {big_gfx}) == kGpOk);
+        CHECK(call(kGdip, "GdipCreateBitmapFromScan0", {2048u, 2048u, 0u, kArgb, 0u, big_out}) == kGpOk);
+        const uint32_t big_new = mem.r32(big_out);
+        // Two originals and the new bitmap hold 48 MiB, so a clone of 16 MiB is over the budget and writes NULL.
+        mem.w32(big_out, kSentinel);
+        CHECK(call(kGdip, "GdipCloneImage", {big[1], big_out}) == kGpOutOfMemory && mem.r32(big_out) == 0u);
+        // Disposing one original restores the room, and the clone fits.
+        CHECK(call(kGdip, "GdipDisposeImage", {big[1]}) == kGpOk);
+        CHECK(call(kGdip, "GdipCloneImage", {big[2], big_out}) == kGpOk);
+        const uint32_t big_clone = mem.r32(big_out);
+        CHECK(big_clone != 0u);
+        CHECK(call(kGdip, "GdipDisposeImage", {big_clone}) == kGpOk);
+        CHECK(call(kGdip, "GdipDisposeImage", {big_new}) == kGpOk);
+        CHECK(call(kGdip, "GdipDisposeImage", {big[2]}) == kGpOk);
+    }
+
     // ---- graphics: a graphics object draws into the bitmap it came from ----
     const uint32_t src_out = buf(4), dst_out = buf(4), gfx_out = buf(4);
     CHECK(call(kGdip, "GdipCreateBitmapFromScan0", {1u, 1u, 0u, kArgb, 0u, src_out}) == kGpOk);
@@ -265,6 +300,37 @@ int main() {
     CHECK(call(kGdip, "GdipSetTextRenderingHint", {gfx2, 4u}) == kGpOk);
     CHECK(call(kGdip, "GdipSetTextRenderingHint", {gfx2, 6u}) == kGpInvalid);
     CHECK(call(kGdip, "GdipSetTextRenderingHint", {0u, 4u}) == kGpInvalid);
+
+    // ---- self draw: a bitmap drawn onto its own graphics reads its original pixels ----
+    {
+        const uint32_t row_out = buf(4), row_gfx_out = buf(4);
+        CHECK(call(kGdip, "GdipCreateBitmapFromScan0", {4u, 1u, 0u, kArgb, 0u, row_out}) == kGpOk);
+        const uint32_t row = mem.r32(row_out);
+        const uint32_t a = 0xff0000aau, b = 0xff00bb00u, c = 0xffcc0000u, d = 0xff0000ddu;
+        CHECK(call(kGdip, "GdipBitmapSetPixel", {row, 0u, 0u, a}) == kGpOk);
+        CHECK(call(kGdip, "GdipBitmapSetPixel", {row, 1u, 0u, b}) == kGpOk);
+        CHECK(call(kGdip, "GdipBitmapSetPixel", {row, 2u, 0u, c}) == kGpOk);
+        CHECK(call(kGdip, "GdipBitmapSetPixel", {row, 3u, 0u, d}) == kGpOk);
+        CHECK(call(kGdip, "GdipGetImageGraphicsContext", {row, row_gfx_out}) == kGpOk);
+        const uint32_t row_gfx = mem.r32(row_gfx_out);
+        // Columns 1 to 3 take source columns 0, 1 and 2, stretched from width 4 to width 3. Each reads the original pixel,
+        // so the result is a, a, b, c. Reading the pixels written earlier in the same call would give a, a, a, a.
+        CHECK(call(kGdip, "GdipDrawImageRectI", {row_gfx, row, 1u, 0u, 3u, 1u}) == kGpOk);
+        CHECK(pixel(row, 0, 0) == a && pixel(row, 1, 0) == a && pixel(row, 2, 0) == b && pixel(row, 3, 0) == c);
+
+        // A disposed source is invalid. A disposed target keeps its pixels for the graphics object that draws into it.
+        const uint32_t tmp_out = buf(4);
+        CHECK(call(kGdip, "GdipCreateBitmapFromScan0", {1u, 1u, 0u, kArgb, 0u, tmp_out}) == kGpOk);
+        const uint32_t tmp = mem.r32(tmp_out);
+        CHECK(call(kGdip, "GdipDisposeImage", {tmp}) == kGpOk);
+        CHECK(call(kGdip, "GdipDrawImageRectI", {row_gfx, tmp, 0u, 0u, 1u, 1u}) == kGpInvalid);
+        CHECK(call(kGdip, "GdipCreateBitmapFromScan0", {1u, 1u, 0u, kArgb, 0u, tmp_out}) == kGpOk);
+        const uint32_t live_src = mem.r32(tmp_out);
+        CHECK(call(kGdip, "GdipDisposeImage", {row}) == kGpOk);
+        CHECK(call(kGdip, "GdipDrawImageRectI", {row_gfx, live_src, 0u, 0u, 1u, 1u}) == kGpOk);
+        CHECK(call(kGdip, "GdipDisposeImage", {live_src}) == kGpOk);
+        CHECK(call(kGdip, "GdipDeleteGraphics", {row_gfx}) == kGpOk);
+    }
 
     // ---- fonts, families, brushes and string formats ----
     const uint32_t fam_out = buf(4);
@@ -333,6 +399,20 @@ int main() {
     CHECK(call(kGdip, "GdipGetGenericFontFamilySansSerif", {fam_out}) == kGpOk && mem.r32(fam_out) != sans);
     CHECK(call(kGdip, "GdipCreateFontFamilyFromName", {put_wide(u"Arial"), 0u, fam_out}) == kGpFamilyNotFound);
 
+    // ---- handles: the last valid handle is issued once, then 0, and the counter never wraps ----
+    {
+        wave6::State spent;
+        spent.next = 0xfffffff0u;
+        CHECK(spent.handle() == 0xfffffff0u);
+        CHECK(spent.handle() == 0u);
+        CHECK(spent.handle() == 0u);
+        // A call that needs a new handle then fails with OutOfMemory and writes NULL.
+        const uint32_t typo_out = buf(4);
+        mem.w32(typo_out, kSentinel);
+        mem.w32(cpu.reg[ESP] + 4, typo_out);
+        CHECK(wave6::gdip_get_generic_typographic(guest, spent, cpu) == kGpOutOfMemory && mem.r32(typo_out) == 0u);
+    }
+
     // ---- winmm.dll: no MIDI input, mixer or mmio device exists ----
     CHECK(call(kWinmm, "midiInGetNumDevs", {}) == 0u);
     CHECK(call(kWinmm, "mixerGetNumDevs", {}) == 0u);
@@ -384,13 +464,16 @@ int main() {
     CHECK(call(kWinmm, "mixerGetControlDetailsA", {kHandle, 0u, 0u}) == kMmsysInvalParam);
 
     // mmio: the file open fails with MMIOERR_CANNOTOPEN, and every other handle is invalid.
-    const uint32_t mmi = buf(64);
-    fill(mmi, 64, 0xff);
+    // MMIOINFO is 72 bytes on 32-bit Windows (mmsystem.h): hmmio sits at offset 68 and the last dword before it at 64.
+    const uint32_t mmi = buf(72);
+    fill(mmi, 72, 0xff);
     CHECK(call(kWinmm, "mmioOpenA", {put_ansi("x.wav"), mmi, 0u}) == 0u);
     CHECK(mem.r32(mmi + 12) == kMmioCannotOpen && mem.r32(mmi) == 0u && mem.r32(mmi + 60) == 0u);
+    CHECK(mem.r32(mmi + 64) == 0u && mem.r32(mmi + 68) == 0u);
     CHECK(call(kWinmm, "mmioOpenA", {0u, 0u, 0u}) == 0u);
-    fill(mmi, 64, 0xff);
+    fill(mmi, 72, 0xff);
     CHECK(call(kWinmm, "mmioGetInfo", {kHandle, mmi, 0u}) == kMmsysInvalHandle && mem.r32(mmi) == 0u && mem.r32(mmi + 60) == 0u);
+    CHECK(mem.r32(mmi + 64) == 0u && mem.r32(mmi + 68) == 0u);
     CHECK(call(kWinmm, "mmioGetInfo", {kHandle, 0u, 0u}) == kMmsysInvalParam);
     const uint32_t chunk = buf(20);
     fill(chunk, 20, 0xff);
