@@ -405,6 +405,45 @@ inline std::string app_local_dll_path(const std::string& name) {
     for(auto& c:rel)if(c>='A'&&c<='Z')c+=32;
     return is_app_local_dll_blocked(rel.substr(rel.rfind('/')==std::string::npos?0:rel.rfind('/')+1))?std::string():rel;
 }
+// The lowercase '/'-separated key of an absolute DLL path outside the app root ("c:/temp/mrt1.tmp/foo.dll"), or
+// empty when a component is unsafe: "..", "." and empty parts (a double or trailing separator), ':' or a control
+// character, a reserved device name, a UNC or device prefix, or a drive-relative form. A file name without an
+// extension gets ".dll", as a nested path does.
+inline std::string external_dll_key(const std::string& requested) {
+    std::string s = requested;
+    for (auto& c : s) if (c == '/') c = '\\';
+    const bool drive = s.size() >= 4 && ((s[0] >= 'a' && s[0] <= 'z') || (s[0] >= 'A' && s[0] <= 'Z')) && s[1] == ':' && s[2] == '\\';
+    if (!drive) return {};
+    std::vector<std::string> parts;
+    for (size_t at = 3;;) {
+        size_t end = s.find('\\', at);
+        if (end == std::string::npos) end = s.size();
+        std::string part = s.substr(at, end - at);
+        if (!is_safe_dll_component(part)) return {};
+        parts.push_back(part);
+        if (end == s.size()) break;
+        at = end + 1;
+    }
+    if (parts.back().find('.') == std::string::npos) parts.back() += ".dll";
+    std::string key(1, char(s[0] >= 'A' && s[0] <= 'Z' ? s[0] + 32 : s[0]));
+    key += ':';
+    for (auto& part : parts) {
+        for (auto& c : part) if (c >= 'A' && c <= 'Z') c += 32;
+        key += "/" + part;
+    }
+    return key;
+}
+// An allowed folder ("C:\Users\me\AppData\Local\Temp") as the lowercase '/'-separated form external_dll_key uses; empty for a drive root.
+inline std::string external_dir_key(const std::string& dir) {
+    std::string key = dir;
+    for (auto& c : key) { if (c == '\\') c = '/'; else if (c >= 'A' && c <= 'Z') c += 32; }
+    while (!key.empty() && key.back() == '/') key.pop_back();
+    return key.size() > 3 ? key : std::string();
+}
+// True when a validated external key lies inside the allowed folder (a component boundary, not a string prefix).
+inline bool external_dll_under(const std::string& key, const std::string& dir_key) {
+    return !dir_key.empty() && key.size() > dir_key.size() && key.compare(0, dir_key.size(), dir_key) == 0 && key[dir_key.size()] == '/';
+}
 inline DllSource make_d3dx9_source(const DllReader& game, const DllReader& runtime,
                                    const DllSource& fallback, const DllOriginLogger& log = nullptr) {
     return [game,runtime,fallback,log](const std::string& name) {

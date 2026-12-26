@@ -1563,11 +1563,62 @@ struct Guest {
     }
     // A path under the app root ("platforms\qwindows.dll", or that path made
     // absolute with the app root) keeps its sub-directory in the key
-    // ("platforms/qwindows.dll"); the host sees the same key. Empty = rejected.
+    // ("platforms/qwindows.dll"); the host sees the same key. An absolute path
+    // outside it keys by its validated full path ("c:/temp/mrt1.tmp/foo.dll"),
+    // unless its file name is one an app-local directory may never supply: that
+    // keeps the file-name key. Empty = rejected.
     std::string dll_key(const std::string& requested) const {
         DllPath path = classify_dll_path(requested, host.app_root);
         if (path.kind == DllPath::Rejected) return {};
-        return path.kind == DllPath::Nested ? path.key : module_key(requested);
+        if (path.kind == DllPath::Nested) return path.key;
+        if (path.kind == DllPath::External) {
+            const std::string key = external_dll_key(requested);
+            if (key.empty()) return {};
+            if (!is_app_local_dll_blocked(key.substr(key.rfind('/') + 1))) return key;
+        }
+        return module_key(requested);
+    }
+    // The bytes of an external DLL the guest file layer can read: a validated
+    // absolute path under %TEMP%, %TMP% or %LOCALAPPDATA%, opened read-only and
+    // at most 64 MiB. Empty when the folder is not allowed, the file is absent or
+    // unreadable, or its size is out of range; the caller then falls back to the
+    // file-name lookup.
+    std::vector<uint8_t> read_external_dll(const std::string& requested) {
+        constexpr uint64_t max_bytes = uint64_t(64) << 20;
+        const std::string key = external_dll_key(requested);
+        if (key.empty() || !host.file_call) return {};
+        bool allowed = false;
+        for (const char* var : {"TEMP", "TMP", "LOCALAPPDATA"}) {
+            const char* dir = std::getenv(var);
+            if (dir && external_dll_under(key, external_dir_key(dir))) allowed = true;
+        }
+        if (!allowed) return {};
+        std::u16string path;
+        for (char c : requested) path.push_back(c == '/' ? u'\\' : char16_t((unsigned char)c));
+        Host::FileCall create(Host::FileCall::Kind::CreateW);
+        create.path_w = path;
+        create.args[0] = 0x80000000u;  // GENERIC_READ
+        create.args[1] = 0x1u;         // FILE_SHARE_READ
+        create.args[2] = 3u;           // OPEN_EXISTING
+        create.args[3] = 0x00200080u;  // FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT: a link is read as itself, never followed
+        if (!call_file(create)) return {};
+        std::vector<uint8_t> bytes;
+        Host::FileCall size_query(Host::FileCall::Kind::Size);
+        size_query.handle = create.value;
+        size_query.args[0] = 1;  // also return the high dword
+        if (call_file(size_query)) {
+            const uint64_t length = (uint64_t(size_query.args[1]) << 32) | size_query.value;
+            if (length > 0 && length <= max_bytes) {
+                Host::FileCall read_query(Host::FileCall::Kind::Read);
+                read_query.handle = create.value;
+                read_query.args[0] = uint32_t(length);
+                if (call_file(read_query) && read_query.data.size() == length) bytes = std::move(read_query.data);
+            }
+        }
+        Host::FileCall close_query(Host::FileCall::Kind::Close);
+        close_query.handle = create.value;
+        call_file(close_query);
+        return bytes;
     }
     // The loaded nested module a bare file name answers to: the earliest loaded
     // one whose file name is `name`, or dlls.end(). The loader hands a bare name
@@ -1628,6 +1679,15 @@ struct Guest {
         std::string lower = dll_key(requested);
         if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         if (host.route_trace) host.route_trace("LoadLibrary " + lower);
+        // The running executable named by its full path answers its base, as its file name does.
+        if (image_base && lower.find(':') != std::string::npos && lower == external_dll_key(exe_path)) return image_base;
+        // An external module (its key carries a drive) loads from its own file when the guest file layer reads it from
+        // an allowed folder; otherwise the name falls back to the file-name lookup below, as before.
+        std::vector<uint8_t> external;
+        if (lower.find(':') != std::string::npos && dlls.find(lower) == dlls.end()) {
+            external = read_external_dll(requested);
+            if (external.empty()) lower = module_key(requested);
+        }
         // The running executable is already mapped: answer its base, never map it a second time.
         if (image_base) { auto exe = modules.find(lower); if (exe != modules.end() && exe->second == image_base) return image_base; }
         auto it = dlls.find(lower);
@@ -1636,8 +1696,8 @@ struct Guest {
         if (it == dlls.end() && lower.find('/') == std::string::npos) it = nested_with_basename(lower);
         if (it != dlls.end()) { it->second.refs++; sync_ldr(); return it->second.image.base; }
         if (os_served(lower)) return os_module_handle(lower, table);
-        if (!dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
-        std::vector<uint8_t> bytes = dll_source(lower);
+        if (external.empty() && !dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
+        std::vector<uint8_t> bytes = external.empty() ? dll_source(lower) : std::move(external);
         if (bytes.empty()) { set_last_error(126); return 0; }
         const size_t first_new = dll_order.size();  // load_dll appends the dependencies it maps past this point
         try {
@@ -1671,7 +1731,7 @@ struct Guest {
             if (slash != std::string::npos) {  // a nested module also answers to its file name, as on Windows
                 modules.emplace(name.substr(slash + 1), mod_base);
                 if (!host.app_root.empty()) {
-                    std::string full = host.app_root + "\\" + name;
+                    std::string full = name.find(':') != std::string::npos ? name : host.app_root + "\\" + name;  // an external module is its own full path
                     std::replace(full.begin(), full.end(), '/', '\\');
                     module_paths[name] = full;
                 }
