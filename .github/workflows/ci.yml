@@ -678,6 +678,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-seh-raise.sh
       - name: "x86 SEH unwind through nested dispatches and host callbacks"
         run: bash src/xbox-test/app/tests/x86-seh-unwind.sh
+      - name: "x86 66-prefixed stack operands and privileged/breakpoint SEH delivery (ASan and UBSan)"
+        run: bash src/xbox-test/app/tests/x86-push16-seh.sh
       - name: "x86 DIB depths and PE32 diagnostic logging (ASan and UBSan)"
         run: bash src/xbox-test/app/tests/x86-dib-diag.sh
       - name: "x86 recursive LoadLibrary DllMain order and msvcrt locale data"
