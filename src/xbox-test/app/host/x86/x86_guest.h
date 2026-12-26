@@ -374,6 +374,18 @@ struct Guest {
     // the thunk page is mapped; the loader records them, run_dll_mains
     // dispatches. (Image::entry is already absolute: base + entry RVA.)
     std::map<std::string, uint32_t> dll_entries;
+    // LOAD_LIBRARY_AS_DATAFILE / AS_IMAGE_RESOURCE views by base: never in `dlls`, `modules` or PEB.Ldr.
+    // Their HMODULE is base | 1 (data file) and/or | 2 (image resource); see resource_module.
+    std::map<uint32_t, Dll> data_modules;
+    // A module handle as the resource APIs read it: NULL is the executable, and the low two bits a
+    // data-file view carries are flags, not address (Windows masks them the same way).
+    uint32_t resource_module(uint32_t h) const { return h ? h & ~3u : image_base; }
+    bool resource_module_known(uint32_t base) const {
+        if (!base) return false;
+        if (base == image_base || data_modules.count(base)) return true;
+        for (const auto& dll : dlls) if (dll.second.image.base == base) return true;
+        return false;
+    }
     // The heap arena starts at 0x08000000: above the exe (0x400000) and its
     // stack, below the 0x10000000 base mingw/MSVC give every DLL by default —
     // a DLL at its preferred base and later heap growth must never fight over
@@ -1458,6 +1470,8 @@ struct Guest {
         std::string lower = dll_key(requested);
         if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         if (host.route_trace) host.route_trace("LoadLibrary " + lower);
+        // The running executable is already mapped: answer its base, never map it a second time.
+        if (image_base) { auto exe = modules.find(lower); if (exe != modules.end() && exe->second == image_base) return image_base; }
         auto it = dlls.find(lower);
         // A bare name answers to a loaded nested module of that file name, as on Windows:
         // same base, one more reference, no second read from the host.
@@ -1506,8 +1520,9 @@ struct Guest {
             }
             // AddressOfEntryPoint == 0 means no entry point (a resource-only or
             // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
-            // the decision tests the RVA (Bugbot 4559749424).
-            if (mapped->second.image.entry_rva) dll_entries[name] = mapped->second.image.entry;  // absolute
+            // the decision tests the RVA (Bugbot 4559749424). An image without
+            // IMAGE_FILE_DLL (an executable) has no DllMain, whatever its entry point.
+            if (mapped->second.image.entry_rva && mapped->second.image.is_dll) dll_entries[name] = mapped->second.image.entry;  // absolute
         }
         // The module lists name the new modules before any DllMain runs, so an
         // attach routine that walks PEB.Ldr finds its own module.
@@ -1518,6 +1533,26 @@ struct Guest {
         // each module as it maps it (Bugbot 4559267301).
         if (cpu) { run_new_dll_mains(*cpu); sync_ldr(); }
         return base;
+    }
+    // LoadLibraryEx: the data-file flags (LOAD_LIBRARY_AS_DATAFILE 0x2, AS_IMAGE_RESOURCE 0x20,
+    // AS_DATAFILE_EXCLUSIVE 0x40) map the file for resource lookup only, with no imports bound and no
+    // entry point run. The handle carries base | 1 (data file) and/or | 2 (image resource).
+    uint32_t load_guest_library_ex(Cpu& c, const std::string& requested, uint32_t flags) {
+        if (!(flags & 0x62u)) return load_guest_dll(&c, requested, c.thunks);
+        std::string lower = dll_key(requested);
+        if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
+        if (host.route_trace) host.route_trace("LoadLibraryEx data " + lower);
+        if (image_base) { auto exe = modules.find(lower); if (exe != modules.end() && exe->second == image_base) return image_base; }
+        if (os_served(lower)) return os_module_handle(lower, c.thunks);
+        std::vector<uint8_t> bytes = dll_source ? dll_source(lower) : std::vector<uint8_t>{};
+        if (bytes.empty()) { set_last_error(126); return 0; }
+        Dll view;
+        try { view = load_dll_data(mem, bytes); }
+        catch (const std::exception&) { set_last_error(193); return 0; }  // ERROR_BAD_EXE_FORMAT
+        view.host_name = lower;
+        const uint32_t base = view.image.base;
+        data_modules[base] = std::move(view);
+        return base | ((flags & 0x42u) ? 1u : 0u) | ((flags & 0x20u) ? 2u : 0u);
     }
     uint32_t resolve_delay_loaded(Cpu& c) {
         const uint32_t base=c.arg(0), descriptor=c.arg(1), thunk=c.arg(4);
@@ -1591,6 +1626,14 @@ struct Guest {
     }
     bool free_library(Cpu& c, uint32_t h) {
         if (h == image_base) return true;
+        auto view = (h & 3u) ? data_modules.find(h & ~3u) : data_modules.end();  // a data-file handle carries flag bits
+        if (view != data_modules.end()) {
+            for (auto res = resource_handles.begin(); res != resource_handles.end();)
+                res = res->second.module == view->first ? resource_handles.erase(res) : std::next(res);
+            mem.unmap(view->first, view->second.image.size);
+            data_modules.erase(view);
+            return true;
+        }
         for (auto it = dlls.begin(); it != dlls.end(); ++it) if (it->second.image.base == h) {
             if (it->second.refs > 1) { --it->second.refs; sync_ldr(); return true; }
             uint32_t base = it->second.image.base, size = it->second.image.size;
@@ -2737,7 +2780,14 @@ inline void Guest::register_all() {
     // reports its full staged path; a guest DLL reports its file under the exe's directory (the rule the
     // loader list uses). Any other module keeps the exe answer.
     auto module_file_name = [this](uint32_t module) -> std::string {
+        module = resource_module(module);  // a data-file handle carries flag bits; NULL is the executable
         if (module && module != image_base) {
+            for (const auto& view : data_modules)
+                if (view.first == module) {
+                    std::string full = exe_path.substr(0, exe_path.find_last_of("\\/") + 1) + view.second.host_name;
+                    std::replace(full.begin(), full.end(), '/', '\\');
+                    return full;
+                }
             for (const auto& kv : modules) {
                 if (kv.second != module) continue;
                 auto path = module_paths.find(kv.first);
@@ -4053,16 +4103,16 @@ inline void Guest::register_all() {
     };
     auto find_resource = [this,resource_data](Cpu& c,bool wide,bool extended)->uint32_t {
         uint32_t module=c.arg(0),typep=extended?c.arg(1):c.arg(2),namep=extended?c.arg(2):c.arg(1),lang=extended?c.arg(3):0;
-        uint32_t base=module?module:image_base;bool known=base==image_base;for(const auto& dll:dlls)if(dll.second.image.base==base)known=true;
-        if(!base||!known){set_last_error(1813);return 0;}uint32_t data=0,size=0,error=0;
+        uint32_t base=resource_module(module);
+        if(!resource_module_known(base)){set_last_error(1813);return 0;}uint32_t data=0,size=0,error=0;
         if(!resource_data(base,typep,namep,wide,uint16_t(lang),extended,data,size,error)){set_last_error(error);return 0;}
         for(const auto& resource:resource_handles)if(resource.second.module==base&&resource.second.data==data&&resource.second.size==size){set_last_error(0);return resource.first;}
         uint32_t handle=0x74000000u+(++resource_serial);resource_handles[handle]={base,data,size};set_last_error(0);return handle;
     };
     auto enum_resource_names = [this,resource_key](Cpu& c,bool wide)->uint32_t {
         uint32_t module=c.arg(0),typep=c.arg(1),callback=c.arg(2),param=c.arg(3);
-        uint32_t base=module?module:image_base;bool known=base==image_base;for(const auto& dll:dlls)if(dll.second.image.base==base)known=true;
-        if(!known){set_last_error(1813);return 0;}if(!callback){set_last_error(87);return 0;}
+        uint32_t base=resource_module(module);
+        if(!resource_module_known(base)){set_last_error(1813);return 0;}if(!callback){set_last_error(87);return 0;}
         uint32_t nt=base+mem.r32(base+0x3c);if(mem.r32(nt)!=0x00004550){set_last_error(1813);return 0;}
         uint32_t opt=nt+24,rva=mem.r32(opt+96+16);if(!rva){set_last_error(1813);return 0;}uint32_t root=base+rva;
         uint32_t te=resource_key(root,root,typep,wide);if(!te){set_last_error(1813);return 0;}uint32_t td=mem.r32(te+4);if(!(td&0x80000000u)){set_last_error(1813);return 0;}
@@ -4113,12 +4163,12 @@ inline void Guest::register_all() {
         }
         return forward("forwarded",module,name);
     });
-    reg.add("kernel32.dll","LoadResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=(c.arg(0)?c.arg(0):image_base)){set_last_error(1814);return 0;}return c.arg(1);});
+    reg.add("kernel32.dll","LoadResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=resource_module(c.arg(0))){set_last_error(1814);return 0;}return c.arg(1);});
     reg.add("kernel32.dll","LockResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(0));return it==resource_handles.end()?0:it->second.data;});
-    reg.add("kernel32.dll","SizeofResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=(c.arg(0)?c.arg(0):image_base)){set_last_error(1814);return 0;}return it->second.size;});
+    reg.add("kernel32.dll","SizeofResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=resource_module(c.arg(0))){set_last_error(1814);return 0;}return it->second.size;});
     reg.add("kernel32.dll","FreeResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{return resource_handles.erase(c.arg(0))?0u:1u;});
     for(bool wide:{false,true}){std::string name=wide?"LoadStringW":"LoadStringA";reg.add("user32.dll",name,Conv::Stdcall,4,[this,resource_data,wide](Cpu& c)->uint32_t{
-        uint32_t module=c.arg(0)?c.arg(0):image_base,id=c.arg(1),buffer=c.arg(2),capacity=c.arg(3);bool known=module&&module==image_base;for(const auto& dll:dlls)if(module&&dll.second.image.base==module)known=true;
+        uint32_t module=resource_module(c.arg(0)),id=c.arg(1),buffer=c.arg(2),capacity=c.arg(3);bool known=resource_module_known(module);
         if(!buffer||int32_t(capacity)<0||id>0xffff){set_last_error(87);return 0;}
         auto fail=[&](uint32_t err)->uint32_t{if(int32_t(capacity)>0&&mem.range_accessible(buffer,wide?2u:1u,PROT_W)){if(wide)mem.w(buffer,0,2);else mem.w8(buffer,0);}set_last_error(err);return 0;};
         if(!module||!known)return fail(1813);
@@ -5219,11 +5269,11 @@ inline void Guest::register_all() {
         for (uint32_t i = 0;; ++i) { uint16_t w = uint16_t(mem.r(p + i * 2, 2)); if (!w) break; n.push_back(char(w & 0xff)); }
         return load_guest_dll(&c, n, c.thunks); });
     reg.add("kernel32.dll", "LoadLibraryExA", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
-        return load_guest_dll(&c, str(c.arg(0)), c.thunks); });
+        return load_guest_library_ex(c, str(c.arg(0)), c.arg(2)); });
     reg.add("kernel32.dll", "LoadLibraryExW", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
         uint32_t p = c.arg(0); std::string n;
         for (uint32_t i = 0;; ++i) { uint16_t w = uint16_t(mem.r(p + i * 2, 2)); if (!w) break; n.push_back(char(w & 0xff)); }
-        return load_guest_dll(&c, n, c.thunks); });
+        return load_guest_library_ex(c, n, c.arg(2)); });
     reg.add("kernel32.dll", "GetModuleHandleW", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         if (!c.arg(0)) return image_base;
         std::string n;

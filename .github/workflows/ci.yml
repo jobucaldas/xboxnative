@@ -675,6 +675,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-seh-unwind.sh
       - name: "x86 recursive LoadLibrary DllMain order and msvcrt locale data"
         run: bash src/xbox-test/app/tests/x86-dyn-dllmain.sh
+      - name: "x86 loader data-file views, EXE TLS slot 0 and OFT-less imports"
+        run: bash src/xbox-test/app/tests/x86-loader-tls.sh
       - name: "x86 cooperative worker waits, MsgWait heartbeat and watchdog"
         run: bash src/xbox-test/app/tests/x86-coop-wait.sh
       - name: "x86 Win32 extension route contracts"

@@ -898,7 +898,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         for (const auto& kv : guest.dlls) {
             // entry_rva == 0 is "no entry point" (Bugbot 4559749424): `entry`
             // is base + RVA and never zero for a mapped image.
-            if (kv.second.image.entry_rva) guest.dll_entries[kv.first] = kv.second.image.entry;
+            if (kv.second.image.entry_rva && kv.second.image.is_dll) guest.dll_entries[kv.first] = kv.second.image.entry;
             guest.add_module(kv.first, kv.second.image.base);
         }
         r.loaded = true; r.base = img.base; r.entry = img.entry;
@@ -963,12 +963,13 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         guest.image_entry = img.entry;
         guest.sync_ldr();  // PEB.Ldr lists the executable and the preloaded DLLs before any DllMain runs
         guest.tls_images.clear();
+        // Slot 0 is the executable's, as on Windows (MSVC thread-safe statics read slot 0); DLLs follow in load order.
+        if (img.tls.present) guest.tls_images.push_back(&img);
         for (const auto& module : guest.dll_order) {
             auto it = guest.dlls.find(module);
             if (it != guest.dlls.end() && it->second.image.tls.present)
                 guest.tls_images.push_back(&it->second.image);
         }
-        if (img.tls.present) guest.tls_images.push_back(&img);
         if (!guest.tls_images.empty()) {
             uint32_t slots = guest.heap.alloc(uint32_t(guest.tls_images.size() * sizeof(uint32_t)));
             for (size_t i = 0; i < guest.tls_images.size(); ++i) {
