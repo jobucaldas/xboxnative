@@ -1967,10 +1967,13 @@ inline void Guest::register_all() {
         if(!gdi_objects.count(0x73001007u))gdi_objects[0x73001007u]=GdiObject{4,0,0,0,0,0,true,true};
     };
     auto make_bitmap = [this, gdi_handle](uint32_t w, uint32_t h, uint32_t bpp, bool top_down) -> uint32_t {
-        if (!w || !h || w > 16384 || h > 16384 || bpp != 32 || uint64_t(w) * h * 4 > 0x4000000u) { set_last_error(87); return 0; }
-        uint32_t handle = gdi_handle(), bits = heap.alloc(w * h * 4);
-        std::vector<uint8_t> zero(size_t(w) * h * 4, 0); mem.write_bytes(bits, zero.data(), uint32_t(zero.size()));
-        gdi_objects[handle] = GdiObject{1, w, h, bits, bpp, 0, top_down, false, w * 4}; return handle;
+        // Rows are DWORD aligned, ((w * bpp + 31) / 32) * 4 bytes, as CreateDIBSection and GetObject report them.
+        if (!w || !h || w > 16384 || h > 16384 || !(bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32)) { set_last_error(87); return 0; }
+        const uint32_t pitch = uint32_t(((uint64_t(w) * bpp + 31) / 32) * 4);
+        if (uint64_t(pitch) * h > 0x4000000u) { set_last_error(87); return 0; }
+        uint32_t handle = gdi_handle(), bits = heap.alloc(pitch * h);
+        std::vector<uint8_t> zero(size_t(pitch) * h, 0); mem.write_bytes(bits, zero.data(), uint32_t(zero.size()));
+        gdi_objects[handle] = GdiObject{1, w, h, bits, bpp, 0, top_down, false, pitch}; return handle;
     };
     reg.add("gdi32.dll", "GetDeviceCaps", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         if(!gdi_dcs.count(c.arg(0))&&!host.dc_handles.count(c.arg(0))){set_last_error(6);return 0;}
@@ -1994,8 +1997,14 @@ inline void Guest::register_all() {
     reg.add("gdi32.dll", "CreateDIBSection", Conv::Stdcall, 6, [this,make_bitmap](Cpu& c) -> uint32_t {
         uint32_t info=c.arg(1); if(!info||c.arg(2)>1||c.arg(4)){set_last_error(c.arg(4)?50:87);return 0;}
         uint32_t w=c.mem.r32(info+4), raw_h=c.mem.r32(info+8), planes=c.mem.r(info+12,2), bpp=c.mem.r(info+14,2), compression=c.mem.r32(info+16);
-        int32_t signed_h=int32_t(raw_h);if(!planes||(compression!=0&&compression!=3)){set_last_error(87);return 0;}
+        int32_t signed_h=int32_t(raw_h);if(!planes||(compression!=0&&compression!=3)||!(bpp==1||bpp==4||bpp==8||bpp==16||bpp==24||bpp==32)){set_last_error(87);return 0;}
         if (compression==3 && (bpp!=32 || c.mem.r32(info+40)!=0x00ff0000u || c.mem.r32(info+44)!=0x0000ff00u || c.mem.r32(info+48)!=0x000000ffu)) { set_last_error(87); return 0; }
+        // <=8bpp: the color table follows the header, biClrUsed entries (0 means 1 << bpp). DIB_PAL_COLORS
+        // entries are 16-bit palette indices. The table must lie in readable guest memory.
+        if (bpp <= 8) {
+            const uint32_t header_size = c.mem.r32(info), used = c.mem.r32(info+32), entries = used ? used : 1u << bpp, entry_size = c.arg(2) ? 2u : 4u;
+            if (header_size < 40 || used > (1u << bpp) || uint64_t(info) + header_size + uint64_t(entries) * entry_size > 0x100000000ull || !c.mem.range_accessible(info+header_size, entries*entry_size, PROT_R)) { set_last_error(87); return 0; }
+        }
         uint32_t h=make_bitmap(w,uint32_t(signed_h<0?-int64_t(signed_h):signed_h),bpp,signed_h<0);
         if(h&&c.arg(3)) c.mem.w32(c.arg(3),gdi_objects[h].bits);
         return h;
@@ -2882,6 +2891,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "ExitProcess", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { do_exit(c, c.arg(0)); return 0; });
     reg.add("kernel32.dll", "TerminateProcess", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         if (c.arg(0) != 0xFFFFFFFFu && !process_handles.count(c.arg(0))) { set_last_error(6); return 0; }
+        c.trace_terminate(c.arg(0), c.arg(1));
         do_exit(c, c.arg(1)); return 1; });
     // Only this process exists: its pseudo handle and OpenProcess handles answer its id.
     reg.add("kernel32.dll", "GetProcessId", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
@@ -4368,8 +4378,8 @@ inline void Guest::register_all() {
     // The guest has no attached debugger. Windows reports FALSE and discards
     // OutputDebugString calls when no debugger is present.
     reg.add("kernel32.dll", "IsDebuggerPresent", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("kernel32.dll", "OutputDebugStringA", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("kernel32.dll", "OutputDebugStringW", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0; });
+    reg.add("kernel32.dll", "OutputDebugStringA", Conv::Stdcall, 1, [](Cpu& c) -> uint32_t { c.trace_debug_string(c.arg(0), false); return 0; });
+    reg.add("kernel32.dll", "OutputDebugStringW", Conv::Stdcall, 1, [](Cpu& c) -> uint32_t { c.trace_debug_string(c.arg(0), true); return 0; });
     // The guest's file APIs use the Windows ANSI code-page path surface; no
     // SetFileApisToOEM route is exposed, so the process remains in ANSI mode.
     reg.add("kernel32.dll", "AreFileApisANSI", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 1; });
