@@ -503,13 +503,16 @@ inline bool load(Image& image, const wchar_t* path, Log log, Carrier carrier={},
             if(h.AddressOfEntryPoint>=s.VirtualAddress && h.AddressOfEntryPoint-s.VirtualAddress<n) entryCode=true;
         }
     }
-    // An IL-only managed image has no native code: as the Windows loader does, the
-    // mapper needs neither an entry point nor relocations for it, DLL flag or not.
+    // An IL-only managed DLL has no native code: as the Windows loader does, the
+    // mapper needs neither an entry point nor relocations for it. An IL-only
+    // executable has no .NET host here, so it is refused below, as PE32 is.
     uint32_t corFlags=0;
     auto com=h.DataDirectory[IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR];
     const bool ilOnlyManaged = mapped && com.VirtualAddress && com.Size &&
         pe_layout::readCorFlags(file.data(),file.size(),layoutSections,com.VirtualAddress,com.Size,corFlags).empty() &&
         pe_layout::ilOnlyError(corFlags).empty();
+    if(mapped && ilOnlyManaged)
+        if(auto why=pe_layout::ilOnlyPe32PlusError(!!(nt->FileHeader.Characteristics&IMAGE_FILE_DLL)); !why.empty()) return fail(why.c_str());
     const bool dataOnlyDll = mapped && (((nt->FileHeader.Characteristics&IMAGE_FILE_DLL) && !anyExecSection) || ilOnlyManaged) && !h.AddressOfEntryPoint;
     if(!entryCode && !(mapped && ((nt->FileHeader.Characteristics&IMAGE_FILE_DLL) || ilOnlyManaged) && !h.AddressOfEntryPoint)) {
         char why[160]; snprintf(why,sizeof why,"WXL FAIL entry outside code: AddressOfEntryPoint 0x%08lx is not inside an executable section",h.AddressOfEntryPoint); return fail(why);

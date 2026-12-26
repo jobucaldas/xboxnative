@@ -124,6 +124,15 @@ inline std::string parseIlOnlyPe32(const uint8_t* f, size_t size, uint32_t limit
     if (auto why = readCorFlags(f, size, out.sections, le(f, opt + 96 + 14 * 8, 4), le(f, opt + 96 + 14 * 8 + 4, 4), out.corFlags); !why.empty()) return why;
     return ilOnlyError(out.corFlags);
 }
+// Play mapper policy for an IL-only managed PE32+ image: a DLL is inert data, and
+// an executable is refused with the same message the PE32 path gives.
+inline std::string ilOnlyPe32PlusError(bool dll) {
+    return dll ? std::string() : std::string("managed (CLR) image: needs a .NET runtime host");
+}
+// A non-DLL executable jumps to base+entry, so entry RVA 0 can only fault.
+inline std::string exeEntryError(bool dll, uint32_t entry) {
+    return !dll && !entry ? std::string("EXE entry RVA 0 is not an entry point") : std::string();
+}
 // Final page protection for a section of an IL-only image: data only, never
 // executable. 0 = no access, 1 = read-only, 2 = read-write.
 inline int ilOnlyAccess(uint32_t characteristics) {
