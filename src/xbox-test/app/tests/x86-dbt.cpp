@@ -1526,7 +1526,7 @@ static void hot_byte_fallback_contract() {
     const std::vector<std::vector<uint8_t>> forms = {
         {0xC6, 0x08, 0x01},                                            // C6 /1 is reserved
         {0x66, 0x3C, 0x01}, {0x66, 0x2C, 0x01}, {0x66, 0xB0, 0x01},    // 66 prefix on the new forms
-        {0x66, 0x84, 0xC0}, {0x66, 0x38, 0xC0}, {0x66, 0xC6, 0xC0, 0x01}, {0x66, 0x0F, 0xAF, 0xC0},
+        {0x66, 0x84, 0xC0}, {0x66, 0x38, 0xC0}, {0x66, 0xC6, 0xC0, 0x01},
         {0x66, 0x0F, 0x57, 0xC0},                                      // 66-prefixed XORPD is not translated
         {0x66, 0x32, 0xC0}, {0xF2, 0x32, 0xC0}, {0xF3, 0x32, 0xC0},  // prefixed XOR r8, r/m8
         {0x66, 0x1A, 0xC0}, {0xF2, 0x1A, 0xC0}, {0xF3, 0x1A, 0xC0},  // prefixed SBB r8, r/m8
@@ -2268,9 +2268,8 @@ static void word_and_fs_fallback_contract() {
         with_tail({0x65, 0x8B, 0x05}), with_tail({0x65, 0xA1}), with_tail({0x65, 0xFF, 0x35}), with_tail({0x65, 0x89, 0x05}),  // GS:
         {0xF0, 0x01, 0x08}, with_tail({0xF0, 0x89, 0x05}), {0xF0, 0xFF, 0x30}, with_tail({0xF0, 0x64, 0xA1}),  // LOCK
         {0x66, 0xC7, 0x08, 1, 0}, {0x66, 0xC7, 0x48, 0x04, 1, 0},                                       // C7 /1
-        {0x66, 0x01, 0xC8}, {0x66, 0x29, 0xC8}, {0x66, 0x31, 0xC8}, {0x66, 0x09, 0xC8},                 // 66 ADD/SUB/XOR/OR
         {0x66, 0x8D, 0x00}, {0x66, 0xFF, 0x30}, {0x66, 0x8F, 0x00},                                     // LEA r16, push/pop word
-        {0x66, 0xF7, 0xD0}, with_tail({0x66, 0xA1}), {0x66, 0x0F, 0xB6, 0xC0},                          // NOT r/m16, moffs16, movzx
+        {0x66, 0xF7, 0xD0}, with_tail({0x66, 0xA1}),                                                    // NOT r/m16, moffs16
         {0xF3, 0x89, 0xC0}, {0xF2, 0x8B, 0xC0}, {0xF3, 0xC7, 0xC0, 1, 0, 0, 0}, {0xF2, 0x83, 0xC0, 1},  // F2/F3 on the same opcodes
     };
     for (const auto& code : forms) {
@@ -4063,7 +4062,7 @@ static void sweep12_fallback_contract() {
         {0x66, 0x0F, 0x5C, 0xC1}, {0x0F, 0x5C, 0xC1}, {0x66, 0x0F, 0x5E, 0xC1}, {0x0F, 0x5E, 0xC1},                                // SUBPD/SUBPS/DIVPD/DIVPS
         {0xF3, 0x0F, 0x2F, 0xC1}, {0xF2, 0x0F, 0x2F, 0xC1}, {0xF2, 0x0F, 0x52, 0xC1}, {0x66, 0x0F, 0x52, 0xC1}, {0x0F, 0x52, 0xC1},    // F3/F2 COMIS, RSQRTPS family
         {0x66, 0x0F, 0xE6, 0xC1}, {0xF2, 0x0F, 0xE6, 0xC1}, {0x0F, 0xE6, 0xC1},                                                    // CVTTPD2DQ, CVTPD2DQ, an invalid form
-        {0xF3, 0x0F, 0x5A, 0xC1}, {0xF2, 0x0F, 0x5A, 0xC1}, {0x0F, 0x5A, 0xC1},                                                    // CVTSS2SD, CVTSD2SS, CVTPS2PD
+        {0xF2, 0x0F, 0x5A, 0xC1},                                                                                                   // CVTSD2SS
         {0x66, 0x9B}, {0xF3, 0x9B}, {0x64, 0x9B}, {0x66, 0x91}, {0xF3, 0x91}, {0x64, 0x93}, {0xF2, 0x97}, {0xF0, 0x94},          // prefixed FWAIT and XCHG
         {0x66, 0xC3}, {0xF2, 0xC3}, {0x64, 0xC3}, {0xF3, 0xC2, 0x04, 0x00},                                                        // RETW, BND RET, FS: RET, REPZ RET imm16
         {0x66, 0xD2, 0xE0}, {0xF3, 0xD2, 0xE8}, {0x64, 0xD2, 0x20}, {0xF2, 0xD2, 0xF8},                                            // prefixed D2 shifts
@@ -4129,6 +4128,441 @@ static void sweep12_fallback_contract() {
             throw std::runtime_error("sweep 12: a misaligned CVTPD2PS was not handed to the interpreter correctly");
     }
     std::printf("X86-DBT PASS: register forms, wrong prefixes, packed look-alikes, undefined x87 groups and over-long NOP chains of the Sweep #12 opcodes fell back (%zu forms) and %zu forms translated\n",
+                falls.size(), translates.size());
+}
+
+// ---- Sweep #13 (issue #573): hot 16-bit forms, the remaining x87 D9 register forms, hot SSE and scalar conversions, XLATB, CWDE and LOCK memory atomics ----
+
+// Forms: 0 66 0F B6 (MOVZX r16, r/m8), 1 66 0F BE (MOVSX r16, r/m8), 2 66 0F AF (IMUL r16, r/m16), 3 66 B8+r (MOV r16, imm16), 4 66 01..31 (ADD..XOR r/m16, r16),
+// 5 66 03..33 (ADD..XOR r16, r/m16), 6 98 (CWDE), 7 D7 (XLATB), 8 66 0F 15 (UNPCKHPD), 9 66 0F EF (PXOR), 10 F3 0F 5A (CVTSS2SD), 11 F3 0F 2A (CVTSI2SS),
+// 12 F3 0F 51 (SQRTSS), 13 F2 0F 51 (SQRTSD), 14 F2 0F 2C (CVTTSD2SI), 15 0F 5A (CVTPS2PD), 16 0F 5B (CVTDQ2PS), 17 F0 0F B1 (LOCK CMPXCHG), 18 F0 FF /0 (LOCK INC),
+// 19 F0 FF /1 (LOCK DEC) and 20 F0 0F C1 (LOCK XADD). Every one is followed by XCHG EAX, ECX, which moves no flag and loses no value, so a store into code that
+// leaves the block is seen to resume with the next instruction.
+constexpr unsigned SWEEP13_FORMS = 21;
+struct Sweep13Form { std::vector<uint8_t> code; bool stores = false, memory = false; };
+static bool sweep13_aligned(unsigned form) { return form == 8 || form == 9 || form == 16; }  // the host forms take a 16-byte aligned operand only
+static Sweep13Form sweep13_form(unsigned form, std::mt19937& rng, uint32_t regs[8], uint32_t target, bool force_memory, bool computed) {
+    Sweep13Form f;
+    if (sweep13_aligned(form)) target &= ~15u;  // a misaligned operand goes to the interpreter at run time (own test)
+    const bool memory = force_memory || (rng() & 1) != 0;
+    auto operand = [&](std::vector<uint8_t> head, uint8_t field, bool mem, uint32_t address) {
+        f.code = std::move(head); f.memory = mem;
+        if (!mem) { f.code.push_back(uint8_t(0xC0 | (field << 3) | (rng() & 7))); return; }
+        if (computed) { regs[EBX] = address; f.code.push_back(uint8_t((field << 3) | 3)); return; }
+        const auto tail = plain_operand(rng, field, regs, address); f.code.insert(f.code.end(), tail.begin(), tail.end());
+    };
+    const uint8_t reg = uint8_t(rng() & 7);
+    switch (form) {
+    case 0: operand({0x66, 0x0F, 0xB6}, reg, memory, target); break;
+    case 1: operand({0x66, 0x0F, 0xBE}, reg, memory, target); break;
+    case 2: operand({0x66, 0x0F, 0xAF}, reg, memory, target); break;
+    case 3: f.code = {0x66, uint8_t(0xB8 + (rng() & 7)), uint8_t(rng()), uint8_t(rng())}; break;
+    case 4: { static const uint8_t ops[] = {0x01, 0x09, 0x11, 0x19, 0x21, 0x29, 0x31}; operand({0x66, ops[rng() % 7]}, reg, memory, target); f.stores = f.memory; break; }
+    case 5: { static const uint8_t ops[] = {0x03, 0x0B, 0x13, 0x1B, 0x23, 0x2B, 0x33}; operand({0x66, ops[rng() % 7]}, reg, memory, target); break; }
+    case 6: f.code = {0x98}; break;
+    case 7: f.code = {0xD7}; f.memory = true; break;
+    case 8: operand({0x66, 0x0F, 0x15}, reg, memory, target); break;
+    case 9: operand({0x66, 0x0F, 0xEF}, reg, memory, target); break;
+    case 10: operand({0xF3, 0x0F, 0x5A}, reg, memory, target); break;
+    case 11: operand({0xF3, 0x0F, 0x2A}, reg, memory, target); break;
+    case 12: operand({0xF3, 0x0F, 0x51}, reg, memory, target); break;
+    case 13: operand({0xF2, 0x0F, 0x51}, reg, memory, target); break;
+    case 14: operand({0xF2, 0x0F, 0x2C}, reg, memory, target); break;
+    case 15: operand({0x0F, 0x5A}, reg, memory, target); break;
+    case 16: operand({0x0F, 0x5B}, reg, memory, target); break;
+    case 17: operand({0xF0, 0x0F, 0xB1}, reg, true, target); f.stores = true; break;
+    case 18: operand({0xF0, 0xFF}, 0, true, target); f.stores = true; break;
+    case 19: operand({0xF0, 0xFF}, 1, true, target); f.stores = true; break;
+    default: operand({0xF0, 0x0F, 0xC1}, reg, true, target); f.stores = true; break;
+    }
+    f.code.push_back(0x91);
+    return f;
+}
+// What the form reads: float, double and integer lanes for the SSE operands, the XLATB table address, and a CMPXCHG operand that equals EAX half the time.
+static void sweep13_prepare(unsigned form, Sweep13Form& f, std::mt19937& rng, uint32_t regs[8], uint8_t data[3 * PAGE], uint32_t target) {
+    if (sweep13_aligned(form)) target &= ~15u;
+    const uint32_t off = target - DATA;
+    const bool inside = target >= DATA && off <= 3 * PAGE - 16;  // an unmapped target lies past the three DATA pages
+    if (form == 7) regs[EBX] = target - (regs[EAX] & 0xffu);
+    if (form >= 8 && form <= 16 && f.memory && inside) {
+        uint32_t lanes[4]; sse_edge_lanes(rng, lanes);
+        for (unsigned k = 0; k != 16; ++k) data[off + k] = uint8_t(lanes[k / 4] >> (8 * (k % 4)));
+    }
+    if (form == 17 && inside) {
+        f.stores = (rng() & 1) != 0;
+        if (f.stores) for (unsigned k = 0; k != 4; ++k) data[off + k] = uint8_t(regs[EAX] >> (8 * k));
+    }
+}
+
+// Every new form through the dispatcher on plain and executable pages: translated with no interpreter fallback, the interpreter's registers, flags (AF included),
+// XMM, memory and EIP, and every page generation moved as the interpreter moved it (a store into a PROT_X page advances that page's and leaves the block).
+static void sweep13_dispatch_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x53313344u); uint8_t data[3 * PAGE]; uint64_t cases = 0, code_stores = 0, hits = 0, misses = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    constexpr unsigned stored_page = (DATA + PAGE) >> 12;
+    for (unsigned n = 0; n != SWEEP13_FORMS * 2 * 500; ++n) {
+        const unsigned form = n % SWEEP13_FORMS;
+        const bool executable = ((n / SWEEP13_FORMS) & 1) != 0;
+        uint8_t prot[3] = {PROT_R | PROT_W, uint8_t(PROT_R | PROT_W | (executable ? PROT_X : 0)), PROT_R | PROT_W};
+        uint32_t regs[8], xmm[8][4];
+        for (uint32_t& r : regs) r = form <= 5 ? word_edge_value(rng) : edge_value(rng);
+        for (auto& row : xmm) sse_edge_lanes(rng, row);
+        fresh_data(rng, data);
+        const uint32_t target = DATA + PAGE + uint32_t(rng() % (PAGE - 16));
+        Sweep13Form f = sweep13_form(form, rng, regs, target, false, false);
+        sweep13_prepare(form, f, rng, regs, data, target);
+        std::vector<uint8_t> code = f.code; code.push_back(0xF4);
+        const std::string tag = " (form " + std::to_string(form) + (executable ? ", executable)" : ", plain)");
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm);
+        const Generations before_t = generations_of(translated), before_i = generations_of(interpreted);
+        const uint64_t native_before = translated.cpu.translated_blocks, interpreted_before = translated.cpu.interpreted_blocks;
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (rng() & 1) != 0), 0);
+        if (run.translated_faulted || run.interpreted_faulted) throw std::runtime_error("sweep 13: access to accessible memory faulted" + tag);
+        if (translated.cpu.translated_blocks == native_before || translated.cpu.interpreted_blocks != interpreted_before || !translated.cpu.dbt_fallbacks.empty())
+            throw std::runtime_error("sweep 13: a new form fell back to the interpreter instead of translating" + tag);
+        if (pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip ||
+            std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof xmm))
+            throw std::runtime_error("sweep 13: a new form differed from the interpreter" + tag);
+        const Generations after_t = generations_of(translated), after_i = generations_of(interpreted);
+        for (unsigned p = 0; p != WATCHED_PAGES; ++p) {
+            const uint32_t moved_t = after_t.page[p] - before_t.page[p], moved_i = after_i.page[p] - before_i.page[p];
+            const bool wrong = p == stored_page ? (f.stores ? (executable && (moved_t == 0 || moved_t != moved_i)) : (moved_t != 0 || moved_i != 0)) : moved_t != moved_i;
+            if (wrong) throw std::runtime_error("sweep 13: page " + std::to_string(p) + " generation moved by " + std::to_string(moved_t) +
+                                                " where the interpreter moved it by " + std::to_string(moved_i) + tag);
+        }
+        if (f.stores && executable) ++code_stores;
+        if (form == 17) { if (f.stores) ++hits; else ++misses; }
+        ++cases;
+    }
+    if (!code_stores || !hits || !misses) throw std::runtime_error("sweep 13: the dispatch test never stored into code, hit a CMPXCHG or missed one");
+    std::printf("X86-DBT PASS: 66 MOVZX/MOVSX/IMUL/MOV/ALU r16, CWDE, XLATB, UNPCKHPD, PXOR, CVTSS2SD, CVTSI2SS, SQRTSS/SQRTSD, CVTTSD2SI, CVTPS2PD, CVTDQ2PS and LOCK CMPXCHG (%llu hits, %llu misses)/INC/DEC/XADD translated and matched the interpreter, including %llu stores into PROT_X pages (%llu cases)\n",
+                (unsigned long long)hits, (unsigned long long)misses, (unsigned long long)code_stores, (unsigned long long)cases);
+}
+
+// Faults of the new memory forms on unreadable, read-only, write-only, unmapped, straddling and page-end operands must be the interpreter's: the same address,
+// registers, flags, XMM and memory. A faulting instruction leaves every register, XMM register and readable byte as it was, and the LOCK forms and 66 ALU
+// read-modify-writes check PROT_R and PROT_W before they change anything. CMPXCHG on a read-only page faults only when the operand equals EAX.
+static void sweep13_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x53313346u); uint8_t data[3 * PAGE]; uint64_t cases = 0, faults[SWEEP13_FORMS] = {};
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    static const unsigned memory_forms[] = {0, 1, 2, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    const unsigned count = sizeof memory_forms / sizeof memory_forms[0];
+    for (unsigned n = 0; n != count * 6 * 160; ++n) {
+        const unsigned form = memory_forms[n % count], mode = (n / count) % 6;
+        uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+        uint32_t target = DATA + PAGE + uint32_t(rng() % (PAGE - 16));
+        switch (mode) {
+        case 0: prot[1] = 0; break;
+        case 1: prot[1] = PROT_R; break;
+        case 2: prot[1] = PROT_W; break;
+        case 3: target = DATA + 3 * PAGE + uint32_t(rng() % (PAGE - 16)); break;                          // unmapped
+        case 4: prot[1] = 0; target = DATA + PAGE - 1 - uint32_t(rng() % 3); break;                      // straddles into the unreadable page
+        default: prot[1] = 0; target = DATA + PAGE - 4 * (1 + uint32_t(rng() % 3)); break;               // a dword operand ends where the page does
+        }
+        uint32_t regs[8], xmm[8][4];
+        for (uint32_t& r : regs) r = form <= 5 ? word_edge_value(rng) : edge_value(rng);
+        for (auto& row : xmm) sse_edge_lanes(rng, row);
+        fresh_data(rng, data);
+        Sweep13Form f = sweep13_form(form, rng, regs, target, true, (rng() & 1) != 0);
+        sweep13_prepare(form, f, rng, regs, data, target);
+        std::vector<uint8_t> code = f.code; code.push_back(0xF4);
+        const std::string tag = " (form " + std::to_string(form) + ", mode " + std::to_string(mode) + ")";
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm);
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (rng() & 1) != 0), 0);
+        if (run.translated_faulted != run.interpreted_faulted || (run.interpreted_faulted && run.translated_addr != run.interpreted_addr))
+            throw std::runtime_error("sweep 13: the translated run did not fault like the interpreter" + tag);
+        if (pair_state_differs(translated, interpreted, prot) || std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof xmm))
+            throw std::runtime_error("sweep 13: the state after the access differed from the interpreter" + tag);
+        if (run.translated_faulted) {
+            ++faults[form];
+            if (std::memcmp(translated.cpu.reg, regs, sizeof regs) || std::memcmp(translated.cpu.xmm.r, xmm, sizeof xmm))
+                throw std::runtime_error("sweep 13: a faulting instruction changed a register or XMM" + tag);
+            for (unsigned i = 0; i != 3; ++i)
+                if ((prot[i] & PROT_R) && std::memcmp(translated.memory.base() + DATA + i * PAGE, data + i * PAGE, PAGE))
+                    throw std::runtime_error("sweep 13: a faulting instruction modified memory" + tag);
+        }
+        ++cases;
+    }
+    for (unsigned k = 0; k != count; ++k)
+        if (!faults[memory_forms[k]]) throw std::runtime_error("sweep 13: form " + std::to_string(memory_forms[k]) + " never faulted");
+    std::printf("X86-DBT PASS: unreadable, read-only, write-only, unmapped, straddling and page-end operands of the Sweep #13 memory forms faulted like the interpreter and changed nothing (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// LOCK CMPXCHG on a read-only page: a miss does not store, so it must not fault, must load EAX and set the CMP flags, and must be translated; a hit stores, so it
+// must fault where the interpreter does with registers and memory untouched. The interpreter has set the flags by then, and the block hands the instruction to it.
+static void lock_cmpxchg_readonly_hit_and_miss() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x4C434D58u); uint8_t data[3 * PAGE]; uint64_t hits = 0, misses = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R, PROT_R | PROT_W};
+    for (unsigned n = 0; n != 600; ++n) {
+        const bool hit = (n & 1) != 0;
+        uint32_t regs[8]; for (uint32_t& r : regs) r = edge_value(rng);
+        const uint32_t target = DATA + PAGE + 4 * uint32_t(rng() % 0x3f0);
+        fresh_data(rng, data);
+        const uint32_t dword = hit ? regs[EAX] : (regs[EAX] ^ (1u << (rng() % 32)));
+        for (unsigned k = 0; k != 4; ++k) data[target - DATA + k] = uint8_t(dword >> (8 * k));
+        std::vector<uint8_t> code = {0xF0, 0x0F, 0xB1};
+        const auto tail = plain_operand(rng, uint8_t(rng() & 7), regs, target); code.insert(code.end(), tail.begin(), tail.end());
+        code.push_back(0xF4);
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        const uint64_t interpreted_before = translated.cpu.interpreted_blocks;
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (n & 2) != 0), 0);
+        if (run.translated_faulted != run.interpreted_faulted || (run.interpreted_faulted && run.translated_addr != run.interpreted_addr) || run.interpreted_faulted != hit)
+            throw std::runtime_error("LOCK CMPXCHG on a read-only page: only a hit may fault, and it must fault like the interpreter");
+        if (pair_state_differs(translated, interpreted, prot)) throw std::runtime_error("LOCK CMPXCHG on a read-only page: the state differed from the interpreter");
+        if (hit) {
+            if (std::memcmp(translated.cpu.reg, regs, sizeof regs) || std::memcmp(translated.memory.base() + DATA, data, 3 * PAGE))
+                throw std::runtime_error("LOCK CMPXCHG hit on a read-only page changed a register or memory");
+            ++hits;
+        } else {
+            if (translated.cpu.reg[EAX] != dword || translated.cpu.interpreted_blocks != interpreted_before || !translated.cpu.dbt_fallbacks.empty())
+                throw std::runtime_error("LOCK CMPXCHG miss on a read-only page did not load EAX natively");
+            ++misses;
+        }
+    }
+    std::printf("X86-DBT PASS: LOCK CMPXCHG on a read-only page faulted only on a hit, with the registers and memory untouched, and a miss loaded EAX in the translated block (%llu hits, %llu misses)\n",
+                (unsigned long long)hits, (unsigned long long)misses);
+}
+
+// MOVZX/MOVSX r16, r/m8 for every destination and every source byte register (AH..BH included): the upper 16 bits of the destination stay, and every flag stays.
+static void word_movzx_movsx_every_register() {
+    std::mt19937 rng(0x57505a58u); uint8_t data[3 * PAGE] = {}; uint64_t cases = 0;
+    for (uint8_t op2 : {uint8_t(0xB6), uint8_t(0xBE)})
+        for (unsigned dst = 0; dst != 8; ++dst)
+            for (unsigned src = 0; src != 8; ++src)
+                for (unsigned n = 0; n != 24; ++n) {
+                    uint32_t regs[8]; for (uint32_t& r : regs) r = byte_edge_reg(rng);
+                    runtime_compare({0x66, 0x0F, op2, uint8_t(0xC0 | (dst << 3) | src)}, 1, rng, regs, flags_with_af(rng, (n & 1) != 0), data, cases);
+                }
+    std::printf("X86-DBT PASS: 66 0F B6 and 66 0F BE matched the interpreter for every destination and source byte register, upper halves and flags included (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// XLATB adds AL to EBX modulo 2^32 before it reads, and a sum that wraps into the unmapped first page faults where the interpreter does; AL alone is replaced.
+static void xlatb_wraps_like_the_interpreter() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x584c4154u); uint8_t data[3 * PAGE]; uint64_t wrapped = 0, cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    for (unsigned n = 0; n != 400; ++n) {
+        uint32_t regs[8]; for (uint32_t& r : regs) r = edge_value(rng);
+        const bool wraps = (n & 1) != 0;
+        regs[EAX] = (regs[EAX] & ~0xffu) | (wraps ? 0x40u + uint32_t(rng() % 0xc0) : uint32_t(rng() & 0xff));
+        regs[EBX] = wraps ? 0xffffffffu - uint32_t(rng() % 0x20) : DATA + PAGE + uint32_t(rng() % 0x400);
+        fresh_data(rng, data);
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        const PairRun run = run_pair(translated, interpreted, {0xD7, 0xF4}, regs, flags_with_af(rng, (n & 2) != 0), 0);
+        if (run.translated_faulted != run.interpreted_faulted || (run.interpreted_faulted && run.translated_addr != run.interpreted_addr))
+            throw std::runtime_error("XLATB did not fault like the interpreter");
+        if (pair_state_differs(translated, interpreted, prot)) throw std::runtime_error("XLATB differed from the interpreter");
+        if (run.interpreted_faulted) { if (!wraps || std::memcmp(translated.cpu.reg, regs, sizeof regs)) throw std::runtime_error("XLATB faulted where it should not, or changed a register"); ++wrapped; }
+        else if ((translated.cpu.reg[EAX] & ~0xffu) != (regs[EAX] & ~0xffu)) throw std::runtime_error("XLATB changed the upper 24 bits of EAX");
+        ++cases;
+    }
+    if (!wrapped) throw std::runtime_error("XLATB never wrapped");
+    std::printf("X86-DBT PASS: XLATB matched the interpreter, kept the upper 24 bits of EAX and faulted on a sum that wraps past 2^32 (%llu wrapped, %llu cases)\n",
+                (unsigned long long)wrapped, (unsigned long long)cases);
+}
+
+// The aligned SSE forms (UNPCKHPD, PXOR, CVTDQ2PS) take a misaligned operand the interpreter accepts: the translated block hands the instruction over and the result
+// is the interpreter's. CVTPS2PD reads 8 bytes with no alignment rule, so it stays in the translated block at every address.
+static void sweep13_alignment_contract() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x414c4e31u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    for (unsigned n = 0; n != 800; ++n) {
+        const unsigned form = n % 4;  // 8, 9, 16 and 15
+        const unsigned kind = form == 3 ? 15u : form == 2 ? 16u : form == 1 ? 9u : 8u;
+        uint32_t regs[8], xmm[8][4];
+        for (uint32_t& r : regs) r = edge_value(rng);
+        for (auto& row : xmm) sse_edge_lanes(rng, row);
+        fresh_data(rng, data);
+        const uint32_t address = DATA + PAGE + 1 + uint32_t(rng() % 14);  // never 16-byte aligned
+        uint32_t lanes[4]; sse_edge_lanes(rng, lanes);
+        for (unsigned k = 0; k != 16; ++k) data[address - DATA + k] = uint8_t(lanes[k / 4] >> (8 * (k % 4)));
+        std::vector<uint8_t> code = kind == 8 ? std::vector<uint8_t>{0x66, 0x0F, 0x15, uint8_t(((rng() & 7) << 3) | 5)} :
+                                    kind == 9 ? std::vector<uint8_t>{0x66, 0x0F, 0xEF, uint8_t(((rng() & 7) << 3) | 5)} :
+                                    kind == 16 ? std::vector<uint8_t>{0x0F, 0x5B, uint8_t(((rng() & 7) << 3) | 5)} :
+                                                 std::vector<uint8_t>{0x0F, 0x5A, uint8_t(((rng() & 7) << 3) | 5)};
+        append32(code, address); code.push_back(0xF4);
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm);
+        const uint64_t native_before = translated.cpu.translated_blocks, interpreted_before = translated.cpu.interpreted_blocks;
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (n & 4) != 0), 0);
+        if (run.translated_faulted || run.interpreted_faulted || pair_state_differs(translated, interpreted, prot) || std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof xmm))
+            throw std::runtime_error("sweep 13: a misaligned operand gave a different result from the interpreter");
+        const bool handed_over = translated.cpu.interpreted_blocks != interpreted_before;
+        if (translated.cpu.translated_blocks == native_before || handed_over != (kind != 15))
+            throw std::runtime_error("sweep 13: a misaligned operand was handed to the interpreter when it should not be, or the reverse (form " + std::to_string(kind) + ")");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: misaligned UNPCKHPD, PXOR and CVTDQ2PS operands were handed to the interpreter with its result, and CVTPS2PD stayed translated (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// An x87 value from the edge cases that matter to the D9 forms: signs and zeros, infinities and NaNs, denormals of the extended and double formats, halves and ties.
+static Wide x87_edge(std::mt19937& rng) {
+    static const Wide edges[] = {Wide(0), -Wide(0), Wide(1), Wide(-1), Wide(0.5), Wide(-0.5), Wide(2), Wide(-2.5), Wide(3), Wide(7.75), Wide(100), Wide(-1000.125),
+                                 Wide(1e-300), Wide(1e300), Wide(HUGE_VAL), -Wide(HUGE_VAL), Wide(std::nan("")), -Wide(std::nan("")), std::ldexp(Wide(1), -16400),
+                                 -std::ldexp(Wide(1), -16400), std::ldexp(Wide(1), -1040), Wide(3.14159265358979323846L), Wide(0.1), Wide(1.5), Wide(2.5), Wide(-0.75)};
+    if (rng() % 3 == 0) return Wide(int(rng() % 2001) - 1000) / Wide(1 + rng() % 16);
+    return edges[rng() % (sizeof edges / sizeof edges[0])];
+}
+// FNOP, FTST, FXAM, FLDL2T, FLDL2E, FLDPI, FLDLG2, FLDLN2, F2XM1, FYL2X, FPTAN, FPATAN, FXTRACT, FPREM1, FDECSTP, FINCSTP, FPREM, FYL2XP1, FSINCOS, FRNDINT, FSCALE,
+// FSIN and FCOS against the interpreter: every x87 register bit, TOP, tags, control word, status word, general registers and flags, on stacks of every depth (empty
+// and full included), any rounding control and stale condition codes.
+static const uint8_t D9_FORMS[] = {0x10, 0x24, 0x25, 0x29, 0x2A, 0x2B, 0x2C, 0x2D, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F};
+constexpr unsigned D9_COUNT = sizeof D9_FORMS / sizeof D9_FORMS[0];
+static Fpu d9_stack(std::mt19937& rng, uint8_t form) {
+    Fpu fpu; fpu.cw = uint16_t(0x037f | ((rng() & 3u) << 10)); fpu.sw = uint16_t(rng() & 0x4700u);
+    for (unsigned i = 0, depth = unsigned(rng() % 9); i != depth; ++i) fpu.push(x87_edge(rng));
+    if (rng() % 4 == 0) fpu.top = int(rng() & 7);
+    if (rng() % 4 == 0) for (bool& e : fpu.empty) e = (rng() % 3) == 0;
+    if (form == 0x3D) fpu.set(1, Wide(int(rng() % 4001) - 2000) + ((rng() & 1) ? Wide(0.5) : Wide(0)));  // the scale is a count, bounded here
+    return fpu;
+}
+static void d9_register_forms_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x44393130u); uint8_t data[3 * PAGE] = {}; uint64_t cases = 0, dispatched = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    for (unsigned n = 0; n != D9_COUNT * 700; ++n) {
+        const uint8_t form = D9_FORMS[n % D9_COUNT];
+        uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+        const Fpu fpu = d9_stack(rng, form);
+        const std::vector<uint8_t> code = {0xD9, uint8_t(0xC0 | form)};
+        runtime_compare(code, 1, rng, regs, flags_with_af(rng, (n & 1) != 0), data, cases, FLAG_MASK, nullptr, &fpu);
+        if ((n & 7) == 0) {  // and through the dispatcher, which must translate the form
+            std::vector<uint8_t> block = code; block.push_back(0xF4);
+            prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+            for (RuntimeMachine* m : {&translated, &interpreted}) m->cpu.fpu = fpu;
+            const uint64_t native_before = translated.cpu.translated_blocks;
+            const PairRun run = run_pair(translated, interpreted, block, regs, flags_with_af(rng, (n & 2) != 0), 0);
+            if (run.translated_faulted || run.interpreted_faulted || translated.cpu.translated_blocks == native_before || !translated.cpu.dbt_fallbacks.empty() ||
+                pair_state_differs(translated, interpreted, prot) || !same_fpu(translated.cpu.fpu, interpreted.cpu.fpu))
+                throw std::runtime_error("D9 register form " + std::to_string(form) + " through the dispatcher differed from the interpreter or was not translated");
+            ++dispatched;
+        }
+    }
+    std::printf("X86-DBT PASS: FNOP, FTST, FXAM, the constant loads, F2XM1, FYL2X, FPTAN, FPATAN, FXTRACT, FPREM1, FDECSTP, FINCSTP, FPREM, FYL2XP1, FSINCOS, FRNDINT, FSCALE, FSIN and FCOS matched the interpreter bit for bit (%llu cases, %llu through the dispatcher)\n",
+                (unsigned long long)cases, (unsigned long long)dispatched);
+}
+
+// runtime_xmm_mask names the XMM registers a block keeps in host registers. The general-register forms must add none: 66 0F B6, BE and AF, MOV r16, CWDE, XLATB and
+// LOCK. CVTSI2SS names only its reg field (r/m is a general register or memory) and CVTTSD2SI only its r/m field, when that is a register (reg is the destination).
+// The unprefixed 0F 5A and 0F 5B are XMM forms and are named in full.
+static void sweep13_xmm_mask_contract() {
+    uint64_t checked = 0;
+    auto expect = [&](const std::vector<uint8_t>& code, unsigned want) {
+        const unsigned got = dbt::runtime_xmm_mask(code);
+        if (got != want) throw std::runtime_error("runtime_xmm_mask is " + std::to_string(got) + ", wanted " + std::to_string(want) + ", for the form starting " +
+                                                  std::to_string(code[0]) + " " + std::to_string(code[1]) + " " + std::to_string(code.size() > 2 ? code[2] : 0));
+        ++checked;
+    };
+    for (uint8_t op2 : {uint8_t(0xB6), uint8_t(0xBE), uint8_t(0xAF)}) {
+        for (unsigned m = 0xC0; m != 0x100; ++m) expect({0x66, 0x0F, op2, uint8_t(m)}, 0);
+        expect({0x66, 0x0F, op2, 0x05, 0x00, 0x00, 0x02, 0x00}, 0); expect({0x66, 0x0F, op2, 0x38}, 0); expect({0x66, 0x0F, op2, 0x7C, 0x24, 0x04}, 0);
+    }
+    for (unsigned r = 0; r != 8; ++r) { expect({0x66, uint8_t(0xB8 + r), 0x34, 0x12}, 0); }
+    for (uint8_t op : {uint8_t(0x01), uint8_t(0x03), uint8_t(0x09), uint8_t(0x0B), uint8_t(0x11), uint8_t(0x13), uint8_t(0x19), uint8_t(0x1B), uint8_t(0x21), uint8_t(0x23),
+                       uint8_t(0x29), uint8_t(0x2B), uint8_t(0x31), uint8_t(0x33)}) expect({0x66, op, 0xFF}, 0);
+    expect({0x98}, 0); expect({0xD7}, 0);
+    expect({0xF0, 0x0F, 0xB1, 0x05, 0, 0, 2, 0}, 0); expect({0xF0, 0x0F, 0xB1, 0x1B}, 0); expect({0xF0, 0xFF, 0x00}, 0); expect({0xF0, 0xFF, 0x4B, 0x08}, 0);
+    expect({0xF0, 0x0F, 0xC1, 0x3B}, 0); expect({0xF0, 0x0F, 0xC1, 0x05, 0, 0, 2, 0}, 0);
+    for (unsigned m = 0xC0; m != 0x100; ++m) {
+        const unsigned reg = (m >> 3) & 7, rm = m & 7;
+        expect({0xF3, 0x0F, 0x2A, uint8_t(m)}, 1u << reg);                       // CVTSI2SS: the r/m operand is a general register
+        expect({0xF2, 0x0F, 0x2C, uint8_t(m)}, 1u << rm);                        // CVTTSD2SI: the reg operand is a general register
+        expect({0x0F, 0x5A, uint8_t(m)}, (1u << reg) | (1u << rm));
+        expect({0x0F, 0x5B, uint8_t(m)}, (1u << reg) | (1u << rm));
+        expect({0x66, 0x0F, 0x15, uint8_t(m)}, (1u << reg) | (1u << rm));
+        expect({0x66, 0x0F, 0xEF, uint8_t(m)}, (1u << reg) | (1u << rm));
+        expect({0xF3, 0x0F, 0x5A, uint8_t(m)}, (1u << reg) | (1u << rm));
+        expect({0xF3, 0x0F, 0x51, uint8_t(m)}, (1u << reg) | (1u << rm));
+        expect({0xF2, 0x0F, 0x51, uint8_t(m)}, (1u << reg) | (1u << rm));
+    }
+    for (unsigned field = 0; field != 8; ++field) {
+        const uint8_t memory_m = uint8_t((field << 3) | 5);  // [disp32]
+        const std::vector<uint8_t> tail = {0x00, 0x00, 0x02, 0x00};
+        auto with = [&](std::vector<uint8_t> head) { head.push_back(memory_m); head.insert(head.end(), tail.begin(), tail.end()); return head; };
+        expect(with({0xF3, 0x0F, 0x2A}), 1u << field);   // CVTSI2SS from memory: only the destination
+        expect(with({0xF2, 0x0F, 0x2C}), 0);             // CVTTSD2SI from memory: no XMM register at all
+        expect(with({0x0F, 0x5A}), 1u << field); expect(with({0x0F, 0x5B}), 1u << field);
+        expect(with({0x66, 0x0F, 0x15}), 1u << field); expect(with({0x66, 0x0F, 0xEF}), 1u << field);
+        expect(with({0xF3, 0x0F, 0x5A}), 1u << field); expect(with({0xF3, 0x0F, 0x51}), 1u << field); expect(with({0xF2, 0x0F, 0x51}), 1u << field);
+    }
+    expect({0x66, 0x0F, 0xB6, 0xC1, 0x0F, 0x5A, 0xCA}, 0x06u);         // a general-register form in front of an XMM form changes nothing
+    expect({0x0F, 0x5A, 0xCA, 0x66, 0x0F, 0xBE, 0xFF, 0x98, 0xD7}, 0x06u);
+    expect({0xF3, 0x0F, 0x2A, 0xD5, 0xF2, 0x0F, 0x2C, 0xDE}, 0x04u | 0x40u);
+    std::printf("X86-DBT PASS: runtime_xmm_mask kept 66 0F B6/BE/AF, MOV r16, ALU r16, CWDE, XLATB and LOCK forms out of the XMM mask, named only the XMM side of CVTSI2SS and CVTTSD2SI, and named 0F 5A and 0F 5B in full (%llu checks)\n",
+                (unsigned long long)checked);
+}
+
+// What the new forms leave to the interpreter and what they translate now. STMXCSR (0F AE /3) is not translated: RuntimeState carries no MXCSR, so a block could neither
+// read the guest's value nor set the sticky flags the interpreter's conversions leave there.
+static void sweep13_fallback_contract() {
+    const std::vector<std::vector<uint8_t>> falls = {
+        {0x66, 0x98}, {0xF3, 0x98}, {0xF2, 0x98}, {0x64, 0x98}, {0xF0, 0x98}, {0x66, 0xD7}, {0xF3, 0xD7}, {0xF2, 0xD7}, {0x64, 0xD7}, {0xF0, 0xD7},          // prefixed CBW, CWDE, XLATB
+        {0xF3, 0x0F, 0x2C, 0xC1}, {0xF3, 0x0F, 0x2D, 0xC1}, {0xF2, 0x0F, 0x2D, 0xC1}, {0xF2, 0x0F, 0x2A, 0xC1}, {0x66, 0x0F, 0x2A, 0xC1}, {0x66, 0x0F, 0x2C, 0xC1},
+        {0x0F, 0x2A, 0xC1}, {0x0F, 0x2C, 0xC1}, {0xF3, 0x0F, 0x2A},                                                                                       // other conversions, truncated
+        {0xF2, 0x0F, 0x5A, 0xC1}, {0xF2, 0x0F, 0x5A, 0x00}, {0xF3, 0x0F, 0x5B, 0xC1}, {0x66, 0x0F, 0x5B, 0xC1}, {0xF2, 0x0F, 0x5B, 0xC1},                      // CVTSD2SS, CVTTPS2DQ, CVTPS2DQ
+        {0xF3, 0x0F, 0x15, 0xC1}, {0xF2, 0x0F, 0x15, 0xC1}, {0x0F, 0x15, 0xC1}, {0xF3, 0x0F, 0xEF, 0xC1}, {0xF2, 0x0F, 0xEF, 0xC1}, {0x0F, 0xEF, 0xC1},   // wrong prefixes on UNPCKHPD, PXOR
+        {0x66, 0x0F, 0x51, 0xC1}, {0x0F, 0x51, 0xC1}, {0x66, 0x0F, 0x5B},                                                                                 // SQRTPD, SQRTPS
+        {0x0F, 0xAE, 0x18}, {0x0F, 0xAE, 0x1D, 0, 0, 0, 0}, {0x0F, 0xAE, 0x10}, {0x0F, 0xAE, 0x5C, 0x24, 0x04},                                            // STMXCSR, LDMXCSR
+        {0xF0, 0x0F, 0xB1, 0xC1}, {0xF0, 0xFF, 0xC0}, {0xF0, 0xFF, 0xC8}, {0xF0, 0x0F, 0xC1, 0xC1}, {0xF0, 0x0F, 0xC1, 0xC8},                              // LOCK on registers
+        {0xF0, 0xFF, 0x30}, {0xF0, 0xFF, 0x20}, {0xF0, 0xFF, 0x10}, {0xF0, 0xFF, 0x18}, {0xF0, 0xFF, 0x28}, {0xF0, 0xFF, 0x38},                            // LOCK FF /2../7
+        {0xF0, 0x0F, 0xB0, 0x00}, {0xF0, 0x0F, 0xC0, 0x00}, {0xF0, 0xFE, 0x00}, {0xF0, 0xFE, 0x08}, {0xF0, 0x01, 0x08}, {0xF0, 0x0F, 0xC7, 0x08},       // byte forms, ADD, CMPXCHG8B
+        {0xF0, 0x0F, 0xAB, 0x00}, {0xF0, 0x0F, 0xBA, 0x28, 0x01}, {0xF0, 0x0F, 0xB3, 0x00}, {0xF0, 0x87, 0x00}, {0xF0, 0xF7, 0x10},                         // BTS, BTR, XCHG, NOT
+        {0x66, 0xF0, 0xFF, 0x00}, {0xF0, 0x66, 0xFF, 0x00}, {0xF0, 0xF0, 0xFF, 0x00}, {0xF2, 0xF0, 0xFF, 0x00}, {0xF3, 0xF0, 0x0F, 0xC1, 0x00},          // LOCK with another prefix
+        {0x64, 0xF0, 0xFF, 0x00}, {0xF0, 0x64, 0xFF, 0x00}, {0xF0}, {0xF0, 0x0F}, {0xF0, 0x0F, 0xB1}, {0xF0, 0xFF}, {0xF0, 0xFF, 0x05, 0, 0},              // FS:, truncated
+        {0x66, 0x0F, 0xB7, 0xC1}, {0x66, 0x0F, 0xBF, 0xC1}, {0xF3, 0x0F, 0xB6, 0xC1}, {0xF2, 0x0F, 0xBE, 0xC1}, {0xF3, 0x0F, 0xAF, 0xC1}, {0xF2, 0x0F, 0xAF, 0xC1},  // 16-bit look-alikes
+        {0x66, 0xB8, 0x01}, {0x66, 0xBF}, {0x66, 0x0F, 0xAF}, {0x66, 0x0F, 0xB6}, {0x66, 0x01}, {0x66, 0x33, 0x05, 0, 0},                                 // truncated
+        {0xF3, 0x66, 0xB8, 0x01, 0x00}, {0x66, 0xF3, 0x0F, 0xB6, 0xC1}, {0x66, 0x66, 0x0F, 0xAF, 0xC1}, {0xF2, 0x66, 0x01, 0xC1}, {0x64, 0x66, 0x01, 0x00},    // stacked prefixes
+        {0xD9, 0xD1}, {0xD9, 0xDF}, {0xD9, 0xE2}, {0xD9, 0xE3}, {0xD9, 0xE6}, {0xD9, 0xE7}, {0xD9, 0xEF}, {0xD9, 0xD8},                                    // undefined D9 forms
+    };
+    for (size_t i = 0; i != falls.size(); ++i) {
+        bool fell_back = false;
+        try { (void)dbt::runtime_translate(falls[i], CODE); } catch (const std::runtime_error&) { fell_back = true; }
+        if (!fell_back) throw std::runtime_error("sweep 13: form " + std::to_string(i) + " was translated instead of falling back");
+    }
+    const std::vector<std::vector<uint8_t>> translates = {
+        {0x66, 0x0F, 0xB6, 0xC1}, {0x66, 0x0F, 0xB6, 0xFF}, {0x66, 0x0F, 0xB6, 0x05, 0, 0, 2, 0}, {0x66, 0x0F, 0xBE, 0xC4}, {0x66, 0x0F, 0xBE, 0x00}, {0x66, 0x0F, 0xBE, 0x3C, 0x24},
+        {0x66, 0x0F, 0xAF, 0xC1}, {0x66, 0x0F, 0xAF, 0x05, 0, 0, 2, 0}, {0x66, 0x0F, 0xAF, 0x44, 0x24, 0x04}, {0x66, 0xB8, 0x34, 0x12}, {0x66, 0xBF, 0xFF, 0xFF}, {0x66, 0xBD, 0, 0},
+        {0x66, 0x01, 0xC1}, {0x66, 0x01, 0x08}, {0x66, 0x03, 0x08}, {0x66, 0x09, 0xD8}, {0x66, 0x0B, 0x05, 0, 0, 2, 0}, {0x66, 0x11, 0x00}, {0x66, 0x13, 0xC1}, {0x66, 0x19, 0x07},
+        {0x66, 0x1B, 0x07}, {0x66, 0x21, 0x04, 0x24}, {0x66, 0x23, 0xC1}, {0x66, 0x29, 0x05, 0, 0, 2, 0}, {0x66, 0x2B, 0xC1}, {0x66, 0x31, 0xC0}, {0x66, 0x33, 0x00}, {0x66, 0x39, 0x05, 0, 0, 2, 0},
+        {0x98}, {0xD7}, {0xD9, 0xD0}, {0xD9, 0xE4}, {0xD9, 0xE5}, {0xD9, 0xE9}, {0xD9, 0xEA}, {0xD9, 0xEB}, {0xD9, 0xEC}, {0xD9, 0xED}, {0xD9, 0xF0}, {0xD9, 0xF1}, {0xD9, 0xF2}, {0xD9, 0xF3},
+        {0xD9, 0xF4}, {0xD9, 0xF5}, {0xD9, 0xF6}, {0xD9, 0xF7}, {0xD9, 0xF8}, {0xD9, 0xF9}, {0xD9, 0xFB}, {0xD9, 0xFC}, {0xD9, 0xFD}, {0xD9, 0xFE}, {0xD9, 0xFF},
+        {0x66, 0x0F, 0x15, 0xC1}, {0x66, 0x0F, 0x15, 0x00}, {0x66, 0x0F, 0xEF, 0xC1}, {0x66, 0x0F, 0xEF, 0x05, 0, 0, 2, 0},
+        {0xF3, 0x0F, 0x5A, 0xC1}, {0xF3, 0x0F, 0x5A, 0x00}, {0xF3, 0x0F, 0x2A, 0xC1}, {0xF3, 0x0F, 0x2A, 0xC7}, {0xF3, 0x0F, 0x2A, 0x00}, {0xF3, 0x0F, 0x51, 0xC1}, {0xF3, 0x0F, 0x51, 0x00},
+        {0xF2, 0x0F, 0x51, 0xC1}, {0xF2, 0x0F, 0x51, 0x00}, {0xF2, 0x0F, 0x2C, 0xC1}, {0xF2, 0x0F, 0x2C, 0xFE}, {0xF2, 0x0F, 0x2C, 0x00}, {0x0F, 0x5A, 0xC1}, {0x0F, 0x5A, 0x00},
+        {0x0F, 0x5B, 0xC1}, {0x0F, 0x5B, 0x00},
+        {0xF0, 0x0F, 0xB1, 0x00}, {0xF0, 0x0F, 0xB1, 0x0B}, {0xF0, 0x0F, 0xB1, 0x05, 0, 0, 2, 0}, {0xF0, 0x0F, 0xB1, 0x4C, 0x24, 0x04}, {0xF0, 0xFF, 0x00}, {0xF0, 0xFF, 0x08},
+        {0xF0, 0xFF, 0x05, 0, 0, 2, 0}, {0xF0, 0xFF, 0x0D, 0, 0, 2, 0}, {0xF0, 0xFF, 0x43, 0x04}, {0xF0, 0x0F, 0xC1, 0x00}, {0xF0, 0x0F, 0xC1, 0x3B}, {0xF0, 0x0F, 0xC1, 0x05, 0, 0, 2, 0},
+    };
+    for (size_t i = 0; i != translates.size(); ++i)
+        try { (void)dbt::runtime_translate(translates[i], CODE); }
+        catch (const std::runtime_error& e) { throw std::runtime_error("sweep 13: supported form " + std::to_string(i) + " did not translate: " + e.what()); }
+    // End to end: the LOCK forms on a register and CBW still run as the interpreter runs them.
+    static RuntimeMachine translated, interpreted;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    std::mt19937 rng(0x53313347u); uint8_t data[3 * PAGE]; const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    for (const auto& form : std::vector<std::vector<uint8_t>>{{0xF0, 0x0F, 0xB1, 0xCA, 0xF4}, {0xF0, 0xFF, 0xC1, 0xF4}, {0xF0, 0x0F, 0xC1, 0xD3, 0xF4}, {0x66, 0x98, 0xF4}}) {
+        for (unsigned n = 0; n != 50; ++n) {
+            uint32_t regs[8]; for (uint32_t& r : regs) r = edge_value(rng);
+            fresh_data(rng, data); prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+            const PairRun run = run_pair(translated, interpreted, form, regs, flags_with_af(rng, (n & 1) != 0), 0);
+            if (run.translated_faulted != run.interpreted_faulted || pair_state_differs(translated, interpreted, prot) || translated.cpu.dbt_fallbacks.empty())
+                throw std::runtime_error("sweep 13: a form left to the interpreter did not run as the interpreter runs it");
+        }
+    }
+    std::printf("X86-DBT PASS: STMXCSR, LOCK on registers and other opcodes, prefixed or truncated look-alikes and undefined D9 forms fell back (%zu forms) and %zu Sweep #13 forms translated\n",
                 falls.size(), translates.size());
 }
 
@@ -4227,6 +4661,15 @@ int main(int argc, char** argv) {
         repz_ret_and_xchg_stack_differential();
         nop_chain_differential();
         sweep12_fallback_contract();
+        sweep13_dispatch_differential();
+        sweep13_fault_differential();
+        lock_cmpxchg_readonly_hit_and_miss();
+        word_movzx_movsx_every_register();
+        xlatb_wraps_like_the_interpreter();
+        sweep13_alignment_contract();
+        d9_register_forms_differential();
+        sweep13_xmm_mask_contract();
+        sweep13_fallback_contract();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;
