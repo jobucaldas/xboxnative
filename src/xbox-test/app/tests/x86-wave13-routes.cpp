@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the Sweep #13 routes (x86_wave13_routes.h). None of the 56 names may be bound by Guest::register_all(),
+// Offline contract test for the wave 13 routes (x86_wave13_routes.h). None of the 56 names may be bound by Guest::register_all(),
 // and register_wave13_routes() must add exactly those 56 names and the six ordinals. A second call changes nothing. Each route runs
 // with a sentinel just past its arguments and is checked against its result, its last error and the output it writes. Forward
 // targets and the file host are recording stubs, so no file, window, GDI object or shutdown is touched.
@@ -52,7 +52,7 @@ static const Expected expected[] = {
     {"user32.dll", "SetMenuDefaultItem", 3, Conv::Stdcall},
     {"x3daudio1_4.dll", "X3DAudioInitialize", 3, Conv::Cdecl}, {"x3daudio1_4.dll", "X3DAudioCalculate", 5, Conv::Cdecl},
 };
-static_assert(sizeof expected / sizeof expected[0] == 56, "56 route names: the Sweep #13 export set");
+static_assert(sizeof expected / sizeof expected[0] == 56, "56 route names: the wave 13 export set");
 
 // Guest addresses. The stack sits at kStack. 0x1000 to 0x31000 is mapped read, write and execute.
 constexpr uint32_t kStack = 0x2f000;
@@ -60,6 +60,7 @@ constexpr uint32_t kSentinel = 0xdeadbeefu;
 constexpr uint32_t kUnmapped = 0x40000000u;
 constexpr uint32_t kHdcKnown = 0x1234u, kHdcMissing = 0x9999u;
 constexpr uint32_t kErrInvalidHandle = 6u, kErrInvalidParameter = 87u, kErrCallNotImplemented = 120u, kErrAccessDenied = 5u;
+constexpr uint32_t kErrPathNotFound = 3u;
 constexpr uint32_t kErrModNotFound = 126u, kErrInvalidName = 123u, kErrMenuItemNotFound = 1456u, kErrInvalidMenu = 1401u;
 constexpr uint32_t kErrInsufficientBuffer = 122u, kErrInvalidFlags = 1004u, kErrFileNotFound = 2u, kErrAlreadyExists = 183u;
 constexpr uint32_t kHrInvalidArg = 0x80070057u, kHrNotImplemented = 0x80004001u, kHrPointer = 0x80004003u;
@@ -197,15 +198,20 @@ static void make_icon_dir(Rig& r, uint32_t dir, uint32_t count, uint32_t type) {
 static std::vector<std::string> guard_paths, made_paths;
 static bool guard_allow = true;
 static uint32_t file_error = 0u;
+// When set, the guard allows only paths under this root. The traversal cases set it.
+static std::string allowed_root;
 
 static void wire_file_host(Rig& r) {
     guard_paths.clear();
     made_paths.clear();
     guard_allow = true;
     file_error = 0u;
+    allowed_root.clear();
     r.host.destructive_file_guard = [](const char* op, const std::u16string& path) -> bool {
         if (std::strcmp(op, "MakeSureDirectoryPathExists") != 0) return false;
-        guard_paths.push_back(narrow16(path));
+        const std::string narrow = narrow16(path);
+        guard_paths.push_back(narrow);
+        if (!allowed_root.empty() && narrow.compare(0u, allowed_root.size(), allowed_root) != 0) return false;
         return guard_allow;
     };
     r.host.file_call = [](Host::FileCall& q) {
@@ -342,16 +348,30 @@ int main() {
         o = invoke(r, "gdi32.dll", "CreateICW", {1u, 2u, 3u, 4u});
         CHECK(o.ret == 0x77u && args_of("gdi32.dll", "CreateDCW") == (std::vector<uint32_t>{1u, 2u, 3u, 4u}));
         CHECK(invoke(r, "gdi32.dll", "CreateScalableFontResourceW", {0u, 0u, 0u, 0u}).err == kErrCallNotImplemented);
+        // MaskBlt: both DCs must be known. A valid pair is TRUE; a NULL or unknown destination or source is ERROR_INVALID_HANDLE.
         const uint32_t mask_args[12] = {kHdcKnown, 0u, 0u, 0u, 0u, kHdcKnown, 0u, 0u, 0u, 0u, 0u, 0u};
         o = invoke(r, "gdi32.dll", "MaskBlt", std::vector<uint32_t>(mask_args, mask_args + 12));
         CHECK(o.ret == 1u);
-        const uint32_t mask_missing[12] = {0u, 0u, 0u, 0u, 0u, kHdcKnown, 0u, 0u, 0u, 0u, 0u, 0u};
-        o = invoke(r, "gdi32.dll", "MaskBlt", std::vector<uint32_t>(mask_missing, mask_missing + 12));
+        const uint32_t mask_null_dst[12] = {0u, 0u, 0u, 0u, 0u, kHdcKnown, 0u, 0u, 0u, 0u, 0u, 0u};
+        o = invoke(r, "gdi32.dll", "MaskBlt", std::vector<uint32_t>(mask_null_dst, mask_null_dst + 12));
+        CHECK(o.ret == 0u && o.err == kErrInvalidHandle);
+        const uint32_t mask_unknown_dst[12] = {kHdcMissing, 0u, 0u, 0u, 0u, kHdcKnown, 0u, 0u, 0u, 0u, 0u, 0u};
+        o = invoke(r, "gdi32.dll", "MaskBlt", std::vector<uint32_t>(mask_unknown_dst, mask_unknown_dst + 12));
+        CHECK(o.ret == 0u && o.err == kErrInvalidHandle);
+        const uint32_t mask_unknown_src[12] = {kHdcKnown, 0u, 0u, 0u, 0u, kHdcMissing, 0u, 0u, 0u, 0u, 0u, 0u};
+        o = invoke(r, "gdi32.dll", "MaskBlt", std::vector<uint32_t>(mask_unknown_src, mask_unknown_src + 12));
         CHECK(o.ret == 0u && o.err == kErrInvalidHandle);
         const uint32_t font = buf(r, 8);
         put_ansi(r, font, "x.fon");
-        CHECK(invoke(r, "gdi32.dll", "RemoveFontResourceExA", {font, 0u, 0u}).ret == 1u);
+        // No font is ever loaded, so a named font is absent. NULL and an empty name are ERROR_PATH_NOT_FOUND, as Wine returns them.
+        o = invoke(r, "gdi32.dll", "RemoveFontResourceExA", {font, 0u, 0u});
+        CHECK(o.ret == 0u && o.err == kErrFileNotFound);
         o = invoke(r, "gdi32.dll", "RemoveFontResourceExA", {0u, 0u, 0u});
+        CHECK(o.ret == 0u && o.err == kErrPathNotFound);
+        const uint32_t empty_name = buf(r, 4);
+        o = invoke(r, "gdi32.dll", "RemoveFontResourceExA", {empty_name, 0u, 0u});
+        CHECK(o.ret == 0u && o.err == kErrPathNotFound);
+        o = invoke(r, "gdi32.dll", "RemoveFontResourceExA", {kUnmapped, 0u, 0u});
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
         CHECK(invoke(r, "gdi32.dll", "SetDCBrushColor", {kHdcKnown, 0x00112233u}).ret == 0x00FFFFFFu);
         CHECK(invoke(r, "gdi32.dll", "SetDCBrushColor", {kHdcKnown, 0x00445566u}).ret == 0x00112233u);
@@ -421,6 +441,29 @@ int main() {
         o = invoke(r, "imagehlp.dll", "MakeSureDirectoryPathExists", {deep});
         CHECK(o.ret == 0u && o.err == kErrCallNotImplemented);
         CHECK(invoke(r, "imagehlp.dll", "MakeSureDirectoryPathExists", {0u}).err == kErrInvalidParameter);
+
+        // Traversal: ".." is resolved before the guard sees the path, so a walk out of the allowed root is refused
+        const uint32_t traversal = buf(r, 128);
+        wire_file_host(r);
+        allowed_root = "C:\\allowed";
+        put_ansi(r, traversal, "C:\\allowed\\..\\..\\outside\\file.txt");
+        o = invoke(r, "imagehlp.dll", "MakeSureDirectoryPathExists", {traversal});
+        CHECK(o.ret == 0u && o.err == kErrAccessDenied);
+        CHECK(guard_paths == (std::vector<std::string>{"C:\\outside"}));
+        CHECK(made_paths.empty());
+        // A ".." that stays under the root is resolved, and only the directory under the root is created
+        wire_file_host(r);
+        allowed_root = "C:\\allowed";
+        put_ansi(r, traversal, "C:\\allowed\\sub\\..\\file.txt");
+        CHECK(invoke(r, "imagehlp.dll", "MakeSureDirectoryPathExists", {traversal}).ret == 1u);
+        CHECK(guard_paths == (std::vector<std::string>{"C:\\allowed"}));
+        CHECK(made_paths == (std::vector<std::string>{"C:\\allowed"}));
+        // A relative path that climbs above its start is refused before the guard runs
+        wire_file_host(r);
+        put_ansi(r, traversal, "allowed\\..\\..\\outside");
+        o = invoke(r, "imagehlp.dll", "MakeSureDirectoryPathExists", {traversal});
+        CHECK(o.ret == 0u && o.err == kErrAccessDenied && guard_paths.empty() && made_paths.empty());
+        wire_file_host(r);
 
         // imm32 has no IME state to answer from
         CHECK(invoke(r, "imm32.dll", "ImmIsUIMessageW", {0u, 0u, 0u, 0u}).ret == 0u);

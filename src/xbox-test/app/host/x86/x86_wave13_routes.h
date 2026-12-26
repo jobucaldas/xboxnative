@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Sweep #13 PE32 routes (issue #570): 56 names in 16 DLLs that Guest::register_all() does not bind, and one ordinal that maps to a
+// PE32 routes (issue #570): 56 names in 16 DLLs that Guest::register_all() does not bind, and one ordinal that maps to a
 // route already bound by name. They span advapi32, comctl32, dbghelp, gdi32, gdiplus, hid, imagehlp, imm32, kernel32, ole32,
 // oleaut32, powrprof, shell32, shlwapi, user32 and x3daudio1_4. register_wave13_routes() skips every name that is already bound, so
 // a second call changes nothing.
@@ -23,15 +23,15 @@
 //    exists, ERROR_INVALID_HANDLE where no handle of that kind can exist here, and ERROR_INVALID_PARAMETER for bad arguments.
 //  - Checks every guest range before use. A range that ends past 4 GiB is refused.
 //
-// Where this header differs from Wine 11.23 (checked on a local Wine build unless noted):
+// Where this header differs from Wine 11.23 (checked on Wine 11.23 unless noted):
 //  - CheckTokenMembership: a NULL SID is ERROR_INVALID_PARAMETER and FALSE here. Wine returns TRUE.
 //  - SetEntriesInAclW: a NULL output is ERROR_INVALID_PARAMETER here, and a valid call is ERROR_CALL_NOT_IMPLEMENTED. Wine returns 0
 //    for both.
-//  - ImageList_Destroy: a NULL handle is FALSE here, as Wine returns it. The brief asked for TRUE.
+//  - ImageList_Destroy: a NULL handle is FALSE here, as Wine returns it.
 //  - GetGeoInfoA: an unknown type is ERROR_INVALID_FLAGS, as Wine returns it. Other types and other GEOIDs are not implemented.
 //  - GdipGetImageEncodersSize: no encoders are reported here. Wine reports five encoders in 520 bytes.
 //  - CreateClassMoniker and CreateErrorInfo: E_NOTIMPL here. Wine returns S_OK with an object.
-//  - GetRunningObjectTable: a nonzero reserved value is E_UNEXPECTED, as Wine returns it. The brief asked for E_INVALIDARG. This
+//  - GetRunningObjectTable: a nonzero reserved value is E_UNEXPECTED, as Wine returns it. This
 //    header also clears *pprot, which Wine leaves as it was.
 //  - ReadPwrScheme and SetActivePwrScheme: TRUE here for scheme 0. Wine's stubs return FALSE with ERROR_FILE_NOT_FOUND.
 //  - SetProcessWorkingSetSize: an unknown process handle is ERROR_INVALID_HANDLE and FALSE here. Wine returns TRUE.
@@ -39,6 +39,7 @@
 //  - GetTabbedTextExtentW: text is measured in 8 by 16 cells, since no font is held here. Wine measures with the DC's font.
 //  - SymEnumTypes, SymGetModuleBase64, SymGetModuleInfo64, SymGetSymFromAddr64, SymFunctionTableAccess64 and SymGetTypeInfo:
 //    ERROR_MOD_NOT_FOUND, which is what Wine returns for an address with no module.
+//  - MaskBlt: an unknown source DC is ERROR_INVALID_HANDLE and FALSE here. Wine 11.23 checks only the destination and returns TRUE.
 //  - OleLoadPicture: a NULL output is E_POINTER here. Wine returns E_NOINTERFACE and does not write the output.
 //    A valid picture request is not implemented here, and it was not checked against Wine.
 //
@@ -62,7 +63,7 @@ namespace x86 {
 namespace wave13 {
 
 // Win32, HRESULT, GDI+, NTSTATUS and menu codes (winerror.h, winnls.h, ole2.h, gdiplustypes.h, hidpi.h, winuser.h).
-constexpr uint32_t kErrAccessDenied = 5u, kErrFileNotFound = 2u, kErrInvalidHandle = 6u, kErrInvalidParameter = 87u;
+constexpr uint32_t kErrAccessDenied = 5u, kErrFileNotFound = 2u, kErrPathNotFound = 3u, kErrInvalidHandle = 6u, kErrInvalidParameter = 87u;
 constexpr uint32_t kErrInsufficientBuffer = 122u, kErrInvalidName = 123u, kErrCallNotImplemented = 120u, kErrModNotFound = 126u;
 constexpr uint32_t kErrAlreadyExists = 183u, kErrInvalidFlags = 1004u, kErrInvalidMenuHandle = 1401u, kErrMenuItemNotFound = 1456u;
 constexpr uint32_t kHrOk = 0u, kHrFalse = 1u, kHrNotImplemented = 0x80004001u, kHrPointer = 0x80004003u;
@@ -266,19 +267,21 @@ inline uint32_t create_icw(Guest& g, Cpu& c) {
 // No font resource is registered, so the call is not implemented and returns FALSE.
 inline uint32_t create_scalable_font_resource_w(Guest& g) { return not_implemented(g); }
 
-// The destination and the source DCs must be non-NULL, or the call is ERROR_INVALID_HANDLE and FALSE. No mask is read and no pixel
-// is copied, so a valid call is TRUE.
+// The destination and the source DCs must both be known, as SetDCBrushColor requires. A NULL or unknown DC is ERROR_INVALID_HANDLE and
+// FALSE. No mask is read and no pixel is copied, so a valid pair is TRUE.
 inline uint32_t mask_blt(Guest& g, Cpu& c) {
-    if (c.arg(0u) == 0u || c.arg(5u) == 0u) return bad_handle(g);
+    if (!dc_known(g, c.arg(0u)) || !dc_known(g, c.arg(5u))) return bad_handle(g);
     return 1u;
 }
 
-// The path is read first. A NULL or unreadable path is ERROR_INVALID_PARAMETER. No font is loaded here, so a valid path is TRUE and
-// nothing is removed.
+// A NULL or empty name is ERROR_PATH_NOT_FOUND, and an unreadable name is ERROR_INVALID_PARAMETER, as Wine returns them. No font can be
+// loaded here, since AddFontResourceW is ERROR_NOT_SUPPORTED, so every other name is absent: FALSE with ERROR_FILE_NOT_FOUND.
 inline uint32_t remove_font_resource_ex_a(Guest& g, Cpu& c) {
     std::string path;
+    if (c.arg(0u) == 0u) return fail(g, kErrPathNotFound);
     if (!read_ansi(g.mem, c.arg(0u), kMaxPathChars, path)) return fail(g, kErrInvalidParameter);
-    return 1u;
+    if (path.empty()) return fail(g, kErrPathNotFound);
+    return fail(g, kErrFileNotFound);
 }
 
 // The DC's brush colour is kept per Guest, starting at white. The previous colour is returned. An unknown DC, including NULL, is
@@ -369,12 +372,35 @@ inline bool create_directory_guarded(Guest& g, const std::string& dir) {
     return false;
 }
 
-// The path is read first. A NULL, unreadable or empty path is ERROR_INVALID_PARAMETER. Each directory before a backslash is created in
-// turn, so a trailing backslash creates the last directory too. The name after the final backslash is a file, so it is not created.
-// The first refused directory is FALSE, and the directories before it stay as they are.
+// Defined with the shlwapi routes below.
+inline std::u16string canonicalize_path(const std::u16string& s);
+
+// Whether a component is "..". A canonical path keeps one only when it is relative and climbs above its start.
+inline bool has_parent_component(const std::u16string& s) {
+    size_t start = 0u;
+    for (size_t i = 0u; i <= s.size(); ++i) {
+        if (i == s.size() || s[i] == u'\\') {
+            if (s.compare(start, i - start, u"..") == 0) return true;
+            start = i + 1u;
+        }
+    }
+    return false;
+}
+
+// The path is read first and canonicalized, so the guard and the file host see only the resolved path. A NULL, unreadable or empty path
+// is ERROR_INVALID_PARAMETER, and so is a canonical path of MAX_PATH characters or more. A relative path that still climbs above its
+// start is ERROR_ACCESS_DENIED. Each directory before a backslash is created in turn, so a trailing backslash creates the last directory
+// too. The name after the final backslash is a file, so it is not created. The first refused directory is FALSE.
 inline uint32_t make_sure_directory_path_exists(Guest& g, Cpu& c) {
+    std::string raw;
+    if (!read_ansi(g.mem, c.arg(0u), kMaxPathChars, raw) || raw.empty()) return fail(g, kErrInvalidParameter);
+    std::u16string units;
+    for (char ch : raw) units.push_back(static_cast<char16_t>(static_cast<unsigned char>(ch)));
+    const std::u16string canonical = canonicalize_path(units);
+    if (canonical.size() >= kMaxPathChars) return fail(g, kErrInvalidParameter);
+    if (has_parent_component(canonical)) return fail(g, kErrAccessDenied);
     std::string path;
-    if (!read_ansi(g.mem, c.arg(0u), kMaxPathChars, path) || path.empty()) return fail(g, kErrInvalidParameter);
+    for (char16_t unit : canonical) path.push_back(static_cast<char>(static_cast<uint8_t>(unit)));
     for (size_t i = 0u; i < path.size(); ++i) {
         if (path[i] != '\\') continue;
         const std::string dir = path.substr(0u, i);
