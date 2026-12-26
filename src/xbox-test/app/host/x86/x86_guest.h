@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -274,6 +275,9 @@ struct Guest {
     // (the main thread) ExitThread only records its code: the process keeps
     // going (Bugbot 4559267305). ExitProcess/do_exit ends the process.
     struct ThreadExit {};
+    // A worker body parked by park_unsatisfiable_worker: unwound to run_pending_threads
+    // like ExitThread, but it never finished, so no exit code is recorded for it.
+    struct ThreadPark {};
     bool in_thread_body = false;
     uint32_t thread_exit_code = 0;
     std::map<uint32_t, uint32_t> thread_exit_codes;  // handle -> exit code
@@ -581,23 +585,27 @@ struct Guest {
         auto it=sync_handles.find(h); if(it==sync_handles.end())return 0xffffffffu; auto& o=sync_objects[it->second];
         uint32_t tid=c.fs_base?c.mem.r32(c.fs_base+0x24):0u; if(!tid)tid=1u;
         if(o.kind==SyncKind::Event&&o.native_event&&native_event_backend_active()){
+            // A worker's INFINITE wait gets one bounded slice for host producers (native events, dsound
+            // completions); only a timeout there parks the body, so the creator is never blocked by it.
+            const bool park=in_thread_body&&timeout==0xffffffffu;
+            const uint32_t wait_ms=park?Host::WORKER_PARK_SLICE_MS:timeout;
             if(!host.native_events.wait_multiple&&host.dsound_wait){
-                uint32_t waited=host.dsound_wait(c,h,timeout);
+                uint32_t waited=host.dsound_wait(c,h,wait_ms);
                 if(waited!=Host::DSOUND_WAIT_UNHANDLED){
                     if(waited==0u){o.signaled=o.manual;return 0;}
-                    if(waited==258u)return 258u;
+                    if(waited==258u){if(park)park_unsatisfiable_worker("WaitForSingleObject");return 258u;}
                     return 0xffffffffu;
                 }
             }
-            uint32_t waited=native_event_wait_multiple(&o.native_event,1,false,timeout);
+            uint32_t waited=native_event_wait_multiple(&o.native_event,1,false,wait_ms);
             if(waited==0u){o.signaled=o.manual;return 0;}
-            if(waited==258u)return 258u;
+            if(waited==258u){if(park)park_unsatisfiable_worker("WaitForSingleObject");return 258u;}
             return 0xffffffffu;
         }
         if(o.kind==SyncKind::Event&&o.signaled){if(!o.manual)o.signaled=false;return 0;}
         if(o.kind==SyncKind::Semaphore&&o.count){--o.count;return 0;}
         if(o.kind==SyncKind::Mutex&&(!o.owner||o.owner==tid)){uint32_t r=o.abandoned?0x80u:0u;o.abandoned=false;o.owner=tid;++o.recursion;return r;}
-        if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h));
+        if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForSingleObject");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h));}
         if(timeout) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
         return 258u;
     }
@@ -611,7 +619,7 @@ struct Guest {
         if(validate_only&&!count)return 0u;
         if(!validate_only){run_pending_threads(c);c.wait_heartbeat(timeout);}
         if(!count){
-            if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
+            if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
             sleep_until(deadline);
             return 258u;
         }
@@ -712,13 +720,14 @@ struct Guest {
             for(uint32_t i=0;i<count;++i)if(entries[i].native_event)push_native(entries[i].native_event,i,false);
             for(uint32_t i=0;i<count;++i)if(entries[i].aux_event)push_native(entries[i].aux_event,i,true);
             if(!native_count){
-                if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
+                if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
                 sleep_until(deadline);
                 return 258u;
             }
             uint32_t rem=remaining_timeout(deadline,timeout);
             if(!rem)return 258u;
-            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,rem);
+            const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slice for host producers; park only on its timeout
+            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,park?Host::WORKER_PARK_SLICE_MS:rem);
             if(waited<native_count){
                 uint32_t guest_idx=native_to_guest[waited];
                 if(native_is_aux[waited]&&host.dsound_aux_process){
@@ -729,7 +738,7 @@ struct Guest {
                 o.signaled=o.manual;
                 return guest_idx;
             }
-            if(waited==258u)return 258u;
+            if(waited==258u){if(park)park_unsatisfiable_worker("WaitForMultipleObjects");return 258u;}
             set_last_error(6);
             return 0xffffffffu;
         }
@@ -739,7 +748,7 @@ struct Guest {
         // guest-only object is unready, no native event is touched or consumed.
         for(uint32_t i=0;i<count;++i){
             if(!entries[i].native_event&&!guest_ready(entries[i])){
-                if(timeout==0xffffffffu)throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
+                if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
                 sleep_until(deadline);
                 return 258u;
             }
@@ -763,22 +772,29 @@ struct Guest {
         }
         if(native_count){
             uint32_t waited=258u;
+            const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slices for host producers; park only after an idle one
             if(!aux_count){
-                waited=native_event_wait_multiple(native_handles,native_count,true,remaining_timeout(deadline,timeout));
+                waited=native_event_wait_multiple(native_handles,native_count,true,park?Host::WORKER_PARK_SLICE_MS:remaining_timeout(deadline,timeout));
             } else {
+                bool idle_slice=false;  // the last aux slice saw no completion
                 for(;;){
                     waited=native_event_wait_multiple(native_handles,native_count,true,0);
                     if(waited!=258u)break;
+                    // Re-polled above; still unsignaled after a full idle slice, so no host producer is going to finish it.
+                    if(park&&idle_slice)park_unsatisfiable_worker("WaitForMultipleObjects");
                     uint32_t rem=remaining_timeout(deadline,timeout);
                     if(!rem)break;
-                    uint32_t slice=(rem==0xffffffffu||rem>10u)?10u:rem;
+                    uint32_t slice=park?Host::WORKER_PARK_SLICE_MS:(rem==0xffffffffu||rem>10u)?10u:rem;
                     uint32_t aux_w=native_event_wait_multiple(aux_handles,aux_count,false,slice);
-                    if(aux_w<aux_count&&host.dsound_aux_process)
-                        host.dsound_aux_process(c,entries[aux_entries[aux_w]].handle);
+                    if(aux_w<aux_count&&host.dsound_aux_process){
+                        host.dsound_aux_process(c,entries[aux_entries[aux_w]].handle);  // completes the wait's native event
+                        idle_slice=false;
+                    }
                     else if(aux_w!=258u){waited=0xffffffffu;break;}
+                    else idle_slice=true;
                 }
             }
-            if(waited==258u)return 258u;
+            if(waited==258u){if(park)park_unsatisfiable_worker("WaitForMultipleObjects");return 258u;}
             if(waited>=native_count){set_last_error(6);return 0xffffffffu;}
             for(uint32_t k=0;k<native_count;++k){
                 auto& o=sync_objects[entries[native_entries[k]].object_id];
@@ -971,21 +987,34 @@ struct Guest {
     // entry in dll_order. DisableThreadLibraryCalls suppresses only DllMain
     // thread notifications; static TLS callbacks still run.
     void dll_thread_mains(Cpu& c, uint32_t reason) {
+        const std::vector<std::string> order = dll_order;
         if (reason == 3) {
-            for (auto it = dll_order.rbegin(); it != dll_order.rend(); ++it) {
+            for (auto it = order.rbegin(); it != order.rend(); ++it) {
                 auto dll = dlls.find(*it);
                 auto entry = dll_entries.find(*it);
                 if (dll == dlls.end() || dll->second.disable_thread_library_calls || entry == dll_entries.end()) continue;
                 c.call(entry->second, {dll->second.image.base, reason, 0});
             }
         } else {
-            for (const auto& name : dll_order) {
+            for (const auto& name : order) {
                 auto dll = dlls.find(name);
                 auto entry = dll_entries.find(name);
                 if (dll == dlls.end() || dll->second.disable_thread_library_calls || entry == dll_entries.end()) continue;
                 c.call(entry->second, {dll->second.image.base, reason, 0});
             }
         }
+    }
+    // A worker body runs inside the wait of the thread that created it, and nothing
+    // below the body's frames can signal an object while that creator waits. So an
+    // INFINITE wait the body cannot satisfy would spin or hang the process. Such a
+    // body is parked instead: run_pending_threads unwinds it (as ExitThread does) and
+    // the creator's wait re-checks its own object. Outside a body this returns and
+    // the caller keeps its own wait.
+    void park_unsatisfiable_worker(const char* what) {
+        if (!in_thread_body) return;
+        emit(2, std::string("x86: worker thread parked in ") + what +
+                ": an INFINITE wait cannot be satisfied while its creator waits; the thread body is abandoned\n");
+        throw ThreadPark{};
     }
     // Order per thread: TLS callbacks and DllMain DLL_THREAD_ATTACH, the body,
     // then reverse-order DllMain and TLS DLL_THREAD_DETACH on the same TEB. The
@@ -1000,6 +1029,7 @@ struct Guest {
             ThreadScope scope(*this, c, th.base, kThreadBudget);
             uint32_t saved_regs[8]; std::memcpy(saved_regs, c.reg, sizeof saved_regs);
             uint32_t saved_eip = c.eip, code = 0;
+            bool parked = false;
             try {
                 tls_callbacks_call(c, 2);  // DLL_THREAD_ATTACH
                 dll_thread_mains(c, 2);
@@ -1012,6 +1042,11 @@ struct Guest {
                 std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip;
                 code = thread_exit_code;
             }
+            catch (const ThreadPark&) {
+                // Parked: restore the scheduler's registers so the creator's wait continues.
+                std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip;
+                parked = true;
+            }
             catch (...) {
                 if (scope.main_limit > c.limit && c.executed > c.limit) {
                     emit(2, "x86: thread body did not return within its instruction budget\n");
@@ -1022,7 +1057,10 @@ struct Guest {
             // The exit code is the body's return value (EAX) or the ExitThread code:
             // a returned body is finished too, so GetExitCodeThread answers it, not
             // STILL_ACTIVE (MSDN GetExitCodeThread). Recorded under the HANDLE.
-            thread_exit_codes[std::get<0>(t)] = code;
+            // A parked body keeps no exit code, so GetExitCodeThread reports STILL_ACTIVE (259) for it, as for a
+            // live thread. Its handle still counts as signaled (thread_ids), so WaitForSingleObject returns
+            // WAIT_OBJECT_0 and a shutdown join cannot hang on a body that will never finish.
+            if (!parked) thread_exit_codes[std::get<0>(t)] = code;
             // DLL_THREAD_DETACH on the thread's own TEB, before its memory goes.
             std::memcpy(saved_regs, c.reg, sizeof saved_regs); saved_eip = c.eip;
             try {
@@ -1131,7 +1169,8 @@ struct Guest {
     // without DllMain is skipped; a callback or DllMain fault propagates.
     void run_dll_mains(Cpu& c, uint32_t reason) {
         (void)reason;  // only DLL_PROCESS_ATTACH (1) is dispatched today
-        for (const auto& name : dll_order) {
+        for (size_t i = 0; i < dll_order.size(); ++i) {
+            const std::string name = dll_order[i];
             if (attached[name]) continue;
             attached[name] = true;
             auto dll = dlls.find(name);
@@ -1386,6 +1425,7 @@ struct Guest {
         if (!dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         std::vector<uint8_t> bytes = dll_source(lower);
         if (bytes.empty()) { set_last_error(126); return 0; }
+        const size_t first_new = dll_order.size();  // load_dll appends the dependencies it maps past this point
         try {
             load_dll(mem, table, reg, bytes, dll_source, dlls, 0, &dll_order,
                      [this, &table](const std::string& dll, const std::string& sym) {
@@ -1402,21 +1442,31 @@ struct Guest {
         // load_dll reserved and completed the slot in `dlls` itself (cycles
         // reuse it): read the base from the table instead of copying the Dll.
         uint32_t base = dlls[lower].image.base;
-        dll_order.push_back(lower);
-        add_module(lower, base);  // GetModuleHandleW must find LoadLibrary'd DLLs
-        size_t slash = lower.rfind('/');
-        if (slash != std::string::npos) {  // a nested module also answers to its file name, as on Windows
-            modules.emplace(lower.substr(slash + 1), base);
-            if (!host.app_root.empty()) {
-                std::string full = host.app_root + "\\" + lower;
-                std::replace(full.begin(), full.end(), '/', '\\');
-                module_paths[lower] = full;
+        // The requested module follows its dependencies in dll_order (post-order);
+        // a cycle back edge may already have recorded it.
+        if (std::find(dll_order.begin(), dll_order.end(), lower) == dll_order.end()) dll_order.push_back(lower);
+        // Every module this call mapped (dependencies included) gets the same
+        // registration, so run_new_dll_mains reaches each entry point.
+        for (size_t i = first_new; i < dll_order.size(); ++i) {
+            const std::string name = dll_order[i];
+            auto mapped = dlls.find(name);
+            if (mapped == dlls.end()) continue;
+            const uint32_t mod_base = mapped->second.image.base;
+            add_module(name, mod_base);  // GetModuleHandleW must find LoadLibrary'd DLLs
+            size_t slash = name.rfind('/');
+            if (slash != std::string::npos) {  // a nested module also answers to its file name, as on Windows
+                modules.emplace(name.substr(slash + 1), mod_base);
+                if (!host.app_root.empty()) {
+                    std::string full = host.app_root + "\\" + name;
+                    std::replace(full.begin(), full.end(), '/', '\\');
+                    module_paths[name] = full;
+                }
             }
+            // AddressOfEntryPoint == 0 means no entry point (a resource-only or
+            // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
+            // the decision tests the RVA (Bugbot 4559749424).
+            if (mapped->second.image.entry_rva) dll_entries[name] = mapped->second.image.entry;  // absolute
         }
-        // AddressOfEntryPoint == 0 means no entry point (a resource-only or
-        // data DLL): `entry` is absolute (base + RVA) and always nonzero, so
-        // the decision tests the RVA (Bugbot 4559749424).
-        if (dlls[lower].image.entry_rva) dll_entries[lower] = dlls[lower].image.entry;  // absolute
         // The module lists name the new modules before any DllMain runs, so an
         // attach routine that walks PEB.Ldr finds its own module.
         sync_ldr();
@@ -1480,7 +1530,8 @@ struct Guest {
         }
     }
     void run_new_dll_mains(Cpu& c) {
-        for (const auto& name : dll_order) {
+        for (size_t i = 0; i < dll_order.size(); ++i) {
+            const std::string name = dll_order[i];
             if (attached[name]) continue;
             attached[name] = true;
             // A runtime LoadLibrary gets the same TLS-callback-then-DllMain
@@ -1782,6 +1833,12 @@ inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
 inline void register_sweep3_routes(Guest& g);  // x86_sweep3_routes.h
 inline void register_wave4_routes(Guest& g);  // x86_wave4_routes.h
 inline void register_msvcrt_ext_routes(Guest& g);  // x86_msvcrt_ext.h
+namespace qtmisc { inline void record_jump(const Guest& g, uint32_t buf, uint32_t esp, uint32_t eip, size_t depth); }
+inline void register_wave5_routes(Guest& g);  // x86_wave5_routes.h
+inline void register_msvcrt_ext2_routes(Guest& g);  // x86_msvcrt_ext2.h
+inline std::optional<int32_t> msvcrt_ext2_read(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
+inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
+inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu& c, int32_t fd);  // x86_msvcrt_ext2.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -1790,6 +1847,7 @@ inline void Guest::register_all() {
     host.sync_wait_multiple_fn = [this](Cpu& c, uint32_t count, uint32_t handles, bool wait_all, uint32_t timeout, bool allow_empty) {
         return sync_wait_multiple(c, count, handles, wait_all, timeout, allow_empty);
     };
+    host.park_worker_fn = [this](const char* what) { park_unsatisfiable_worker(what); };
     host.sync_validate_handles_fn = [this](Cpu& c, uint32_t count, uint32_t handles, bool wait_all) {
         return sync_wait_multiple(c, count, handles, wait_all, 0, true, true);
     };
@@ -2260,6 +2318,18 @@ inline void Guest::register_all() {
     reg.add_data("msvcrt.dll", "__initenv", initenv);
     reg.add_data("msvcrt.dll", "__winitenv", initenv);
     reg.add_data("msvcrt.dll", "__mb_cur_max", mb_cur_max);
+    // Legacy msvcrt locale variables: DATA exports that the CRT reads, writes
+    // and Interlocked-updates in place, so each needs a zeroed writable cell
+    // (a function thunk lands in RX memory). __lc_handle is LC_MAX + 1 handles.
+    for (const char* lc_name : {"__lc_codepage", "__setlc_active", "__unguarded_readlc_active", "__lc_collate_cp"}) {
+        const uint32_t cell = heap.alloc(16); mem.w32(cell, 0);
+        reg.add_data("msvcrt.dll", lc_name, cell);
+    }
+    {
+        const uint32_t handles = heap.alloc(32);
+        for (uint32_t i = 0; i < 6; ++i) mem.w32(handles + i * 4, 0);
+        reg.add_data("msvcrt.dll", "__lc_handle", handles);
+    }
     reg.add_data("msvcrt.dll", "_iob", iob_addr);
     // __iob_func is a FUNCTION (FILE* __iob_func(void), stdio.h): its IAT slot
     // must hold a callable thunk, not the table address — a data binding makes
@@ -4991,7 +5061,6 @@ inline void Guest::register_all() {
     // msvcrt: CRT startup, heap, strings, stdio
     reg.add("msvcrt.dll", "_lock", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
     reg.add("msvcrt.dll", "_unlock", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("msvcrt.dll", "__lc_codepage", Conv::Cdecl, 0, [this](Cpu&) -> uint32_t { return mb_cur_max; });
     reg.add("msvcrt.dll", "wcslen", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t {
         uint32_t n = 0; while (mem.r(c.arg(0) + n * 2, 2)) ++n; return n; });
     reg.add("msvcrt.dll", "strerror", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t {
@@ -5242,9 +5311,13 @@ inline void Guest::register_all() {
         if (c.arg(1)) { mem.w32(c.arg(1), 0); mem.w32(c.arg(1) + 4, 0); } return 0; });
     reg.add("msvcrt.dll", "fsetpos", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });  // EBADF
     reg.add("msvcrt.dll", "_lseeki64", Conv::Cdecl, 4, [this](Cpu& c) -> uint32_t { set_last_error(9); c.reg[EDX] = 0xFFFFFFFFu; return 0xFFFFFFFFu; });  // -1LL in EDX:EAX
-    reg.add("msvcrt.dll", "_read", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t { (void)c; return 0xFFFFFFFFu; });
+    reg.add("msvcrt.dll", "_read", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t {
+        if (auto r = msvcrt_ext2_read(*this, c, int32_t(c.arg(0)), c.arg(1), c.arg(2))) return uint32_t(*r);
+        if (c.arg(0) > 2 && errno_ptr) mem.w32(errno_ptr, 9);  // EBADF
+        return 0xFFFFFFFFu; });
     reg.add("msvcrt.dll", "_write", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t {
         uint32_t fd = c.arg(0), buf = c.arg(1), n = c.arg(2);
+        if (auto r = msvcrt_ext2_write(*this, c, int32_t(fd), buf, n)) return uint32_t(*r);
         if (fd != 1 && fd != 2) { set_last_error(9); return 0xFFFFFFFFu; }
         if (n) { auto b = mem.read_bytes(buf, n); emit(int(fd), std::string(b.begin(), b.end())); }
         return n; });
@@ -5764,6 +5837,8 @@ inline void Guest::register_all() {
     register_sweep3_routes(*this);
     register_wave4_routes(*this);
     register_msvcrt_ext_routes(*this);
+    register_wave5_routes(*this);
+    register_msvcrt_ext2_routes(*this);
 }
 
 }
@@ -5776,3 +5851,5 @@ inline void Guest::register_all() {
 #include "x86_sweep3_routes.h"
 #include "x86_wave4_routes.h"
 #include "x86_msvcrt_ext.h"
+#include "x86_wave5_routes.h"
+#include "x86_msvcrt_ext2.h"

@@ -51,6 +51,7 @@ struct Object {
     UINT textAlign=kTaLeft;
     int stretchMode=kBlackOnWhite;
     int mapMode=kMmText;
+    LONG curX=0,curY=0;               // DC: current position (MoveToEx), logical = device under MM_TEXT
     int selections=0;                 // bitmap selected into a DC
 };
 inline std::recursive_mutex objectsM;
@@ -254,6 +255,15 @@ inline int WINAPI get_map_mode(HDC dc) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
     auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return 0;}
     return d->mapMode;
+}
+// MoveToEx sets the current position (state only: nothing here draws from it, as LineTo is not
+// routed) and, on success, stores the previous one in *old. An unknown DC fails with
+// ERROR_INVALID_HANDLE and leaves *old untouched.
+inline BOOL WINAPI move_to_ex(HDC dc,int x,int y,POINT* old) {
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    auto d=dc_obj(dc);if(!d){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
+    if(old){old->x=d->curX;old->y=d->curY;}
+    d->curX=x;d->curY=y;return TRUE;
 }
 inline BOOL WINAPI delete_object(HGDIOBJ h) {
     std::lock_guard<std::recursive_mutex> l(objectsM);
@@ -581,6 +591,22 @@ inline BOOL WINAPI get_text_metrics_a(HDC,void*){SetLastError(ERROR_NOT_SUPPORTE
 inline BOOL WINAPI get_text_metrics_w(HDC,void*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline BOOL WINAPI get_text_extent_point_32a(HDC,LPCSTR,int,SIZE*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}
 inline BOOL WINAPI get_text_extent_point_32w(HDC,LPCWSTR,int,SIZE*){SetLastError(ERROR_NOT_SUPPORTED);return FALSE;}   // no font rasterizer, as the A call
+// GetCharABCWidthsW needs glyph metrics, and no font data exists here, so nothing is invented:
+// a non-DC is ERROR_INVALID_HANDLE, a null buffer or first>last ERROR_INVALID_PARAMETER, any
+// other call ERROR_NOT_SUPPORTED, and the ABC array is never written. ABC is hidden by the UWP SDK.
+inline BOOL WINAPI get_char_abc_widths_w(HDC dc,UINT first,UINT last,void* abc){
+    std::lock_guard<std::recursive_mutex> l(objectsM);
+    if(!dc_obj(dc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
+    if(!abc||first>last){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
+    SetLastError(ERROR_NOT_SUPPORTED);return FALSE;
+}
+// AddFontMemResourceEx installs fonts from a memory image for the process. Wine 10 refuses a
+// null image, zero size or null count with ERROR_INVALID_PARAMETER; no font loader exists here, so
+// any other request installs nothing: NULL with ERROR_NOT_SUPPORTED, *count untouched, image unread.
+inline HANDLE WINAPI add_font_mem_resource_ex(void* image,DWORD size,void*,DWORD* count){
+    if(!image||!size||!count){SetLastError(ERROR_INVALID_PARAMETER);return nullptr;}
+    SetLastError(ERROR_NOT_SUPPORTED);return nullptr;
+}
 
 // ---- Escapes and glyph queries. There is no printer or font driver, so no
 // escape is supported and no glyph data can be produced; nothing is faked.

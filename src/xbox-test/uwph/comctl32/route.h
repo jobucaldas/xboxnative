@@ -276,6 +276,17 @@ inline BOOL WINAPI init_common_controls_ex(const InitCommonControlsExArgs* init)
     if (!init || init->dwSize != sizeof(InitCommonControlsExArgs)) { SetLastError(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
+// TaskDialogIndirect(const TASKDIALOGCONFIG*, int* button, int* radio, BOOL* verification)
+// returns an HRESULT. A null config or a cbSize other than sizeof(TASKDIALOGCONFIG) (the
+// packed x64 layout, which test.cpp asserts) is E_INVALIDARG, as in Wine 10. No dialog
+// window can be shown for record windows, so a valid request refuses with E_NOTIMPL,
+// callers' usual cue to fall back to a message box, and no output is written (Wine shows
+// a real dialog).
+inline constexpr UINT task_dialog_config_size = 160;
+inline HRESULT WINAPI task_dialog_indirect(const void* config, int*, int*, BOOL*) {
+    if (!config || *static_cast<const UINT*>(config) != task_dialog_config_size) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
 inline uintptr_t resolve(const char* dll, const char* name, WORD ordinal, IsWindowFn valid = nullptr,
                          GetWindowLongFn get = nullptr, SetWindowLongFn set = nullptr, CallWindowProcFn call = nullptr) {
     if (!dll || _stricmp(dll, "comctl32.dll")) return 0;
@@ -287,6 +298,7 @@ inline uintptr_t resolve(const char* dll, const char* name, WORD ordinal, IsWind
     const Export exports[] = {
         {"InitCommonControls", 17, reinterpret_cast<uintptr_t>(&init_common_controls)},
         {"InitCommonControlsEx", 0, reinterpret_cast<uintptr_t>(&init_common_controls_ex)},
+        {"TaskDialogIndirect", 345, reinterpret_cast<uintptr_t>(&task_dialog_indirect)},
         {"SetWindowSubclass", 410, reinterpret_cast<uintptr_t>(&set_window_subclass)},
         {"GetWindowSubclass", 411, reinterpret_cast<uintptr_t>(&get_window_subclass)},
         {"RemoveWindowSubclass", 412, reinterpret_cast<uintptr_t>(&remove_window_subclass)},

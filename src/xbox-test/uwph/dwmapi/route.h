@@ -67,6 +67,10 @@ inline HRESULT WINAPI enable_blur_behind(HWND window, const void* blur) {
 // not exist. Wine 10's unconditional S_OK is the same stub as its setter, not a
 // behavior to copy; the console's dwmapi.dll does not export the name at all.
 inline HRESULT WINAPI flush() { return E_NOTIMPL; }
+// DwmEnableMMCSS(BOOL) asks the DWM compositor to schedule itself through MMCSS. No
+// compositor exists here, so there is nothing to enable: refuse like DwmFlush instead of
+// claiming success (Wine 10 returns S_OK, a stub). The flag is not read.
+inline HRESULT WINAPI enable_mmcss(BOOL) { return E_NOTIMPL; }
 // DwmGetCompositionTimingInfo reports the compositor's refresh rate, vblank
 // counters and present statistics. This backend has no compositor and no
 // per-window frame statistics, so any numbers would be invented. Null info
@@ -98,6 +102,7 @@ inline uintptr_t resolve(const char* dll, const char* name, IsWindow valid = nul
     if (!strcmp(name, "DwmIsCompositionEnabled")) return reinterpret_cast<uintptr_t>(&is_composition_enabled);
     if (!strcmp(name, "DwmEnableBlurBehindWindow")) return reinterpret_cast<uintptr_t>(&enable_blur_behind);
     if (!strcmp(name, "DwmFlush")) return reinterpret_cast<uintptr_t>(&flush);
+    if (!strcmp(name, "DwmEnableMMCSS")) return reinterpret_cast<uintptr_t>(&enable_mmcss);
     if (!strcmp(name, "DwmGetCompositionTimingInfo")) return reinterpret_cast<uintptr_t>(&get_composition_timing_info);
     return 0;
 }

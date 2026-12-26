@@ -905,6 +905,51 @@ int main() {
         std::printf("GDI32 OFFDEVICE PASS %u D3DKMT thunks: resolver lookup, null is STATUS_INVALID_PARAMETER, non-null is STATUS_NOT_SUPPORTED, block and last error untouched (%u also exported by this Wine)\n",
                     unsigned(kCount), wine_exports);
     }
+    {   // MoveToEx, GetCharABCWidthsW, AddFontMemResourceEx: state, argument guards, honest refusals
+        static_assert(std::is_same<decltype(&gdi32_core::move_to_ex), decltype(&::MoveToEx)>::value, "MoveToEx");
+        static_assert(std::is_same<decltype(&gdi32_core::add_font_mem_resource_ex), decltype(&::AddFontMemResourceEx)>::value, "AddFontMemResourceEx");
+        auto move = reinterpret_cast<decltype(&::MoveToEx)>(gdi32_core::resolve("gdi32.dll", "MoveToEx"));
+        auto abc_widths = reinterpret_cast<BOOL (WINAPI*)(HDC, UINT, UINT, void*)>(gdi32_core::resolve("gdi32.dll", "GetCharABCWidthsW"));
+        auto add_font = reinterpret_cast<decltype(&::AddFontMemResourceEx)>(gdi32_core::resolve("gdi32.dll", "AddFontMemResourceEx"));
+        CHECK(move && abc_widths && add_font && !gdi32_core::resolve("gdi32.dll", "movetoex") && !gdi32_core::resolve("user32.dll", "MoveToEx"));
+        HDC mem = gdi32_core::create_compatible_dc(nullptr);
+        HDC disp = gdi32_core::create_dc_w(L"DISPLAY", nullptr, nullptr, nullptr);
+        CHECK(mem && disp);
+        POINT old = {-1, -1};
+        CHECK(move(mem, 5, 6, &old) && old.x == 0 && old.y == 0);   // a new DC starts at the origin
+        CHECK(move(mem, -7, 8, &old) && old.x == 5 && old.y == 6);
+        CHECK(move(mem, 1, 2, nullptr) && move(mem, 3, 4, &old) && old.x == 1 && old.y == 2);
+        CHECK(move(disp, 9, 9, &old) && old.x == 0 && old.y == 0 && move(mem, 0, 0, &old) && old.x == 3 && old.y == 4);   // per DC
+        old = {-1, -1};
+        SetLastError(0); CHECK(!move(nullptr, 1, 1, &old) && GetLastError() == ERROR_INVALID_HANDLE && old.x == -1 && old.y == -1);
+        SetLastError(0); CHECK(!move(reinterpret_cast<HDC>(UINT_PTR(0x1234)), 1, 1, &old) && GetLastError() == ERROR_INVALID_HANDLE && old.x == -1);
+        SetLastError(0); CHECK(!move(reinterpret_cast<HDC>(gdi32_core::get_stock_object(WHITE_BRUSH)), 1, 1, &old) && GetLastError() == ERROR_INVALID_HANDLE);
+
+        unsigned char abc[64];
+        memset(abc, 0xa5, sizeof abc);
+        SetLastError(0); CHECK(!abc_widths(nullptr, 0, 1, abc) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(!abc_widths(reinterpret_cast<HDC>(UINT_PTR(0x1234)), 0, 1, abc) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(!abc_widths(mem, 0, 1, nullptr) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!abc_widths(mem, 2, 1, abc) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(!abc_widths(mem, 0x41, 0x41, abc) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0); CHECK(!abc_widths(disp, 0, 0xffff, abc) && GetLastError() == ERROR_NOT_SUPPORTED);
+        for (unsigned char byte : abc) CHECK(byte == 0xa5);   // never written
+
+        static const unsigned char image[16] = {1, 2, 3};
+        DWORD count = 0x77;
+        SetLastError(0); CHECK(add_font(nullptr, sizeof image, nullptr, &count) == nullptr && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(add_font(const_cast<unsigned char*>(image), 0, nullptr, &count) == nullptr && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(add_font(const_cast<unsigned char*>(image), sizeof image, nullptr, nullptr) == nullptr && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); CHECK(add_font(const_cast<unsigned char*>(image), sizeof image, nullptr, &count) == nullptr && GetLastError() == ERROR_NOT_SUPPORTED && count == 0x77);
+        // Wine 10 agrees on the argument errors (its success path needs a real font, so only these are compared).
+        auto w_add = fn_cast<decltype(&::AddFontMemResourceEx)>(GetProcAddress(oracle, "AddFontMemResourceEx"));
+        if (w_add) {
+            SetLastError(0); CHECK(w_add(nullptr, sizeof image, nullptr, &count) == nullptr && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0); CHECK(w_add(const_cast<unsigned char*>(image), 0, nullptr, &count) == nullptr && GetLastError() == ERROR_INVALID_PARAMETER);
+            SetLastError(0); CHECK(w_add(const_cast<unsigned char*>(image), sizeof image, nullptr, nullptr) == nullptr && GetLastError() == ERROR_INVALID_PARAMETER);
+        }
+        CHECK(gdi32_core::delete_dc(mem) && gdi32_core::delete_dc(disp));
+    }
     FreeLibrary(oracle);
     std::puts("GDI32 OFFDEVICE PASS null-driver pixel format/presentation failures, descriptor guards, last error");
     std::printf("GDI32 OFFDEVICE PASS %u invalid-object cases, Wine differential, output guards, last error, resolver isolation\n", cases);

@@ -114,6 +114,24 @@ static __attribute__((noinline)) void test_owned_window_routes(HMODULE u32cMod){
   if(ghost){SetLastError(0x1357);ghost();check(GetLastError()==0x1357);}
  }
 
+ // SetWindowCompositionAttribute: no compositor, so a valid window refuses; bad handle and null data are refused first
+ {
+  using CompositionFn=BOOL(WINAPI*)(HWND,void*);
+  auto compose=u32cMod?(CompositionFn)(void*)GetProcAddress(u32cMod,"SetWindowCompositionAttribute"):nullptr;
+  check(compose!=nullptr);
+  if(compose){
+   WNDCLASSW kc{};kc.lpfnWndProc=DefWindowProcW;kc.lpszClassName=L"U32cCompose";
+   check(RegisterClassW(&kc)!=0);
+   HWND target=CreateWindowExW(0,L"U32cCompose",L"c",WS_OVERLAPPEDWINDOW,0,0,64,64,0,0,0,0);
+   check(target!=0);
+   DWORD blob[8]={};
+   SetLastError(0);check(!compose(target,blob)&&GetLastError()==ERROR_CALL_NOT_IMPLEMENTED);
+   SetLastError(0);check(!compose(target,nullptr)&&GetLastError()==ERROR_INVALID_PARAMETER);
+   SetLastError(0);check(!compose((HWND)(UINT_PTR)0x9999,blob)&&GetLastError()==ERROR_INVALID_WINDOW_HANDLE);
+   check(DestroyWindow(target));check(UnregisterClassW(L"U32cCompose",0));
+  }
+ }
+
  // Window hierarchy, GetClassNameA, FindWindowW/ExA, WindowFromPoint, GetWindowInfo, SetWindowPlacement, GetCapture, GetLastActivePopup, SetWindowTextA, GetWindowTextLengthA, GetSystemMenu
  {
   WNDCLASSW ow{};ow.lpfnWndProc=DefWindowProcW;ow.lpszClassName=L"U32cOwnedTop";

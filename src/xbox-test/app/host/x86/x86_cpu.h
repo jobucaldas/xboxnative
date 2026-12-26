@@ -10,6 +10,7 @@
 // page before fetching, runs the host handler against the guest stack, then
 // performs the callee-side return.
 #pragma once
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <deque>
@@ -111,10 +112,23 @@ struct Cpu {
     uint64_t next_heartbeat_insns = 1ull << 20;
     bool heartbeat_seen = false;
     std::chrono::steady_clock::time_point last_heartbeat{};
+    // Snapshot the PE32 watchdog thread reads (x86_play.h). Written only while tracing, at each
+    // heartbeat tick and at each host call entry, so it can lag the live fields by one checkpoint.
+    struct WatchSnapshot {
+        std::atomic<uint32_t> eip{0}, import_eip{0};
+        std::atomic<uint64_t> executed{0};
+        std::atomic<const char*> phase{"load"};
+        std::atomic<int64_t> heartbeat_ns{0};  // steady clock of the last emitted heartbeat (0 = none yet)
+        std::atomic<int64_t> host_call_ns{0};  // steady clock when the innermost host call began (0 = none)
+    } watch;
+    static int64_t steady_ns(std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
+    }
     void heartbeat_due() {
         auto now = std::chrono::steady_clock::now();
         if (heartbeat_seen && now - last_heartbeat < std::chrono::seconds(5)) return;
         heartbeat_seen = true; last_heartbeat = now;
+        watch.eip = eip; watch.executed = executed; watch.phase = phase; watch.heartbeat_ns = steady_ns(now);
         if (!diag) return;
         const Thunk* import = thunks.at(last_import_eip);  // nullptr once the stub was truncated away
         std::string last = import ? import->dll + "!" + import->name : std::string("none");
@@ -144,6 +158,23 @@ struct Cpu {
     }
     std::string fault_text(const Fault& fault) const {
         return trace_fault_context && recent_count ? std::string(fault.what()) + "; " + fault_context() : fault.what();
+    }
+    // Up to 8 dwords at ESP, labelled by format_eip where it knows them. Stops at the first
+    // dword that is unmapped or unreadable and never reads past the 4 GiB address space.
+    std::string stack_context() {
+        std::string s;
+        uint64_t at = reg[ESP];
+        for (unsigned i = 0; i < 8 && at + 4 <= Memory::ADDRESS_SPACE_SIZE; ++i, at += 4) {
+            uint32_t a = uint32_t(at);
+            if (!mem.mapped(a) || !mem.mapped(a + 3)) break;
+            uint32_t value;
+            try { value = mem.r32(a); } catch (const Fault&) { break; }
+            std::string label = format_eip ? format_eip(value) : std::string();
+            if (i) s += ' ';
+            if (label.empty()) { char b[16]; snprintf(b, sizeof b, "0x%08x", value); s += b; }
+            else s += label;
+        }
+        return s;
     }
     Fpu fpu; Sse xmm; uint32_t mxcsr = 0x1f80;
     // MXCSR_MASK (fxsave +28) is CPU-specific silicon state, not an architectural
@@ -228,6 +259,14 @@ struct Cpu {
         if (!fs_base) return false;
         if (seh_frames.size() >= 16) throw Fault(FaultKind::Unsupported, exception_eip, code, "SEH dispatch nesting limit exceeded (16 active dispatches) for exception " + hex32(code));
         const uint32_t saved_esp = reg[ESP], scratch = (saved_esp - 1024 - 864) & ~15u;
+        // Windows commits stack below ESP on demand while it builds the record/CONTEXT, so an exception
+        // raised just above the committed limit still dispatches: touch the pages top-down to grow the guard.
+        if (scratch < saved_esp) {  // no 32-bit wrap
+            for (uint32_t p = (scratch + 863) & ~(Memory::PAGE - 1), low = scratch & ~(Memory::PAGE - 1);; p -= Memory::PAGE) {
+                try { mem.at(p, PROT_W, FaultKind::AccessViolation); } catch (const Fault&) { break; }
+                if (p == low) break;
+            }
+        }
         if (!mem.range_accessible(scratch, 864, PROT_W)) return false;
         const uint32_t record = scratch, context = scratch + 96, dispatcher = scratch + 816, pointers = scratch + 852;
         nparams = std::min(nparams, 15u); flags &= 1u;
@@ -433,10 +472,10 @@ struct Cpu {
                         std::vector<uint32_t> store_pages;
                         size_t pc = 0; uint8_t last_opcode = 0; bool interpreter_boundary = false, may_fault = false;
                         bool needs_prot = false, needs_generation = false;
-                        while (pc < 64) {
+                        while (pc < 64 && uint64_t(eip) + pc < Memory::ADDRESS_SPACE_SIZE) {
                             // Prefetch the 15-byte architectural maximum: 0x83 /r with SIB+disp32+imm8 is 8 bytes.
                             // A fault past the instruction's own bytes only ends the prefetch.
-                            while (bytes.size() < pc + 15) {
+                            while (bytes.size() < pc + 15 && uint64_t(eip) + bytes.size() < Memory::ADDRESS_SPACE_SIZE) {
                                 try { bytes.push_back(mem.fetch8(eip + uint32_t(bytes.size()))); }
                                 catch (const Fault&) { if (bytes.size() <= pc) throw; break; }
                             }
@@ -474,7 +513,7 @@ struct Cpu {
                             if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
-                        uint32_t code_first_page = eip >> 12, code_last_page = (eip + uint32_t(pc) - 1) >> 12;
+                        uint32_t code_first_page = eip >> 12, code_last_page = uint32_t((uint64_t(eip) + pc - 1) >> 12);
                         for (uint32_t page : store_pages)
                             if (page >= code_first_page && page <= code_last_page)
                                 throw std::runtime_error("DBT store targets translated code");
@@ -484,7 +523,8 @@ struct Cpu {
                         block.may_fault = may_fault;
                         block.memory_generations = memory_generations;
                         block.store_pages = std::move(store_pages);
-                        uint32_t first_page = eip >> 12, last_page = (eip + uint32_t(pc) - 1) >> 12;
+                        uint32_t first_page = eip >> 12, last_page = uint32_t((uint64_t(eip) + pc - 1) >> 12);
+                        if (last_page < first_page) throw std::runtime_error("DBT block page range wraps");
                         for (uint32_t page = first_page;; ++page) {
                             block.page_generations.emplace_back(page, mem.page_generation(page << 12));
                             if (page == last_page) break;
@@ -1825,6 +1865,16 @@ struct Cpu {
     void host_call(const Thunk& t) {
         mem.fault_eip = eip;
         if (trace_fault_context) last_import_eip = eip;  // host_call runs at the stub address
+        // While tracing, the watchdog sees this call as running until it returns or throws. The
+        // previous start is restored on exit, so a host call nested in guest code keeps the outer one.
+        struct WatchCall {
+            Cpu& c; int64_t saved; bool on;
+            ~WatchCall() { if (on) c.watch.host_call_ns.store(saved); }
+        } watch_call{*this, 0, trace_fault_context};
+        if (trace_fault_context) {
+            watch_call.saved = watch.host_call_ns.exchange(steady_ns(std::chrono::steady_clock::now()));
+            watch.import_eip = eip; watch.eip = eip; watch.executed = executed; watch.phase = phase;
+        }
         uint32_t ret = mem.r32(reg[ESP]);
         // Copy the callable out before invoking: the handler may add thunks to
         // the table (a COM proxy created inside a guest callback builds its

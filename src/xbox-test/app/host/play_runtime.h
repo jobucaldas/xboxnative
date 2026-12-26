@@ -1504,6 +1504,17 @@ static void crashContextDiagnostics(EXCEPTION_POINTERS* ep) {
 }
 static void exceptionDiagnostics(EXCEPTION_POINTERS* ep) {
     auto record=ep->ExceptionRecord;
+    if(record->ExceptionCode==0xe0434352) {
+        // Managed runtime exception: log the raw parameter words only (never dereferenced, so a
+        // guest pointer among them cannot fault here). The count is clamped to the record's 15 slots.
+        DWORD count=record->NumberParameters<EXCEPTION_MAXIMUM_PARAMETERS?record->NumberParameters:EXCEPTION_MAXIMUM_PARAMETERS;
+        std::string parameters="managed exception parameters count="+std::to_string(count);
+        for(DWORD i=0;i<count;++i) {
+            char word[40];snprintf(word,sizeof word," [%lu]=0x%llx",(unsigned long)i,(unsigned long long)record->ExceptionInformation[i]);
+            parameters+=word;
+        }
+        state->event(parameters);
+    }
     if(record->ExceptionCode==0xe06d7363 && record->NumberParameters>=4) {
         char parameters[224];
         snprintf(parameters,sizeof parameters,"C++ throw parameters magic=0x%llx object=0x%llx info=0x%llx imageBase=0x%llx",

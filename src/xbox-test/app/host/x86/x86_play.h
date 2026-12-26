@@ -11,8 +11,15 @@
 #pragma once
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
+#include <condition_variable>
+#include <chrono>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -752,6 +759,65 @@ inline void install_nls_host(Host& host) {
 inline std::string guest_exe_path(const std::string& app_root, const std::string& name) {
     return app_root.empty() || name.find_first_of("\\/") != std::string::npos ? name : app_root + "\\" + name;
 }
+// PE32 watchdog for traced runs: a background thread that reports a host call with no
+// heartbeat for `stall` (5 s by default). It reads only the atomic Cpu::WatchSnapshot,
+// never the live Cpu. The destructor joins the thread, so run_image joins it on every
+// exit path, including exceptions.
+class Pe32Watchdog {
+public:
+    using Sink = std::function<void(const std::string&)>;
+    Pe32Watchdog(Cpu::WatchSnapshot& snapshot, Sink sink,
+                 std::chrono::milliseconds stall = std::chrono::seconds(5),
+                 std::chrono::milliseconds poll = std::chrono::milliseconds(250))
+        : snapshot_(snapshot), sink_(std::move(sink)), stall_(stall), poll_(poll),
+          thread_([this] { run(); }) {}
+    ~Pe32Watchdog() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stop_ = true;
+        }
+        wake_.notify_all();
+        if (thread_.joinable()) thread_.join();
+    }
+    Pe32Watchdog(const Pe32Watchdog&) = delete;
+    Pe32Watchdog& operator=(const Pe32Watchdog&) = delete;
+
+private:
+    void run() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        int64_t last_report = 0;
+        while (!stop_) {
+            wake_.wait_for(lock, poll_, [this] { return stop_; });
+            if (stop_) break;
+            lock.unlock();
+            check(last_report);
+            lock.lock();
+        }
+    }
+    void check(int64_t& last_report) {
+        const int64_t call = snapshot_.host_call_ns.load();
+        if (!call) return;
+        const int64_t now = Cpu::steady_ns(std::chrono::steady_clock::now());
+        const int64_t quiet_since = std::max(call, snapshot_.heartbeat_ns.load());
+        const int64_t stall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(stall_).count();
+        if (now - quiet_since < stall_ns || now - last_report < stall_ns) return;
+        last_report = now;
+        const char* phase = snapshot_.phase.load();
+        char b[320];
+        snprintf(b, sizeof b, "PE32 watchdog: no heartbeat for %.1f s inside a host call (phase=%s insns=%llu eip=0x%08x last_import=0x%08x)",
+                 double(now - quiet_since) / 1e9, phase ? phase : "?",
+                 (unsigned long long)snapshot_.executed.load(), snapshot_.eip.load(), snapshot_.import_eip.load());
+        sink_(b);
+    }
+    Cpu::WatchSnapshot& snapshot_;
+    Sink sink_;
+    std::chrono::milliseconds stall_, poll_;
+    std::mutex mutex_;
+    std::condition_variable wake_;
+    bool stop_ = false;
+    std::thread thread_;  // last: starts only after the members above are set
+};
+
 inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string& name, const std::string& cmdline,
                             const std::function<void(const std::string&)>& tee = nullptr,
                             const std::function<void(const PlayResult&)>& on_loaded = nullptr,
@@ -852,6 +918,15 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         cpu.limit = instruction_limit;
         cpu.trace_fault_context = trace_fault_context;
         cpu.diag = host.diag;
+        // Traced runs with a diag sink get the watchdog. Its sink, the heartbeat and the
+        // milestone lines share one lock. Declared after cpu, so it joins before cpu goes.
+        std::optional<Pe32Watchdog> watchdog;
+        if (trace_fault_context && host.diag) {
+            auto lock = std::make_shared<std::mutex>();
+            auto sink = host.diag;
+            cpu.diag = [lock, sink](const std::string& s) { std::lock_guard<std::mutex> g(*lock); sink(s); };
+            watchdog.emplace(cpu.watch, cpu.diag);
+        }
         cpu.format_eip = [&guest, &img](uint32_t eip) {
             for (const auto& module : guest.modules) {
                 if (module.first == "__top__") continue;  // loader sentinel; the exe is also registered under its own name
@@ -868,6 +943,10 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         };
         auto record_fault = [&](const Fault& fault) {
             r.fault = cpu.fault_text(fault); r.fault_eip = fault.eip;
+            if (trace_fault_context && (fault.kind == FaultKind::AccessViolation || fault.kind == FaultKind::ExecuteViolation)) {
+                std::string stack = cpu.stack_context();
+                if (!stack.empty()) r.fault += "; stack: " + stack;
+            }
             switch (fault.kind) {
             case FaultKind::AccessViolation: r.fault_kind = "AccessViolation"; break;
             case FaultKind::ExecuteViolation: r.fault_kind = "ExecuteViolation"; break;

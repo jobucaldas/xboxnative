@@ -16,6 +16,7 @@
 //  - imm32, comdlg32, winmm, gdiplus: no IME, file dialog, MCI device or GDI+ drawing exists.
 //    ImmIsUIMessageA and the file dialogs answer FALSE (cancelled), mciSendStringA an MCI
 //    error, and GdiplusStartup/Shutdown hand out a token and take it back.
+//  - uxtheme: the dark mode policy exports imported by ordinal (#104, #132, #133, #135).
 #include <windows.h>
 #include <appmodel.h>
 #include <atomic>
@@ -97,8 +98,32 @@ inline uintptr_t resolve_shell_ordinal(WORD ordinal) {
     if(ordinal==189)return (uintptr_t)&shell_pidl::il_create_from_path_a;
     return 0;
 }
+// uxtheme imports by ordinal (Wine 10 uxtheme.spec, all -noname): the dark mode policy surface.
+// There is no immersive colour policy and no dark mode here: apps are always light (FALSE),
+// no window can be allowed dark (FALSE), and the policy refresh has nothing to refresh. The
+// preferred app mode is only remembered: SetPreferredAppMode returns the previous value.
+//  #104 void RefreshImmersiveColorPolicyState(void)    #132 BOOLEAN ShouldAppsUseDarkMode(void)
+//  #133 BOOLEAN AllowDarkModeForWindow(HWND, BOOLEAN)  #135 int SetPreferredAppMode(int)
+inline void WINAPI refresh_immersive_color_policy_state() {}
+inline BOOLEAN WINAPI should_apps_use_dark_mode() {return FALSE;}
+inline BOOLEAN WINAPI allow_dark_mode_for_window(HWND,BOOLEAN) {return FALSE;}
+inline int WINAPI set_preferred_app_mode(int mode) {
+    static std::atomic<int> preferred{0};   // PreferredAppMode::Default
+    return preferred.exchange(mode);
+}
+inline uintptr_t resolve_uxtheme_ordinal(WORD ordinal) {
+    if(ordinal==104)return (uintptr_t)&refresh_immersive_color_policy_state;
+    if(ordinal==132)return (uintptr_t)&should_apps_use_dark_mode;
+    if(ordinal==133)return (uintptr_t)&allow_dark_mode_for_window;
+    if(ordinal==135)return (uintptr_t)&set_preferred_app_mode;
+    return 0;
+}
 inline uintptr_t resolve(const char* dll,const char* name,WORD ordinal=0) {
-    if(dll&&!name)return !_stricmp(dll,"shell32.dll")?resolve_shell_ordinal(ordinal):0;
+    if(dll&&!name) {
+        if(!_stricmp(dll,"shell32.dll"))return resolve_shell_ordinal(ordinal);
+        if(!_stricmp(dll,"uxtheme.dll"))return resolve_uxtheme_ordinal(ordinal);
+        return 0;
+    }
     if(!dll||!name)return 0;
     const bool appcore=!_stricmp(dll,"kernel.appcore.dll")||!_strnicmp(dll,"api-ms-win-appmodel-runtime-",28);
     if(appcore) {

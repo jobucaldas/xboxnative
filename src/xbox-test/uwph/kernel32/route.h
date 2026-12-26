@@ -19,6 +19,15 @@
 #include "snapshot_route.h"
 
 namespace kernel32_core {
+// FlsGetValue2 (kernelbase, Windows 10 1809+; Wine 10 does not export it): FlsGetValue without
+// the success-path SetLastError(0). An invalid index still fails with ERROR_INVALID_PARAMETER.
+inline PVOID WINAPI fls_get_value2(DWORD index) {
+    const DWORD previous = GetLastError();
+    PVOID value = ::FlsGetValue(index);
+    if (!value && GetLastError() != ERROR_SUCCESS) return nullptr;
+    SetLastError(previous);
+    return value;
+}
 // Guest execution uses native Windows threads and native synchronization
 // objects. These documented, typed APIs operate on exactly those objects;
 // no guest handle or callback translation is required. Loader/thread entry
@@ -57,6 +66,7 @@ inline uintptr_t resolve(const char* dll, const char* name) {
     if (kernel || local) { K32_NATIVE(FlsFree); }
     if (kernel || local) { K32_NATIVE(FlsGetValue); }
     if (kernel || local) { K32_NATIVE(FlsSetValue); }
+    if (kernel && !strcmp(name, "FlsGetValue2")) return reinterpret_cast<uintptr_t>(&fls_get_value2);
     if (kernel || synch) { K32_NATIVE(InitializeSRWLock); }
     if (kernel || synch) { K32_NATIVE(AcquireSRWLockExclusive); }
     if (kernel || synch) { K32_NATIVE(AcquireSRWLockShared); }

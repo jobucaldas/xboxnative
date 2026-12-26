@@ -31,7 +31,7 @@ static int checks, failures;
 // served_by() leaves the contract name in place.
 // _fstat and _fstati64 are macros over _fstat32/_fstat64i32/_fstat64 in mingw.
 static const std::set<std::string> kMsvcrtOnly = {
-    "_amsg_exit", "_free", "_fstat", "_fstati64", "__getmainargs", "__lc_codepage", "_lock",
+    "_amsg_exit", "_free", "_fstat", "_fstati64", "__getmainargs", "_lock",
     "_malloc", "__p__commode", "__p___initenv", "__p__iob", "__p___mb_cur_max", "__set_app_type",
     "_unlock", "__wgetmainargs", "_beginthreadex",
     "_aligned_free", "_aligned_malloc", "_close", "_endthreadex", "_setjmp3", "_strdup",
@@ -43,7 +43,16 @@ static const std::set<std::string> kMsvcrtOnly = {
     "_purecall", "_strdate", "_strtime", "_tempnam", "_vsnwprintf", "_xcptfilter", "atof",
     "ceil", "floor", "frexp", "isalnum", "isalpha", "isdigit", "isleadbyte", "isspace",
     "iswalpha", "iswdigit", "iswpunct", "iswspace", "isxdigit", "ldexp", "modf", "rand",
-    "srand", "sscanf", "strtod"};
+    "srand", "sscanf", "strtod",
+    // x86_msvcrt_ext2.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
+    "__doserrno", "__p__environ", "_access", "_assert", "_chsize", "_except_handler3", "_execlp",
+    "_execvp", "_filbuf", "_findclose", "_findfirst", "_findnext", "_flsbuf", "_ftime", "_ftol",
+    "_fullpath", "_getcwd", "_getpid", "_isctype", "_lseek", "_mkdir", "_open", "_pclose",
+    "_popen", "_putenv", "_rmdir", "_setjmp", "_sopen", "_splitpath", "_stat", "_strcmpi",
+    "_strlwr", "_strnicmp", "_strupr", "_unlink", "_utime", "abs", "acos", "atan", "atan2",
+    "cos", "ctime", "difftime", "exp", "fabs", "fgetc", "fgets", "fmod", "freopen", "fseek",
+    "ftell", "gmtime", "localtime", "log", "mktime", "pow", "raise", "remove", "rename", "sqrt",
+    "strcspn", "strncat", "strpbrk", "strspn", "strtok", "strtol", "tan"};
 
 // Served names that must stay unresolved for ABI/layout reasons, including lconv.
 static const std::set<std::string> kServedAbiSensitive = {"time", "_filelengthi64", "_lseeki64", "localeconv"};

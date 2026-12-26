@@ -93,6 +93,12 @@ int main() {
     CHECK(callbacks==1);
     CHECK(API(TlsGetValue)(tls)==reinterpret_cast<void*>(17));
     CHECK(API(FlsGetValue)(fls)==reinterpret_cast<void*>(29));
+    {   // FlsGetValue2: same value, success keeps LastError, an invalid index still fails
+        auto get2=reinterpret_cast<PVOID(WINAPI*)(DWORD)>(kernel32_core::resolve("kernel32.dll","FlsGetValue2"));
+        CHECK(get2!=nullptr && !kernel32_core::resolve("user32.dll","FlsGetValue2"));
+        SetLastError(123); CHECK(get2(fls)==reinterpret_cast<void*>(29)); CHECK(GetLastError()==123);
+        SetLastError(0); CHECK(get2(FLS_OUT_OF_INDEXES)==nullptr); CHECK(GetLastError()==ERROR_INVALID_PARAMETER);
+    }
     CHECK(API(TlsFree)(tls)); CHECK(API(FlsFree)(fls));
     SetLastError(0); CHECK(!API(TlsSetValue)(TLS_OUT_OF_INDEXES,nullptr)); CHECK(GetLastError()==ERROR_INVALID_PARAMETER);
     SetLastError(0); CHECK(!API(FlsSetValue)(FLS_OUT_OF_INDEXES,nullptr)); CHECK(GetLastError()==ERROR_INVALID_PARAMETER);

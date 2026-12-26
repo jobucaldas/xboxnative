@@ -11,6 +11,7 @@ static_assert(comctl32_core::wm_ncdestroy == WM_NCDESTROY, "WM_NCDESTROY");
 static_assert(comctl32_core::gwlp_wndproc == GWLP_WNDPROC, "GWLP_WNDPROC");
 static_assert(sizeof(comctl32_core::InitCommonControlsExArgs) == sizeof(INITCOMMONCONTROLSEX), "INITCOMMONCONTROLSEX size");
 static_assert(offsetof(comctl32_core::InitCommonControlsExArgs, dwICC) == offsetof(INITCOMMONCONTROLSEX, dwICC), "dwICC offset");
+static_assert(comctl32_core::task_dialog_config_size == sizeof(TASKDIALOGCONFIG), "TASKDIALOGCONFIG size");
 static_assert(sizeof(void*) == 8, "x64 route");
 static int checks, failures;
 #define CHECK(x) do { ++checks; if (!(x)) { ++failures; std::printf("FAIL line %d: %s\n", __LINE__, #x); } } while (0)
@@ -204,6 +205,20 @@ int main() {
         CHECK(byName == resolve("comctl32.dll", e.name, 999));   // a name wins over a stray ordinal
     }
     CHECK(resolve("comctl32.dll", "InitCommonControlsEx", 0));
+    {   // TaskDialogIndirect (#345): argument checks as Wine 10, then a refusal with outputs untouched
+        const uintptr_t byName = resolve("comctl32.dll", "TaskDialogIndirect", 0);
+        CHECK(byName && byName == resolve("comctl32.dll", nullptr, 345) && !resolve("user32.dll", nullptr, 345));
+        auto task = fn<HRESULT (WINAPI*)(const TASKDIALOGCONFIG*, int*, int*, BOOL*)>(byName);
+        TASKDIALOGCONFIG config = {};
+        int button = 77, radio = 78;
+        BOOL checked = 79;
+        CHECK(task(nullptr, &button, &radio, &checked) == E_INVALIDARG);
+        config.cbSize = sizeof(config) - 1;
+        CHECK(task(&config, &button, &radio, &checked) == E_INVALIDARG);
+        config.cbSize = sizeof(config);
+        CHECK(task(&config, &button, &radio, &checked) == E_NOTIMPL && button == 77 && radio == 78 && checked == 79);
+        CHECK(task(&config, nullptr, nullptr, nullptr) == E_NOTIMPL);
+    }
     Api api = ours();
     CHECK(api.set && api.get && api.remove && api.def);
     if (!api.set || !api.get || !api.remove || !api.def) { std::printf("COMCTL32 TEST FAIL checks=%d failures=%d\n", checks, failures); return 1; }
