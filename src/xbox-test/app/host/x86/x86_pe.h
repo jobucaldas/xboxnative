@@ -154,7 +154,7 @@ inline Image load_pe32(Memory& mem, ThunkTable& table, const Registry& reg, cons
     wxl::Pe32 pe; pe.map(file, load_base ? load_base : preferred);
     Image img; img.base = pe.logical; img.size = uint32_t(pe.bytes.size()); img.entry_rva = pe.entry; img.entry = pe.logical + pe.entry; img.relocations = pe.relocations;
     img.is_dll = (u32(file, nt + 22, 2) & 0x2000u) != 0;  // IMAGE_FILE_DLL
-    img.dll_characteristics = uint16_t(wxl::Pe32::read(pe.bytes, opt + 70, 2));
+    if (wxl::Pe32::read(pe.bytes, nt + 20, 2) >= 72) img.dll_characteristics = uint16_t(wxl::Pe32::read(pe.bytes, opt + 70, 2));
     if(optional_size>=80){img.stack_reserve=u32(file,opt+72);img.stack_commit=u32(file,opt+76);}
     // Sections: headers R; each section gets its own page protections.
     mem.map(img.base, img.size, PROT_R | PROT_W);

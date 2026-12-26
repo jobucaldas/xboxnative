@@ -89,6 +89,38 @@ static void dep_checks() {
     CHECK(!(mem.protect_of(0x12000) & PROT_X));
 }
 
+// Lazy promotion must invalidate translated blocks that store to the promoted page: a translated writer
+// block compiled while the page was plain data has to be retranslated once the page holds executed code,
+// or its next store would leave the executed code stale.
+static void dbt_checks() {
+    Memory mem; ThunkTable table; table.base = 0x7FFE0000; map_thunk_page(mem, table);
+    if (!mem.base()) { std::printf("SKIP DBT promotion coherence: no reserved-base memory\n"); return; }
+    Cpu cpu(mem, table); cpu.dbt_enabled = true;
+    constexpr uint32_t CODE = 0x10000, P = 0x20000, STACK = 0x30000;
+    mem.map(CODE, Memory::PAGE, PROT_R | PROT_W); mem.map(P, Memory::PAGE, PROT_R | PROT_W); mem.map(STACK, Memory::PAGE, PROT_R | PROT_W);
+    const uint8_t writer[] = {0x89, 0x05, 0x01, 0x00, 0x02, 0x00, 0xF4};  // mov [P+1], eax; hlt
+    mem.write_bytes(CODE, writer, sizeof writer); mem.protect(CODE, Memory::PAGE, PROT_R | PROT_X);
+    const uint8_t stub[] = {0xB8, 0, 0, 0, 0, 0xC3};                      // mov eax, imm32 (the writer sets it); ret
+    mem.write_bytes(P, stub, sizeof stub);
+    mem.dep_optin_off = true;
+    // Runs from `eip`; a `ret` from P lands on the hlt at CODE+6, as the writer's own fall-through does.
+    auto run = [&](uint32_t eip) {
+        cpu.eip = eip; cpu.exited = false; cpu.depth = 0; cpu.reg[ESP] = STACK + Memory::PAGE - 16;
+        mem.w32(cpu.reg[ESP], CODE + 6);
+        try { cpu.run(0); } catch (const Fault& f) { return f.kind == FaultKind::Unsupported && f.eip == CODE + 6; }
+        return false;
+    };
+    cpu.reg[EAX] = 11;
+    CHECK(run(CODE) && mem.r8(P + 1) == 11 && cpu.translated_blocks > 0);  // the writer block is translated while P is data
+    CHECK(!(mem.protect_of(P) & PROT_X));
+    const uint32_t generation = mem.page_generation(P);
+    CHECK(run(P) && cpu.reg[EAX] == 11);                                    // executing P promotes it
+    CHECK((mem.protect_of(P) & PROT_X) && mem.page_generation(P) != generation);
+    cpu.reg[EAX] = 22;
+    CHECK(run(CODE) && mem.r8(P + 1) == 22);                                // the same writer block rewrites P
+    CHECK(run(P) && cpu.reg[EAX] == 22);                                    // not the stale 11
+}
+
 // load_pe32 records the optional header's DllCharacteristics.
 static void characteristics_checks() {
     Memory mem; mem.map(0x1000, 0x30000, PROT_R | PROT_W);
@@ -193,6 +225,7 @@ static void nested_checks() {
 
 int main() {
     dep_checks();
+    dbt_checks();
     characteristics_checks();
     nested_checks();
     if (failures == 0) std::printf("X86-WAVE12B-LOADER-DEP PASS\n");

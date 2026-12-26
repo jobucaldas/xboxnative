@@ -181,8 +181,13 @@ struct Memory {
         // with PROT_COW promote; the interpreter's own W^X code pages do not.
         if (!(prot[i] & need) && need == PROT_W && (prot[i] & PROT_COW)) prot[i] |= PROT_W;
         // OptIn DEP off: a fetch from a readable page promotes it lazily; pages
-        // that are never executed keep their data protection.
-        if (!(prot[i] & need) && need == PROT_X && dep_optin_off && (prot[i] & PROT_R)) prot[i] |= PROT_X;
+        // that are never executed keep their data protection. The generation
+        // moves like protect() does, so translated blocks that store to this
+        // page, compiled while it was plain data, are retranslated.
+        if (!(prot[i] & need) && need == PROT_X && dep_optin_off && (prot[i] & PROT_R)) {
+            prot[i] |= PROT_X;
+            touch(a & ~uint32_t(PAGE - 1), PAGE);
+        }
         if (!(prot[i] & need)) fail(k, a, k == FaultKind::ExecuteViolation ? "execute violation" : (need & PROT_W) ? "write access violation" : "read access violation", (need & PROT_W) != 0);
         return page[i] + (a & 4095);
     }
