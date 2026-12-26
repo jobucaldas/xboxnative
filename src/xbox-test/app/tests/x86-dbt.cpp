@@ -1806,6 +1806,192 @@ static void unmapped_read_fault_differential() {
                 (unsigned long long)cases);
 }
 
+// CMOVcc, BSWAP, SETcc /0, SUB r8, r/m8, IMUL imm8/imm32 and SHL/SHR/SAR r/m32, 1: register and memory forms with
+// random and edge-case operands and random incoming flags (AF included).
+static void randomized_hot_families_differential() {
+    std::mt19937 rng(0x48464d31u); uint8_t data[3 * PAGE];
+    uint64_t cmov_cases = 0, bswap_cases = 0, setcc_cases = 0, sub_cases = 0, imul_cases = 0, shift_cases = 0;
+    auto fresh = [&](uint32_t regs[8]) {
+        for (unsigned i = 0; i != 8; ++i) regs[i] = (rng() & 1) ? edge_value(rng) : uint32_t(rng());
+        for (uint8_t& b : data) b = uint8_t(rng());
+    };
+    // ModRM with a register rm below rm_limit, or a memory operand from address_bytes. field is the reg/opcode field.
+    auto operand = [&](uint8_t field, unsigned rm_limit, uint32_t regs[8]) -> std::vector<uint8_t> {
+        if (rng() & 1) return {uint8_t(0xC0 | (field << 3) | (rng() % rm_limit))};
+        return address_bytes(rng, field, regs);
+    };
+    for (unsigned n = 0; n != 5000; ++n) {  // CMOVcc r32, r/m32
+        uint32_t regs[8]; fresh(regs);
+        std::vector<uint8_t> code = {0x0F, uint8_t(0x40 | (rng() & 15))};
+        const auto tail = operand(uint8_t(rng() & 7), 8, regs);
+        code.insert(code.end(), tail.begin(), tail.end());
+        runtime_compare(code, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, cmov_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // BSWAP r32
+        uint32_t regs[8]; fresh(regs);
+        runtime_compare({0x0F, uint8_t(0xC8 | (rng() & 7))}, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, bswap_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // SETcc r/m8 (/0): AL..BL in registers, any memory operand
+        uint32_t regs[8]; fresh(regs);
+        std::vector<uint8_t> code = {0x0F, uint8_t(0x90 | (rng() & 15))};
+        const auto tail = operand(0, 4, regs);
+        code.insert(code.end(), tail.begin(), tail.end());
+        runtime_compare(code, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, setcc_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // SUB r8, r/m8 on AL..BL
+        uint32_t regs[8]; fresh(regs);
+        std::vector<uint8_t> code = {0x2A};
+        const auto tail = operand(uint8_t(rng() & 3), 4, regs);
+        code.insert(code.end(), tail.begin(), tail.end());
+        runtime_compare(code, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, sub_cases);
+    }
+    for (unsigned n = 0; n != 5000; ++n) {  // IMUL r32, r/m32, imm32 (0x69) and imm8 (0x6B)
+        uint32_t regs[8]; fresh(regs);
+        const bool wide = (rng() & 1) != 0;
+        std::vector<uint8_t> code = {uint8_t(wide ? 0x69 : 0x6B)};
+        const auto tail = operand(uint8_t(rng() & 7), 8, regs);
+        code.insert(code.end(), tail.begin(), tail.end());
+        const unsigned bytes = wide ? 4u : 1u;
+        for (unsigned k = 0; k != bytes; ++k) code.push_back(uint8_t(rng() >> (8 * k)));
+        runtime_compare(code, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, imul_cases);
+    }
+    static const uint8_t shift_groups[] = {4, 5, 7};
+    for (unsigned n = 0; n != 5000; ++n) {  // SHL/SHR/SAR r/m32, 1
+        uint32_t regs[8]; fresh(regs);
+        std::vector<uint8_t> code = {0xD1};
+        const auto tail = operand(shift_groups[rng() % 3], 8, regs);
+        code.insert(code.end(), tail.begin(), tail.end());
+        runtime_compare(code, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, shift_cases);
+    }
+    std::printf("X86-DBT PASS: CMOVcc, BSWAP, SETcc /0, SUB r8, IMUL imm and SHL/SHR/SAR by one matched the interpreter (cmov=%llu bswap=%llu setcc=%llu sub=%llu imul=%llu shift=%llu)\n",
+                (unsigned long long)cmov_cases, (unsigned long long)bswap_cases, (unsigned long long)setcc_cases,
+                (unsigned long long)sub_cases, (unsigned long long)imul_cases, (unsigned long long)shift_cases);
+}
+
+// Operands of the hot families on an unreadable or read-only page fault like the interpreter. Reads target an
+// unreadable page; the write side of SETcc and of the shift targets a read-only page. Registers, flags and memory match.
+static void new_family_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x4e464641u); uint8_t data[PAGE]; uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    static const uint8_t shift_groups[] = {4, 5, 7};
+    for (unsigned n = 0; n != 5000; ++n) {
+        const unsigned form = n % 5;  // 0 CMOVcc, 1 SUB r8, 2 IMUL imm32, 3 SETcc, 4 shift by one
+        const bool absolute = ((n / 5) & 1) != 0, write = form == 3 || form == 4;
+        const uint32_t target = DATA + PAGE + uint32_t(rng() % (PAGE - 4));
+        uint8_t field = uint8_t(rng() & 7);
+        if (form == 1) field &= 3;
+        if (form == 3) field = 0;
+        if (form == 4) field = shift_groups[rng() % 3];
+        std::vector<uint8_t> code;
+        if (form == 0) code = {0x0F, uint8_t(0x40 | (rng() & 15))};
+        else if (form == 3) code = {0x0F, uint8_t(0x90 | (rng() & 15))};
+        else code = {uint8_t(form == 1 ? 0x2A : form == 2 ? 0x69 : 0xD1)};
+        code.push_back(uint8_t((field << 3) | (absolute ? 5 : 3)));  // [disp32] or [EBX]
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        if (absolute) { for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(target >> (8 * k))); }
+        else regs[EBX] = target;
+        if (form == 2) for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(rng() >> (8 * k)));
+        code.push_back(0xF4);
+        const uint32_t flags = uint32_t(2u | (rng() & FLAG_MASK));
+        for (uint8_t& b : data) b = uint8_t(rng());
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->memory.protect(DATA + PAGE, PAGE, PROT_R | PROT_W);
+            m->memory.write_bytes(DATA + PAGE, data, PAGE);
+            m->memory.protect(DATA + PAGE, PAGE, write ? PROT_R : 0);
+        }
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        bool translated_faulted = false, interpreted_faulted = false;
+        uint32_t translated_addr = 0, interpreted_addr = 0;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        try { translated.cpu.run(stop); } catch (const Fault& f) { translated_faulted = true; translated_addr = f.addr; }
+        try { interpreted.cpu.run(stop); } catch (const Fault& f) { interpreted_faulted = true; interpreted_addr = f.addr; }
+        if (!translated_faulted || !interpreted_faulted || translated_addr != target || interpreted_addr != target)
+            throw std::runtime_error("hot-family operand on an unreadable or read-only page did not fault like the interpreter");
+        if (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof regs) || std::memcmp(translated.cpu.reg, regs, sizeof regs) ||
+            ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK) ||
+            (write && std::memcmp(translated.memory.base() + DATA + PAGE, interpreted.memory.base() + DATA + PAGE, PAGE)))
+            throw std::runtime_error("hot-family fault changed a register, a flag or memory differently from the interpreter");
+        if (form != 4 && ((translated.cpu.eflags ^ flags) & FLAG_MASK))
+            throw std::runtime_error("hot-family fault changed a flag before the operand was accessed");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: CMOVcc, SUB r8, IMUL and SETcc operands on unreadable pages and SETcc/shift operands on read-only pages faulted like the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// SETcc and SHL/SHR/SAR by one stored into a PROT_X page take the dispatcher exit and match the interpreter.
+static void new_family_store_exit_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x4e465853u); uint8_t data[PAGE]; uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    static const uint8_t shift_groups[] = {4, 5, 7};
+    for (unsigned n = 0; n != 5000; ++n) {
+        std::vector<uint8_t> code = (n & 1) ? std::vector<uint8_t>{0x0F, uint8_t(0x90 | (rng() & 15)), 0x03}  // SETcc [EBX]
+                                            : std::vector<uint8_t>{0xD1, uint8_t((shift_groups[rng() % 3] << 3) | 3)};  // shift [EBX]
+        code.push_back(0xF4);
+        const uint32_t ebx = DATA + PAGE + uint32_t(rng() % (PAGE - 4));
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        regs[EBX] = ebx;
+        for (uint8_t& b : data) b = uint8_t(rng());
+        const uint32_t flags = uint32_t(2u | (rng() & FLAG_MASK));
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->memory.protect(DATA + PAGE, PAGE, PROT_R | PROT_W | PROT_X);
+            m->memory.write_bytes(DATA + PAGE, data, PAGE);
+        }
+        translated.load(code); interpreted.load(code);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->cpu.clear_dbt_cache();
+            std::memcpy(m->cpu.reg, regs, sizeof regs);
+            m->cpu.eflags = flags;
+        }
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        const uint64_t native_before = translated.cpu.translated_blocks;
+        translated.cpu.run(stop); interpreted.cpu.run(stop);
+        if (translated.cpu.translated_blocks == native_before)
+            throw std::runtime_error("SETcc or shift store to a PROT_X page fell back instead of translating");
+        if (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof regs) ||
+            ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK) ||
+            translated.cpu.eip != interpreted.cpu.eip ||
+            std::memcmp(translated.memory.base() + DATA + PAGE, interpreted.memory.base() + DATA + PAGE, PAGE))
+            throw std::runtime_error("SETcc or shift store to a PROT_X page differed from the interpreter");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: SETcc and SHL/SHR/SAR stores to PROT_X pages exited to the dispatcher and matched the interpreter (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// Prefixed, segment-overridden, LOCKed and high-byte forms of the hot families, plus reserved SETcc and shift
+// groups, must fall back to the interpreter rather than translate.
+static void new_family_fallback_contract() {
+    const std::vector<std::vector<uint8_t>> forms = {
+        {0x66, 0x0F, 0x40, 0xC1}, {0xF3, 0x0F, 0x41, 0xC1}, {0xF2, 0x0F, 0x4F, 0x00},  // prefixed CMOVcc
+        {0x66, 0x0F, 0x90, 0xC0}, {0xF2, 0x0F, 0x94, 0xC0},                            // prefixed SETcc
+        {0x66, 0x0F, 0xC8}, {0xF3, 0x0F, 0xC9},                                        // prefixed BSWAP
+        {0x66, 0x69, 0xC0, 1, 0, 0, 0}, {0xF3, 0x6B, 0xC0, 1},                         // prefixed IMUL
+        {0x66, 0x2A, 0xC1}, {0xF2, 0x2A, 0xC1}, {0xF3, 0x2A, 0xC1},                   // prefixed SUB r8, r/m8
+        {0x66, 0xD1, 0xE0}, {0xF3, 0xD1, 0x20},                                        // prefixed shift by one
+        {0x64, 0x0F, 0x40, 0xC1}, {0x65, 0x2A, 0xC1}, {0x2E, 0xD1, 0xE0},              // segment overrides
+        {0xF0, 0xD1, 0x20}, {0xF0, 0x2A, 0x00},                                        // LOCK
+        {0x0F, 0x90, 0xC4}, {0x0F, 0x97, 0xC7}, {0x0F, 0x90, 0xC8}, {0x0F, 0x9F, 0xD0}, // SETcc AH, BH, /1, /2
+        {0x2A, 0xC4}, {0x2A, 0xE0}, {0x2A, 0xE4},                                      // SUB with AH as r/m or reg
+        {0xD1, 0x00}, {0xD1, 0x08}, {0xD1, 0x18}, {0xD1, 0x30},                        // reserved memory shift groups
+    };
+    for (const auto& code : forms) {
+        bool fell_back = false;
+        try { (void)dbt::runtime_translate(code, CODE); } catch (const std::runtime_error&) { fell_back = true; }
+        if (!fell_back) throw std::runtime_error("prefixed, segment, LOCK, high-byte or reserved form of a hot family was translated");
+    }
+    std::printf("X86-DBT PASS: prefixed, segment, LOCK, AH..BH and reserved-group forms of the hot families fell back (%zu forms)\n", forms.size());
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -1853,6 +2039,10 @@ int main(int argc, char** argv) {
         div32_fault_differential();
         randomized_xorps_differential();
         unmapped_read_fault_differential();
+        randomized_hot_families_differential();
+        new_family_fault_differential();
+        new_family_store_exit_differential();
+        new_family_fallback_contract();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;
