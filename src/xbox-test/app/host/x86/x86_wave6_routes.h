@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Sweep #6 PE32 routes (issue #526): 114 named exports and 4 ordinal entries that Guest::register_all() and the earlier
-// route sets do not bind. The names span 15 DLLs. The ordinals are ws2_32.dll #55 and #56, and wsock32.dll #103 and #108.
+// Sweep #6 PE32 routes (issue #526): 118 route names and 4 ordinal entries that Guest::register_all() and the earlier
+// route sets do not bind. The names span 15 DLLs. They are the 114 listed exports plus the 4 names that the ordinal entries
+// ws2_32.dll #55 and #56, and wsock32.dll #103 and #108, resolve to.
 // register_wave6_routes() skips every name and ordinal that is already bound, so a second call changes nothing.
 //
 // Stdcall argument counts come from the Wine headers in /usr/include/wine/windows. ReportFault is declared in errorrep.h
@@ -25,9 +26,10 @@
 //  - Checks every guest range before it reads or writes it. A range that ends past 4 GiB is refused, so a wrapped pointer
 //    fails instead of reaching the guest memory map.
 //
-// Two bindings are deliberately left out. SetPropA is not in this set, so GetPropA and RemovePropA read a property store
-// that nothing fills yet. SetKeyboardState and SetSysColors fail because GetKeyboardState and GetSysColor keep their own
-// state in other headers, and this header does not write into it.
+// GetPropA and RemovePropA forward to GetPropW and RemovePropW, so they read the window property store that SetPropW
+// fills. SetKeyboardState and SetSysColors fail because GetKeyboardState and GetSysColor keep their own state in other
+// headers, and this header does not write into it. Palettes, accelerator tables, scroll bars and clipboard viewers stop
+// at 4096 entries each, and a new entry past that fails with ERROR_NOT_ENOUGH_MEMORY.
 #pragma once
 #include <algorithm>
 #include <chrono>
@@ -81,6 +83,7 @@ constexpr uint32_t kLogPaletteVersion = 0x300u, kMaxPalette = 1024u;
 constexpr uint32_t kAtomFirst = 0xC000u, kAtomMax = 0xFFFFu;   // string atoms; a pointer at most kAtomMax is an integer atom
 constexpr uint32_t kMaxText = 0x8000u, kMaxName = 255u;        // characters: the longest value a route reads
 constexpr uint32_t kMaxBlock = 0x10000000u;                    // largest guest block a route requests
+constexpr size_t kMaxPalettes = 4096, kMaxAccelerators = 4096, kMaxScrollBars = 4096, kMaxClipboardViewers = 4096;
 constexpr uint32_t kHandleStep = 4u, kHandleFirst = 0x79000000u;  // palette and accelerator handles
 constexpr uint64_t kFileTimeUnixEpoch = 116444736000000000ull;  // FILETIME ticks from 1601-01-01 to 1970-01-01
 
@@ -239,7 +242,6 @@ struct State {
     std::map<std::string, uint32_t> atoms;                         // folded name -> string atom
     std::map<uint32_t, uint32_t> atom_refs;                        // atom -> reference count
     uint32_t next_atom = kAtomFirst;
-    std::map<std::pair<uint32_t, std::string>, uint32_t> props;    // (window, property key) -> value
     std::map<std::pair<uint32_t, uint32_t>, Scroll> scrolls;       // (window, bar) -> scroll state
     std::vector<uint32_t> clipboard_chain;                         // viewers, next viewer first
     uint32_t cd_error = 0u;                                        // CommDlgExtendedError
@@ -275,18 +277,6 @@ inline uint32_t next_free_atom(const Guest& g, State& st) {
     return 0u;
 }
 
-// The window property key for a string pointer or an integer atom. False when the pointer is bad.
-inline bool prop_key(Memory& mem, uint32_t p, std::string& key) {
-    if (p == 0) return false;
-    if (p <= kAtomMax) {
-        key = std::string(1, '\x01') + std::to_string(p);
-        return true;
-    }
-    std::string name;
-    if (!read_ansi(mem, p, kMaxName, name)) return false;
-    key = std::string(1, '\x02') + fold(name);
-    return true;
-}
 
 // Whether a window class with this name is registered by the guest. Names compare without case.
 inline bool class_registered(const Guest& g, const std::string& name) {
@@ -334,8 +324,9 @@ inline uint32_t dialog_box_indirect_param_a(Guest& g, Cpu& c) {
     return fail(g, kErrCallNotImplemented, kDlgFailed);
 }
 
-// DrawTextExA does the same drawing as DrawTextA. The extra DRAWTEXTPARAMS block is not read here.
+// The DRAWTEXTPARAMS block (tab stops and margins) is not modeled, so a call that passes one is not implemented.
 inline uint32_t draw_text_ex_a(Guest& g, Cpu& c) {
+    if (c.arg(5)) return not_implemented(g);
     return forward(g, c, "user32.dll", "DrawTextA", {c.arg(0), c.arg(1), c.arg(2), c.arg(3), c.arg(4)});
 }
 
@@ -375,27 +366,26 @@ inline uint32_t priority_clipboard_format(Guest& g, Cpu& c) {
     return fail(g, kErrCallNotImplemented, kDlgFailed);
 }
 
-// Window properties are stored per window. SetPropA is not in this set, so the store stays empty until it is bound.
-inline uint32_t get_prop_a(Guest& g, Cpu& c, State& st) {
-    const uint32_t hwnd = c.arg(0);
-    if (!hwnd) return fail(g, kErrInvalidWindowHandle);
-    std::string key;
-    if (!prop_key(g.mem, c.arg(1), key)) return fail(g, kErrInvalidParameter);
-    const auto it = st.props.find({hwnd, key});
-    return it == st.props.end() ? 0u : it->second;
+// Widens the ANSI property name into a temp block and calls the wide route, which owns the window property store. An
+// integer atom is refused: the store is keyed by name, and a small value read as a string would fault in guest memory.
+inline uint32_t forward_prop_a(Guest& g, Cpu& c, const char* wide_name) {
+    const uint32_t hwnd = c.arg(0), name = c.arg(1);
+    if (name <= kAtomMax) return fail(g, kErrInvalidParameter);
+    std::string ansi;
+    if (!read_ansi(g.mem, name, kMaxName, ansi)) return fail(g, kErrNoAccess);
+    Temps temps(g.heap);
+    const uint32_t block = temps.alloc(2u * uint32_t(ansi.size() + 1u));
+    if (!block) return fail(g, kErrNotEnoughMemory);
+    for (size_t i = 0; i < ansi.size(); ++i) {
+        g.mem.w(block + 2u * uint32_t(i), static_cast<uint8_t>(ansi[i]), 2);
+    }
+    g.mem.w(block + 2u * uint32_t(ansi.size()), 0u, 2);
+    return forward(g, c, "user32.dll", wide_name, {hwnd, block});
 }
 
-inline uint32_t remove_prop_a(Guest& g, Cpu& c, State& st) {
-    const uint32_t hwnd = c.arg(0);
-    if (!hwnd) return fail(g, kErrInvalidWindowHandle);
-    std::string key;
-    if (!prop_key(g.mem, c.arg(1), key)) return fail(g, kErrInvalidParameter);
-    const auto it = st.props.find({hwnd, key});
-    if (it == st.props.end()) return 0u;
-    const uint32_t value = it->second;
-    st.props.erase(it);
-    return value;
-}
+// GetPropA and RemovePropA read and remove what SetPropW stores under the same window token.
+inline uint32_t get_prop_a(Guest& g, Cpu& c) { return forward_prop_a(g, c, "GetPropW"); }
+inline uint32_t remove_prop_a(Guest& g, Cpu& c) { return forward_prop_a(g, c, "RemovePropW"); }
 
 inline uint32_t get_scroll_pos(Guest& g, Cpu& c, State& st) {
     const uint32_t hwnd = c.arg(0), bar = c.arg(1);
@@ -422,7 +412,9 @@ inline uint32_t set_scroll_pos(Guest& g, Cpu& c, State& st) {
     const uint32_t hwnd = c.arg(0), bar = c.arg(1);
     if (!hwnd) return fail(g, kErrInvalidWindowHandle);
     if (bar > 3u) return fail(g, kErrInvalidParameter);
-    Scroll& s = st.scrolls[{hwnd, bar}];
+    const std::pair<uint32_t, uint32_t> key{hwnd, bar};
+    if (!st.scrolls.count(key) && st.scrolls.size() >= kMaxScrollBars) return fail(g, kErrNotEnoughMemory);
+    Scroll& s = st.scrolls[key];
     const uint32_t previous = static_cast<uint32_t>(s.pos);
     int32_t pos = static_cast<int32_t>(c.arg(2));
     if (pos < s.lo) pos = s.lo;
@@ -464,6 +456,7 @@ inline uint32_t set_clipboard_viewer(Guest& g, Cpu& c, State& st) {
     if (!hwnd) return fail(g, kErrInvalidWindowHandle);
     const uint32_t previous = st.clipboard_chain.empty() ? 0u : st.clipboard_chain.front();
     if (std::find(st.clipboard_chain.begin(), st.clipboard_chain.end(), hwnd) == st.clipboard_chain.end()) {
+        if (st.clipboard_chain.size() >= kMaxClipboardViewers) return fail(g, kErrNotEnoughMemory);
         st.clipboard_chain.insert(st.clipboard_chain.begin(), hwnd);
     }
     return previous;
@@ -655,6 +648,7 @@ inline uint32_t create_palette(Guest& g, Cpu& c, State& st) {
     const uint32_t version = g.mem.r(lp, 2), count = g.mem.r(lp + 2u, 2);
     if (version != kLogPaletteVersion || count == 0u || count > kMaxPalette) return fail(g, kErrInvalidParameter);
     if (!readable(g.mem, lp, 4u + 4u * count)) return fail(g, kErrInvalidParameter);
+    if (st.palettes.size() >= kMaxPalettes) return fail(g, kErrNotEnoughMemory);
     std::vector<uint32_t> entries(count);
     for (uint32_t i = 0; i < count; ++i) entries[i] = g.mem.r32(lp + 4u + 4u * i);
     const uint32_t handle = mint_handle(g, st);
@@ -778,9 +772,9 @@ inline uint32_t imm_is_ime() { return 0u; }
 
 // ---- ws2_32.dll and wsock32.dll ----
 
-// Connect data and QOS are not modeled. Connect data is refused. The socket is connected through the bound connect route.
+// Connect data and QOS are not modeled, so any of them is refused. The socket is connected through the bound connect route.
 inline uint32_t wsa_connect(Guest& g, Cpu& c) {
-    if (c.arg(3) || c.arg(4)) return fail(g, kWsaEopNotSupp, kSocketError);
+    if (c.arg(3) || c.arg(4) || c.arg(5) || c.arg(6)) return fail(g, kWsaEopNotSupp, kSocketError);
     return forward(g, c, "ws2_32.dll", "connect", {c.arg(0), c.arg(1), c.arg(2)}, kSocketError);
 }
 
@@ -894,7 +888,8 @@ inline void bind_ordinal(Guest& g, const char* dll, uint16_t ordinal, const char
 
 }  // namespace wave6
 
-// Registers the 114 names above, plus the four ordinal entries. The argument counts are the Wine-header stdcall counts.
+// Registers the 118 route names (the 114 listed exports plus the 4 names behind the ordinal entries) and binds the 4
+// ordinal entries. The argument counts are the Wine-header stdcall counts.
 // Names and ordinals that are already bound are skipped, so a second call changes nothing.
 inline void register_wave6_routes(Guest& g) {
     auto st = std::make_shared<wave6::State>();
@@ -907,6 +902,7 @@ inline void register_wave6_routes(Guest& g) {
         const int32_t n = static_cast<int32_t>(c.arg(1));
         if (n <= 0) return wave6::fail(g, wave6::kErrInvalidParameter);
         if (!wave6::readable_array(g.mem, c.arg(0), uint64_t(n), 6u)) return wave6::fail(g, wave6::kErrNoAccess);
+        if (st->accelerators.size() >= wave6::kMaxAccelerators) return wave6::fail(g, wave6::kErrNotEnoughMemory);
         const uint32_t handle = wave6::mint_handle(g, *st);
         if (!handle) return wave6::fail(g, wave6::kErrNotEnoughMemory);
         st->accelerators[handle] = static_cast<uint32_t>(n);
@@ -929,7 +925,7 @@ inline void register_wave6_routes(Guest& g) {
     wave6::bind_route(g, "user32.dll", "GetClassInfoExA", 3, [&g](Cpu& c) -> uint32_t { return wave6::class_info_a(g, c, wave6::kWndClassExASize); });
     wave6::bind_route(g, "user32.dll", "GetPriorityClipboardFormat", 2, [&g](Cpu& c) -> uint32_t { return wave6::priority_clipboard_format(g, c); });
     wave6::bind_route(g, "user32.dll", "GetProcessWindowStation", 0, [&g](Cpu&) -> uint32_t { return wave6::not_implemented(g); });
-    wave6::bind_route(g, "user32.dll", "GetPropA", 2, [&g, st](Cpu& c) -> uint32_t { return wave6::get_prop_a(g, c, *st); });
+    wave6::bind_route(g, "user32.dll", "GetPropA", 2, [&g](Cpu& c) -> uint32_t { return wave6::get_prop_a(g, c); });
     wave6::bind_route(g, "user32.dll", "GetScrollPos", 2, [&g, st](Cpu& c) -> uint32_t { return wave6::get_scroll_pos(g, c, *st); });
     wave6::bind_route(g, "user32.dll", "GetScrollRange", 4, [&g, st](Cpu& c) -> uint32_t { return wave6::get_scroll_range(g, c, *st); });
     wave6::bind_route(g, "user32.dll", "GetUpdateRect", 3, [&g](Cpu& c) -> uint32_t { return wave6::get_update_rect(g, c); });
@@ -938,7 +934,7 @@ inline void register_wave6_routes(Guest& g) {
     wave6::bind_route(g, "user32.dll", "MapVirtualKeyExW", 3, [&g](Cpu& c) -> uint32_t {
         return wave6::forward(g, c, "user32.dll", "MapVirtualKeyW", {c.arg(0), c.arg(1)});
     });
-    wave6::bind_route(g, "user32.dll", "RemovePropA", 2, [&g, st](Cpu& c) -> uint32_t { return wave6::remove_prop_a(g, c, *st); });
+    wave6::bind_route(g, "user32.dll", "RemovePropA", 2, [&g](Cpu& c) -> uint32_t { return wave6::remove_prop_a(g, c); });
     wave6::bind_route(g, "user32.dll", "SendMessageTimeoutA", 7, [&g](Cpu& c) -> uint32_t { return wave6::send_message_timeout_a(g, c); });
     wave6::bind_route(g, "user32.dll", "SetClassLongA", 3, [&g](Cpu&) -> uint32_t { return wave6::not_implemented(g); });
     wave6::bind_route(g, "user32.dll", "SetKeyboardState", 1, [&g](Cpu&) -> uint32_t { return wave6::not_implemented(g); });
@@ -1029,7 +1025,7 @@ inline void register_wave6_routes(Guest& g) {
     wave6::bind_route(g, "imm32.dll", "ImmSetConversionStatus", 3, [&g](Cpu&) -> uint32_t { return wave6::bad_handle(g); });
     wave6::bind_route(g, "imm32.dll", "ImmSetOpenStatus", 2, [&g](Cpu&) -> uint32_t { return wave6::bad_handle(g); });
 
-    // ws2_32.dll (2 names, plus ordinals #55 and #56)
+    // ws2_32.dll (4 routes, with ordinals #55 and #56 bound to two of them)
     wave6::bind_route(g, "ws2_32.dll", "WSAConnect", 7, [&g](Cpu& c) -> uint32_t { return wave6::wsa_connect(g, c); });
     wave6::bind_route(g, "ws2_32.dll", "WSASocketA", 6, [&g](Cpu& c) -> uint32_t { return wave6::wsa_socket_a(g, c); });
     wave6::bind_route(g, "ws2_32.dll", "getservbyname", 2, [&g](Cpu& c) -> uint32_t { return wave6::getservbyname(g, c); });
@@ -1037,7 +1033,7 @@ inline void register_wave6_routes(Guest& g) {
     wave6::bind_route(g, "ws2_32.dll", "getservbyport", 2, [&g](Cpu&) -> uint32_t { return wave6::getservbyport(g); });
     wave6::bind_ordinal(g, "ws2_32.dll", 56, "getservbyport");
 
-    // wsock32.dll (1 name, plus ordinals #103 and #108)
+    // wsock32.dll (3 routes, with ordinals #103 and #108 bound to two of them)
     wave6::bind_route(g, "wsock32.dll", "WSACancelBlockingCall", 0, [&g](Cpu&) -> uint32_t { return wave6::wsa_cancel_blocking_call(g); });
     wave6::bind_route(g, "wsock32.dll", "WSAAsyncGetHostByName", 5, [&g](Cpu&) -> uint32_t { return wave6::wsa_async_get_host_by_name(g); });
     wave6::bind_ordinal(g, "wsock32.dll", 103, "WSAAsyncGetHostByName");

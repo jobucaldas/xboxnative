@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the Sweep #6 routes (x86_wave6_routes.h). The 114 names and 4 ordinal entries must be bound by
+// Offline contract test for the Sweep #6 routes (x86_wave6_routes.h). The 118 route names and 4 ordinal entries must be bound by
 // Guest::register_all() plus register_wave6_routes() with their stdcall slot counts, and a second call must change nothing.
 // A route bound earlier is kept. Each route then runs with a sentinel just past its arguments and is checked against its
 // result, its last error, the state it keeps, or the bound route it forwards to.
@@ -59,12 +59,13 @@ static const Expected expected[] = {
     {"iphlpapi.dll", "FreeMibTable", 1}, {"iphlpapi.dll", "GetUnicastIpAddressTable", 2},
     {"shlwapi.dll", "PathIsDirectoryW", 1}, {"faultrep.dll", "ReportFault", 2}, {"d3d8.dll", "Direct3DCreate8", 1},
 };
-static_assert(sizeof expected / sizeof expected[0] == 118, "114 names plus the two ordinal-only wsock32 names and two ws2_32 names");
+static_assert(sizeof expected / sizeof expected[0] == 118, "118 route names: the 114 listed exports plus the 4 names behind the ordinal entries");
 
 // Guest addresses: the stack sits at kStack and grows down, and every buffer comes from the guest heap.
 constexpr uint32_t kStack = 0x2f000;
 constexpr uint32_t kSentinel = 0xdeadbeefu;
 constexpr uint32_t kUnmapped = 0x40000000u, kWrapped = 0xfffffff0u;
+constexpr uint32_t kErrNotEnoughMemory = 8u;
 constexpr uint32_t kErrInvalidHandle = 6u, kErrInvalidParameter = 87u, kErrNoAccess = 998u, kErrNotImplemented = 120u;
 constexpr uint32_t kErrInvalidWindow = 1400u, kErrNotLocked = 158u, kErrInvalidAddress = 487u, kErrClassNotFound = 1411u;
 constexpr uint32_t kErrNoMoreItems = 259u, kNteBadKey = 0x80090003u, kNteBadUid = 0x80090001u, kNteBadHash = 0x80090002u;
@@ -170,7 +171,9 @@ static void check_behavior() {
     CHECK(invoke(r, kUser, "CharLowerA", {kWrapped}).err == kErrNoAccess);
     const Outcome forwarded = invoke(r, kUser, "DefMDIChildProcA", {1u, 0x42u, 3u, 4u});
     CHECK(forwarded.ret == 0x49u);  // the message, wParam and lParam reached DefWindowProcA
-    CHECK(invoke(r, kUser, "DrawTextExA", {1u, 2u, 3u, 4u, 0x20u, 6u}).ret == 0x20u);
+    CHECK(invoke(r, kUser, "DrawTextExA", {1u, 2u, 3u, 4u, 0x20u, 0u}).ret == 0x20u);  // no DRAWTEXTPARAMS: forwarded
+    const Outcome with_params = invoke(r, kUser, "DrawTextExA", {1u, 2u, 3u, 4u, 0x20u, 6u});
+    CHECK(with_params.ret == 0u && with_params.err == kErrNotImplemented);  // a DRAWTEXTPARAMS block is refused
     const uint32_t rect = buf(r, 16);
     CHECK(invoke(r, kUser, "DrawFocusRect", {1u, rect}).err == kErrInvalidHandle);
     CHECK(invoke(r, kUser, "DrawFocusRect", {1u, kUnmapped}).err == kErrNoAccess);
@@ -187,12 +190,13 @@ static void check_behavior() {
     CHECK(invoke(r, kUser, "GetProcessWindowStation", {}).err == kErrNotImplemented);
     CHECK(invoke(r, kUser, "GetUserObjectInformationW", {1u, 0u, 0u, 0u, 0u}).err == kErrInvalidHandle);
 
-    // Window properties: the store is empty, since SetPropA is not bound, and a window of 0 is refused.
+    // Window properties: GetPropA and RemovePropA forward to the wide routes, which this rig does not bind. The round trip
+    // with SetPropW is checked in check_prop_round_trip.
     const uint32_t key = text(r, "Name");
-    CHECK(invoke(r, kUser, "GetPropA", {5u, key}).ret == 0u);
-    CHECK(invoke(r, kUser, "GetPropA", {0u, key}).err == kErrInvalidWindow);
-    CHECK(invoke(r, kUser, "RemovePropA", {5u, key}).ret == 0u);
+    CHECK(invoke(r, kUser, "GetPropA", {5u, key}).err == kErrNotImplemented);
+    CHECK(invoke(r, kUser, "RemovePropA", {5u, key}).err == kErrNotImplemented);
     CHECK(invoke(r, kUser, "GetPropA", {5u, 0u}).err == kErrInvalidParameter);
+    CHECK(invoke(r, kUser, "GetPropA", {5u, 5u}).err == kErrInvalidParameter);  // an integer atom is refused
 
     // Scroll bars: a position is clamped to the range 0 to 100, and the range is the default.
     CHECK(invoke(r, kUser, "SetScrollPos", {5u, 1u, 150u, 1u}).ret == 0u);
@@ -379,6 +383,8 @@ static void check_behavior() {
     // ws2_32.dll and wsock32.dll: connect and socket forward, the services and async lookups have no data.
     CHECK(invoke(r, kWs2, "WSAConnect", {0x10u, 0x20u, 16u, 1u, 0u, 0u, 0u}).err == kWsaEopNotSupp);
     CHECK(invoke(r, kWs2, "WSAConnect", {0x10u, 0x20u, 16u, 0u, 0u, 0u, 0u}).ret == 0x20u);
+    CHECK(invoke(r, kWs2, "WSAConnect", {0x10u, 0x20u, 16u, 0u, 0u, 1u, 0u}).err == kWsaEopNotSupp);  // lpSQOS refused
+    CHECK(invoke(r, kWs2, "WSAConnect", {0x10u, 0x20u, 16u, 0u, 0u, 0u, 1u}).err == kWsaEopNotSupp);  // lpGQOS refused
     CHECK(invoke(r, kWs2, "WSASocketA", {2u, 1u, 6u, 0u, 1u, 0u}).err == kWsaEinval);
     CHECK(invoke(r, kWs2, "WSASocketA", {2u, 1u, 6u, 0u, 0u, 2u}).err == kWsaEinval);
     CHECK(invoke(r, kWs2, "WSASocketA", {2u, 1u, 6u, 0u, 0u, 1u}).ret == 9u);
@@ -470,10 +476,64 @@ static void check_skip_bound() {
     CHECK(it != pre.reg.map.end() && it->second.fn(pre.cpu) == 0x5au);
 }
 
+// SetPropW stores a property under a window token. GetPropA and RemovePropA read and remove it under the same token.
+static void check_prop_round_trip() {
+    Rig r;
+    r.guest.register_all();
+    register_wave6_routes(r.guest);
+    r.host.window_handles[0x10000u] = 0x1234u;  // a window the guest has created
+    const uint32_t wide = buf(r, 8);
+    const char16_t tag[] = u"Tag";
+    for (uint32_t i = 0; i < 3; ++i) r.mem.w(wide + 2u * i, tag[i], 2);
+    CHECK(invoke(r, kUser, "SetPropW", {0x10000u, wide, 0xABCDu}).ret == 1u);
+    const uint32_t ansi = text(r, "Tag");
+    CHECK(invoke(r, kUser, "GetPropA", {0x10000u, ansi}).ret == 0xABCDu);
+    CHECK(invoke(r, kUser, "GetPropW", {0x10000u, wide}).ret == 0xABCDu);
+    CHECK(invoke(r, kUser, "GetPropA", {0x20000u, ansi}).ret == 0u);  // another window does not see it
+    CHECK(invoke(r, kUser, "RemovePropA", {0x10000u, ansi}).ret == 0xABCDu);
+    CHECK(invoke(r, kUser, "GetPropA", {0x10000u, ansi}).ret == 0u);
+    CHECK(invoke(r, kUser, "GetPropW", {0x10000u, wide}).ret == 0u);
+    CHECK(invoke(r, kUser, "GetPropA", {0x10000u, 5u}).err == kErrInvalidParameter);
+    CHECK(invoke(r, kUser, "GetPropA", {0x10000u, kUnmapped}).err == kErrNoAccess);
+}
+
+// Each kind of state stops at 4096 entries. A new entry past that fails with ERROR_NOT_ENOUGH_MEMORY, and an entry that
+// already exists still works.
+static void check_caps() {
+    Rig r;
+    register_wave6_routes(r.guest);
+    const uint32_t lp = buf(r, 8);
+    r.mem.w(lp, 0x300u, 2);
+    r.mem.w(lp + 2, 1u, 2);
+    r.mem.w32(lp + 4, 0u);
+    for (uint32_t i = 0; i < 4096u; ++i) CHECK(invoke(r, kGdi, "CreatePalette", {lp}).ret != 0u);
+    const Outcome palette_full = invoke(r, kGdi, "CreatePalette", {lp});
+    CHECK(palette_full.ret == 0u && palette_full.err == kErrNotEnoughMemory);
+
+    const uint32_t accel = buf(r, 6);
+    for (uint32_t i = 0; i < 4096u; ++i) CHECK(invoke(r, kUser, "CreateAcceleratorTableW", {accel, 1u}).ret != 0u);
+    const Outcome accel_full = invoke(r, kUser, "CreateAcceleratorTableW", {accel, 1u});
+    CHECK(accel_full.ret == 0u && accel_full.err == kErrNotEnoughMemory);
+
+    for (uint32_t i = 1; i <= 4096u; ++i) CHECK(invoke(r, kUser, "SetScrollPos", {i, 1u, 7u, 1u}).err == 0u);
+    const Outcome scroll_full = invoke(r, kUser, "SetScrollPos", {5000u, 1u, 7u, 1u});
+    CHECK(scroll_full.ret == 0u && scroll_full.err == kErrNotEnoughMemory);
+    CHECK(invoke(r, kUser, "SetScrollPos", {7u, 1u, 9u, 1u}).ret == 7u);  // an existing bar still updates
+    CHECK(invoke(r, kUser, "GetScrollPos", {7u, 1u}).ret == 9u);
+
+    for (uint32_t i = 1; i <= 4096u; ++i) CHECK(invoke(r, kUser, "SetClipboardViewer", {i}).err == 0u);
+    const Outcome chain_full = invoke(r, kUser, "SetClipboardViewer", {5000u});
+    CHECK(chain_full.ret == 0u && chain_full.err == kErrNotEnoughMemory);
+    const Outcome known_viewer = invoke(r, kUser, "SetClipboardViewer", {1u});  // already in the chain: no new entry
+    CHECK(known_viewer.ret == 4096u && known_viewer.err == 0u);
+}
+
 int main() {
     check_registration();
     check_skip_bound();
     check_behavior();
+    check_prop_round_trip();
+    check_caps();
     std::printf("x86-wave6-routes: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
