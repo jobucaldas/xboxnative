@@ -693,6 +693,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-coop-wait.sh
       - name: "x86 wave 11b runtime fixes (disk WriteFile, =C: env, worker waits, process snapshot, DBT data pages)"
         run: bash src/xbox-test/app/tests/x86-wave11b-runtime.sh
+      - name: "x86 wave 12 runtime fixes (worker idle waits, legacy MMX, wide process enumeration, D3D9 trace sinks)"
+        run: bash src/xbox-test/app/tests/x86-wave12-runtime-mmx.sh
       - name: "x86 Win32 extension route contracts"
         run: bash src/xbox-test/app/tests/x86-wave5-routes.sh
       - name: "x86 msvcrt secondary extension route contracts"

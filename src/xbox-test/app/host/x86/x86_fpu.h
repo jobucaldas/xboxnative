@@ -119,6 +119,17 @@ struct Fpu {
         sw |= 0x4000;                            // C3: equal
     }
     uint16_t status() const { return uint16_t((sw & ~uint16_t(0x3800)) | (uint16_t(top) << 11)); }
+    // MMX: MM0..MM7 alias the low 64 bits of the physical registers st[0..7] (not of ST(i)). Every MMX
+    // instruction sets TOP to 0 and marks every register valid; a write also sets the sign/exponent to ones.
+    void mmx_enter() { top = 0; for (bool& e : empty) e = false; }
+    uint64_t mm_get(int i) const { uint64_t v; std::memcpy(&v, st[i & 7], 8); return v; }
+    void mm_set(int i, uint64_t v) {
+        mmx_enter();
+        std::memcpy(st[i & 7], &v, 8);
+        st[i & 7][8] = st[i & 7][9] = 0xFF;
+    }
+    // EMMS marks every register empty so x87 code can run again; TOP is left as it is.
+    void emms() { for (bool& e : empty) e = true; }
 };
 
 // SSE registers. Exact on every host: the bytes are the register.

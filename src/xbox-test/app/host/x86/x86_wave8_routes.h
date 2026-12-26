@@ -266,7 +266,8 @@ inline uint32_t convert_sddl_a(Guest& g, Cpu& c) {
 
 // ---- kernel32.dll ----
 
-// CreateToolhelp32Snapshot always fails, so no snapshot handle exists and every handle is invalid here.
+// CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) returns a self-process snapshot (wave 4 enumerates it). No module
+// snapshot exists, so Module32First/Next find no handle and every handle is invalid here.
 inline uint32_t toolhelp_module(Guest& g) { return bad_handle(g); }
 
 // VerLanguageNameA names 0x0409 only. Other languages are not modeled.

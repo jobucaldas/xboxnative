@@ -27,6 +27,12 @@ inline bool d3d9_trace_admit(uint32_t& emitted) {
     ++emitted;
     return true;
 }
+// A capped trace line goes to route_trace when it is bound, else to the guest diagnostics while they are on. The cap is
+// spent only when a sink takes the line, and `line` formats it only then.
+template<class Line> inline void d3d9_trace(Cpu& c, const std::function<void(const std::string&)>& route_trace, uint32_t& emitted, Line line) {
+    if (route_trace) { if (d3d9_trace_admit(emitted)) route_trace(line()); }
+    else if (c.diag_enabled() && d3d9_trace_admit(emitted)) c.diag(line());
+}
 inline std::string d3d9_mode_count_trace(uint32_t adapter, uint32_t format, uint32_t modes) {
     char line[128];
     snprintf(line, sizeof line, "D3D9 GetAdapterModeCount adapter=%u fmt=%u -> %u", adapter, format, modes);
@@ -215,14 +221,14 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     method("IDirect3D9",5,4,[d3d9](Proxy& p,Cpu& c)->uint32_t { D3DADAPTER_IDENTIFIER9 x{}; HRESULT hr=d3d9(p)->GetAdapterIdentifier(c.arg(1),c.arg(2),&x); if(SUCCEEDED(hr)){uint32_t a=c.arg(3);c.mem.write_bytes(a,&x,sizeof(x));}return uint32_t(hr);});
     method("IDirect3D9Ex",5,4,[d3d9](Proxy& p,Cpu& c)->uint32_t { D3DADAPTER_IDENTIFIER9 x{};HRESULT hr=d3d9(p)->GetAdapterIdentifier(c.arg(1),c.arg(2),&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(3),&x,sizeof(x));return uint32_t(hr);});
     auto mode_traces=std::make_shared<uint32_t>(0u),check_traces=std::make_shared<uint32_t>(0u);
-    method("IDirect3D9",6,3,[d3d9,&h,mode_traces](Proxy& p,Cpu& c)->uint32_t{UINT n=d3d9(p)->GetAdapterModeCount(c.arg(1),D3DFORMAT(c.arg(2)));if(h.route_trace&&d3d9_trace_admit(*mode_traces))h.route_trace(d3d9_mode_count_trace(c.arg(1),c.arg(2),n));return n;});
-    method("IDirect3D9Ex",6,3,[d3d9,&h,mode_traces](Proxy& p,Cpu& c)->uint32_t{UINT n=d3d9(p)->GetAdapterModeCount(c.arg(1),D3DFORMAT(c.arg(2)));if(h.route_trace&&d3d9_trace_admit(*mode_traces))h.route_trace(d3d9_mode_count_trace(c.arg(1),c.arg(2),n));return n;});
+    method("IDirect3D9",6,3,[d3d9,&h,mode_traces](Proxy& p,Cpu& c)->uint32_t{UINT n=d3d9(p)->GetAdapterModeCount(c.arg(1),D3DFORMAT(c.arg(2)));d3d9_trace(c,h.route_trace,*mode_traces,[&]{return d3d9_mode_count_trace(c.arg(1),c.arg(2),n);});return n;});
+    method("IDirect3D9Ex",6,3,[d3d9,&h,mode_traces](Proxy& p,Cpu& c)->uint32_t{UINT n=d3d9(p)->GetAdapterModeCount(c.arg(1),D3DFORMAT(c.arg(2)));d3d9_trace(c,h.route_trace,*mode_traces,[&]{return d3d9_mode_count_trace(c.arg(1),c.arg(2),n);});return n;});
     method("IDirect3D9",7,5,[d3d9](Proxy& p,Cpu& c)->uint32_t { D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->EnumAdapterModes(c.arg(1),D3DFORMAT(c.arg(2)),c.arg(3),&m);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(4),&m,sizeof(m));return uint32_t(hr);});
     method("IDirect3D9Ex",7,5,[d3d9](Proxy& p,Cpu& c)->uint32_t { D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->EnumAdapterModes(c.arg(1),D3DFORMAT(c.arg(2)),c.arg(3),&m);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(4),&m,sizeof(m));return uint32_t(hr);});
     method("IDirect3D9",8,3,[d3d9](Proxy& p,Cpu& c)->uint32_t {D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->GetAdapterDisplayMode(c.arg(1),&m);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(2),&m,sizeof(m));return uint32_t(hr);});
     method("IDirect3D9Ex",8,3,[d3d9](Proxy& p,Cpu& c)->uint32_t {D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->GetAdapterDisplayMode(c.arg(1),&m);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(2),&m,sizeof(m));return uint32_t(hr);});
-    method("IDirect3D9",9,6,[d3d9,&h,check_traces](Proxy& p,Cpu& c)->uint32_t{uint32_t hr=uint32_t(d3d9(p)->CheckDeviceType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),c.arg(5)));if(h.route_trace&&d3d9_trace_admit(*check_traces))h.route_trace(d3d9_check_device_type_trace(c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),hr));return hr;});
-    method("IDirect3D9Ex",9,6,[d3d9,&h,check_traces](Proxy& p,Cpu& c)->uint32_t{uint32_t hr=uint32_t(d3d9(p)->CheckDeviceType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),c.arg(5)));if(h.route_trace&&d3d9_trace_admit(*check_traces))h.route_trace(d3d9_check_device_type_trace(c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),hr));return hr;});
+    method("IDirect3D9",9,6,[d3d9,&h,check_traces](Proxy& p,Cpu& c)->uint32_t{uint32_t hr=uint32_t(d3d9(p)->CheckDeviceType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),c.arg(5)));d3d9_trace(c,h.route_trace,*check_traces,[&]{return d3d9_check_device_type_trace(c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),hr);});return hr;});
+    method("IDirect3D9Ex",9,6,[d3d9,&h,check_traces](Proxy& p,Cpu& c)->uint32_t{uint32_t hr=uint32_t(d3d9(p)->CheckDeviceType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),c.arg(5)));d3d9_trace(c,h.route_trace,*check_traces,[&]{return d3d9_check_device_type_trace(c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),hr);});return hr;});
     method("IDirect3D9",10,7,[d3d9,&h](Proxy& p,Cpu& c){if(h.route_trace)h.route_trace("D3D9 CheckDeviceFormat");return uint32_t(d3d9(p)->CheckDeviceFormat(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),c.arg(4),D3DRESOURCETYPE(c.arg(5)),D3DFORMAT(c.arg(6))));});
     method("IDirect3D9Ex",10,7,[d3d9](Proxy& p,Cpu& c){return uint32_t(d3d9(p)->CheckDeviceFormat(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),c.arg(4),D3DRESOURCETYPE(c.arg(5)),D3DFORMAT(c.arg(6))));});
     auto check_multisample=[&](const char* iface){method(iface,11,7,[d3d9](Proxy& p,Cpu& c)->uint32_t {DWORD quality=0;HRESULT hr=d3d9(p)->CheckDeviceMultiSampleType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),c.arg(4),D3DMULTISAMPLE_TYPE(c.arg(5)),c.arg(6)?&quality:nullptr);if(SUCCEEDED(hr)&&c.arg(6))c.mem.w32(c.arg(6),quality);return uint32_t(hr);});method(iface,12,6,[d3d9](Proxy& p,Cpu& c){return uint32_t(d3d9(p)->CheckDepthStencilMatch(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),D3DFORMAT(c.arg(5))));});};

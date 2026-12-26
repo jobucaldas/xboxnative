@@ -177,6 +177,7 @@ static void test_worker_waits() {
         EXPECT(r.call("kernel32.dll", "WaitForMultipleObjects", {2, 0x3000, 1, 30000}) == 258u, "worker WaitForMultipleObjects all");
         EXPECT(ms_since(t) < 100, "worker guest waits took %lld ms", (long long)ms_since(t));
         // queue_wait: a finite wait times out at once, an infinite one parks the body.
+        r.g.worker_idle_waits = 0;  // the three waits above are one timeout streak; a fourth would park the body
         t = clock::now();
         EXPECT(!r.g.queue_wait(r.cpu, r.g.condition_queues, 7, 30000, "SleepConditionVariable", nullptr), "worker queue_wait finite");
         EXPECT(ms_since(t) < 100 && r.g.condition_queues[7].waiters == 0, "worker queue_wait took %lld ms", (long long)ms_since(t));
@@ -207,6 +208,7 @@ static void test_worker_waits() {
         EXPECT(r.call("kernel32.dll", "WaitForSingleObject", {ev, 30000}) == 258u && timeouts.back() == Host::WORKER_PARK_SLICE_MS, "worker native single wait capped");
         EXPECT(r.call("kernel32.dll", "WaitForMultipleObjects", {1, 0x3000, 0, 30000}) == 258u && timeouts.back() == Host::WORKER_PARK_SLICE_MS, "worker native any wait capped");
         EXPECT(r.call("kernel32.dll", "WaitForMultipleObjects", {1, 0x3000, 1, 30000}) == 258u && timeouts.back() == Host::WORKER_PARK_SLICE_MS, "worker native all wait capped");
+        r.g.worker_idle_waits = 0;  // the three waits above are one timeout streak; a fourth would park the body
         EXPECT(r.call("kernel32.dll", "WaitForSingleObject", {ev, 5}) == 258u && timeouts.back() == 5, "a short worker wait keeps its timeout");
         EXPECT(ms_since(t) < 100, "worker native waits took %lld ms", (long long)ms_since(t));
         r.g.in_thread_body = false;

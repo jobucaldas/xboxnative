@@ -1265,6 +1265,12 @@ struct Cpu {
             }
             return; }
         case 0x2A: {  // cvtsi2ss/cvtsi2sd
+            if (!p66 && !rep) {  // cvtpi2ps xmm, mm/m64: two int32 -> the low two floats, upper two untouched
+                Rm r = modrm(); uint64_t q = mm_src(r); uint32_t old = sse_host_begin();
+                float f0 = _mm_cvtss_f32(_mm_cvtsi32_ss(_mm_setzero_ps(), int32_t(uint32_t(q))));
+                float f1 = _mm_cvtss_f32(_mm_cvtsi32_ss(_mm_setzero_ps(), int32_t(uint32_t(q >> 32))));
+                sse_host_end(old); xmm.r[modrm_reg][0] = f32b(f0); xmm.r[modrm_reg][1] = f32b(f1); fpu.mmx_enter(); return;
+            }
             Rm r = modrm(); int32_t iv = n == 2 ? int16_t(rd(r, 2)) : int32_t(rd(r, 4));
             uint32_t old = sse_host_begin();
             if (rep == 0xF3) {
@@ -1276,6 +1282,14 @@ struct Cpu {
             } else { sse_host_end(old); unsupported("cvtpi2ps (MMX)"); }
             sse_host_end(old); return; }
         case 0x2C: case 0x2D: {  // cvttss2si/cvtss2si and the sd forms
+            if (!p66 && !rep) {  // cvttps2pi/cvtps2pi mm, xmm/m64: the low two floats -> two int32
+                Rm r = modrm(); uint64_t q = sse_rd64(r); uint32_t old = sse_host_begin(); int32_t v[2];
+                for (int i = 0; i < 2; ++i) {
+                    __m128 f = _mm_castsi128_ps(_mm_cvtsi32_si128(int32_t(uint32_t(q >> (32 * i)))));
+                    v[i] = op == 0x2C ? _mm_cvttss_si32(f) : _mm_cvtss_si32(f);
+                }
+                sse_host_end(old); fpu.mm_set(modrm_reg, uint64_t(uint32_t(v[0])) | uint64_t(uint32_t(v[1])) << 32); return;
+            }
             Rm r = modrm(); bool trunc = op == 0x2C; uint32_t old = sse_host_begin();
             int32_t iv;
             if (rep == 0xF2) { __m128d d = _mm_castsi128_pd(_mm_cvtsi64_si128(int64_t(sse_rd64(r)))); iv = trunc ? _mm_cvttsd_si32(d) : _mm_cvtsd_si32(d); }
@@ -1285,7 +1299,10 @@ struct Cpu {
             else setreg(modrm_reg, 4, uint32_t(iv));
             return; }
         case 0x6E: {  // movd/movq xmm, r/m (66 prefix; F3 0F 7E is the movq load)
-            if (!p66) unsupported("movd (MMX)");
+            if (!p66) {  // movd mm, r/m32: the upper 32 bits of the 64-bit register are zeroed
+                if (rep) unsupported("movd (MMX) with a repeat prefix");
+                Rm r = modrm(); fpu.mm_set(modrm_reg, rd(r, 4)); return;
+            }
             // A load into an XMM register zeroes the rest of it (Intel: the
             // destination is the full 128 bits, not a partial write).
             Rm r = modrm();
@@ -1293,11 +1310,26 @@ struct Cpu {
             sse_write_reg(modrm_reg, v); return; }
         case 0x7E: {  // movd/movq r/m, xmm (66) or movq xmm, xmm/m64 (F3)
             Rm r = modrm();
+            if (!p66 && !rep) {  // movd r/m32, mm
+                uint32_t v = uint32_t(fpu.mm_get(modrm_reg));
+                if (r.isreg) setreg(r.regno, 4, v); else mem.w32(r.ea + seg, v);
+                fpu.mmx_enter(); return;
+            }
             if (rep == 0xF3) { uint32_t v[4] = {0, 0, 0, 0}; uint64_t q = sse_rd64(r); v[0] = uint32_t(q); v[1] = uint32_t(q >> 32); sse_write_reg(modrm_reg, v); return; }
             // 66 0F 7E with a register operand is a GP destination (movd r32, xmm).
             if (r.isreg) { setreg(r.regno, 4, xmm.u32(modrm_reg)); return; }
             mem.w32(r.ea + seg, xmm.u32(modrm_reg)); return; }
-        case 0xD6: { Rm r = modrm(); if (r.isreg) unsupported("movq2dq reg"); mem.w64(r.ea + seg, xmm.u64(modrm_reg)); return; }
+        case 0xD6: {
+            if (!p66 && rep == 0xF3) {  // movq2dq xmm, mm: the upper 64 bits of the xmm register are zeroed
+                Rm r = modrm(); if (!r.isreg) unsupported("movq2dq memory operand");
+                uint64_t q = fpu.mm_get(r.regno); uint32_t v[4] = {uint32_t(q), uint32_t(q >> 32), 0, 0};
+                sse_write_reg(modrm_reg, v); fpu.mmx_enter(); return;
+            }
+            if (!p66 && rep == 0xF2) {  // movdq2q mm, xmm: the low 64 bits
+                Rm r = modrm(); if (!r.isreg) unsupported("movdq2q memory operand");
+                fpu.mm_set(modrm_reg, xmm.u64(r.regno)); return;
+            }
+            Rm r = modrm(); if (r.isreg) unsupported("movq2dq reg"); mem.w64(r.ea + seg, xmm.u64(modrm_reg)); return; }
         case 0x50: {  // movmskps/movmskpd: the source is the r/m XMM, the destination a GPR
             Rm r = modrm();
             if (!r.isreg) unsupported("movmskps memory operand");
@@ -1345,8 +1377,20 @@ struct Cpu {
         case 0xD8: case 0xD9: case 0xDA: case 0xDB: case 0xDC: case 0xDD: case 0xDE: case 0xDF: case 0xE0: case 0xE8: case 0xE9: case 0xEA:
         case 0xEC: case 0xED: case 0xEE:
         case 0xF8: case 0xF9: case 0xFA: case 0xFB: case 0xFC: case 0xFD: case 0xFE:
+            if (!p66 && !rep) { mmx_int(op); return; }  // no prefix: the 64-bit MMX form, never the 128-bit one
             sse_int(op); return;
+        case 0xE3: case 0xE4: case 0xE5:  // pavgw / pmulhuw / pmulhw: only the MMX forms are modeled
+            if (!p66 && !rep) { mmx_int(op); return; }
+            unsupported("0f e3/e4/e5 (SSE2 form)");
+        case 0x77:  // emms
+            if (p66 || rep) unsupported("0f 77 with a prefix");
+            fpu.emms(); return;
         case 0x70: {  // pshufd (66) / pshuflw (F2) / pshufhw (F3), imm8 selects lanes
+            if (!p66 && !rep) {  // pshufw mm, mm/m64, imm8
+                Rm r = modrm(); uint8_t imm = fetch(); uint64_t q = mm_src(r), out = 0;
+                for (int i = 0; i < 4; ++i) out |= ((q >> (16 * ((imm >> (2 * i)) & 3))) & 0xffff) << (16 * i);
+                fpu.mm_set(modrm_reg, out); return;
+            }
             Rm r = modrm(); uint8_t imm = fetch(); uint32_t a[4]; sse_read(r, a);
             uint32_t out[4];
             if (p66) { for (int i = 0; i < 4; ++i) out[i] = a[(imm >> (2 * i)) & 3]; }
@@ -1358,7 +1402,15 @@ struct Cpu {
             } else unsupported("0f 70 (MMX pshufw)");
             sse_write_reg(modrm_reg, out); return; }
         case 0x71: case 0x72: case 0x73: {  // packed shifts by imm8: /2 sr, /4 sar, /6 sl, 73 /3 psrldq /7 pslldq
-            if (!p66) unsupported("0f 71/72/73 (MMX)");
+            if (!p66) {  // psrl/psra/psll mm, imm8 (register only; no psrldq/pslldq form)
+                if (rep) unsupported("0f 71/72/73 with a repeat prefix");
+                Rm r = modrm(); unsigned sop = modrm_reg; uint8_t cnt = fetch();
+                if (!r.isreg) unsupported("0f 71/72/73 memory destination");
+                unsigned base = op == 0x71 ? 0xD1 : op == 0x72 ? 0xD2 : 0xD3;  // the srl form of this lane width
+                if (!(sop == 2 || sop == 6 || (sop == 4 && op != 0x73))) unsupported("invalid opcode form (mmx shift /n)");
+                uint8_t sel = sop == 2 ? uint8_t(base) : sop == 4 ? uint8_t(base + 0x10) : uint8_t(base + 0x20);  // D1-D3, E1-E2, F1-F3
+                fpu.mm_set(r.regno, mmx_op(sel, fpu.mm_get(r.regno), cnt)); return;
+            }
             // Here the reg field is the /n shift selector; the XMM operand is r/m
             // and must be a register (mod=11): the imm8 forms have no memory
             // destination (verified #UD on real hardware; the memory-count form
@@ -1380,14 +1432,21 @@ struct Cpu {
                     // fpu tsc cmov clflush mmx fxsr sse sse2
             default: reg[EAX] = reg[EBX] = reg[ECX] = reg[EDX] = 0; return; } }
         case 0xC4: {  // pinsrw xmm, r32/m16, imm8 (66 form): replaces one 16-bit lane
-            if (!p66) unsupported("0f c4 (MMX pinsrw)");
+            if (!p66 && rep) unsupported("0f c4 with a repeat prefix");
             Rm r = modrm(); uint8_t imm = fetch();
             uint16_t lane = r.isreg ? uint16_t(reg[r.regno]) : uint16_t(mem.r(r.ea + seg, 2));
+            if (!p66) {  // pinsrw mm, r32/m16, imm8
+                unsigned sh = 16 * (imm & 3); uint64_t q = fpu.mm_get(modrm_reg);
+                fpu.mm_set(modrm_reg, (q & ~(uint64_t(0xffff) << sh)) | uint64_t(lane) << sh); return;
+            }
             uint16_t w[8]; memcpy(w, xmm.r[modrm_reg], 16); w[imm & 7] = lane; memcpy(xmm.r[modrm_reg], w, 16); return; }
         case 0xC5: {  // pextrw r32, xmm, imm8 (66 form): zero-extended lane, source must be a register
-            if (!p66) unsupported("0f c5 (MMX pextrw)");
+            if (!p66 && rep) unsupported("0f c5 with a repeat prefix");
             Rm r = modrm(); uint8_t imm = fetch();
             if (!r.isreg) throw Fault(FaultKind::InvalidOpcode, start, 0, "pextrw with a memory source");
+            if (!p66) {  // pextrw r32, mm, imm8
+                setreg(modrm_reg, 4, uint32_t((fpu.mm_get(r.regno) >> (16 * (imm & 3))) & 0xffff)); fpu.mmx_enter(); return;
+            }
             uint16_t w[8]; memcpy(w, xmm.r[r.regno], 16); setreg(modrm_reg, 4, w[imm & 7]); return; }
         case 0xC3: {  // movnti: 0F C3 r/m32 — a dword store in 32-bit mode; the
                       // m64 form needs REX.W (unreachable here). The 66 prefix has
@@ -1446,6 +1505,93 @@ struct Cpu {
         szp(out, n); setf(AF, 0);
         setf(OF, ((out ^ uint32_t(dst)) >> (bits - 1)) & 1);  // a sign change (defined for count 1)
         wr(r, n, out);
+    }
+    // ---- MMX (0F xx with no 66/F2/F3 prefix) ----
+    // MM0..MM7 alias the low 64 bits of the physical x87 registers (Fpu::mm_get/mm_set). The 64-bit
+    // operations run on the low half of an XMM temporary, which gives the same per-lane result.
+    uint64_t mm_src(const Rm& r) const { return r.isreg ? fpu.mm_get(r.regno) : mem.r64(r.ea + seg); }
+    // dst op src for the lane-wise integer group; `a` is the destination, `b` the source or shift count.
+    uint64_t mmx_op(uint8_t op, uint64_t a, uint64_t b) {
+        const __m128i x = _mm_cvtsi64_si128(int64_t(a)), y = _mm_cvtsi64_si128(int64_t(b));
+        const __m128i xy = _mm_unpacklo_epi64(x, y);  // pack*: dst lanes then src lanes in the low 64 bits of the result
+        __m128i z;
+        switch (op) {
+        case 0x60: z = _mm_unpacklo_epi8(x, y); break;
+        case 0x61: z = _mm_unpacklo_epi16(x, y); break;
+        case 0x62: z = _mm_unpacklo_epi32(x, y); break;
+        case 0x68: z = _mm_srli_si128(_mm_unpacklo_epi8(x, y), 8); break;   // the high halves interleave into bytes 8..15
+        case 0x69: z = _mm_srli_si128(_mm_unpacklo_epi16(x, y), 8); break;
+        case 0x6A: z = _mm_srli_si128(_mm_unpacklo_epi32(x, y), 8); break;
+        case 0x63: z = _mm_packs_epi16(xy, xy); break;
+        case 0x67: z = _mm_packus_epi16(xy, xy); break;
+        case 0x6B: z = _mm_packs_epi32(xy, xy); break;
+        case 0x64: z = _mm_cmpgt_epi8(x, y); break;
+        case 0x65: z = _mm_cmpgt_epi16(x, y); break;
+        case 0x66: z = _mm_cmpgt_epi32(x, y); break;
+        case 0x74: z = _mm_cmpeq_epi8(x, y); break;
+        case 0x75: z = _mm_cmpeq_epi16(x, y); break;
+        case 0x76: z = _mm_cmpeq_epi32(x, y); break;
+        case 0xDB: z = _mm_and_si128(x, y); break;
+        case 0xDF: z = _mm_andnot_si128(x, y); break;
+        case 0xEB: z = _mm_or_si128(x, y); break;
+        case 0xEF: z = _mm_xor_si128(x, y); break;
+        case 0xFC: z = _mm_add_epi8(x, y); break;
+        case 0xFD: z = _mm_add_epi16(x, y); break;
+        case 0xFE: z = _mm_add_epi32(x, y); break;
+        case 0xD4: z = _mm_add_epi64(x, y); break;
+        case 0xF8: z = _mm_sub_epi8(x, y); break;
+        case 0xF9: z = _mm_sub_epi16(x, y); break;
+        case 0xFA: z = _mm_sub_epi32(x, y); break;
+        case 0xFB: z = _mm_sub_epi64(x, y); break;
+        case 0xDC: z = _mm_adds_epu8(x, y); break;
+        case 0xDD: z = _mm_adds_epu16(x, y); break;
+        case 0xD8: z = _mm_subs_epu8(x, y); break;
+        case 0xD9: z = _mm_subs_epu16(x, y); break;
+        case 0xEC: z = _mm_adds_epi8(x, y); break;
+        case 0xED: z = _mm_adds_epi16(x, y); break;
+        case 0xE8: z = _mm_subs_epi8(x, y); break;
+        case 0xE9: z = _mm_subs_epi16(x, y); break;
+        case 0xDA: z = _mm_min_epu8(x, y); break;
+        case 0xDE: z = _mm_max_epu8(x, y); break;
+        case 0xEA: z = _mm_min_epi16(x, y); break;
+        case 0xEE: z = _mm_max_epi16(x, y); break;
+        case 0xE0: z = _mm_avg_epu8(x, y); break;
+        case 0xE3: z = _mm_avg_epu16(x, y); break;
+        case 0xD5: z = _mm_mullo_epi16(x, y); break;
+        case 0xE5: z = _mm_mulhi_epi16(x, y); break;
+        case 0xE4: z = _mm_mulhi_epu16(x, y); break;
+        case 0xF4: z = _mm_mul_epu32(x, y); break;
+        case 0xF5: z = _mm_madd_epi16(x, y); break;
+        case 0xF6: z = _mm_sad_epu8(x, y); break;
+        case 0xD1: z = _mm_srl_epi16(x, y); break;   // shifts: y's low 64 bits are the count, as for MMX
+        case 0xD2: z = _mm_srl_epi32(x, y); break;
+        case 0xD3: z = _mm_srl_epi64(x, y); break;
+        case 0xE1: z = _mm_sra_epi16(x, y); break;
+        case 0xE2: z = _mm_sra_epi32(x, y); break;
+        case 0xF1: z = _mm_sll_epi16(x, y); break;
+        case 0xF2: z = _mm_sll_epi32(x, y); break;
+        case 0xF3: z = _mm_sll_epi64(x, y); break;
+        default: unsupported("0f opcode (no MMX form)");
+        }
+        return uint64_t(_mm_cvtsi128_si64(z));
+    }
+    void mmx_int(uint8_t op) {
+        Rm r = modrm();
+        if (op == 0x7F || op == 0xE7) {  // movq mm/m64, mm; movntq m64, mm (memory only)
+            uint64_t v = fpu.mm_get(modrm_reg);
+            if (r.isreg) { if (op == 0xE7) unsupported("movntq reg"); fpu.mm_set(r.regno, v); }
+            else { mem.w64(r.ea + seg, v); fpu.mmx_enter(); }
+            return;
+        }
+        if (op == 0xD7) {  // pmovmskb r32, mm: the byte sign bits, register source only
+            if (!r.isreg) unsupported("pmovmskb memory operand");
+            uint64_t q = fpu.mm_get(r.regno); uint32_t m = 0;
+            for (int i = 0; i < 8; ++i) m |= uint32_t((q >> (8 * i + 7)) & 1) << i;
+            setreg(modrm_reg, 4, m); fpu.mmx_enter(); return;
+        }
+        uint64_t b = mm_src(r);
+        if (op == 0x6F) { fpu.mm_set(modrm_reg, b); return; }  // movq mm, mm/m64
+        fpu.mm_set(modrm_reg, mmx_op(op, fpu.mm_get(modrm_reg), b));
     }
     // ---- SSE/SSE2 ----
     // Encoding conventions (what MSVC and mingw emit): no prefix = packed
