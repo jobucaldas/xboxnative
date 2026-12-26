@@ -52,7 +52,7 @@ struct Object {
     int stretchMode=kBlackOnWhite;
     int mapMode=kMmText;
     LONG curX=0,curY=0;               // DC: current position (MoveToEx), logical = device under MM_TEXT
-    int selections=0;                // bitmap selected into a DC
+    int selections=0;                 // bitmap selected into a DC
 };
 inline std::recursive_mutex objectsM;
 inline std::map<void*,std::unique_ptr<Object>> objects;
@@ -596,7 +596,7 @@ inline BOOL WINAPI get_text_extent_point_32w(HDC,LPCWSTR,int,SIZE*){SetLastError
 // other call ERROR_NOT_SUPPORTED, and the ABC array is never written. ABC is hidden by the UWP SDK.
 inline BOOL WINAPI get_char_abc_widths_w(HDC dc,UINT first,UINT last,void* abc){
     std::lock_guard<std::recursive_mutex> l(objectsM);
-    auto o=any(dc);if(!dc||(o&&o->kind!=Kind::MemoryDc&&o->kind!=Kind::DisplayDc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
+    if(!dc_obj(dc)){SetLastError(ERROR_INVALID_HANDLE);return FALSE;}
     if(!abc||first>last){SetLastError(ERROR_INVALID_PARAMETER);return FALSE;}
     SetLastError(ERROR_NOT_SUPPORTED);return FALSE;
 }

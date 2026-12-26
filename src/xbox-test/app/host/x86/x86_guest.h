@@ -18,6 +18,7 @@
 #include <cstring>
 #include <functional>
 #include <map>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -1527,7 +1528,8 @@ struct Guest {
         }
     }
     void run_new_dll_mains(Cpu& c) {
-        for (const auto& name : dll_order) {
+        for (size_t i = 0; i < dll_order.size(); ++i) {
+            const std::string name = dll_order[i];
             if (attached[name]) continue;
             attached[name] = true;
             // A runtime LoadLibrary gets the same TLS-callback-then-DllMain
@@ -1829,6 +1831,12 @@ inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
 inline void register_sweep3_routes(Guest& g);  // x86_sweep3_routes.h
 inline void register_wave4_routes(Guest& g);  // x86_wave4_routes.h
 inline void register_msvcrt_ext_routes(Guest& g);  // x86_msvcrt_ext.h
+namespace qtmisc { inline void record_jump(const Guest& g, uint32_t buf, uint32_t esp, uint32_t eip, size_t depth); }
+inline void register_wave5_routes(Guest& g);  // x86_wave5_routes.h
+inline void register_msvcrt_ext2_routes(Guest& g);  // x86_msvcrt_ext2.h
+inline std::optional<int32_t> msvcrt_ext2_read(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
+inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
+inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu& c, int32_t fd);  // x86_msvcrt_ext2.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -5301,9 +5309,12 @@ inline void Guest::register_all() {
         if (c.arg(1)) { mem.w32(c.arg(1), 0); mem.w32(c.arg(1) + 4, 0); } return 0; });
     reg.add("msvcrt.dll", "fsetpos", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });  // EBADF
     reg.add("msvcrt.dll", "_lseeki64", Conv::Cdecl, 4, [this](Cpu& c) -> uint32_t { set_last_error(9); c.reg[EDX] = 0xFFFFFFFFu; return 0xFFFFFFFFu; });  // -1LL in EDX:EAX
-    reg.add("msvcrt.dll", "_read", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t { (void)c; return 0xFFFFFFFFu; });
+    reg.add("msvcrt.dll", "_read", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t {
+        if (auto r = msvcrt_ext2_read(*this, c, int32_t(c.arg(0)), c.arg(1), c.arg(2))) return uint32_t(*r);
+        return 0xFFFFFFFFu; });
     reg.add("msvcrt.dll", "_write", Conv::Cdecl, 3, [this](Cpu& c) -> uint32_t {
         uint32_t fd = c.arg(0), buf = c.arg(1), n = c.arg(2);
+        if (auto r = msvcrt_ext2_write(*this, c, int32_t(fd), buf, n)) return uint32_t(*r);
         if (fd != 1 && fd != 2) { set_last_error(9); return 0xFFFFFFFFu; }
         if (n) { auto b = mem.read_bytes(buf, n); emit(int(fd), std::string(b.begin(), b.end())); }
         return n; });
@@ -5823,6 +5834,8 @@ inline void Guest::register_all() {
     register_sweep3_routes(*this);
     register_wave4_routes(*this);
     register_msvcrt_ext_routes(*this);
+    register_wave5_routes(*this);
+    register_msvcrt_ext2_routes(*this);
 }
 
 }
@@ -5835,3 +5848,5 @@ inline void Guest::register_all() {
 #include "x86_sweep3_routes.h"
 #include "x86_wave4_routes.h"
 #include "x86_msvcrt_ext.h"
+#include "x86_wave5_routes.h"
+#include "x86_msvcrt_ext2.h"

@@ -928,6 +928,7 @@ int main() {
         unsigned char abc[64];
         memset(abc, 0xa5, sizeof abc);
         SetLastError(0); CHECK(!abc_widths(nullptr, 0, 1, abc) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0); CHECK(!abc_widths(reinterpret_cast<HDC>(UINT_PTR(0x1234)), 0, 1, abc) && GetLastError() == ERROR_INVALID_HANDLE);
         SetLastError(0); CHECK(!abc_widths(mem, 0, 1, nullptr) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0); CHECK(!abc_widths(mem, 2, 1, abc) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0); CHECK(!abc_widths(mem, 0x41, 0x41, abc) && GetLastError() == ERROR_NOT_SUPPORTED);

@@ -640,6 +640,7 @@ inline void register_qt_and_misc_routes(Guest& g) {
     });
     c_call(crt, "_close", 1, [gp, s](Cpu& c) -> uint32_t {
         const uint32_t fd = c.arg(0);
+        if (auto r = msvcrt_ext2_close(*gp, c, int32_t(fd))) return uint32_t(*r);
         if (fd <= 2 && s->closed_fds.insert(fd).second) return 0;  // only the std descriptors exist
         gp->mem.w32(gp->errno_ptr, 9);  // EBADF
         return 0xffffffffu;

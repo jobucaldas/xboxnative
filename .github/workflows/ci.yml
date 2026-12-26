@@ -664,4 +664,14 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wave4-routes.sh
       - name: "x86 msvcrt extension and x87 intrinsic route contracts"
         run: bash src/xbox-test/app/tests/x86-msvcrt-ext.sh
+      - name: "x86 SEH dispatch stack growth near the committed limit"
+        run: bash src/xbox-test/app/tests/x86-seh-raise.sh
+      - name: "x86 recursive LoadLibrary DllMain order and msvcrt locale data"
+        run: bash src/xbox-test/app/tests/x86-dyn-dllmain.sh
+      - name: "x86 cooperative worker waits, MsgWait heartbeat and watchdog"
+        run: bash src/xbox-test/app/tests/x86-coop-wait.sh
+      - name: "x86 Win32 extension route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave5-routes.sh
+      - name: "x86 msvcrt secondary extension route contracts"
+        run: bash src/xbox-test/app/tests/x86-msvcrt-ext2.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

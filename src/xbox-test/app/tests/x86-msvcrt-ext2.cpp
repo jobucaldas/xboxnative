@@ -374,13 +374,18 @@ static void test_registration() {
     register_msvcrt_ext2_routes(*e.guest);
     CHECK(e.reg.map.size() == routes);
 
-    // A fresh registry with only register_all(): the first call adds all 70.
+    // register_all() already wires all 70 routes; a direct call adds nothing.
     Memory mem; ThunkTable table; Host host; Registry reg;
     mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X);
     mem.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
     Guest g(mem, host, reg);
     g.cur_teb = 0x1000;
     g.register_all();
+    const ext::Report wired = ext::register_routes(g);
+    CHECK(wired.added == 0 && wired.skipped == 70);
+    // On a blank registry, pre-bound routes and data stay untouched.
+    reg.map.clear();
+    reg.data.clear();
     reg.add("msvcrt.dll", "strtol", Conv::Cdecl, 3, [](Cpu&) -> uint32_t { return 0x77u; });
     reg.add_data("msvcrt.dll", "_pctype", 0x1234u);
     const ext::Report first = ext::register_routes(g);
@@ -1170,6 +1175,22 @@ static void test_fd_cycle(Env& e) {
     CHECK(held.size() == 32u && err(e) == kEmfile);
     CHECK(msvcrt_ext2_close(g, cpu, static_cast<int32_t>(held[7])) == std::optional<int32_t>(0));
     CHECK(call(e, "_open", Args().u(kA).u(0).u(0)) == held[7]);
+
+    // Clean up held descriptors, then exercise the wired _write, _read and _close routes end to end.
+    for (uint32_t d : held) CHECK(msvcrt_ext2_close(g, cpu, static_cast<int32_t>(d)) == std::optional<int32_t>(0));
+    put_c(e, kA, "wired.bin");
+    const uint32_t wfd2 = call(e, "_open", Args().u(kA).u(0x8000 | 0x100 | 2).u(0x80));
+    CHECK(wfd2 != kFail);
+    put_c(e, kB, "wired-ok");
+    CHECK(call(e, "_write", Args().u(wfd2).u(kB).u(8)) == 8u);
+    CHECK(call(e, "_lseek", Args().u(wfd2).u(0).u(0)) == 0u);
+    static const char zeros[8] = {};
+    e.mem.write_bytes(kOut, zeros, 8);
+    CHECK(call(e, "_read", Args().u(wfd2).u(kOut).u(8)) == 8u && get_c(e, kOut).substr(0, 8) == "wired-ok");
+    CHECK(call(e, "_close", Args().u(wfd2)) == 0u);
+    clear_err(e);
+    CHECK(call(e, "_read", Args().u(wfd2).u(kOut).u(4)) == kFail);
+    CHECK(call(e, "_close", Args().u(wfd2)) == kFail && err(e) == kEbadf);
 }
 
 // _setjmp records its capture where _setjmp3 does, so longjmp applies the same callback-frame check to both.
