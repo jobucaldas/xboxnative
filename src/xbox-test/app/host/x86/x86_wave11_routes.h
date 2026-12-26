@@ -23,7 +23,10 @@
 // Known limits, each also stated at its route: no console, menu, MIDI, MMIO, scroll bar, dialog, icon, certificate, message or IME
 // object exists, so those handles are invalid or the call is not implemented. DDE packed parameters are not modeled. Icons, bitmaps
 // and dialogs are not loaded. GetDialogBaseUnits has no font metrics behind it, so its 8 by 16 value is a fixed choice. _snwprintf,
-// wcstoul and log10 do not set errno, and _snwprintf has no * width or precision and no %n.
+// wcstoul and log10 do not set errno, and _snwprintf fails on a * width or precision and on %n. UrlUnescapeA accepts only the
+// in-place flag. URL_UNESCAPE_HIGH_ANSI_ONLY and URL_DONT_UNESCAPE_EXTRA_INFO are unsupported and return E_NOTIMPL. In-place
+// mode leaves the count unchanged. PathStripToRootA returns FALSE and leaves a relative path such as "rel\x" unchanged.
+// SendNotifyMessageA defers delivery through PostMessageA, so a window procedure on this thread does not run inside the call.
 #pragma once
 #include <algorithm>
 #include <cmath>
@@ -227,14 +230,15 @@ inline int64_t days_from_civil(int64_t y, int64_t m, int64_t d) {
 
 // The DOS date and time are read as UTC, which is the inverse of the UTC split in file_time_to_dos_date_time. The date is
 // 1980 to 2107 by its 7-bit year, the month must be 1 to 12, the day must fall in that month (leap years included), the hour
-// must be below 24 and the minute below 60. The seconds field counts 2-second steps and is always valid. Both WORD arguments
+// must be below 24, the minute below 60 and the seconds field below 30, since it counts 2-second steps from 0 to 29. Both WORD arguments
 // keep only their low 16 bits. The FILETIME is written only on success.
 inline uint32_t dos_date_time_to_file_time(Guest& g, Cpu& c) {
     const uint32_t date = c.arg(0u) & 0xFFFFu, dos_time = c.arg(1u) & 0xFFFFu, ft = c.arg(2u);
     if (!writable(g.mem, ft, kFileTimeBytes)) return fail(g, kErrInvalidParameter);
     const uint32_t year = 1980u + (date >> 9), month = (date >> 5) & 0xFu, day = date & 0x1Fu;
     const uint32_t hour = dos_time >> 11, minute = (dos_time >> 5) & 0x3Fu, second = (dos_time & 0x1Fu) * 2u;
-    if (month < 1u || month > 12u || day < 1u || day > days_in_month(year, month) || hour > 23u || minute > 59u) {
+    if (month < 1u || month > 12u || day < 1u || day > days_in_month(year, month) || hour > 23u || minute > 59u ||
+        (dos_time & 0x1Fu) >= 30u) {
         return fail(g, kErrInvalidParameter);
     }
     const int64_t days = days_from_civil(static_cast<int64_t>(year), static_cast<int64_t>(month), static_cast<int64_t>(day));
@@ -336,6 +340,7 @@ inline bool wformat(Guest& g, uint32_t fmt_ptr, uint32_t ap, std::u16string& out
                 flags.push_back(static_cast<char>(fmt[i++]));
             }
             const bool left = flags.find('-') != std::string::npos;
+            if (i < n && fmt[i] == u'*') return false;
             uint32_t width = 0u;
             while (i < n && fmt[i] >= u'0' && fmt[i] <= u'9') {
                 width = width * 10u + static_cast<uint32_t>(fmt[i++] - u'0');
@@ -344,6 +349,7 @@ inline bool wformat(Guest& g, uint32_t fmt_ptr, uint32_t ap, std::u16string& out
             int64_t prec = -1;
             if (i < n && fmt[i] == u'.') {
                 ++i;
+                if (i < n && fmt[i] == u'*') return false;
                 prec = 0;
                 while (i < n && fmt[i] >= u'0' && fmt[i] <= u'9') {
                     prec = prec * 10 + static_cast<int64_t>(fmt[i++] - u'0');
@@ -583,33 +589,36 @@ inline uint32_t path_is_unc_a(Guest& g, Cpu& c) {
     return (text[2] != '\\' && text[2] != '?' && text[2] != '.') ? 1u : 0u;
 }
 
-// Cuts the path to its root in place. "X:..." becomes "X:\", a UNC "\\server\share\..." becomes "\\server\share\", and a path
-// that begins with one backslash becomes "\". A relative path has no root and is left as it is, and FALSE is returned. A drive
-// root needs four writable bytes, because it may grow from "X:" to "X:\".
+// Cuts the path to its root in place, as Wine 11 does. "X:" stays "X:", and "X:\..." becomes "X:\". A UNC "\\server\share\..."
+// becomes "\\server\share" with no trailing backslash. A bare "\\server" is left as it is and returns TRUE. A path that begins with
+// one backslash becomes "\". A relative path has no root, so it is left as it is and FALSE is returned. Every byte the cut writes
+// is checked for writing first, and a read-only byte makes the call FALSE with the path unchanged.
 inline uint32_t path_strip_to_root_a(Guest& g, Cpu& c) {
     const uint32_t path = c.arg(0u);
     std::string text;
     if (!read_ansi(g.mem, path, kMaxPathChars, text)) return 0u;
     const auto alpha = [](char ch) { return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z'); };
+    // Puts the NUL at `keep` when the string is longer than that, after checking the byte can be written.
+    const auto cut = [&g, path](size_t keep, size_t length) {
+        if (length <= keep) return true;
+        if (!writable(g.mem, addr_add(path, keep), 1u)) return false;
+        g.mem.w8(addr_add(path, keep), 0u);
+        return true;
+    };
     if (text.size() >= 2u && text[1] == ':' && alpha(text[0])) {
-        if (!writable(g.mem, path, 4u)) return 0u;
-        const uint8_t root[4] = {static_cast<uint8_t>(text[0]), ':', '\\', 0u};
-        g.mem.write_bytes(path, root, 4u);
-        return 1u;
+        const size_t keep = (text.size() >= 3u && text[2] == '\\') ? 3u : 2u;
+        return cut(keep, text.size()) ? 1u : 0u;
     }
     if (text.size() >= 2u && text[0] == '\\' && text[1] == '\\') {
         const size_t server_end = text.find('\\', 2u);
-        if (server_end == std::string::npos || server_end == 2u) return 0u;
+        if (server_end == 2u) return 0u;
+        if (server_end == std::string::npos) return text.size() > 2u ? 1u : 0u;
         const size_t share_end = text.find('\\', server_end + 1u);
-        if (share_end == std::string::npos) return 1u;
         if (share_end == server_end + 1u) return 0u;
-        g.mem.w8(addr_add(path, share_end + 1u), 0u);
-        return 1u;
+        if (share_end == std::string::npos) return 1u;
+        return cut(share_end, text.size()) ? 1u : 0u;
     }
-    if (!text.empty() && text[0] == '\\') {
-        if (text.size() > 1u) g.mem.w8(addr_add(path, 1u), 0u);
-        return 1u;
-    }
+    if (!text.empty() && text[0] == '\\') return cut(1u, text.size()) ? 1u : 0u;
     return 0u;
 }
 
@@ -636,7 +645,7 @@ inline std::string unescape_percent(const std::string& text) {
 
 // Decodes %XX into the output, or into the input when URL_UNESCAPE_INPLACE is set. The count is the length of the result in
 // characters. A buffer too small for the result plus its NUL is E_POINTER, and the count is set to the size needed. Any other
-// flag is E_NOTIMPL, since only the in-place flag is modeled.
+// flag is E_NOTIMPL, since only the in-place flag is modeled. In-place mode leaves the count the caller passed unchanged.
 inline uint32_t url_unescape_a(Guest& g, Cpu& c) {
     const uint32_t url = c.arg(0u), out = c.arg(1u), len_p = c.arg(2u), flags = c.arg(3u);
     if ((flags & ~kUrlUnescapeInplace) != 0u) return kHrNotImplemented;
@@ -649,7 +658,6 @@ inline uint32_t url_unescape_a(Guest& g, Cpu& c) {
     if (inplace) {
         if (!writable(g.mem, url, static_cast<uint32_t>(text.size()) + 1u)) return kHrInvalidArg;
         g.mem.write_bytes(url, decoded.c_str(), length + 1u);
-        g.mem.w32(len_p, length);
         return 0u;
     }
     if (out == 0u || !writable(g.mem, out, 1u)) return kHrInvalidArg;
@@ -784,7 +792,7 @@ inline uint32_t scroll_window_ex(Guest& g, Cpu& c) {
     return not_implemented(g);
 }
 
-// The message is posted, so a known window gets it through PostMessageA. The window procedure runs later, not in this call.
+// The message is posted, so a known window gets it through PostMessageA. Delivery is deferred, as the Known limits note says.
 // HWND_BROADCAST is not implemented. A NULL or unknown window is ERROR_INVALID_WINDOW_HANDLE.
 inline uint32_t send_notify_message_a(Guest& g, Cpu& c) {
     const uint32_t hwnd = c.arg(0u);

@@ -312,6 +312,12 @@ int main() {
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
         o = invoke(r, "kernel32.dll", "DosDateTimeToFileTime", {0x21u, 1920u, ft});  // minute 60
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
+        // seconds field 30 and 31 are past the 2-second range 0 to 29, so both are refused and the output is untouched.
+        for (uint32_t t : {0x1eu, 0x1fu}) {
+            fill(r, ft, 8u, 0xAAu);
+            o = invoke(r, "kernel32.dll", "DosDateTimeToFileTime", {0x21u, t, ft});
+            CHECK(o.ret == 0u && o.err == kErrInvalidParameter && all_bytes(r, ft, 8u, 0xAAu));
+        }
 
         o = invoke(r, "kernel32.dll", "FillConsoleOutputAttribute", {0x1234u, 7u, 4u, 0u, out});
         CHECK(o.ret == 0u && o.err == kErrInvalidHandle);
@@ -373,6 +379,11 @@ int main() {
         put_wide(r, fmtp, u"[%s]");
         o = invoke_va(r, "msvcrt.dll", "_snwprintf", {dst, 64u, fmtp, 0u});
         CHECK(o.ret == 8u && get_wide(r, dst, 64u) == u"[(null)]");
+        // A * width or precision is refused, not printed as a literal.
+        put_wide(r, fmtp, u"%*d");
+        CHECK(invoke_va(r, "msvcrt.dll", "_snwprintf", {dst, 64u, fmtp, 5u, 42u}).ret == kMinusOne);
+        put_wide(r, fmtp, u"%.*d");
+        CHECK(invoke_va(r, "msvcrt.dll", "_snwprintf", {dst, 64u, fmtp, 3u, 42u}).ret == kMinusOne);
 
         // ---- msvcrt: log10 reads a double and returns it in ST(0) ----
         uint64_t bits = 0;
@@ -476,17 +487,22 @@ int main() {
         CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {path}).ret == 1u && get_ansi(r, path) == "C:\\");
         const uint32_t drive = buf(r, 8);
         put_ansi(r, drive, "D:");
-        CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {drive}).ret == 1u && get_ansi(r, drive) == "D:\\");
+        CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {drive}).ret == 1u && get_ansi(r, drive) == "D:");
         put_ansi(r, path, "\\\\server\\share\\dir\\f");
-        CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {path}).ret == 1u && get_ansi(r, path) == "\\\\server\\share\\");
+        CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {path}).ret == 1u && get_ansi(r, path) == "\\\\server\\share");
         put_ansi(r, path, "\\\\server\\share");
         CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {path}).ret == 1u && get_ansi(r, path) == "\\\\server\\share");
         put_ansi(r, path, "\\\\server");
-        CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {path}).ret == 0u && get_ansi(r, path) == "\\\\server");
+        CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {path}).ret == 1u && get_ansi(r, path) == "\\\\server");
         put_ansi(r, path, "\\dir");
         CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {path}).ret == 1u && get_ansi(r, path) == "\\");
         put_ansi(r, path, "rel\\x");
         CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {path}).ret == 0u && get_ansi(r, path) == "rel\\x");
+        // A read-only byte at the cut makes the call FALSE and leaves the path as it was.
+        r.mem.map(0x31000, 0x1000, PROT_R | PROT_W);
+        put_ansi(r, 0x31000, "C:\\a");
+        r.mem.protect(0x31000, 0x1000, PROT_R);
+        CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {0x31000u}).ret == 0u && get_ansi(r, 0x31000) == "C:\\a");
         CHECK(invoke(r, "shlwapi.dll", "PathStripToRootA", {0u}).ret == 0u);
 
         // ---- shlwapi: UrlUnescapeA ----
@@ -500,9 +516,10 @@ int main() {
         CHECK(o.ret == kHrPointer && r.mem.r32(cap) == 12u);
         r.mem.w32(cap, 64u);
         CHECK(invoke(r, "shlwapi.dll", "UrlUnescapeA", {url, decoded, cap, 0x00400000u}).ret == kHrNotImplemented);
+        r.mem.w32(cap, 77u);
         put_ansi(r, url, "%41%42");
         CHECK(invoke(r, "shlwapi.dll", "UrlUnescapeA", {url, 0u, cap, 0x00100000u}).ret == 0u && get_ansi(r, url) == "AB");
-        CHECK(r.mem.r32(cap) == 2u);
+        CHECK(r.mem.r32(cap) == 77u);  // in-place mode leaves the count untouched
         CHECK(invoke(r, "shlwapi.dll", "UrlUnescapeA", {kUnmapped, decoded, cap, 0u}).ret == kHrInvalidArg);
         CHECK(invoke(r, "shlwapi.dll", "UrlUnescapeA", {url, decoded, 0u, 0u}).ret == kHrInvalidArg);
         CHECK(invoke(r, "shlwapi.dll", "UrlUnescapeA", {url, 0u, cap, 0u}).ret == kHrInvalidArg);
