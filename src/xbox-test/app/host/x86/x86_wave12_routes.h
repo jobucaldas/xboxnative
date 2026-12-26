@@ -4,8 +4,7 @@
 // wininet, ws2_32, and the x3daudio1_2 and x3daudio1_6 DLLs. register_wave12_routes() skips every name that is already bound, so a
 // second call changes nothing.
 //
-// Calling conventions come from the Wine headers in /usr/include/wine/windows, and every export was checked against the Wine 11.23
-// PE32 export tables. Every name is stdcall, except the x3daudio1_6 names, which are cdecl as Wine's x3daudio.h declares them. The
+// Calling conventions come from the Wine headers, and every export was checked against the Wine 11.23 PE32 export tables. Every name is stdcall, except the x3daudio1_6 names, which are cdecl as Wine's x3daudio.h declares them. The
 // x3daudio1_2 names are the decorated stdcall exports _X3DAudioInitialize@12 and _X3DAudioCalculate@20. SymGetLineFromAddr64 takes a
 // DWORD64, which is two dwords, so it has five. shell32 ordinal 74 is SHCreateStdEnumFmtEtc in the Wine 11.23 table, so the route is
 // bound by name and the ordinal is mapped to it.
@@ -14,7 +13,7 @@
 //  - Does the work: the atom table (AddAtomA, FindAtomA, GetAtomNameA, DeleteAtom) is per Guest and case-insensitive, with reference
 //    counts. Names take atoms from 0xC000 up, and integer atoms 1..0xBFFF pass through. RegisterClipboardFormatW and
 //    GetClipboardFormatNameW share the same kind of table. PathCanonicalizeW and PathStripPathW work on guest strings. The
-//    privilege table of LookupPrivilegeValueA holds the 35 Windows names with their LUIDs. wvsprintfW uses the wave 11 printf
+//    privilege table of LookupPrivilegeValueA holds 35 privilege names, each with its own LUID from 2 to 36. wvsprintfW uses the wave 11 printf
 //    engine. The rest answer from fixed host state: one processor on one NUMA node, an empty clipboard, no pending drag, no
 //    cookies, no security package, and no IME context.
 //  - Forwards to a route that is bound: the x3daudio1_2 and x3daudio1_6 names forward to x3daudio1_7, CloseWindow to ShowWindow,
@@ -26,14 +25,15 @@
 //    arguments. Nothing is shut down, logged off, rebooted, or written to a profile or the registry.
 //  - Checks every guest range before use, with the wave 11 readable and writable helpers. A range that ends past 4 GiB is refused.
 //
-// Where this header differs from Wine 11.23, a PE32 probe run under /usr/bin/wine showed the difference:
+// Where this header differs from Wine 11.23:
 //  - PathCanonicalizeW: Wine returns "\z" for "x\..\y\..\z" where this header returns "z". For "foo\.." and "a\..\.." Wine's output
 //    is not defined (it reads uninitialized memory), while this header returns "\" and "..". For "\\server\share\.." Wine returns
 //    "\\server" and this header does the same.
-//  - GetActivePwrScheme: Wine returns FALSE with no scheme on this host. This header answers scheme 0 and TRUE, as the design says.
-//  - GetClipboardFormatNameW copies count - 1 characters. Wine copies fewer, about half, on the probe host.
+//  - GetActivePwrScheme: Wine returns FALSE when no power scheme exists. This header answers scheme 0 and TRUE.
+//  - GetClipboardFormatNameW copies count - 1 characters. Wine 11.23 copies fewer.
 //  - SHCreateStdEnumFmtEtc: Wine returns S_OK with an enumerator for a zero count. This header returns E_NOTIMPL.
-//  - GetNumaNodeProcessorMask: the probe host reported 12 processors. This host reports one, to match GetSystemInfo.
+//  - GetNumaNodeProcessorMask: Wine 11.23 reports every processor of the machine it runs on. This header reports one, to match
+//    GetSystemInfo.
 //
 // Known limits, each also stated at its route: no mailslot, file lock, change notification, mixer, tray icon, drag source, OLE
 // clipboard, SSPI context or credential, cookie jar, menu, desktop, IME context, Internet session, GL share group, socket send,
@@ -154,10 +154,10 @@ inline uint32_t add_string_atom(Guest& g, AtomTable& table, const std::string& n
     return fail(g, 0u, atom);
 }
 
-// A value below 0x10000 is an integer atom, not a pointer. 1..0xBFFF passes through, 0 is 0 with no error, and anything higher is
+// A value below 0x10000 is an integer atom, not a pointer. 1..0xBFFF passes through. 0 (NULL) and anything higher are
 // ERROR_INVALID_PARAMETER.
 inline uint32_t integer_atom_arg(Guest& g, uint32_t value) {
-    if (value == 0u) return fail(g, 0u, 0u);
+    if (value == 0u) return fail(g, kErrInvalidParameter);
     if (value <= kIntAtomMax) return fail(g, 0u, value);
     return fail(g, kErrInvalidParameter);
 }
@@ -622,13 +622,14 @@ struct Privilege {
 };
 inline constexpr Privilege kPrivileges[] = {
     {"SeCreateTokenPrivilege", 2u}, {"SeAssignPrimaryTokenPrivilege", 3u}, {"SeLockMemoryPrivilege", 4u},
-    {"SeIncreaseQuotaPrivilege", 5u}, {"SeMachineAccountPrivilege", 6u}, {"SeUnsolicitedInputPrivilege", 6u},
+    {"SeIncreaseQuotaPrivilege", 5u}, {"SeMachineAccountPrivilege", 6u},
     {"SeTcbPrivilege", 7u}, {"SeSecurityPrivilege", 8u}, {"SeTakeOwnershipPrivilege", 9u}, {"SeLoadDriverPrivilege", 10u},
     {"SeSystemProfilePrivilege", 11u}, {"SeSystemtimePrivilege", 12u}, {"SeProfileSingleProcessPrivilege", 13u},
     {"SeIncreaseBasePriorityPrivilege", 14u}, {"SeCreatePagefilePrivilege", 15u}, {"SeCreatePermanentPrivilege", 16u},
     {"SeBackupPrivilege", 17u}, {"SeRestorePrivilege", 18u}, {"SeShutdownPrivilege", 19u}, {"SeDebugPrivilege", 20u},
     {"SeAuditPrivilege", 21u}, {"SeSystemEnvironmentPrivilege", 22u}, {"SeChangeNotifyPrivilege", 23u},
-    {"SeRemoteShutdownPrivilege", 24u}, {"SeUndockPrivilege", 25u}, {"SeEnableDelegationPrivilege", 27u},
+    {"SeRemoteShutdownPrivilege", 24u}, {"SeUndockPrivilege", 25u}, {"SeSyncAgentPrivilege", 26u},
+    {"SeEnableDelegationPrivilege", 27u},
     {"SeManageVolumePrivilege", 28u}, {"SeImpersonatePrivilege", 29u}, {"SeCreateGlobalPrivilege", 30u},
     {"SeTrustedCredManAccessPrivilege", 31u}, {"SeRelabelPrivilege", 32u}, {"SeIncreaseWorkingSetPrivilege", 33u},
     {"SeTimeZonePrivilege", 34u}, {"SeCreateSymbolicLinkPrivilege", 35u}, {"SeDelegateSessionUserImpersonatePrivilege", 36u},

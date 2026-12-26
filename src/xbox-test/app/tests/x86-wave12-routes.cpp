@@ -19,8 +19,8 @@ static int checks, failures;
 #define CHECK(value) do { ++checks; if (!(value)) { ++failures; std::printf("FAIL %s:%d %s\n", __FILE__, __LINE__, #value); } } while (0)
 
 struct Expected { const char* dll; const char* name; unsigned argc; Conv conv; };
-// Independent copy of the export names, slot counts and conventions, from the Wine headers under /usr/include/wine/windows and the
-// Wine 11.23 PE32 export tables. The shell32 ordinal 74 is checked separately below.
+// Independent copy of the export names, slot counts and conventions, from the Wine headers and the Wine 11.23 PE32 export tables.
+// The shell32 ordinal 74 is checked separately below.
 static const Expected expected[] = {
     {"kernel32.dll", "FindAtomA", 1, Conv::Stdcall}, {"kernel32.dll", "AddAtomA", 1, Conv::Stdcall},
     {"kernel32.dll", "GetAtomNameA", 3, Conv::Stdcall}, {"kernel32.dll", "DeleteAtom", 1, Conv::Stdcall},
@@ -293,7 +293,9 @@ int main() {
         o = invoke(r, "kernel32.dll", "FindAtomA", {0xC000u});
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
         o = invoke(r, "kernel32.dll", "AddAtomA", {0u});
-        CHECK(o.ret == 0u && o.err == 0u);
+        CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
+        o = invoke(r, "kernel32.dll", "FindAtomA", {0u});
+        CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
         // case-insensitive folding, a 255 character name is accepted and a 256 character name is refused
         std::string long255(255, 'a'), long256(256, 'a');
         put_ansi(r, out, long255.c_str());
@@ -729,6 +731,25 @@ int main() {
         put_wide(r, wide, long_name.c_str());
         o = invoke(r, "user32.dll", "RegisterClipboardFormatW", {wide});
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
+    }
+
+    // ---- advapi32 privilege table: 35 names whose LUIDs are 2..36, each used once; SeSyncAgentPrivilege is 26 ----
+    {
+        Rig r;
+        register_wave12_routes(r.guest);
+        uint32_t seen[37] = {};
+        for (const wave12::Privilege& p : wave12::kPrivileges) {
+            CHECK(p.luid >= 2u && p.luid <= 36u);
+            if (p.luid >= 2u && p.luid <= 36u) CHECK(seen[p.luid]++ == 0u);
+        }
+        CHECK(sizeof wave12::kPrivileges / sizeof wave12::kPrivileges[0] == 35u);
+        const uint32_t name = buf(r, 64), luid = buf(r, 16);
+        put_ansi(r, name, "SeSyncAgentPrivilege");
+        Outcome o = invoke(r, "advapi32.dll", "LookupPrivilegeValueA", {0u, name, luid});
+        CHECK(o.ret == 1u && r.mem.r32(luid) == 26u && r.mem.r32(wave11::addr_add(luid, 4u)) == 0u);
+        put_ansi(r, name, "SeUnsolicitedInputPrivilege");
+        o = invoke(r, "advapi32.dll", "LookupPrivilegeValueA", {0u, name, luid});
+        CHECK(o.ret == 0u && o.err == kErrNoSuchPrivilege);
     }
 
     // ---- forwarding: bound targets receive the arguments, and their results are the route's results ----
