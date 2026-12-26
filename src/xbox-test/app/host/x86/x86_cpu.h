@@ -79,6 +79,9 @@ struct Cpu {
     // so this process cache is not concurrently mutated or executed by guest threads.
     std::unordered_map<uint32_t, dbt::RuntimeBlock> dbt_cache;
     std::array<dbt::RuntimeBlock*, 4> dbt_inline_cache{};
+    // Guest code page -> number of cached blocks whose bytes lie on it, so the
+    // store-into-code check and range invalidation never scan the whole cache.
+    std::unordered_map<uint32_t, uint32_t> dbt_code_pages;
     // A failed translation depends on the guest pages it inspected (code window and
     // absolute operand pages); the entry is stale once any of their generations moves.
     struct DbtUnsupported { std::string key; std::vector<std::pair<uint32_t, uint32_t>> pages; };
@@ -197,13 +200,42 @@ struct Cpu {
         const bool env_requested = value && value[0] == '1' && value[1] == '\0';
         dbt_enabled = (requested || env_requested) && mem.base() != nullptr;
     }
-    void clear_dbt_cache() { dbt_cache.clear(); dbt_inline_cache.fill(nullptr); dbt_unsupported.clear(); }
+    void clear_dbt_cache() { dbt_cache.clear(); dbt_code_pages.clear(); dbt_inline_cache.fill(nullptr); dbt_unsupported.clear(); }
+    // Drops cached blocks and every pointer to them (inline cache, chain links).
+    void dbt_erase(const std::vector<uint32_t>& pcs) {
+        std::unordered_set<const dbt::RuntimeBlock*> gone;
+        for (uint32_t pc : pcs) {
+            auto it = dbt_cache.find(pc);
+            if (it == dbt_cache.end()) continue;
+            for (const auto& page : it->second.page_generations) {
+                auto count = dbt_code_pages.find(page.first);
+                if (count != dbt_code_pages.end() && !--count->second) dbt_code_pages.erase(count);
+            }
+            gone.insert(&it->second);
+        }
+        if (gone.empty()) return;
+        for (auto& cached : dbt_inline_cache) if (gone.count(cached)) cached = nullptr;
+        for (auto& candidate : dbt_cache)
+            if (gone.count(candidate.second.linked_target)) candidate.second.linked_target = nullptr;
+        for (uint32_t pc : pcs) dbt_cache.erase(pc);
+    }
+    // Drops only the blocks whose code lies in the range; unrelated blocks stay cached.
     void invalidate_dbt_range(uint32_t addr, uint32_t size) {
         if (!size || uint64_t(addr) + size > Memory::ADDRESS_SPACE_SIZE) { clear_dbt_cache(); return; }
         uint32_t first = addr >> 12, last = uint32_t((uint64_t(addr) + size - 1) >> 12);
-        for (const auto& candidate : dbt_cache) {
-            for (const auto& page : candidate.second.page_generations)
-                if (page.first >= first && page.first <= last) { clear_dbt_cache(); return; }
+        bool code_in_range = false;
+        if (uint64_t(last - first) < dbt_code_pages.size()) {
+            for (uint32_t page = first; !code_in_range; ++page) { code_in_range = dbt_code_pages.count(page) != 0; if (page == last) break; }
+        } else {
+            for (const auto& page : dbt_code_pages) code_in_range |= page.first >= first && page.first <= last;
+        }
+        if (code_in_range) {
+            std::vector<uint32_t> stale;
+            for (const auto& candidate : dbt_cache) {
+                for (const auto& page : candidate.second.page_generations)
+                    if (page.first >= first && page.first <= last) { stale.push_back(candidate.first); break; }
+            }
+            dbt_erase(stale);
         }
         for (auto it = dbt_unsupported.begin(); it != dbt_unsupported.end();) {
             bool touched = false;
@@ -247,6 +279,12 @@ struct Cpu {
         if (exited) return 0;
         if (depth >= 64) throw Fault(FaultKind::Unsupported, eip, fn, "guest callback nesting too deep");
         uint32_t saved_eip = eip, saved_esp = reg[ESP], keep[8]; memcpy(keep, reg, sizeof keep);
+        // Guest code a host call runs (a DllMain under LoadLibrary) is not a stalled host call:
+        // the watchdog stays quiet until it returns, and the dispatch loop's heartbeat covers it.
+        struct GuestTime {
+            Cpu& c; int64_t saved; bool on;
+            ~GuestTime() { if (on) c.watch.host_call_ns.store(saved); }
+        } guest_time{*this, trace_fault_context ? watch.host_call_ns.exchange(0) : 0, trace_fault_context};
         for (auto it = args.end(); it != args.begin();) push(*--it);
         push(thunks.sentinel()); eip = fn; ++depth; call_entry_esps.push_back(saved_esp);
         try { run(thunks.sentinel()); } catch (...) { --depth; call_entry_esps.pop_back(); throw; }
@@ -447,30 +485,11 @@ struct Cpu {
                     }
                     return true;
                 };
-                auto holds_translated_code = [&](uint32_t page) {
-                    for (const auto& candidate : dbt_cache) {
-                        const auto& block = candidate.second;
-                        for (const auto& code_page : block.page_generations)
-                            if (code_page.first == page) return true;
-                    }
-                    return false;
-                };
-                if (block_ptr && !valid(block_ptr)) {
-                    for (auto& candidate : dbt_cache) {
-                        if (candidate.second.linked_target == block_ptr) candidate.second.linked_target = nullptr;
-                    }
-                    for (auto& cached : dbt_inline_cache) if (cached == block_ptr) cached = nullptr;
-                    dbt_cache.erase(eip); block_ptr = nullptr;
-                }
+                auto holds_translated_code = [&](uint32_t page) { return dbt_code_pages.count(page) != 0; };
+                if (block_ptr && !valid(block_ptr)) { dbt_erase({eip}); block_ptr = nullptr; }
                 if (!block_ptr && it != dbt_cache.end()) {
                     block_ptr = &it->second;
-                    if (!valid(block_ptr)) {
-                        for (auto& candidate : dbt_cache) {
-                            if (candidate.second.linked_target == block_ptr) candidate.second.linked_target = nullptr;
-                        }
-                        for (auto& cached : dbt_inline_cache) if (cached == block_ptr) cached = nullptr;
-                        dbt_cache.erase(it); block_ptr = nullptr;
-                    }
+                    if (!valid(block_ptr)) { dbt_erase({eip}); block_ptr = nullptr; }
                 }
                 if (!block_ptr) {
                     std::vector<uint8_t> bytes;
@@ -482,6 +501,7 @@ struct Cpu {
                     };
                     try {
                         std::vector<uint32_t> store_pages;
+                        std::vector<std::pair<size_t, uint8_t>> starts;  // offset and opcode of each decoded instruction
                         size_t pc = 0; uint8_t last_opcode = 0; bool interpreter_boundary = false, may_fault = false;
                         bool needs_prot = false, needs_generation = false;
                         while (pc < 64 && uint64_t(eip) + pc < Memory::ADDRESS_SPACE_SIZE) {
@@ -521,6 +541,7 @@ struct Cpu {
                                     if (page == last) break;
                                 }
                             }
+                            starts.emplace_back(pc, opcode);
                             pc += len;
                             if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
                         }
@@ -529,7 +550,26 @@ struct Cpu {
                         for (uint32_t page : store_pages)
                             if (page >= code_first_page && page <= code_last_page)
                                 throw std::runtime_error("DBT store targets translated code");
-                        bytes.resize(pc); dbt::RuntimeBlock block;
+                        bytes.resize(pc);
+                        std::vector<dbt::InstructionMap> instruction_map;
+                        std::vector<uint8_t> native;
+                        for (;;) {
+                            try {
+                                native = dbt::runtime_translate(bytes, eip, &instruction_map,
+                                                                needs_prot ? mem.prot.data() : nullptr,
+                                                                needs_generation ? mem.generation.data() : nullptr);
+                                break;
+                            } catch (const std::runtime_error&) {
+                                // Keep the translatable prefix of a rejected block (one ending in a call
+                                // through a register, say): only the rejected instruction is interpreted,
+                                // as its own block, instead of every instruction before it.
+                                if (starts.size() < 2) throw;
+                                pc = starts.back().first; starts.pop_back();
+                                last_opcode = starts.back().second; interpreter_boundary = true;
+                                bytes.resize(pc); instruction_map.clear();
+                            }
+                        }
+                        dbt::RuntimeBlock block;
                         block.guest_pc = eip; block.guest_length = uint32_t(pc); block.exit_opcode = last_opcode;
                         block.interpreter_boundary = interpreter_boundary; block.xmm_mask = dbt::runtime_xmm_mask(bytes); block.uses_xmm = block.xmm_mask != 0; block.guest_bytes = bytes;
                         block.may_fault = may_fault;
@@ -541,10 +581,9 @@ struct Cpu {
                             block.page_generations.emplace_back(page, mem.page_generation(page << 12));
                             if (page == last_page) break;
                         }
-                        auto native = dbt::runtime_translate(bytes, eip, &block.instruction_map,
-                                                              needs_prot ? mem.prot.data() : nullptr,
-                                                              needs_generation ? mem.generation.data() : nullptr);
+                        block.instruction_map = std::move(instruction_map);
                         block.code = std::make_unique<dbt::Executable>(native);
+                        for (const auto& page : block.page_generations) ++dbt_code_pages[page.first];
                         block_ptr = &dbt_cache.emplace(eip, std::move(block)).first->second;
                     } catch (const std::exception& ex) {
                         std::string key = dbt_fallback_key(eip, ex.what());

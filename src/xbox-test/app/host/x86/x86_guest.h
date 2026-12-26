@@ -3591,8 +3591,13 @@ inline void Guest::register_all() {
         if (prot & 0x04 || prot & 0x08 || prot & 0x40 || prot & 0x80) p |= PROT_W;
         if (prot & 0x10 || prot & 0x20 || prot & 0x40 || prot & 0x80) p |= PROT_X;
         if (!n) n = 0x1000;
+        // lpflOldProtect is the first page's real protection: a fixed READWRITE
+        // answer turns a guest's restore of an RX page into a real change that
+        // drops X and invalidates its code. Copy-on-write reads as WRITECOPY.
+        uint8_t was = mem.protect_of(a), x = was & PROT_X;
+        uint32_t old_prot = (was & PROT_W) ? (x ? 0x40u : 0x04u) : (was & PROT_COW) ? (x ? 0x80u : 0x08u) : (x ? 0x20u : 0x02u);
         try { mem.protect(a, n, p); } catch (...) { set_last_error(487); return 0; }
-        if (old) mem.w32(old, 0x04);
+        if (old) mem.w32(old, old_prot);
         return 1; });
     reg.add("kernel32.dll", "VirtualQuery", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
         uint32_t a = c.arg(0), p = c.arg(1); if (!p) return 0;
@@ -5563,8 +5568,16 @@ inline void Guest::register_all() {
     // API. Keep every channel disabled: no host logging is fabricated, and the
     // header's -1 tells Wine's debug macros not to format a line.
     const uint32_t wine_debug_empty = put_str("");
-    reg.add("ntdll.dll", "__wine_dbg_get_channel_flags", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
-    reg.add("ntdll.dll", "__wine_dbg_header", Conv::Cdecl, 3, [](Cpu&) -> uint32_t { return uint32_t(-1); });
+    // Wine's macros test the channel's flags byte inline and only call in while
+    // it still holds the lazy-init bit (0x80) it is compiled with. Like ntdll
+    // under WINEDEBUG=-all, store the resolved 0 so later checks skip the call
+    // and the argument formatting.
+    auto quiet_channel = [this](uint32_t channel) {
+        if (channel && mem.range_accessible(channel, 1, PROT_W) && (mem.r8(channel) & 0x80u)) mem.w8(channel, 0);
+        return 0u;
+    };
+    reg.add("ntdll.dll", "__wine_dbg_get_channel_flags", Conv::Cdecl, 1, [quiet_channel](Cpu& c) -> uint32_t { return quiet_channel(c.arg(0)); });
+    reg.add("ntdll.dll", "__wine_dbg_header", Conv::Cdecl, 3, [quiet_channel](Cpu& c) -> uint32_t { quiet_channel(c.arg(1)); return uint32_t(-1); });
     reg.add("ntdll.dll", "__wine_dbg_output", Conv::Cdecl, 1, [](Cpu&) -> uint32_t { return 0; });
     reg.add("ntdll.dll", "__wine_dbg_strdup", Conv::Cdecl, 1, [wine_debug_empty](Cpu&) -> uint32_t { return wine_debug_empty; });
 

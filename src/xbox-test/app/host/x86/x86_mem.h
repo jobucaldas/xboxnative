@@ -151,8 +151,10 @@ struct Memory {
         if (addr % PAGE) throw std::runtime_error("x86 protect: unaligned");
         uint64_t end = (uint64_t(addr) + size + PAGE - 1) & ~uint64_t(PAGE - 1);
         for (uint64_t a = addr; a < end; a += PAGE) if (!page[a >> 12]) throw std::runtime_error("x86 protect: unmapped");
-        for (uint64_t a = addr; a < end; a += PAGE) prot[a >> 12] = p;
-        if (end > addr) touch(addr, uint32_t(end - addr));
+        // Only a page whose protection really changes moves its generation: a no-op
+        // re-protect must not invalidate the translated blocks cached on it.
+        for (uint64_t a = addr; a < end; a += PAGE)
+            if (prot[a >> 12] != p) { prot[a >> 12] = p; touch(uint32_t(a), PAGE); }
     }
     // Protection byte of the page holding `a` (0 when unmapped); VirtualQuery
     // reports this to the guest so callers that trust it stay correct.
