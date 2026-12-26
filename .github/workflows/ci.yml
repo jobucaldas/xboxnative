@@ -665,6 +665,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-ldr-preseed.sh
       - name: "x86 nested app-local DLL path rules"
         run: bash src/xbox-test/app/tests/x86-dll-path.sh
+      - name: "x86 OptIn DEP, DllCharacteristics and nested importer DLL dependencies"
+        run: bash src/xbox-test/app/tests/x86-wave12b-loader-dep.sh
       - name: "x86 sweep 3 Win32 route contracts"
         run: bash src/xbox-test/app/tests/x86-sweep3-routes.sh
       - name: "x86 d3dx9 donor ole32 and gdi32 route contracts"
@@ -693,6 +695,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-coop-wait.sh
       - name: "x86 wave 11b runtime fixes (disk WriteFile, =C: env, worker waits, process snapshot, DBT data pages)"
         run: bash src/xbox-test/app/tests/x86-wave11b-runtime.sh
+      - name: "x86 wave 12 runtime fixes (worker idle waits, legacy MMX, wide process enumeration, D3D9 trace sinks)"
+        run: bash src/xbox-test/app/tests/x86-wave12-runtime-mmx.sh
       - name: "x86 Win32 extension route contracts"
         run: bash src/xbox-test/app/tests/x86-wave5-routes.sh
       - name: "x86 msvcrt secondary extension route contracts"
@@ -725,6 +729,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wave11-routes.sh
       - name: "x86 owner-gated Steam2 routes and D3D9 trace helper"
         run: bash src/xbox-test/app/tests/x86-steam2-routes.sh
+      - name: "x86 Win32 wave 12 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave12-routes.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

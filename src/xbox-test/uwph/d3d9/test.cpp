@@ -277,10 +277,25 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
     D3DDISPLAYMODE mode{};
     CHECK_HR(ex->GetAdapterDisplayMode(0,&mode));
     CHECK(mode.Width==1920&&mode.Height==1080&&mode.Format==D3DFMT_X8R8G8B8);
-    CHECK(ex->GetAdapterModeCount(0,D3DFMT_X8R8G8B8)==1);
+    // Eleven ascending 60 Hz modes; the desktop mode is the last one.
+    CHECK(ex->GetAdapterModeCount(0,D3DFMT_X8R8G8B8)==11);
     CHECK(ex->GetAdapterModeCount(0,D3DFMT_UNKNOWN)==0);
+    {
+        const UINT expected[11][2]={{640,480},{800,600},{1024,768},{1280,720},{1280,800},{1280,960},
+                                    {1280,1024},{1366,768},{1600,900},{1680,1050},{1920,1080}};
+        for(UINT i=0;i<11;++i) {
+            D3DDISPLAYMODE listed{};
+            CHECK_HR(ex->EnumAdapterModes(0,D3DFMT_X8R8G8B8,i,&listed));
+            CHECK(listed.Width==expected[i][0]&&listed.Height==expected[i][1]);
+            CHECK(listed.RefreshRate==60&&listed.Format==D3DFMT_X8R8G8B8);
+        }
+    }
     CHECK_HR(ex->EnumAdapterModes(0,D3DFMT_X8R8G8B8,0,&mode));
-    CHECK_HR_IS(ex->EnumAdapterModes(0,D3DFMT_X8R8G8B8,1,&mode),D3DERR_INVALIDCALL);
+    CHECK_HR_IS(ex->EnumAdapterModes(0,D3DFMT_X8R8G8B8,11,&mode),D3DERR_INVALIDCALL);
+    {
+        D3DDISPLAYMODEFILTER filter{sizeof filter,D3DFMT_X8R8G8B8,D3DSCANLINEORDERING_PROGRESSIVE};
+        CHECK(ex->GetAdapterModeCountEx(0,&filter)==11);
+    }
     LUID luid{};
     CHECK_HR(ex->GetAdapterLUID(0,&luid));
 
@@ -443,6 +458,93 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
     float pixel[4]{};
     CHECK_HR(device->GetPixelShaderConstantF(4,pixel,1));
     CHECK(pixel[0]==1.0f&&pixel[3]==4.0f);
+
+    // A non-dynamic buffer locks in every pool, as on Windows. DEFAULT and
+    // SYSTEMMEM are default D3D11 buffers behind a zero-initialised CPU mirror
+    // that Unlock uploads, so a partial lock sees what an earlier lock wrote.
+    const D3DPOOL lockPools[2]={D3DPOOL_DEFAULT,D3DPOOL_SYSTEMMEM};
+    for(const D3DPOOL pool:lockPools) {
+        IDirect3DVertexBuffer9* vb=nullptr;
+        CHECK_HR(device->CreateVertexBuffer(64,D3DUSAGE_WRITEONLY,0,pool,&vb,nullptr));
+        if(vb) {
+            BYTE* bytes=nullptr;
+            CHECK_HR(vb->Lock(0,0,reinterpret_cast<void**>(&bytes),0));
+            CHECK(bytes!=nullptr);
+            if(bytes) {
+                CHECK(bytes[0]==0&&bytes[63]==0);
+                for(unsigned i=0;i<64;++i)bytes[i]=BYTE(i);
+            }
+            void* again=nullptr;
+            CHECK_HR_IS(vb->Lock(0,0,&again,0),D3DERR_INVALIDCALL);   // already locked
+            CHECK_HR(vb->Unlock());
+            CHECK_HR_IS(vb->Unlock(),D3DERR_INVALIDCALL);
+            BYTE* partial=nullptr;
+            CHECK_HR(vb->Lock(16,8,reinterpret_cast<void**>(&partial),0));
+            CHECK(partial!=nullptr);
+            if(partial) {
+                CHECK(partial[0]==16&&partial[7]==23);
+                partial[0]=0xaa;
+            }
+            CHECK_HR(vb->Unlock());
+            BYTE* readonly=nullptr;
+            CHECK_HR(vb->Lock(0,0,reinterpret_cast<void**>(&readonly),D3DLOCK_READONLY));
+            CHECK(readonly!=nullptr);
+            if(readonly)CHECK(readonly[15]==15&&readonly[16]==0xaa&&readonly[17]==17);
+            CHECK_HR(vb->Unlock());
+            // Out-of-range and wrapping offset+size locks are refused.
+            CHECK_HR_IS(vb->Lock(64,0,&again,0),D3DERR_INVALIDCALL);
+            CHECK_HR_IS(vb->Lock(60,8,&again,0),D3DERR_INVALIDCALL);
+            CHECK_HR_IS(vb->Lock(8,0xfffffffcu,&again,0),D3DERR_INVALIDCALL);
+            vb->Release();
+        }
+        IDirect3DIndexBuffer9* ib=nullptr;
+        CHECK_HR(device->CreateIndexBuffer(12,D3DUSAGE_WRITEONLY,D3DFMT_INDEX16,pool,&ib,nullptr));
+        if(ib) {
+            WORD* indices=nullptr;
+            CHECK_HR(ib->Lock(0,0,reinterpret_cast<void**>(&indices),0));
+            CHECK(indices!=nullptr);
+            if(indices) {
+                CHECK(indices[0]==0&&indices[5]==0);
+                for(WORD i=0;i<6;++i)indices[i]=WORD(100+i);
+            }
+            CHECK_HR(ib->Unlock());
+            WORD* partial=nullptr;
+            CHECK_HR(ib->Lock(4,4,reinterpret_cast<void**>(&partial),0));
+            CHECK(partial!=nullptr);
+            if(partial) {
+                CHECK(partial[0]==102&&partial[1]==103);
+                partial[1]=7;
+            }
+            CHECK_HR(ib->Unlock());
+            WORD* readonly=nullptr;
+            CHECK_HR(ib->Lock(0,0,reinterpret_cast<void**>(&readonly),D3DLOCK_READONLY));
+            CHECK(readonly!=nullptr);
+            if(readonly)CHECK(readonly[2]==102&&readonly[3]==7&&readonly[4]==104);
+            CHECK_HR(ib->Unlock());
+            void* again=nullptr;
+            CHECK_HR_IS(ib->Lock(12,0,&again,0),D3DERR_INVALIDCALL);
+            CHECK_HR_IS(ib->Lock(8,8,&again,0),D3DERR_INVALIDCALL);
+            ib->Release();
+        }
+    }
+
+    // A dynamic texture with several levels (D3D11 has no dynamic mip chain)
+    // is created and locks at every level.
+    {
+        IDirect3DTexture9* dynamic=nullptr;
+        CHECK_HR(device->CreateTexture(8,8,4,D3DUSAGE_DYNAMIC,D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&dynamic,nullptr));
+        if(dynamic) {
+            CHECK(dynamic->GetLevelCount()==4);
+            for(UINT level=0;level<4;++level) {
+                D3DLOCKED_RECT locked{};
+                CHECK_HR(dynamic->LockRect(level,&locked,nullptr,0));
+                CHECK(locked.pBits!=nullptr);
+                if(locked.pBits)*static_cast<unsigned*>(locked.pBits)=0xff00ff00u;
+                CHECK_HR(dynamic->UnlockRect(level));
+            }
+            dynamic->Release();
+        }
+    }
 
     // A render target the guest creates, set, cleared and unset.
     IDirect3DSurface9* target=nullptr;

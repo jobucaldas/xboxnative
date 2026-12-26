@@ -62,6 +62,7 @@ struct Image {
         uint32_t start = 0, end = 0, index_ptr = 0, callbacks = 0, zero_fill = 0;
     } tls;
     bool is_dll = false;  // IMAGE_FILE_DLL in the file header: only such an image has a DllMain to call
+    uint16_t dll_characteristics = 0;  // optional header DllCharacteristics (0x0100 = NX_COMPAT)
     // FirstThunk entries as the file held them, keyed by their RVA, for import
     // descriptors with OriginalFirstThunk == 0. load_pe32 overwrites those slots
     // with thunk stubs, and load_dll's guest-DLL rebind still needs the names.
@@ -153,6 +154,7 @@ inline Image load_pe32(Memory& mem, ThunkTable& table, const Registry& reg, cons
     wxl::Pe32 pe; pe.map(file, load_base ? load_base : preferred);
     Image img; img.base = pe.logical; img.size = uint32_t(pe.bytes.size()); img.entry_rva = pe.entry; img.entry = pe.logical + pe.entry; img.relocations = pe.relocations;
     img.is_dll = (u32(file, nt + 22, 2) & 0x2000u) != 0;  // IMAGE_FILE_DLL
+    if (wxl::Pe32::read(pe.bytes, nt + 20, 2) >= 72) img.dll_characteristics = uint16_t(wxl::Pe32::read(pe.bytes, opt + 70, 2));
     if(optional_size>=80){img.stack_reserve=u32(file,opt+72);img.stack_commit=u32(file,opt+76);}
     // Sections: headers R; each section gets its own page protections.
     mem.map(img.base, img.size, PROT_R | PROT_W);
@@ -600,7 +602,27 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
         const std::string module = apiset::donor_module(dll);
         const bool aliased = module != dll;
         if (aliased && !crt_donor) continue;  // the registry serves every CRT import of this image
-        auto known = loaded.find(module);
+        // An app-local importer under a subdirectory ("bin/a.dll") finds its
+        // dependency beside itself first, as the Windows loader searches the
+        // importing DLL's directory, then falls back to the bare name.
+        auto known = loaded.end();
+        const size_t slash = module_name.rfind('/');
+        if (!aliased && module_name.find(':') == std::string::npos && slash != std::string::npos) {
+            const std::string nested = module_name.substr(0, slash + 1) + module;
+            known = loaded.find(nested);
+            if (known != loaded.end()) known->second.refs++;
+            else {
+                std::vector<uint8_t> nbytes = source ? source(nested) : std::vector<uint8_t>{};
+                if (!nbytes.empty()) {
+                    Dll dep = load_dll(mem, table, reg, nbytes, source, loaded, depth + 1, order, os_resolve, nested, observe);
+                    known = loaded.find(nested);  // load_dll reserved the slot (cycles reuse it)
+                    known->second.host_name = nested;
+                    if (order) order->push_back(nested);
+                }
+            }
+        }
+        const bool nested_hit = known != loaded.end();  // nested branch resolved (and counted) the module
+        if (!nested_hit) known = loaded.find(module);
         if (known == loaded.end()) {
             std::vector<uint8_t> bytes = source ? source(module) : std::vector<uint8_t>{};
             if (bytes.empty()) continue;  // stays unresolved; the stub faults by name
@@ -608,7 +630,7 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
             known = loaded.find(module);  // load_dll reserved the slot (cycles reuse it)
             known->second.host_name = module;
             if (order) order->push_back(module);  // load order: DllMain runs in reverse at detach
-        } else known->second.refs++;
+        } else if (!nested_hit) known->second.refs++;
         // Rebind this dependency's IAT: ordinal or name -> export guest address.
         // load_pe32 already applied section protections, so the IAT pages are
         // read-only now; they go writable for the rebind and back afterwards

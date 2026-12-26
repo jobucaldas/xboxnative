@@ -1527,7 +1527,6 @@ static void hot_byte_fallback_contract() {
         {0xC6, 0x08, 0x01},                                            // C6 /1 is reserved
         {0x66, 0x3C, 0x01}, {0x66, 0x2C, 0x01}, {0x66, 0xB0, 0x01},    // 66 prefix on the new forms
         {0x66, 0x84, 0xC0}, {0x66, 0x38, 0xC0}, {0x66, 0xC6, 0xC0, 0x01}, {0x66, 0x0F, 0xAF, 0xC0},
-        {0xF7, 0xF8},                                                  // IDIV is not translated
         {0x66, 0x0F, 0x57, 0xC0},                                      // 66-prefixed XORPD is not translated
         {0x66, 0x32, 0xC0}, {0xF2, 0x32, 0xC0}, {0xF3, 0x32, 0xC0},  // prefixed XOR r8, r/m8
         {0x66, 0x1A, 0xC0}, {0xF2, 0x1A, 0xC0}, {0xF3, 0x1A, 0xC0},  // prefixed SBB r8, r/m8
@@ -2546,7 +2545,7 @@ static void sweep9_fallback_contract() {
         {0x64, 0xFF, 0x20}, {0x64, 0xFF, 0x10}, {0x65, 0xFF, 0x20}, {0x65, 0xFF, 0x10}, {0xF0, 0xFF, 0x20},                   // FS:, GS:, LOCK
         {0xFF, 0x18}, {0xFF, 0x28}, {0xFF, 0xD8}, {0xFF, 0xF8},                                                              // FF /3, /5, /7: far transfers and a reserved group
         {0xF3, 0x90}, {0xF2, 0x90}, {0x64, 0x90}, {0x65, 0x90}, {0xF0, 0x90},                                                // PAUSE and other prefixed NOPs
-        {0x66, 0x0F, 0x1F, 0x00}, {0xF3, 0x0F, 0x1F, 0x00}, {0xF2, 0x0F, 0x1F, 0x00}, {0x64, 0x0F, 0x1F, 0x00}, {0x0F, 0x1F, 0x08}, {0x0F, 0x1F, 0xF8},  // 0F 1F
+        {0xF3, 0x0F, 0x1F, 0x00}, {0xF2, 0x0F, 0x1F, 0x00}, {0x64, 0x0F, 0x1F, 0x00}, {0x0F, 0x1F, 0x08}, {0x0F, 0x1F, 0xF8},  // 0F 1F (66 0F 1F /0 is a NOP chain now)
         {0x66, 0x99}, {0xF3, 0x99}, {0xF2, 0x99}, {0x64, 0x99}, {0x65, 0x99},                                                // CWD and prefixed CDQ
         {0x66, 0xA8, 0x01}, {0xF3, 0xA8, 0x01}, {0x64, 0xA8, 0x01},                                                          // prefixed TEST AL
         {0x66, 0x0A, 0xC1}, {0x66, 0x02, 0xC1}, {0xF3, 0x0A, 0xC1}, {0xF2, 0x02, 0xC1}, {0x64, 0x0A, 0x00}, {0xF0, 0x0A, 0x00}, {0xF0, 0x02, 0x00},  // prefixed OR/ADD r8
@@ -2972,7 +2971,7 @@ static void sweep10_fallback_contract() {
         {0x66, 0x80, 0xC4, 0x01}, {0xF3, 0xFE, 0xC7}, {0x66, 0xF6, 0xE4}, {0xF2, 0xF6, 0xEF}, {0x64, 0xF6, 0x25, 0, 0, 0, 0}, // prefixed 80/FE/F6
         {0x66, 0x0F, 0x94, 0xC4}, {0xF2, 0x0F, 0x9F, 0xC7},                                                                    // prefixed SETcc AH..BH
         {0x66, 0xF7, 0xE8}, {0xF3, 0xF7, 0xE8}, {0xF2, 0xF7, 0x28}, {0x64, 0xF7, 0x28}, {0xF0, 0xF7, 0x28},                   // prefixed IMUL r/m32
-        {0xF6, 0xF0}, {0xF6, 0xF8}, {0xF6, 0x30}, {0xF6, 0x38}, {0xF7, 0xF9}, {0xF7, 0x38},                                    // DIV/IDIV r/m8 and IDIV r/m32 stay interpreted
+        {0xF6, 0xF0}, {0xF6, 0xF8}, {0xF6, 0x30}, {0xF6, 0x38},                                                                // DIV/IDIV r/m8 stay interpreted (IDIV r/m32 translates now)
         {0x66, 0x0F, 0xA5, 0xC2}, {0xF3, 0x0F, 0xAD, 0xC2}, {0xF2, 0x0F, 0xA5, 0x00}, {0x64, 0x0F, 0xAD, 0x00}, {0xF0, 0x0F, 0xA5, 0x00},  // prefixed SHLD/SHRD
         {0x66, 0x0F, 0xA4, 0xC2, 0x01}, {0x66, 0x0F, 0xAC, 0x00, 0x01}, {0xF3, 0x0F, 0xA4, 0xC2, 0x01},                         // prefixed SHLD/SHRD imm8
         {0x0F, 0xA5, 0xD1}, {0x0F, 0xAD, 0xC9}, {0x0F, 0xA5, 0xC1}, {0x0F, 0xAD, 0xF9},                                       // SHLD/SHRD with an ECX destination
@@ -3499,7 +3498,7 @@ static void sweep11_fault_differential() {
 // a zero count, BT /0../3, 66 forms with no word translation) and what now translates; the fallbacks still execute correctly.
 static void sweep11_fallback_contract() {
     const std::vector<std::vector<uint8_t>> falls = {
-        {0xD2, 0xD0}, {0xD2, 0xE0}, {0xD2, 0xF8}, {0xD2, 0xE1}, {0xD2, 0x10}, {0xD2, 0x20}, {0xD2, 0x38},                  // D2 /2../7
+        {0xD2, 0xD0}, {0xD2, 0xD8}, {0xD2, 0xD1}, {0xD2, 0x10}, {0xD2, 0x18},                                              // D2 /2 and /3 (RCL, RCR by CL)
         {0xC0, 0xC0, 0x08}, {0xC0, 0xE8, 0x10}, {0xC0, 0xFF, 0x1F}, {0xC0, 0xC4, 0x08}, {0xC0, 0x00, 0x08},              // C0 count of 8 or more
         {0x66, 0xC1, 0xC0, 0x10}, {0x66, 0xC1, 0xE8, 0x1F}, {0x66, 0xC1, 0xFF, 0x11}, {0x66, 0xC1, 0x00, 0x10},          // 66 C1 count of 16 or more
         {0xC0, 0x00, 0x00}, {0xC0, 0x20, 0x20}, {0x66, 0xC1, 0x00, 0x00}, {0xC1, 0x20, 0x40}, {0xC1, 0x00, 0x20},        // memory by a zero count
@@ -3545,7 +3544,7 @@ static void sweep11_fallback_contract() {
     std::mt19937 rng(0x53313147u); uint8_t data[3 * PAGE]; const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
     translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
     const std::vector<std::vector<uint8_t>> interpreted_forms = {
-        {0xC0, 0xC0, 0x09, 0xF4}, {0xC0, 0xEB, 0x1F, 0xF4}, {0x66, 0xC1, 0xC8, 0x11, 0xF4}, {0xD2, 0xD0, 0xF4}, {0xD2, 0xF8, 0xF4},
+        {0xC0, 0xC0, 0x09, 0xF4}, {0xC0, 0xEB, 0x1F, 0xF4}, {0x66, 0xC1, 0xC8, 0x11, 0xF4}, {0xD2, 0xD0, 0xF4}, {0xD2, 0xD8, 0xF4},
         {0xC0, 0x00, 0x00, 0xF4}, {0xC1, 0x20, 0x20, 0xF4}, {0x66, 0xC1, 0x00, 0x00, 0xF4}, {0x66, 0xF7, 0xD0, 0xF4},
     };
     for (size_t i = 0; i != interpreted_forms.size(); ++i)
@@ -3559,6 +3558,577 @@ static void sweep11_fallback_contract() {
                 throw std::runtime_error("sweep 11: fallback form " + std::to_string(i) + " was not interpreted correctly");
         }
     std::printf("X86-DBT PASS: prefixed, D2 /2../7, wide-count, zero-count memory, BT /0../3 and unsupported 66 forms of the Sweep #11 opcodes fell back (%zu forms) and still ran, and %zu forms translated\n",
+                falls.size(), translates.size());
+}
+
+// ---- Sweep #12 (issue #567): MOVLPS/MOVLPD m64 stores, SUBSS/SUBSD/DIVSS/DIVSD, COMISS/COMISD, RSQRTSS, CVTDQ2PD, CVTPD2PS, FWAIT, IDIV r/m32,
+// XCHG eAX r32, REPZ RET, prefixed multi-byte NOPs, SHL/SHR/SAR r/m8 by CL, ADC and AND r8 r/m8, BSF, BT r/m32 r32 and the x87 DF forms ----
+
+// Float lanes on the edges: zeros of both signs, one, pi, a half, infinities, quiet and signalling NaNs, denormals, the extremes of the
+// normal range, and values on which float and double arithmetic or rounding differ.
+static uint32_t float_edge(std::mt19937& rng) {
+    static const uint32_t edges[] = {0x00000000u, 0x80000000u, 0x3f800000u, 0xbf800000u, 0x40490fdbu, 0x3f000000u, 0x7f800000u, 0xff800000u,
+                                     0x7fc00000u, 0xffc00000u, 0x7fa00000u, 0x00000001u, 0x007fffffu, 0x00800000u, 0x7f7fffffu, 0xff7fffffu,
+                                     0x42c80000u, 0x3dcccccdu, 0x34000000u, 0x4b000001u, 0xc0000000u, 0x40400000u};
+    return edges[rng() % (sizeof edges / sizeof edges[0])];
+}
+static uint64_t double_edge(std::mt19937& rng) {
+    static const uint64_t edges[] = {0ull, 0x8000000000000000ull, 0x3ff0000000000000ull, 0xbff0000000000000ull, 0x400921fb54442d18ull, 0x3fe0000000000000ull,
+                                     0x7ff0000000000000ull, 0xfff0000000000000ull, 0x7ff8000000000000ull, 0xfff8000000000000ull, 0x7ff4000000000000ull,
+                                     0x0000000000000001ull, 0x000fffffffffffffull, 0x0010000000000000ull, 0x7fefffffffffffffull, 0xffefffffffffffffull,
+                                     0x4059000000000000ull, 0x3fb999999999999aull, 0x47efffffe0000000ull, 0x3810000000000000ull, 0x3ff0000010000000ull,
+                                     0x4008000000000000ull, 0xc000000000000000ull};
+    return edges[rng() % (sizeof edges / sizeof edges[0])];
+}
+// 128 bits made of four float edges, two double edges or random bits.
+static void sse_edge_lanes(std::mt19937& rng, uint32_t out[4]) {
+    switch (rng() % 3) {
+    case 0: for (unsigned k = 0; k != 4; ++k) out[k] = float_edge(rng); break;
+    case 1: for (unsigned k = 0; k != 2; ++k) { const uint64_t d = double_edge(rng); out[2 * k] = uint32_t(d); out[2 * k + 1] = uint32_t(d >> 32); } break;
+    default: for (unsigned k = 0; k != 4; ++k) out[k] = uint32_t(rng()); break;
+    }
+}
+
+// One instruction per form for the dispatcher tests. Forms: 0 66 0F 13 and 1 0F 13 (MOVLPD/MOVLPS m64, xmm), 2 F3 0F 5C, 3 F2 0F 5C, 4 F3 0F 5E, 5 F2 0F 5E,
+// 6 0F 2F, 7 66 0F 2F, 8 F3 0F 52, 9 F3 0F E6, 10 66 0F 5A, 11 9B, 12 F7 /7 (IDIV r/m32), 13 91..97 (XCHG eAX, r32), 14 a prefixed multi-byte NOP,
+// 15 D2 /4../7 (count below 8 in CL), 16 12 (ADC r8, r/m8), 17 22 (AND r8, r/m8), 18 0F BC (BSF), 19 0F A3 (BT r/m32, r32), 20 DF /2, 21 DF /3,
+// 22 DF /5, 23 DF /7 and 24 DF E0. `target` is the address a memory operand reaches; BT lands on it after its index has moved the operand.
+constexpr unsigned SWEEP12_FORMS = 25;
+struct Sweep12Form { std::vector<uint8_t> code; bool stores = false, memory = false, fpu = false; int divisor_reg = -1; };
+static Sweep12Form sweep12_form(unsigned form, std::mt19937& rng, uint32_t regs[8], uint32_t target, bool force_memory, bool computed) {
+    Sweep12Form f;
+    if (form == 10) target &= ~15u;  // CVTPD2PS m128 is aligned for the host: a misaligned operand goes to the interpreter (own test)
+    const bool memory = force_memory || (rng() & 1);
+    auto operand = [&](std::vector<uint8_t> head, uint8_t field, bool mem, uint32_t address) {
+        f.code = std::move(head); f.memory = mem;
+        if (!mem) { f.code.push_back(uint8_t(0xC0 | (field << 3) | (rng() & 7))); return; }
+        if (computed) { regs[EBX] = address; f.code.push_back(uint8_t((field << 3) | 3)); return; }
+        const auto tail = plain_operand(rng, field, regs, address); f.code.insert(f.code.end(), tail.begin(), tail.end());
+    };
+    const uint8_t xmm = uint8_t(rng() & 7);
+    switch (form) {
+    case 0: operand({0x66, 0x0F, 0x13}, xmm, true, target); f.stores = true; break;
+    case 1: operand({0x0F, 0x13}, xmm, true, target); f.stores = true; break;
+    case 2: operand({0xF3, 0x0F, 0x5C}, xmm, memory, target); break;
+    case 3: operand({0xF2, 0x0F, 0x5C}, xmm, memory, target); break;
+    case 4: operand({0xF3, 0x0F, 0x5E}, xmm, memory, target); break;
+    case 5: operand({0xF2, 0x0F, 0x5E}, xmm, memory, target); break;
+    case 6: operand({0x0F, 0x2F}, xmm, memory, target); break;
+    case 7: operand({0x66, 0x0F, 0x2F}, xmm, memory, target); break;
+    case 8: operand({0xF3, 0x0F, 0x52}, xmm, memory, target); break;
+    case 9: operand({0xF3, 0x0F, 0xE6}, xmm, memory, target); break;
+    case 10: operand({0x66, 0x0F, 0x5A}, xmm, memory, target); break;
+    case 11: f.code = {0x9B}; break;
+    case 12:  // a register divisor is never EAX or EDX, which hold the dividend
+        if (memory) operand({0xF7}, 7, true, target);
+        else { static const uint8_t rms[] = {ECX, EBX, EBP, ESI, EDI}; f.divisor_reg = rms[rng() % 5]; f.code = {0xF7, uint8_t(0xF8 | f.divisor_reg)}; }
+        break;
+    case 13: f.code = {uint8_t(0x91 + rng() % 7)}; break;
+    case 14: {
+        static const std::vector<std::vector<uint8_t>> tails = {{0x00}, {0x40, 0x12}, {0x44, 0x00, 0x34}, {0x80, 1, 2, 3, 4}, {0x84, 0x00, 5, 6, 7, 8}, {0x05, 9, 10, 11, 12}, {0xC0}, {0x04, 0x25, 1, 2, 3, 4}};
+        static const uint8_t prefixes[] = {0x66, 0x2E, 0x36, 0x3E, 0x26};
+        const auto& tail = tails[rng() % tails.size()];
+        const unsigned count = 1 + unsigned(rng() % (15 - 2 - tail.size()));  // the whole instruction stays within 15 bytes
+        for (unsigned k = 0; k != count; ++k) f.code.push_back((rng() & 1) ? uint8_t(0x66) : prefixes[rng() % 5]);
+        f.code.push_back(0x0F); f.code.push_back(0x1F); f.code.insert(f.code.end(), tail.begin(), tail.end());
+        f.code.push_back(0x40);  // INC EAX: shows the block went on after the NOP
+        break; }
+    case 15: {
+        const uint8_t group = uint8_t(4 + rng() % 4);
+        operand({0xD2}, group, memory, target); f.stores = memory;
+        regs[ECX] = (regs[ECX] & ~0xFFu) | uint32_t(rng() % 8) | (uint32_t(rng()) & 0xE0u);  // a masked count below 8, junk in the top three bits
+        break; }
+    case 16: operand({0x12}, uint8_t(rng() & 7), memory, target); break;
+    case 17: operand({0x22}, uint8_t(rng() & 7), memory, target); break;
+    case 18: operand({0x0F, 0xBC}, uint8_t(rng() & 7), memory, target); break;
+    case 19: {
+        static const uint8_t index_regs[] = {EAX, ECX, EDX, EBP, ESI, EDI};
+        static const int32_t edges[] = {0, 1, 31, 32, 33, -1, -31, -32, -33, 0x7fffffff, int32_t(0x80000000u), 0x1000, -0x1000, 63, 64, -64, -65};
+        const uint8_t index_reg = index_regs[rng() % 6];
+        const int32_t index = (rng() & 1) ? edges[rng() % 17] : int32_t(rng() % 0x4001) - 0x2000;
+        regs[index_reg] = uint32_t(index);
+        // The interpreter reads the dword floor(index / 32) * 4 bytes from the operand: name an operand that lands on target.
+        operand({0x0F, 0xA3}, index_reg, memory, memory ? target - 4u * uint32_t(index >> 5) : target);
+        break; }
+    case 20: operand({0xDF}, 2, true, target); f.stores = true; f.fpu = true; break;
+    case 21: operand({0xDF}, 3, true, target); f.stores = true; f.fpu = true; break;
+    case 22: operand({0xDF}, 5, true, target); f.fpu = true; break;
+    case 23: operand({0xDF}, 7, true, target); f.stores = true; f.fpu = true; break;
+    default: f.code = {0xDF, 0xE0}; f.fpu = true; break;
+    }
+    return f;
+}
+// An x87 stack for the DF forms: a control word with any rounding mode, stale condition codes, and values that round, tie and wrap the integer.
+static Fpu sweep12_fpu(unsigned form, std::mt19937& rng) {
+    Fpu fpu; fpu.cw = uint16_t(0x037f | ((rng() & 3u) << 10)); fpu.sw = uint16_t(rng() & 0x4700u);
+    for (unsigned i = 0, depth = 1 + unsigned(rng() % 4); i != depth; ++i) {
+        Wide v;
+        if (form == 20 || form == 21) v = Wide(int(rng() % 80001) - 40000) + Wide(int(rng() % 8)) / 8;           // past the int16 range, with ties
+        else if (form == 23) v = Wide(int64_t(uint64_t(rng()) << (rng() % 31))) * ((rng() & 1) ? 1 : -1) + Wide(int(rng() % 4)) / 2;  // up to 2^62
+        else v = Wide(int(rng() % 199) - 99) + Wide(int(rng() % 4)) / 4;
+        fpu.push(v);
+    }
+    return fpu;
+}
+// IDIV operands whose quotient fits: q * d plus a remainder of the dividend's sign. Returns the dividend.
+static int64_t fitting_dividend(std::mt19937& rng, int32_t d) {
+    const int64_t s = int64_t(int32_t(edge_value(rng))) * d, magnitude = d < 0 ? -int64_t(d) : int64_t(d);
+    const int64_t r = magnitude > 1 ? int64_t(rng() % uint64_t(magnitude)) : 0;
+    return s < 0 ? s - r : s + r;
+}
+// What the form reads from memory or from registers besides the random bytes: float edges, a zero BSF source, a fitting IDIV, the divisor.
+static void sweep12_prepare(unsigned form, const Sweep12Form& f, std::mt19937& rng, uint32_t regs[8], uint8_t data[3 * PAGE], uint32_t target) {
+    const uint32_t off = (form == 10 ? (target & ~15u) : target) - DATA;
+    const bool inside = off <= 3 * PAGE - 16;  // an unmapped target lies past the three DATA pages
+    if (form >= 2 && form <= 10 && f.memory && inside) {
+        uint32_t lanes[4]; sse_edge_lanes(rng, lanes);
+        for (unsigned k = 0; k != 16; ++k) data[off + k] = uint8_t(lanes[k / 4] >> (8 * (k % 4)));
+    }
+    if (form == 18 && rng() % 3 == 0) { if (!f.memory) regs[f.code[2] & 7] = 0; else if (inside) std::memset(data + off, 0, 4); }
+    if (form == 12) {
+        static const int32_t divisors[] = {1, -1, 2, -2, 3, -7, 0x10001, 0x7fffffff, int32_t(0x80000000u), 0x80, -0x80, 255};
+        const int32_t d = (rng() & 1) ? divisors[rng() % 12] : int32_t(rng() | 1u);
+        const int64_t n = fitting_dividend(rng, d);
+        regs[EAX] = uint32_t(uint64_t(n)); regs[EDX] = uint32_t(uint64_t(n) >> 32);
+        if (!f.memory) regs[f.divisor_reg] = uint32_t(d);
+        else if (inside) for (unsigned k = 0; k != 4; ++k) data[off + k] = uint8_t(uint32_t(d) >> (8 * k));
+    }
+}
+
+// Every new form through the dispatcher on plain and executable pages: translated with no interpreter fallback, the interpreter's registers, flags,
+// XMM, x87 stack, memory and EIP, and every page generation moved as the interpreter moved it (a store into a PROT_X page advances that page's).
+static void sweep12_dispatch_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x53313244u); uint8_t data[3 * PAGE]; uint64_t cases = 0, code_stores = 0, unordered = 0, zero_sources = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    constexpr unsigned stored_page = (DATA + PAGE) >> 12;
+    for (unsigned n = 0; n != SWEEP12_FORMS * 2 * 400; ++n) {
+        const unsigned form = n % SWEEP12_FORMS;
+        const bool executable = ((n / SWEEP12_FORMS) & 1) != 0;
+        uint8_t prot[3] = {PROT_R | PROT_W, uint8_t(PROT_R | PROT_W | (executable ? PROT_X : 0)), PROT_R | PROT_W};
+        uint32_t regs[8], xmm[8][4];
+        for (uint32_t& r : regs) r = byte_edge_reg(rng);
+        for (auto& row : xmm) sse_edge_lanes(rng, row);
+        fresh_data(rng, data);
+        const uint32_t target = DATA + PAGE + uint32_t(rng() % (PAGE - 16));
+        const Sweep12Form f = sweep12_form(form, rng, regs, target, false, false);
+        sweep12_prepare(form, f, rng, regs, data, target);
+        std::vector<uint8_t> code = f.code; code.push_back(0xF4);
+        const std::string tag = " (form " + std::to_string(form) + (executable ? ", executable)" : ", plain)");
+        const Fpu fpu = sweep12_fpu(form, rng);
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) { std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm); m->cpu.fpu = fpu; }
+        const Generations before_t = generations_of(translated), before_i = generations_of(interpreted);
+        const uint64_t native_before = translated.cpu.translated_blocks, interpreted_before = translated.cpu.interpreted_blocks;
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (rng() & 1) != 0), 0);
+        if (run.translated_faulted || run.interpreted_faulted) throw std::runtime_error("sweep 12: access to accessible memory faulted" + tag);
+        if (translated.cpu.translated_blocks == native_before || translated.cpu.interpreted_blocks != interpreted_before || !translated.cpu.dbt_fallbacks.empty())
+            throw std::runtime_error("sweep 12: a new form fell back to the interpreter instead of translating" + tag);
+        if (pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip ||
+            std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof xmm) || (f.fpu && !same_fpu(translated.cpu.fpu, interpreted.cpu.fpu)))
+            throw std::runtime_error("sweep 12: a new form differed from the interpreter" + tag);
+        const Generations after_t = generations_of(translated), after_i = generations_of(interpreted);
+        // The interpreter writes 64 bits a byte at a time (Memory::w64), one generation step each, where a block steps the page once, like every
+        // other translated store: either way the page's cached code is retired, so a 64-bit store is only required to move it.
+        const bool wide_store = form == 0 || form == 1 || form == 23;
+        for (unsigned p = 0; p != WATCHED_PAGES; ++p) {
+            const uint32_t moved_t = after_t.page[p] - before_t.page[p], moved_i = after_i.page[p] - before_i.page[p];
+            const bool wrong = p == stored_page ? (f.stores ? (executable && (moved_t == 0 || (!wide_store && moved_t != moved_i))) : (moved_t != 0 || moved_i != 0)) : moved_t != moved_i;
+            if (wrong) throw std::runtime_error("sweep 12: page " + std::to_string(p) + " generation moved by " + std::to_string(moved_t) +
+                                                " where the interpreter moved it by " + std::to_string(moved_i) + tag);
+        }
+        if (f.stores && executable) ++code_stores;
+        if ((form == 6 || form == 7) && (translated.cpu.eflags & (ZF | PF | CF)) == (ZF | PF | CF)) ++unordered;
+        if (form == 18 && (translated.cpu.eflags & ZF)) ++zero_sources;  // ZF after BSF means the source was zero
+        ++cases;
+    }
+    if (!unordered || !code_stores || !zero_sources) throw std::runtime_error("sweep 12: the dispatch test never reached an unordered compare, a store into code or a BSF");
+    std::printf("X86-DBT PASS: MOVLPS/MOVLPD stores, SUBSS/SUBSD/DIVSS/DIVSD, COMISS/COMISD (%llu unordered), RSQRTSS, CVTDQ2PD, CVTPD2PS, FWAIT, IDIV, XCHG, prefixed NOPs, D2 shifts, ADC/AND r8, BSF, BT and DF forms translated and matched the interpreter, including %llu stores into PROT_X pages (%llu cases)\n",
+                (unsigned long long)unordered, (unsigned long long)code_stores, (unsigned long long)cases);
+}
+
+// Faults of the new memory forms on unreadable, read-only, write-only, unmapped, straddling and short-of-the-end operands must be the interpreter's: the same address,
+// registers, flags, XMM, x87 stack and memory, and a faulting instruction leaves every register, XMM register and readable byte as it was. SUBSS..DIVSD read 128 bits
+// in the interpreter, so a scalar operand within 16 bytes of an unreadable page faults there and in the translated block alike. D2 on a PROT_W-only or PROT_R-only page
+// must fault before it changes anything (it checks both).
+static void sweep12_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x53313246u); uint8_t data[3 * PAGE]; uint64_t cases = 0, faults[SWEEP12_FORMS] = {};
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    static const unsigned memory_forms[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23};
+    const unsigned count = sizeof memory_forms / sizeof memory_forms[0];
+    for (unsigned n = 0; n != count * 6 * 160; ++n) {
+        const unsigned form = memory_forms[n % count], mode = (n / count) % 6;
+        uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+        uint32_t target = DATA + PAGE + uint32_t(rng() % (PAGE - 16));
+        switch (mode) {
+        case 0: prot[1] = 0; break;
+        case 1: prot[1] = PROT_R; break;
+        case 2: prot[1] = PROT_W; break;
+        case 3: target = DATA + 3 * PAGE + uint32_t(rng() % (PAGE - 16)); break;                          // unmapped
+        case 4: prot[1] = 0; target = DATA + PAGE - 1 - uint32_t(rng() % 3); break;                      // straddles into the unreadable page
+        default: prot[1] = 0; target = DATA + PAGE - 4 * (1 + uint32_t(rng() % 3)); break;               // a scalar operand ends where the page does
+        }
+        uint32_t regs[8], xmm[8][4];
+        for (uint32_t& r : regs) r = byte_edge_reg(rng);
+        for (auto& row : xmm) sse_edge_lanes(rng, row);
+        regs[ESP] = DATA + 2 * PAGE + 0x100;
+        fresh_data(rng, data);
+        const Sweep12Form f = sweep12_form(form, rng, regs, target, true, (rng() & 1) != 0);
+        sweep12_prepare(form, f, rng, regs, data, target);
+        std::vector<uint8_t> code = f.code; code.push_back(0xF4);
+        const std::string tag = " (form " + std::to_string(form) + ", mode " + std::to_string(mode) + ")";
+        const Fpu fpu = sweep12_fpu(form, rng);
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) { std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm); m->cpu.fpu = fpu; }
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (rng() & 1) != 0), 0);
+        if (run.translated_faulted != run.interpreted_faulted || (run.interpreted_faulted && run.translated_addr != run.interpreted_addr))
+            throw std::runtime_error("sweep 12: the translated run did not fault like the interpreter" + tag);
+        if (pair_state_differs(translated, interpreted, prot) || std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof xmm) ||
+            (f.fpu && !same_fpu(translated.cpu.fpu, interpreted.cpu.fpu)))
+            throw std::runtime_error("sweep 12: the state after the access differed from the interpreter" + tag);
+        if (run.translated_faulted) {
+            ++faults[form];
+            if (std::memcmp(translated.cpu.reg, regs, sizeof regs) || std::memcmp(translated.cpu.xmm.r, xmm, sizeof xmm))
+                throw std::runtime_error("sweep 12: a faulting instruction changed a register or XMM" + tag);
+            for (unsigned i = 0; i != 3; ++i)
+                if ((prot[i] & PROT_R) && std::memcmp(translated.memory.base() + DATA + i * PAGE, data + i * PAGE, PAGE))
+                    throw std::runtime_error("sweep 12: a faulting instruction modified memory" + tag);
+        }
+        ++cases;
+    }
+    for (unsigned k = 0; k != count; ++k)
+        if (!faults[memory_forms[k]]) throw std::runtime_error("sweep 12: form " + std::to_string(memory_forms[k]) + " never faulted");
+    std::printf("X86-DBT PASS: unreadable, read-only, write-only, unmapped, straddling and page-end operands of the new memory forms faulted like the interpreter and changed nothing (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// IDIV r/m32 with a quotient that fits: both signs of dividend and divisor, 64-bit dividends, the extremes (a quotient of INT32_MIN, a divisor of -1 or INT32_MIN), in
+// register and memory forms. IDIV changes no flag.
+static void randomized_idiv32_differential() {
+    std::mt19937 rng(0x49445633u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    static const int32_t divisors[] = {1, -1, 2, -2, 3, -3, 7, 0x10001, 0x7fffffff, int32_t(0x80000000u), 0x7fff, -0x8000};
+    for (unsigned n = 0; n != 9000; ++n) {
+        uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+        for (uint8_t& b : data) b = uint8_t(rng());
+        int32_t d = (n & 1) ? divisors[rng() % 12] : int32_t(rng());
+        if (!d) d = 1;
+        std::vector<uint8_t> code = {0xF7};
+        if (n % 3 == 0) {
+            static const uint8_t rms[] = {ECX, EBX, EBP, ESI, EDI};
+            const uint8_t rm = rms[rng() % 5]; code.push_back(uint8_t(0xF8 | rm)); regs[rm] = uint32_t(d);
+        } else if (n % 3 == 1) {
+            const uint32_t address = DATA + 0x800 + 4 * uint32_t(rng() % 64);
+            code.push_back(uint8_t((7 << 3) | 5)); append32(code, address);
+            for (unsigned k = 0; k != 4; ++k) data[address - DATA + k] = uint8_t(uint32_t(d) >> (8 * k));
+        } else {
+            static const uint8_t bases[] = {1, 3, 5, 6, 7};
+            const uint8_t base = bases[rng() % 5], disp = uint8_t(4 * (rng() % 16));
+            regs[base] = DATA + 0x400; code.push_back(uint8_t(0x40 | (7 << 3) | base)); code.push_back(disp);
+            for (unsigned k = 0; k != 4; ++k) data[0x400 + disp + k] = uint8_t(uint32_t(d) >> (8 * k));
+        }
+        const int64_t dividend = fitting_dividend(rng, d);
+        regs[EAX] = uint32_t(uint64_t(dividend)); regs[EDX] = uint32_t(uint64_t(dividend) >> 32);
+        runtime_compare(code, 1, rng, regs, 2u | (rng() & FLAG_MASK), data, cases);
+    }
+    std::printf("X86-DBT PASS: IDIV r/m32 with a fitting quotient, 64-bit dividends included, matched the interpreter (%llu cases)\n", (unsigned long long)cases);
+}
+
+// IDIV by zero, INT32_MIN / -1, a 64-bit dividend whose quotient needs more than 32 bits and INT64_MIN / -1 raise #DE through the interpreter, never a host SIGFPE, and
+// leave EAX, EDX and every flag as they were (the INC ECX ahead of the IDIV in the same block is done, as in the interpreter).
+static void idiv32_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x49444656u); uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 6400; ++n) {
+        const unsigned kind = n % 4; const bool memory = (n & 4) != 0;
+        int32_t d = 0; int64_t dividend = 0;
+        switch (kind) {
+        case 0: d = 0; dividend = int64_t(uint64_t(rng()) << (rng() % 32)) * ((rng() & 1) ? 1 : -1); break;
+        case 1: d = -1; dividend = (rng() & 1) ? int64_t(INT32_MIN) : -int64_t(0x80000001ll + int64_t(rng() % 0x1000)); break;
+        case 2: {
+            do d = int32_t(edge_value(rng)); while (d == 0 || d == -1);
+            const int64_t magnitude = d < 0 ? -int64_t(d) : int64_t(d);
+            const int64_t q = 0x80000000ll + int64_t(rng() % 0x80000000ull) / (magnitude > 0x10000 ? 4 : 1);  // 2^31 and above
+            dividend = ((rng() & 1) ? q : -q - 1) * d;
+            if (magnitude > 0x40000000ll) dividend = (rng() & 1) ? int64_t(0x7fffffffffffffffll) : INT64_MIN + 1;
+            break; }
+        default: d = -1; dividend = (rng() & 1) ? INT64_MIN : int64_t(0x80000001ll + int64_t(rng() % 0x100000)); break;
+        }
+        // The case must really be a divide error: a zero divisor, or a quotient outside int32.
+        if (d != 0) {
+            const bool special = dividend == INT64_MIN && d == -1;
+            if (!special) { const int64_t q = dividend / d; if (q >= INT32_MIN && q <= INT32_MAX) throw std::runtime_error("idiv fault test generated a fitting quotient"); }
+        }
+        uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+        regs[EAX] = uint32_t(uint64_t(dividend)); regs[EDX] = uint32_t(uint64_t(dividend) >> 32);
+        std::vector<uint8_t> code = {0x41};  // inc ecx
+        uint8_t divisor_bytes[4]; for (unsigned k = 0; k != 4; ++k) divisor_bytes[k] = uint8_t(uint32_t(d) >> (8 * k));
+        if (memory) { code.push_back(0xF7); code.push_back(uint8_t((7 << 3) | 5)); append32(code, DATA + 0x800); }
+        else { static const uint8_t rms[] = {EBX, EBP, ESI, EDI}; const uint8_t rm = rms[rng() % 4]; code.push_back(0xF7); code.push_back(uint8_t(0xF8 | rm)); regs[rm] = uint32_t(d); }
+        code.push_back(0xF4);
+        const uint32_t flags = 2u | (rng() & FLAG_MASK);
+        for (RuntimeMachine* m : {&translated, &interpreted}) {
+            m->load(code); m->memory.write_bytes(DATA + 0x800, divisor_bytes, 4);
+            m->cpu.clear_dbt_cache(); std::memcpy(m->cpu.reg, regs, sizeof regs); m->cpu.eflags = flags;
+        }
+        bool translated_faulted = false, interpreted_faulted = false;
+        FaultKind translated_kind = FaultKind::AccessViolation, interpreted_kind = FaultKind::AccessViolation;
+        const uint32_t stop = CODE + uint32_t(code.size() - 1);
+        try { translated.cpu.run(stop); } catch (const Fault& fault) { translated_faulted = true; translated_kind = fault.kind; }
+        try { interpreted.cpu.run(stop); } catch (const Fault& fault) { interpreted_faulted = true; interpreted_kind = fault.kind; }
+        if (!translated_faulted || !interpreted_faulted || translated_kind != FaultKind::DivideError || interpreted_kind != FaultKind::DivideError)
+            throw std::runtime_error("IDIV that overflows or divides by zero did not raise #DE through the interpreter");
+        if (translated.cpu.reg[EAX] != regs[EAX] || translated.cpu.reg[EDX] != regs[EDX] || std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof regs) ||
+            ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK) || translated.cpu.eip != interpreted.cpu.eip)
+            throw std::runtime_error("IDIV fault changed EAX, EDX or a flag, or left the translated run in another state than the interpreter");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: IDIV by zero, INT32_MIN / -1, quotient overflow and INT64_MIN / -1 raised #DE through the interpreter with EAX and EDX intact (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// SHL/SHR/SAR (and the /6 SAL alias) r/m8, CL for every CL 0..255 on AL..BH and memory with random incoming flags: a masked count below 8 is translated (CF, SF, ZF,
+// PF from the host, OF for a count of one only, AF and the rest as they were; a masked zero changes no flag, CL = 0, 32, 64 and so on), and a masked count of 8 or
+// more goes to the interpreter before anything changes. Memory is read and written either way.
+static void shift_by_cl_every_count() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x5348434Cu); uint8_t data[3 * PAGE]; uint64_t native = 0, handed_over = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    for (unsigned group = 4; group != 8; ++group)
+        for (unsigned cl = 0; cl != 256; ++cl)
+            for (unsigned form = 0; form != 10; ++form)  // 0..7 AL..BH, 8..9 memory
+                for (unsigned n = 0; n != 2; ++n) {
+                    uint32_t regs[8]; for (uint32_t& r : regs) r = byte_edge_reg(rng);
+                    fresh_data(rng, data);
+                    std::vector<uint8_t> code = {0xD2};
+                    if (form < 8) code.push_back(uint8_t(0xC0 | (group << 3) | form));
+                    else { const auto tail = plain_operand(rng, uint8_t(group), regs, DATA + PAGE + uint32_t(rng() % (PAGE - 8))); code.insert(code.end(), tail.begin(), tail.end()); }
+                    code.push_back(0xF4);
+                    regs[ECX] = (regs[ECX] & ~0xffu) | cl;  // after the operand, which never uses ECX
+                    prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+                    const uint64_t native_before = translated.cpu.translated_blocks, interpreted_before = translated.cpu.interpreted_blocks;
+                    const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (n & 1) != 0), 0);
+                    const bool handed = translated.cpu.interpreted_blocks != interpreted_before;
+                    if (run.translated_faulted || run.interpreted_faulted || pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip)
+                        throw std::runtime_error("shift by CL: group " + std::to_string(group) + ", CL " + std::to_string(cl) + ", form " + std::to_string(form) + " differed from the interpreter");
+                    if (handed != ((cl & 31) >= 8) || (!handed && translated.cpu.translated_blocks == native_before))
+                        throw std::runtime_error("shift by CL: CL " + std::to_string(cl) + " was " + (handed ? "handed to the interpreter" : "translated") + " against the rule (a masked count of 8 or more goes to it)");
+                    ++(handed ? handed_over : native);
+                }
+    std::printf("X86-DBT PASS: SHL/SHR/SAR/SAL r/m8, CL matched the interpreter for every CL 0..255 on AL..BH and memory (%llu translated, %llu handed over for a masked count of 8 or more)\n",
+                (unsigned long long)native, (unsigned long long)handed_over);
+}
+
+// BSF and BT r/m32, r32 at the edges, through the straight translation: BSF of every single bit, of two bits and of zero (ZF alone changes, the destination of a zero
+// source stays), in register and memory forms; BT with every register pair and with memory operands moved by indexes on the 32-bit boundaries, negative and large (CF
+// alone changes; a register operand takes the index modulo 32).
+static void bt_and_bsf_edge_differential() {
+    std::mt19937 rng(0x42534654u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    for (unsigned n = 0; n != 3000; ++n) {
+        uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+        fresh_data(rng, data);
+        const unsigned kind = n % 4, bit = n % 32;
+        uint32_t source = kind == 0 ? 0u : kind == 1 ? 1u << bit : kind == 2 ? ((1u << bit) | (1u << (rng() % 32))) : uint32_t(rng());
+        const uint8_t dst = uint8_t(rng() & 7);
+        std::vector<uint8_t> code = {0x0F, 0xBC};
+        if (n & 4) {
+            const uint8_t rm = uint8_t(rng() & 7); code.push_back(uint8_t(0xC0 | (dst << 3) | rm)); regs[rm] = source;
+        } else {
+            const uint32_t address = DATA + PAGE + uint32_t(rng() % (PAGE - 8));
+            const auto tail = plain_operand(rng, dst, regs, address); code.insert(code.end(), tail.begin(), tail.end());
+            for (unsigned k = 0; k != 4; ++k) data[address - DATA + k] = uint8_t(source >> (8 * k));
+        }
+        runtime_compare(code, 1, rng, regs, flags_with_af(rng, (n & 1) != 0), data, cases);
+    }
+    static const int32_t indexes[] = {0, 1, 7, 8, 31, 32, 33, 63, 64, 65, -1, -2, -31, -32, -33, -63, -64, -65, 0x7fffffff, int32_t(0x80000000u), 0x7ffffff0, 0x1000, -0x1000, 0x20000, -0x20000};
+    for (unsigned n = 0; n != 6000; ++n) {
+        uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+        fresh_data(rng, data);
+        const int32_t index = (n % 5) ? indexes[rng() % 25] : int32_t(rng());
+        const uint8_t index_reg = uint8_t(rng() & 7);
+        std::vector<uint8_t> code = {0x0F, 0xA3};
+        if (n & 1) {
+            regs[index_reg] = uint32_t(index);
+            code.push_back(uint8_t(0xC0 | (index_reg << 3) | (rng() & 7)));
+        } else {
+            static const uint8_t index_regs[] = {EAX, ECX, EDX, EBP, ESI, EDI};
+            const uint8_t reg = index_regs[rng() % 6];
+            const uint32_t landing = DATA + PAGE + 4 * uint32_t(rng() % (PAGE / 4 - 1));  // the dword the interpreter reads
+            regs[reg] = uint32_t(index);
+            const auto tail = plain_operand(rng, reg, regs, landing - 4u * uint32_t(index >> 5)); code.insert(code.end(), tail.begin(), tail.end());
+        }
+        runtime_compare(code, 1, rng, regs, flags_with_af(rng, (n & 2) != 0), data, cases);
+    }
+    std::printf("X86-DBT PASS: BSF (zero and every bit) and BT r/m32, r32 (register modulo 32, memory by the signed dword index) matched the interpreter in every flag (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// REPZ RET is RET, and XCHG EAX, ESP / EBP swap the guest stack and frame pointers. Through the dispatcher: the return lands where the interpreter's does, bytes after a
+// REPZ RET are not run, an unreadable return slot faults at the interpreter's address (the block must carry the protection table for that), and a stack that was just
+// swapped in takes the pushes that follow.
+static void repz_ret_and_xchg_stack_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x52455A52u); uint8_t data[3 * PAGE]; uint64_t cases = 0, faults = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 900; ++n) {
+        const bool plain = (n % 3) == 0, bad_stack = (n % 5) == 4;
+        uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, uint8_t(bad_stack ? 0 : PROT_R | PROT_W)};
+        std::vector<uint8_t> code;
+        if (n & 1) code.push_back(0x40);                    // INC EAX ahead of the RET in the same block
+        if (!plain) code.push_back(0xF3);
+        code.push_back(0xC3);
+        if (n & 2) { code.push_back(0x40); code.push_back(0x40); }  // never run: the RET leaves first
+        const uint32_t land = CODE + uint32_t(code.size());
+        code.push_back(0xF4);
+        uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+        regs[ESP] = DATA + 2 * PAGE + 0x100 + 4 * uint32_t(rng() % 0x40);
+        fresh_data(rng, data);
+        for (unsigned k = 0; k != 4; ++k) data[regs[ESP] - DATA + k] = uint8_t(land >> (8 * k));
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (n & 1) != 0), 0);
+        if (run.translated_faulted != run.interpreted_faulted || (run.interpreted_faulted && run.translated_addr != run.interpreted_addr))
+            throw std::runtime_error("REPZ RET: the translated run did not fault like the interpreter");
+        if (pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip)
+            throw std::runtime_error("REPZ RET: the state differed from the interpreter");
+        if (run.interpreted_faulted) { ++faults; if (!bad_stack) throw std::runtime_error("REPZ RET faulted on a readable stack"); }
+        else if (bad_stack || translated.cpu.eip != land || translated.cpu.reg[ESP] != regs[ESP] + 4 || !translated.cpu.dbt_fallbacks.empty())
+            throw std::runtime_error("REPZ RET did not return to the stacked address, or was not translated");
+        ++cases;
+    }
+    // XCHG EAX, ESP and EAX, EBP, then stack operations on what was swapped in.
+    const std::vector<std::vector<uint8_t>> chains = {{0x94, 0x53, 0x59, 0xF4}, {0x94, 0x50, 0x5B, 0xF4}, {0x95, 0xC9, 0xF4}, {0x95, 0x8B, 0x45, 0x00, 0xF4}, {0x95, 0x94, 0xF4}, {0x97, 0x96, 0x92, 0xF4}};
+    const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    for (size_t i = 0; i != chains.size(); ++i)
+        for (unsigned n = 0; n != 40; ++n) {
+            uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+            regs[EAX] = DATA + 2 * PAGE + 0x200 + 4 * uint32_t(rng() % 0x40);  // the stack it becomes
+            if (i == 2 || i == 3) regs[EAX] = DATA + 2 * PAGE + 0x400;
+            fresh_data(rng, data);
+            prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+            const uint64_t native_before = translated.cpu.translated_blocks;
+            const PairRun run = run_pair(translated, interpreted, chains[i], regs, flags_with_af(rng, (n & 1) != 0), 0);
+            if (run.translated_faulted || run.interpreted_faulted || pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip ||
+                translated.cpu.translated_blocks == native_before || !translated.cpu.dbt_fallbacks.empty())
+                throw std::runtime_error("XCHG chain " + std::to_string(i) + " differed from the interpreter or fell back");
+            ++cases;
+        }
+    std::printf("X86-DBT PASS: REPZ RET matched RET (%llu faults on an unreadable return slot) and XCHG EAX, ESP / EBP fed the stack operations that followed (%llu cases)\n",
+                (unsigned long long)faults, (unsigned long long)cases);
+}
+
+// A chain of 66 and segment prefixes in front of 0F 1F /0 from 1 to 13 prefixes, in every ModRM shape that fits in 15 bytes, is translated and runs as the NOP it is;
+// one more byte (16) is left to the interpreter, which also runs it as a NOP.
+static void nop_chain_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x4E4F5043u); uint8_t data[3 * PAGE] = {}; uint64_t cases = 0, longest = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    static const std::vector<std::vector<uint8_t>> tails = {{0x00}, {0x40, 0x12}, {0x44, 0x00, 0x34}, {0x80, 1, 2, 3, 4}, {0x84, 0x00, 5, 6, 7, 8}, {0x05, 9, 10, 11, 12}, {0xC0}, {0x04, 0x25, 1, 2, 3, 4}};
+    static const uint8_t prefixes[] = {0x66, 0x2E, 0x36, 0x3E, 0x26};
+    for (const auto& tail : tails)
+        for (unsigned count = 1; count + 2 + tail.size() <= 16; ++count)
+            for (unsigned n = 0; n != 6; ++n) {
+                std::vector<uint8_t> code;
+                for (unsigned k = 0; k != count; ++k) code.push_back(n == 0 ? uint8_t(0x66) : prefixes[rng() % 5]);
+                code.push_back(0x0F); code.push_back(0x1F); code.insert(code.end(), tail.begin(), tail.end());
+                const size_t length = code.size();
+                code.push_back(0x40); code.push_back(0xF4);
+                uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+                prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+                const uint64_t native_before = translated.cpu.translated_blocks;
+                const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (n & 1) != 0), 0);
+                const bool fits = length <= 15;
+                if (run.translated_faulted || run.interpreted_faulted || pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip ||
+                    translated.cpu.reg[EAX] != regs[EAX] + 1)
+                    throw std::runtime_error("prefixed NOP of " + std::to_string(length) + " bytes differed from the interpreter");
+                if (fits != (translated.cpu.translated_blocks != native_before && translated.cpu.dbt_fallbacks.empty()))
+                    throw std::runtime_error("prefixed NOP of " + std::to_string(length) + " bytes was " + (fits ? "not translated" : "translated past 15 bytes"));
+                if (fits) longest = std::max<uint64_t>(longest, length);
+                ++cases;
+            }
+    if (longest != 15) throw std::runtime_error("no prefixed NOP of exactly 15 bytes was translated");
+    std::printf("X86-DBT PASS: 66 and segment prefix chains before 0F 1F /0 translated up to 15 bytes and ran as NOPs, a 16-byte chain fell back and still ran (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// Encodings of the new forms that stay with the interpreter (the register forms it has no behaviour for, prefixes that change the instruction, groups and widths that were
+// not translated) and the ones that translate now; the fallbacks still execute as the interpreter does, faults included.
+static void sweep12_fallback_contract() {
+    std::vector<uint8_t> long_nop(13, 0x66); long_nop.insert(long_nop.end(), {0x0F, 0x1F, 0x00});    // 16 bytes
+    std::vector<uint8_t> max_nop(12, 0x66); max_nop.insert(max_nop.end(), {0x0F, 0x1F, 0x00});       // 15 bytes
+    const std::vector<std::vector<uint8_t>> falls = {
+        {0x66, 0x0F, 0x13, 0xC1}, {0x0F, 0x13, 0xC1}, {0xF3, 0x0F, 0x13, 0x00}, {0xF2, 0x0F, 0x13, 0x00},                         // MOVLPD/MOVLPS register forms, F3/F2 0F 13
+        {0x66, 0x0F, 0x5C, 0xC1}, {0x0F, 0x5C, 0xC1}, {0x66, 0x0F, 0x5E, 0xC1}, {0x0F, 0x5E, 0xC1},                                // SUBPD/SUBPS/DIVPD/DIVPS
+        {0xF3, 0x0F, 0x2F, 0xC1}, {0xF2, 0x0F, 0x2F, 0xC1}, {0xF2, 0x0F, 0x52, 0xC1}, {0x66, 0x0F, 0x52, 0xC1}, {0x0F, 0x52, 0xC1},    // F3/F2 COMIS, RSQRTPS family
+        {0x66, 0x0F, 0xE6, 0xC1}, {0xF2, 0x0F, 0xE6, 0xC1}, {0x0F, 0xE6, 0xC1},                                                    // CVTTPD2DQ, CVTPD2DQ, an invalid form
+        {0xF3, 0x0F, 0x5A, 0xC1}, {0xF2, 0x0F, 0x5A, 0xC1}, {0x0F, 0x5A, 0xC1},                                                    // CVTSS2SD, CVTSD2SS, CVTPS2PD
+        {0x66, 0x9B}, {0xF3, 0x9B}, {0x64, 0x9B}, {0x66, 0x91}, {0xF3, 0x91}, {0x64, 0x93}, {0xF2, 0x97}, {0xF0, 0x94},          // prefixed FWAIT and XCHG
+        {0x66, 0xC3}, {0xF2, 0xC3}, {0x64, 0xC3}, {0xF3, 0xC2, 0x04, 0x00},                                                        // RETW, BND RET, FS: RET, REPZ RET imm16
+        {0x66, 0xD2, 0xE0}, {0xF3, 0xD2, 0xE8}, {0x64, 0xD2, 0x20}, {0xF2, 0xD2, 0xF8},                                            // prefixed D2 shifts
+        {0x66, 0x12, 0xC1}, {0xF3, 0x12, 0xC1}, {0x66, 0x22, 0xC1}, {0xF2, 0x22, 0x00}, {0x64, 0x22, 0x00}, {0xF0, 0x12, 0x00},   // prefixed ADC/AND r8
+        {0xF3, 0x0F, 0xBC, 0xC1}, {0x66, 0x0F, 0xBC, 0xC1}, {0xF2, 0x0F, 0xBC, 0xC1}, {0x66, 0x0F, 0xA3, 0xC1}, {0xF3, 0x0F, 0xA3, 0xC1},  // TZCNT, 16-bit BSF/BT
+        {0xDF, 0x08}, {0xDF, 0x20}, {0xDF, 0x30}, {0xDF, 0xE1}, {0xDF, 0xE7}, {0xDF, 0xC1}, {0xDF, 0xD0},                           // FISTTP, FBLD, FBSTP, DF /4 but E0, DF /0 /2 /3 register
+        {0x66, 0x66, 0x0F, 0x1F, 0x08}, {0xF3, 0x66, 0x0F, 0x1F, 0x00}, {0x66, 0x64, 0x0F, 0x1F, 0x00}, {0x66, 0xF2, 0x2E, 0x0F, 0x1F, 0x00},  // chain with /1, F3, FS:, F2
+        {0x66, 0x66, 0x0F, 0x1F}, {0x66, 0x2E, 0x0F, 0x1F, 0x84, 0x00}, {0x66, 0x66, 0x90}, {0x2E, 0x90}, {0x66, 0x2E, 0x0F, 0x18, 0x00},  // truncated, chain of another opcode
+        long_nop,                                                                                                                    // 16 bytes
+    };
+    for (size_t i = 0; i != falls.size(); ++i) {
+        bool fell_back = false;
+        try { (void)dbt::runtime_translate(falls[i], CODE); } catch (const std::runtime_error&) { fell_back = true; }
+        if (!fell_back) throw std::runtime_error("sweep 12: form " + std::to_string(i) + " was translated instead of falling back");
+    }
+    const std::vector<std::vector<uint8_t>> translates = {
+        {0x66, 0x0F, 0x13, 0x00}, {0x0F, 0x13, 0x00}, {0x66, 0x0F, 0x13, 0x05, 0, 0, 0, 0}, {0x0F, 0x13, 0x44, 0x24, 0x08},     // MOVLPD/MOVLPS m64, xmm
+        {0xF3, 0x0F, 0x5C, 0xC1}, {0xF2, 0x0F, 0x5C, 0x00}, {0xF3, 0x0F, 0x5E, 0xC1}, {0xF2, 0x0F, 0x5E, 0x00},                  // SUBSS SUBSD DIVSS DIVSD
+        {0x0F, 0x2F, 0xC1}, {0x0F, 0x2F, 0x00}, {0x66, 0x0F, 0x2F, 0xC1}, {0x66, 0x0F, 0x2F, 0x05, 0, 0, 0, 0},                  // COMISS COMISD
+        {0xF3, 0x0F, 0x52, 0xC1}, {0xF3, 0x0F, 0x52, 0x00}, {0xF3, 0x0F, 0xE6, 0xC1}, {0xF3, 0x0F, 0xE6, 0x00},                  // RSQRTSS CVTDQ2PD
+        {0x66, 0x0F, 0x5A, 0xC1}, {0x66, 0x0F, 0x5A, 0x00},                                                                       // CVTPD2PS
+        {0x9B}, {0xF7, 0xF8}, {0xF7, 0xF9}, {0xF7, 0x38}, {0xF7, 0x3D, 0, 0, 0, 0}, {0xF7, 0x7C, 0x24, 0x04},                   // FWAIT, IDIV
+        {0x91}, {0x92}, {0x93}, {0x94}, {0x95}, {0x96}, {0x97},                                                                   // XCHG eAX, r32
+        {0xF3, 0xC3}, {0xF3, 0xC3, 0x90}, {0xC3},                                                                                  // REPZ RET
+        {0x66, 0x66, 0x66, 0x2E, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0}, {0x66, 0x0F, 0x1F, 0x44, 0, 0}, {0x2E, 0x0F, 0x1F, 0x00}, {0x66, 0x66, 0x0F, 0x1F, 0xC0}, max_nop,  // NOP chains
+        {0xD2, 0xE0}, {0xD2, 0xE1}, {0xD2, 0xE8}, {0xD2, 0xF0}, {0xD2, 0xF8}, {0xD2, 0xE4}, {0xD2, 0xFF}, {0xD2, 0x20}, {0xD2, 0x38}, {0xD2, 0x25, 0, 0, 0, 0},  // D2 /4../7
+        {0x12, 0xC1}, {0x12, 0xE0}, {0x22, 0xFF}, {0x12, 0x00}, {0x22, 0x05, 0, 0, 0, 0}, {0x22, 0xE7},                         // ADC/AND r8, r/m8
+        {0x0F, 0xBC, 0xC1}, {0x0F, 0xBC, 0x00}, {0x0F, 0xA3, 0xC1}, {0x0F, 0xA3, 0x00}, {0x0F, 0xA3, 0x04, 0x24},               // BSF, BT
+        {0xDF, 0xE0}, {0xDF, 0x10}, {0xDF, 0x18}, {0xDF, 0x28}, {0xDF, 0x38}, {0xDF, 0x00},                                      // DF forms
+    };
+    for (size_t i = 0; i != translates.size(); ++i)
+        try { (void)dbt::runtime_translate(translates[i], CODE); }
+        catch (const std::runtime_error& e) { throw std::runtime_error("sweep 12: supported form " + std::to_string(i) + " did not translate: " + e.what()); }
+    // End to end: the register forms of MOVLPS/MOVLPD fault in the interpreter (translated or not), and operands that stay with it at run time still give its result.
+    static RuntimeMachine translated, interpreted;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    std::mt19937 rng(0x53313247u); uint8_t data[3 * PAGE]; const uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+    for (const auto& form : std::vector<std::vector<uint8_t>>{{0x0F, 0x13, 0xC1, 0xF4}, {0x66, 0x0F, 0x13, 0xC2, 0xF4}}) {
+        uint32_t regs[8]; for (uint32_t& r : regs) r = uint32_t(rng());
+        fresh_data(rng, data); prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        translated.load(form); interpreted.load(form);
+        for (RuntimeMachine* m : {&translated, &interpreted}) { m->cpu.clear_dbt_cache(); std::memcpy(m->cpu.reg, regs, sizeof regs); }
+        FaultKind a = FaultKind::AccessViolation, b = FaultKind::AccessViolation; bool fa = false, fb = false;
+        try { translated.cpu.run(CODE + uint32_t(form.size() - 1)); } catch (const Fault& fault) { fa = true; a = fault.kind; }
+        try { interpreted.cpu.run(CODE + uint32_t(form.size() - 1)); } catch (const Fault& fault) { fb = true; b = fault.kind; }
+        if (!fa || !fb || a != b || a != FaultKind::Unsupported) throw std::runtime_error("MOVLPS/MOVLPD register form did not fault as the interpreter does");
+    }
+    // CVTPD2PS from a misaligned address is translated but hands the instruction over at run time (the host form needs 16-byte alignment, the interpreter does not).
+    for (unsigned n = 0; n != 200; ++n) {
+        uint32_t regs[8], xmm[8][4]; for (uint32_t& r : regs) r = byte_edge_reg(rng);
+        for (auto& row : xmm) sse_edge_lanes(rng, row);
+        fresh_data(rng, data);
+        const uint32_t address = DATA + PAGE + 1 + uint32_t(rng() % 14);  // never 16-byte aligned
+        uint32_t lanes[4]; sse_edge_lanes(rng, lanes);
+        for (unsigned k = 0; k != 16; ++k) data[address - DATA + k] = uint8_t(lanes[k / 4] >> (8 * (k % 4)));
+        std::vector<uint8_t> code = {0x66, 0x0F, 0x5A, uint8_t(((rng() & 7) << 3) | 5)}; append32(code, address); code.push_back(0xF4);
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        for (RuntimeMachine* m : {&translated, &interpreted}) std::memcpy(m->cpu.xmm.r, xmm, sizeof xmm);
+        const uint64_t interpreted_before = translated.cpu.interpreted_blocks;
+        const PairRun run = run_pair(translated, interpreted, code, regs, 2u | (rng() & FLAG_MASK), 0);
+        if (run.translated_faulted || run.interpreted_faulted || pair_state_differs(translated, interpreted, prot) || std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof xmm) ||
+            translated.cpu.interpreted_blocks == interpreted_before)
+            throw std::runtime_error("sweep 12: a misaligned CVTPD2PS was not handed to the interpreter correctly");
+    }
+    std::printf("X86-DBT PASS: register forms, wrong prefixes, packed look-alikes, undefined x87 groups and over-long NOP chains of the Sweep #12 opcodes fell back (%zu forms) and %zu forms translated\n",
                 falls.size(), translates.size());
 }
 
@@ -3648,6 +4218,15 @@ int main(int argc, char** argv) {
         sweep11_dispatch_differential();
         sweep11_fault_differential();
         sweep11_fallback_contract();
+        sweep12_dispatch_differential();
+        sweep12_fault_differential();
+        randomized_idiv32_differential();
+        idiv32_fault_differential();
+        shift_by_cl_every_count();
+        bt_and_bsf_edge_differential();
+        repz_ret_and_xchg_stack_differential();
+        nop_chain_differential();
+        sweep12_fallback_contract();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;
