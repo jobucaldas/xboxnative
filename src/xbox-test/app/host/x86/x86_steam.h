@@ -11,6 +11,16 @@ inline SteamClientRegistry& steam_client_registry_config() { static SteamClientR
 inline void set_steam_client_registry(uint32_t account,const std::string& client) {
     steam_client_registry_config()={account,client};
 }
+// A staged steamclient.dll publishes HKCU\Software\Valve\Steam\ActiveProcess (pid,
+// SteamClientDll, ActiveUser), whether or not the exe carries a .bind section.
+inline bool is_steam_client_path(const std::string& path) {
+    static const std::string leaf="steamclient.dll";
+    if(path.size()<leaf.size())return false;
+    const size_t at=path.size()-leaf.size();
+    if(at&&path[at-1]!='\\'&&path[at-1]!='/')return false;
+    for(size_t i=0;i<leaf.size();++i)if(char(std::tolower((unsigned char)path[at+i]))!=leaf[i])return false;
+    return true;
+}
 // Full host paths of the Steam DLLs the launcher staged after its ownership
 // check (lowercase module name -> path). GetModuleFileName answers them for
 // that module so the emulator finds steam_settings beside its own file.

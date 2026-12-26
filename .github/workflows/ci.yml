@@ -64,6 +64,7 @@ jobs:
           bash src/xbox-test/app/tests/steam-client-package.sh
           bash src/xbox-test/app/tests/steam-token-store.sh
           bash src/xbox-test/app/tests/steam-interfaces-txt.sh
+          bash src/xbox-test/app/tests/steam-install-vdf.sh
           bash src/xbox-test/app/tests/steam-genuine.sh
           bash src/xbox-test/app/tests/launch-report.sh
           bash src/xbox-test/app/tests/redact.sh
@@ -708,4 +709,10 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-msvcrt-ext3.sh
       - name: "x86 Win32 wave 8 route contracts"
         run: bash src/xbox-test/app/tests/x86-wave8-routes.sh
+      - name: "x86 PUSHAW/POPAW frames, CreateDCW display contract, ThrowInfo trace and heartbeat wall_ms (ASan and UBSan)"
+        run: bash src/xbox-test/app/tests/x86-pushaw-createdcw-diag.sh
+      - name: "x86 Win32 wave 9 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave9-routes.sh
+      - name: "x86 DirectDraw COM query shim (ASan and UBSan)"
+        run: bash src/xbox-test/app/tests/x86-ddraw.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

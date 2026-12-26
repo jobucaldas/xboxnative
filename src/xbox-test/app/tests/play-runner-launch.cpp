@@ -44,7 +44,12 @@ static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& provider
         steam_interfaces_txt::write_from_folders_if_missing({exeDir,root},L"steam_api.dll",
             steam_interfaces_txt::settings_beside(std::filesystem::path(candidate)/L"steam_api.dll"));
     }
-    if(steamstub)x86::set_steam_client_registry(22202u,play_runtime::narrow(target));
+    // A staged steamclient.dll is served and answers ActiveProcess, with or without a .bind section.
+    const std::wstring client=candidate+L"\\steamclient.dll";
+    if(GetFileAttributesW(client.c_str())!=INVALID_FILE_ATTRIBUTES) {
+        x86::set_staged_module_path("steamclient.dll",play_runtime::narrow(client));
+        x86::set_steam_client_registry(22202u,play_runtime::narrow(client));
+    }
     x86::set_staged_module_path(steamstub?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
     lp_sink("PRUN PE32 off-device Steam provider staged (fixture account)");
     return true;
@@ -57,6 +62,7 @@ extern "C" int play_runner_pe32(const wchar_t* stateRoot,const wchar_t* gameRoot
     g_lpf=_wfopen((g_dir+L"\\launcher-game-events.log").c_str(),L"wb");
     if(!g_lpf)return 2;
     regb::init(g_dir,lp_sink);
+    steam_install_vdf::seed_from_game_root(gameRoot,lp_sink);
     LpCtx context;
     context.root=gameRoot;context.installRoot=gameRoot;context.cwd=gameRoot;
     wchar_t cwd[1024];DWORD cwdLength=GetEnvironmentVariableW(L"PRUN_GAME_CWD",cwd,1024);

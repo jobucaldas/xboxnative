@@ -724,6 +724,35 @@ inline void register_gdi_advapi_ws2(GuestT& g) {
         return h;
     });
 
+    // CreateDCW: the wide twin of CreateDCA, same display-only contract.
+    g.reg.add("gdi32.dll", "CreateDCW", Conv::Stdcall, 4, [&g, st, fail_err, ensure_stock_gdi](Cpu& c) -> uint32_t {
+        std::u16string drv_w, dev_w;
+        const bool has_drv = c.arg(0) != 0;
+        const bool has_dev = c.arg(1) != 0;
+        if ((has_drv && !read_wstr_checked(c, c.arg(0), drv_w)) || (has_dev && !read_wstr_checked(c, c.arg(1), dev_w)))
+            return fail_err(c, 87);
+        // Non-ASCII units become DEL, which never matches a display name.
+        auto narrow = [](const std::u16string& s) {
+            std::string out;
+            for (char16_t ch : s) out.push_back(ch < 0x80 ? char(ch) : '\x7f');
+            return out;
+        };
+        auto is_display = [](const std::string& s) {
+            return iequals_ascii(s, "DISPLAY") || iequals_ascii(s, "\\\\.\\DISPLAY1");
+        };
+        const std::string drv = narrow(drv_w), dev = narrow(dev_w);
+        if (!(has_drv && is_display(drv)) && !(has_dev && is_display(dev))) return fail_err(c, 87);
+        ensure_stock_gdi();
+        const uint32_t h = 0x72000000u + (++g.gdi_serial);
+        typename GuestT::GdiDc dc{};
+        dc.brush = 0x73001000u;
+        dc.pen = 0x73001007u;
+        dc.font = 0x7300100du;
+        g.gdi_dcs[h] = dc;
+        st->dc_extra[h].display = true;
+        return h;
+    });
+
     g.reg.add("gdi32.dll", "GetCurrentObject", Conv::Stdcall, 2, [&g, fail_err](Cpu& c) -> uint32_t {
         auto d = g.gdi_dcs.find(c.arg(0));
         if (d == g.gdi_dcs.end()) return fail_err(c, 6);

@@ -31,6 +31,9 @@ int main(int argc, char** argv) {
     }
     DllSource owned=make_steam_dll_source(game,staged,nullptr,true,false);
     if (owned("steam_api.dll")!=provider) { std::puts("FAIL owned x86 provider was not served"); return 1; }
+    if (owned("steamclient.dll")!=provider) { std::puts("FAIL staged steamclient.dll was not served to an exe without .bind"); return 1; }
+    DllReader noClient=[provider](const std::string& name) { return name=="steam_api.dll"?provider:std::vector<uint8_t>{}; };
+    if (!make_steam_dll_source(game,noClient,nullptr,true,false)("steamclient.dll").empty()) { std::puts("FAIL steamclient.dll served without a staged copy"); return 1; }
     DllReader original=[](const std::string& name){return name=="steam_api.dll"?std::vector<uint8_t>{1,2,3}:std::vector<uint8_t>{};};
     DllSource wrapped=make_steam_dll_source(original,staged,nullptr,true,true);
     if (wrapped("steam_api.dll")!=std::vector<uint8_t>({1,2,3}) || wrapped("steamclient.dll")!=provider) {

@@ -114,21 +114,19 @@ static void test_range_invalidation_is_local() {
     EXPECT(m.cpu.dbt_code_pages.empty(), "clearing the cache kept the code page index");
 }
 
-// A block ending in a call through a register keeps its prefix translated.
+// A block ending in a LOCK-prefixed instruction keeps its prefix translated.
 static void test_rejected_block_keeps_prefix() {
     Machine m;
     if (!m.cpu.dbt_enabled) { printf("SKIP prefix retry: no reserved-base memory\n"); return; }
-    m.load(CODE, {0xB8, 1, 0, 0, 0, 0xBA, 2, 0, 0, 0, 0xFF, 0x51, 0x04, 0xF4});  // mov eax,1; mov edx,2; call [ecx+4]; hlt
-    m.load(CODE2, {0xC3});
-    m.mem.w32(DATA + 4, CODE2);
+    m.load(CODE, {0xB8, 1, 0, 0, 0, 0xBA, 2, 0, 0, 0, 0xF0, 0x83, 0x01, 0x00, 0xF4});  // mov eax,1; mov edx,2; lock add [ecx],0; hlt
     m.cpu.reg[ECX] = DATA;
-    m.run(CODE, CODE + 13);
+    m.run(CODE, CODE + 14);
     EXPECT(m.cpu.reg[EAX] == 1 && m.cpu.reg[EDX] == 2, "prefix did not run");
     auto block = m.cpu.dbt_cache.find(CODE);
     EXPECT(block != m.cpu.dbt_cache.end() && block->second.guest_length == 10 && block->second.interpreter_boundary,
            "rejected block did not keep its 10-byte prefix");
     EXPECT(!m.cpu.dbt_unsupported.count(CODE) && !m.cpu.dbt_unsupported.count(CODE + 5), "prefix instructions fell back to the interpreter");
-    EXPECT(m.cpu.dbt_unsupported.count(CODE + 10), "the indirect call itself was not cached as unsupported");
+    EXPECT(m.cpu.dbt_unsupported.count(CODE + 10), "the locked instruction itself was not cached as unsupported");
 }
 
 // Wine's macros only call in while the channel's flags byte holds the lazy-init bit.

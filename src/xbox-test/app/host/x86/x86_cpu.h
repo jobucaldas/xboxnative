@@ -129,12 +129,12 @@ struct Cpu {
         return false;
     }
     // Guest debug text as one trace-safe line: printable ASCII kept, backslash and other units escaped as \xNN or
-    // \uNNNN, at most 512 units then "...". Unreadable memory reads as <unreadable>; never faults.
-    std::string debug_text(uint32_t p, bool wide) {
+    // \uNNNN, at most max_units (512 by default) units then "...". Unreadable memory reads as <unreadable>; never faults.
+    std::string debug_text(uint32_t p, bool wide, uint32_t max_units = 512) {
         const uint32_t unit = wide ? 2u : 1u;
         std::string out;
         try {
-            for (uint32_t i = 0; i < 512; ++i) {
+            for (uint32_t i = 0; i < max_units; ++i) {
                 if (uint64_t(p) + uint64_t(i + 1) * unit > 0x100000000ull) break;  // stop at the top of the address space
                 const uint32_t u = wide ? mem.r(p + 2 * i, 2) : mem.r8(p + i);
                 if (!u) return out;
@@ -158,6 +158,7 @@ struct Cpu {
         char b[160]; snprintf(b, sizeof b, "PE32 TerminateProcess: handle=0x%08x (self) exit=0x%08x", handle, code); diag(b);
     }
     // First-chance: the exception before any handler runs. Access violations add the access and address.
+    // An MSVC C++ throw (0xE06D7363) adds the thrown type and the callers, see throw_context.
     void trace_first_chance(uint32_t code, uint32_t exception_eip, uint32_t nparams, const uint32_t* params) {
         if (!diag_admit(exception_budget)) return;
         char b[200];
@@ -165,7 +166,53 @@ struct Cpu {
             snprintf(b, sizeof b, "PE32 first-chance exception code=0x%08X eip=0x%08X access=%s address=0x%08X", code, exception_eip, params[0] ? "write" : "read", params[1]);
         else
             snprintf(b, sizeof b, "PE32 first-chance exception code=0x%08X eip=0x%08X", code, exception_eip);
-        diag(b);
+        std::string line = b;
+        if (code == 0xE06D7363u && nparams >= 3 && params[0] == 0x19930520u) line += throw_context(params[1], params[2]);
+        diag(line);
+    }
+    // Reads a dword only when all four bytes are readable, so it never faults and maps nothing.
+    bool peek32(uint64_t a, uint32_t& out) {
+        if (a + 4 > 0x100000000ull || !mem.range_accessible(uint32_t(a), 4, PROT_R)) return false;
+        out = mem.r32(uint32_t(a));
+        return true;
+    }
+    // The NUL-terminated name at a, at most 96 bytes, sanitized by debug_text. Touches only readable bytes.
+    std::string guest_name(uint64_t a) {
+        uint32_t n = 0;
+        while (n < 96 && a + n < 0x100000000ull && mem.range_accessible(uint32_t(a + n), 1, PROT_R) && mem.r8(uint32_t(a + n))) ++n;
+        const bool next_readable = a + n < 0x100000000ull && mem.range_accessible(uint32_t(a + n), 1, PROT_R);
+        if (n < 96 && !next_readable) return "<unreadable>";
+        return debug_text(uint32_t(a), false, n < 96 ? n + 1 : 96);
+    }
+    // " object=.. throw_info=.. types=N type=NAME caller=LABEL frames=LABEL LABEL" for an MSVC C++ throw. ThrowInfo
+    // +12 -> CatchableTypeArray, +0 its count (clamped 1..4), +4 the first CatchableType, +4 its TypeDescriptor,
+    // +8 the mangled name. Caller: the dword at ESP, then up to two EBP-chain return addresses. Read-only, never throws.
+    std::string throw_context(uint32_t object, uint32_t throw_info) {
+        char head[96];
+        snprintf(head, sizeof head, " object=0x%08x throw_info=0x%08x", object, throw_info);
+        std::string s = head;
+        uint32_t array = 0, count = 0, catchable = 0, type = 0;
+        if (peek32(uint64_t(throw_info) + 12, array) && peek32(array, count) && peek32(uint64_t(array) + 4, catchable) &&
+            peek32(uint64_t(catchable) + 4, type)) {
+            char n[32]; snprintf(n, sizeof n, " types=%u", std::min(std::max(count, 1u), 4u)); s += n;
+            s += " type=" + guest_name(uint64_t(type) + 8);
+        } else s += " type=<unreadable>";
+        auto label = [this](uint32_t at) {
+            std::string l = label_eip(at);
+            if (l.empty()) { char h[16]; snprintf(h, sizeof h, "0x%08x", at); l = h; }
+            return l;
+        };
+        uint32_t ret = 0;
+        if (peek32(reg[ESP], ret)) s += " caller=" + label(ret);
+        uint32_t fp = reg[EBP];
+        for (unsigned i = 0; i < 2; ++i) {
+            uint32_t next = 0;
+            if (!peek32(uint64_t(fp) + 4, ret) || !peek32(fp, next)) break;
+            s += i ? " " : " frames=";
+            s += label(ret);
+            fp = next;
+        }
+        return s;
     }
     // int 0x29 is the __fastfail trap, its code in ECX. The interpreter stops there, so the line is unbudgeted.
     void trace_int_vector() {
@@ -180,6 +227,7 @@ struct Cpu {
     uint64_t next_heartbeat_insns = 1ull << 20;
     bool heartbeat_seen = false;
     std::chrono::steady_clock::time_point last_heartbeat{};
+    std::chrono::steady_clock::time_point wall_start = std::chrono::steady_clock::now();  // heartbeat wall_ms= origin
     // Snapshot the PE32 watchdog thread reads (x86_play.h). Written only while tracing, at each
     // heartbeat tick and at each host call entry, so it can lag the live fields by one checkpoint.
     struct WatchSnapshot {
@@ -201,10 +249,11 @@ struct Cpu {
         const Thunk* import = thunks.at(last_import_eip);  // nullptr once the stub was truncated away
         std::string last = import ? import->dll + "!" + import->name : std::string("none");
         if (last.size() > 160) last.resize(160);
-        char b[320];
-        snprintf(b, sizeof b, "PE32 heartbeat: phase=%s insns=%llu eip=0x%08x translated=%llu interpreted=%llu last_import=%s",
+        char b[384];
+        const auto wall_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - wall_start).count();
+        snprintf(b, sizeof b, "PE32 heartbeat: phase=%s insns=%llu eip=0x%08x translated=%llu interpreted=%llu last_import=%s wall_ms=%lld",
                  phase, (unsigned long long)executed, eip, (unsigned long long)translated_blocks,
-                 (unsigned long long)interpreted_blocks, last.c_str());
+                 (unsigned long long)interpreted_blocks, last.c_str(), (long long)wall_ms);
         diag(b);
     }
     void wait_heartbeat(uint32_t timeout_ms) {
@@ -350,6 +399,15 @@ struct Cpu {
     uint32_t pop() { uint32_t v = mem.r32(reg[ESP]); reg[ESP] += 4; return v; }
     void push16(uint16_t v) { mem.w(reg[ESP] - 2, v, 2); reg[ESP] -= 2; }
     uint16_t pop16() { uint16_t v = uint16_t(mem.r(reg[ESP], 2)); reg[ESP] += 2; return v; }
+    // PUSHAW/POPAW move a 16-byte frame at [lo, lo + 16). Every byte is checked before any store or load, so a fault
+    // leaves ESP and the registers as they were. A frame that wraps past 4 GiB faults at the wrap.
+    void check_frame16(int64_t lo, uint8_t need) {
+        if (lo >= 0 && lo + 16 <= int64_t(Memory::ADDRESS_SPACE_SIZE) && mem.range_accessible(uint32_t(lo), 16, need)) return;
+        for (int64_t a = lo; a < lo + 16; ++a) {
+            if (a < 0 || a >= int64_t(Memory::ADDRESS_SPACE_SIZE)) mem.fail(FaultKind::AccessViolation, uint32_t(a), "frame wraps 32-bit stack", need & PROT_W);
+            mem.at(uint32_t(a), need, FaultKind::AccessViolation);
+        }
+    }
     // Host -> guest call (callbacks: WndProc, qsort comparator, TLS callbacks, DllMain...). Re-entrant.
     // Callee-saved registers and ESP are restored; EAX is the result either calling convention.
     uint32_t call(uint32_t fn, std::initializer_list<uint32_t> args) {
@@ -601,7 +659,7 @@ struct Cpu {
                                 opcode == 0x8F || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xC9 || opcode == 0xE8 ||
                                 (opcode == 0xFF && (((bytes[pc + 1] >> 3) & 7) == 2 || ((bytes[pc + 1] >> 3) & 7) == 6)))
                                 needs_prot = true;
-                            if (memory && memory_write) needs_generation = true;
+                            if ((memory && memory_write) || (opcode == 0xFF && ((bytes[pc + 1] >> 3) & 7) == 2)) needs_generation = true;  // CALL r/m32 stores its return address
                             if (memory && absolute_memory) may_fault = true;
                             if (memory && absolute_memory) {
                                 uint8_t need = memory_write ? PROT_W : PROT_R;
@@ -623,7 +681,8 @@ struct Cpu {
                             }
                             starts.emplace_back(pc, opcode);
                             pc += len;
-                            if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB) break;
+                            if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB ||
+                                (opcode == 0xFF && (((bytes[pc - len + 1] >> 3) & 7) == 2 || ((bytes[pc - len + 1] >> 3) & 7) == 4))) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
                         uint32_t code_first_page = eip >> 12, code_last_page = uint32_t((uint64_t(eip) + pc - 1) >> 12);
@@ -868,13 +927,24 @@ struct Cpu {
         }
         switch (op) {
         case 0x0F: step0f(); return;
-        case 0x60: {  // pushad
-            if (n != 4) unsupported("pushad 16-bit");
+        case 0x60: {  // pushad / pushaw
+            if (n == 2) {  // AX CX DX BX SP BP SI DI, 16 bits each; SP is its value before the push
+                const uint32_t top = reg[ESP];
+                check_frame16(int64_t(top) - 16, PROT_W);
+                const uint32_t vals[8] = {reg[EAX], reg[ECX], reg[EDX], reg[EBX], top, reg[EBP], reg[ESI], reg[EDI]};
+                for (unsigned i = 0; i < 8; ++i) mem.w(top - 2 * (i + 1), vals[i], 2);
+                reg[ESP] = top - 16; return; }
             uint32_t sp = reg[ESP];
             for (int i : {EAX, ECX, EDX, EBX}) push(reg[i]);
             push(sp); for (int i : {EBP, ESI, EDI}) push(reg[i]); return; }
-        case 0x61: {  // popad
-            if (n != 4) unsupported("popad 16-bit");
+        case 0x61: {  // popad / popaw
+            if (n == 2) {  // DI SI BP, skip SP, BX DX CX AX; the upper halves of the registers are kept
+                const uint32_t base = reg[ESP];
+                check_frame16(int64_t(base), PROT_R);
+                setreg(EDI, 2, mem.r(base, 2)); setreg(ESI, 2, mem.r(base + 2, 2)); setreg(EBP, 2, mem.r(base + 4, 2));
+                setreg(EBX, 2, mem.r(base + 8, 2)); setreg(EDX, 2, mem.r(base + 10, 2));
+                setreg(ECX, 2, mem.r(base + 12, 2)); setreg(EAX, 2, mem.r(base + 14, 2));
+                reg[ESP] = base + 16; return; }
             for (int i : {EDI, ESI, EBP}) reg[i] = pop();
             pop(); for (int i : {EBX, EDX, ECX, EAX}) reg[i] = pop(); return; }
         case 0x62: unsupported("bound");

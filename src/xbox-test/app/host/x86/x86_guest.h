@@ -2063,6 +2063,8 @@ inline void register_wave6_routes(Guest& g);  // x86_wave6_routes.h
 inline void register_wave6_media_routes(Guest& g);  // x86_wave6_media_routes.h
 inline void register_msvcrt_ext3_routes(Guest& g);  // x86_msvcrt_ext3.h
 inline void register_wave8_routes(Guest& g);  // x86_wave8_routes.h
+inline void register_wave9_routes(Guest& g);  // x86_wave9_routes.h
+inline void register_ddraw_routes(Guest& g);  // x86_ddraw.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -6214,6 +6216,8 @@ inline void Guest::register_all() {
     register_wave6_media_routes(*this);
     register_msvcrt_ext3_routes(*this);
     register_wave8_routes(*this);
+    register_wave9_routes(*this);
+    register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
 }
 
 }
@@ -6231,6 +6235,8 @@ inline void Guest::register_all() {
 #include "x86_wave6_routes.h"
 #include "x86_wave6_media_routes.h"
 #include "x86_wave8_routes.h"
+#include "x86_wave9_routes.h"
+#include "x86_ddraw.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"
 #endif

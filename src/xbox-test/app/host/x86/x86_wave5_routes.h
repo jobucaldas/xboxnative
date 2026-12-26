@@ -248,6 +248,7 @@ inline uint32_t print_dlg_a(Guest& g, Cpu&) { return fail(g, kErrCallNotImplemen
 // ---- ddraw.dll ----
 
 // No DirectDraw device exists. The out pointer is cleared, then the call fails with DDERR_NODIRECTDRAWSUPPORT.
+// (Overridden by register_ddraw_routes() in Guest::register_all().)
 inline uint32_t direct_draw_create(Guest& g, Cpu& c) {
     const uint32_t out = c.arg(1);
     if (!writable(g.mem, out, 4)) return kHrInvalidArg;
