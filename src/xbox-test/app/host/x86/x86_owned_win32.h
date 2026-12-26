@@ -539,8 +539,8 @@ inline void register_kernel32(Guest& g) {
         g.mem.write_bytes(buffer, info.data(), 24);
         return 1;
     });
-    // The host reports whether a drive exists but nothing about its volume (label, serial, file system), so an existing
-    // root is ERROR_NOT_SUPPORTED rather than an invented volume
+    // The host reports whether a drive exists but nothing about its volume, so an existing root answers one fixed NTFS
+    // volume: no label, serial kGuestVolumeSerial, 255 character components and the flags a current NTFS volume reports
     add_route(g, "kernel32.dll", "GetVolumeInformationW", Conv::Stdcall, 8, [](Guest& g, Cpu& c) -> uint32_t {
         std::u16string root;
         if (c.arg(0)) {
@@ -555,8 +555,15 @@ inline void register_kernel32(Guest& g) {
             if (!g.call_file(q)) { g.set_last_error(q.error ? q.error : kNotImplemented); return 0; }
             if (q.value <= 1) { g.set_last_error(3); return 0; }
         }
-        g.set_last_error(kNotSupported);
-        return 0;
+        const char16_t fs_name[] = u"NTFS";
+        if (c.arg(6) && c.arg(7) && c.arg(7) < 5) { g.set_last_error(24); return 0; }  // ERROR_BAD_LENGTH: "NTFS" and its NUL do not fit
+        if (c.arg(1) && c.arg(2)) g.mem.w(c.arg(1), 0, 2);  // an empty label
+        if (c.arg(3)) g.mem.w32(c.arg(3), kGuestVolumeSerial);
+        if (c.arg(4)) g.mem.w32(c.arg(4), 255);
+        if (c.arg(5)) g.mem.w32(c.arg(5), 0x00CF00FFu);  // case-preserving, Unicode, ACLs, compression, quotas, sparse, reparse, object ids, encryption, streams, hard links, EAs
+        if (c.arg(6) && c.arg(7)) for (uint32_t i = 0; i < 5; ++i) g.mem.w(c.arg(6) + i * 2, fs_name[i], 2);
+        g.set_last_error(0);
+        return 1;
     });
     // Operations that need a device driver, a process or thread debugger, a change watcher or a pipe server
     add_route(g, "kernel32.dll", "DeviceIoControl", Conv::Stdcall, 8, [](Guest& g, Cpu& c) -> uint32_t {

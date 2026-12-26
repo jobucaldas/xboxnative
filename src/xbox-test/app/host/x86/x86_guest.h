@@ -110,6 +110,11 @@ inline constexpr uint8_t gdi_glyphs[95][8] = {
 struct GuestHeap {
     Memory& mem;
     uint32_t base, mapped_end = 0, top = 0;
+    // The arena never grows to `limit`, where the DLL relocation and VirtualAlloc arenas start, and maps at most
+    // `max_mapped` bytes in total, so a bogus request fails instead of exhausting host memory. Pages that something
+    // else already mapped (a DLL at its preferred base, say) are skipped, so the arena may be non-contiguous.
+    uint32_t limit = 0x38000000u;
+    uint64_t mapped_bytes = 0, max_mapped = 0x30000000ull;
     struct Block { uint32_t addr, size; bool free; };
     std::vector<Block> blocks;
     GuestHeap(Memory& m, uint32_t at) : mem(m), base(at) {}
@@ -119,6 +124,34 @@ struct GuestHeap {
         uint32_t want = ((end - a) + 0xffffu) & ~0xffffu;
         mem.map(a, want, PROT_R | PROT_W);
         mapped_end = a + want;
+        mapped_bytes += want;
+    }
+    // True when the mapped run can reach `end` as it is, or by mapping free pages up to `end`, within the caps.
+    bool room_to(uint64_t end) const {
+        if (end <= mapped_end) return true;
+        const uint32_t from = mapped_end ? mapped_end : base;
+        const uint64_t want = ((end - from) + 0xffffu) & ~uint64_t(0xffff);
+        return from + want <= limit && mapped_bytes + want <= max_mapped && mem.free_range(from, uint32_t(want));
+    }
+    // The pages after the mapped run are taken: continue in the next free 64 KiB aligned range that holds `n` bytes.
+    // The unused tail of the old run becomes a free block; blocks stay ordered by address.
+    void skip_to_free_range(uint32_t n) {
+        const uint64_t want = (uint64_t(n) + 0xffffu) & ~uint64_t(0xffff);
+        if (mapped_bytes + want > max_mapped) throw std::runtime_error("PE32 heap exhausted");
+        uint64_t cand = (uint64_t(mapped_end) + 0xffffu) & ~uint64_t(0xffff);
+        for (;;) {
+            if (cand + want > limit) throw std::runtime_error("PE32 heap exhausted");
+            uint64_t a = cand;
+            while (a < cand + want && !mem.mapped(uint32_t(a))) a += Memory::PAGE;
+            if (a >= cand + want) break;
+            cand = (a + 0x10000u) & ~uint64_t(0xffff);
+        }
+        if (top < mapped_end) {
+            const Block tail{top, mapped_end - top, true};
+            if (!blocks.empty() && blocks.back().free && blocks.back().addr + blocks.back().size == tail.addr) blocks.back().size += tail.size;
+            else blocks.push_back(tail);
+        }
+        top = mapped_end = uint32_t(cand);
     }
     uint32_t alloc(uint32_t n) {
         if (n > 0x7ffffff0u) throw std::runtime_error("PE32 heap allocation exceeds limit");
@@ -133,8 +166,9 @@ struct GuestHeap {
             } else blocks[i].free = false;
             return a;
         }
-        if (!top) top = base;
-        if (uint64_t(top) + n > 0x7ff00000ull) throw std::runtime_error("PE32 heap exhausted");
+        if (!top) top = mapped_end = base;
+        if (uint64_t(top) + n > limit) throw std::runtime_error("PE32 heap exhausted");
+        if (!room_to(uint64_t(top) + n)) skip_to_free_range(n);
         map_upto(top + n);
         uint32_t a = top;
         blocks.push_back(Block{a, n, false});
@@ -152,10 +186,11 @@ struct GuestHeap {
         for (size_t i = 0; i < blocks.size(); ++i) {
             if (blocks[i].addr != addr) continue;
             blocks[i].free = true;
-            for (size_t j = i + 1; j < blocks.size() && blocks[j].free; ++j) {  // coalesce forward
-                blocks[i].size += blocks[j].size; blocks.erase(blocks.begin() + long(j)); --j;
+            // Coalesce only blocks that touch: two free blocks either side of an unmapped gap stay separate
+            while (i + 1 < blocks.size() && blocks[i + 1].free && blocks[i].addr + blocks[i].size == blocks[i + 1].addr) {  // forward
+                blocks[i].size += blocks[i + 1].size; blocks.erase(blocks.begin() + long(i) + 1);
             }
-            if (i && blocks[i - 1].free) {  // coalesce backward
+            if (i && blocks[i - 1].free && blocks[i - 1].addr + blocks[i - 1].size == blocks[i].addr) {  // backward
                 blocks[i - 1].size += blocks[i].size; blocks.erase(blocks.begin() + long(i));
             }
             return;
@@ -172,6 +207,9 @@ struct GuestHeap {
         try { return realloc(addr, n); } catch (const std::exception&) { return 0; }
     }
 };
+
+// The one volume the guest sees: its serial number is the same in GetVolumeInformation and GetFileInformationByHandle
+constexpr uint32_t kGuestVolumeSerial = 0x12345678u;
 
 // ---- the guest process surface ----
 struct Guest {
@@ -393,7 +431,8 @@ struct Guest {
     // stack, below the 0x10000000 base mingw/MSVC give every DLL by default —
     // a DLL at its preferred base and later heap growth must never fight over
     // the same pages (mem.map throws on overlap; Bugbot 4559749442). The
-    // 128 MiB headroom is the heap's before it could reach the first DLL.
+    // 128 MiB headroom is the heap's before it reaches the first DLL; past
+    // it the arena skips whatever is mapped (see GuestHeap).
     Guest(Memory& m, Host& h, Registry& r) : mem(m), host(h), reg(r), heap(m, 0x08000000u) {}
     void register_all();
     // Module names are case-insensitive on Windows, and GetModuleHandleA
@@ -3244,9 +3283,30 @@ inline void Guest::register_all() {
     // on Windows when no message is found.
     reg.add("kernel32.dll", "FormatMessageA", Conv::Stdcall, 7, [this](Cpu&) -> uint32_t { set_last_error(15100); return 0; });
     reg.add("kernel32.dll", "FormatMessageW", Conv::Stdcall, 7, [this](Cpu&) -> uint32_t { set_last_error(15100); return 0; });
-    // File info / module enumeration used by C++ runtimes' diagnostics paths:
+    // BY_HANDLE_FILE_INFORMATION (52 bytes): the host answers size and times for a file handle; the attributes, volume
+    // serial and file index are fixed, stable values (the file index is the guest handle, so it is per open, not per file).
+    // A console handle is ERROR_INVALID_FUNCTION and an unknown one ERROR_INVALID_HANDLE, as for GetFileInformationByHandleEx.
+    reg.add("kernel32.dll", "GetFileInformationByHandle", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
+        const uint32_t h = c.arg(0), out = c.arg(1);
+        auto file = file_handles.find(h);
+        if (file == file_handles.end()) { set_last_error(h == Host::H_STDIN || h == Host::H_STDOUT || h == Host::H_STDERR ? 1u : 6u); return 0; }
+        if (!out || !mem.range_accessible(out, 52, PROT_W)) { set_last_error(998); return 0; }  // ERROR_NOACCESS
+        Host::FileCall q{Host::FileCall::Kind::Size}; q.handle = file->second; q.args[0] = 1;
+        if (!call_file(q)) { set_last_error(q.error ? q.error : 120); return 0; }
+        uint8_t info[52] = {};
+        const uint32_t attributes = 0x80u, links = 1u, high = q.args[1], low = uint32_t(q.value);  // FILE_ATTRIBUTE_NORMAL
+        std::memcpy(info, &attributes, 4);
+        Host::FileCall t{Host::FileCall::Kind::Time}; t.handle = file->second; t.args[0] = t.args[1] = t.args[2] = 1;
+        if (call_file(t) && t.data.size() >= 24) std::memcpy(info + 4, t.data.data(), 24);  // creation, access, write; zero when unknown
+        std::memcpy(info + 28, &kGuestVolumeSerial, 4);
+        std::memcpy(info + 32, &high, 4); std::memcpy(info + 36, &low, 4);
+        std::memcpy(info + 40, &links, 4);
+        std::memcpy(info + 48, &h, 4);  // nFileIndexHigh stays 0
+        mem.write_bytes(out, info, 52);
+        set_last_error(0);
+        return 1; });
+    // Module enumeration used by C++ runtimes' diagnostics paths:
     // answer "not available" the way the API does on a real failure.
-    reg.add("kernel32.dll", "GetFileInformationByHandle", Conv::Stdcall, 2, [this](Cpu&) -> uint32_t { set_last_error(6); return 0; });
     reg.add("kernel32.dll", "K32EnumProcessModules", Conv::Stdcall, 4, [this](Cpu&) -> uint32_t { set_last_error(6); return 0; });
     reg.add("kernel32.dll", "GetLogicalProcessorInformationEx", Conv::Stdcall, 3, [this](Cpu&) -> uint32_t { set_last_error(122); return 0; });
     // Documented: a found module gains a reference like LoadLibrary unless UNCHANGED_REFCOUNT (0x2); PIN (0x1) keeps it loaded.

@@ -759,6 +759,32 @@ inline void install_nls_host(Host& host) {
 inline std::string guest_exe_path(const std::string& app_root, const std::string& name) {
     return app_root.empty() || name.find_first_of("\\/") != std::string::npos ? name : app_root + "\\" + name;
 }
+// PEB.ProcessParameters (+0x10): a minimal, normalized 32-bit RTL_USER_PROCESS_PARAMETERS in the guest heap, so a static
+// CRT that reads the standard handles, the image path, the command line or the environment from the PEB while it attaches
+// finds them. Offsets follow Wine's winternl.h: AllocationSize 0x00, Size 0x04, Flags 0x08, hStdInput/Output/Error 0x18/0x1C/0x20,
+// CurrentDirectory.DosPath 0x24, ImagePathName 0x38, CommandLine 0x40, Environment 0x48. Strings are UNICODE_STRING {Length, MaximumLength, Buffer}.
+inline uint32_t init_process_parameters(Guest& guest) {
+    constexpr uint32_t kSize = 0x2A4;
+    Memory& mem = guest.mem;
+    const uint32_t params = guest.heap.alloc(kSize);
+    mem.write_bytes(params, std::vector<uint8_t>(kSize, 0).data(), kSize);
+    auto widen = [](const std::string& s) { std::u16string w; for (unsigned char ch : s) w.push_back(ch); return w; };
+    auto set_string = [&](uint32_t at, const std::u16string& text) {
+        mem.w(at, uint32_t(text.size() * 2), 2); mem.w(at + 2, uint32_t(text.size() * 2 + 2), 2);
+        mem.w32(at + 4, guest.put_wstr(text));
+    };
+    const std::string& exe = guest.exe_path;
+    const size_t slash = exe.find_last_of("\\/");
+    mem.w32(params + 0x00, kSize); mem.w32(params + 0x04, kSize);
+    mem.w32(params + 0x08, 1);  // normalized: the string buffers are pointers, not offsets
+    mem.w32(params + 0x18, Host::H_STDIN); mem.w32(params + 0x1C, Host::H_STDOUT); mem.w32(params + 0x20, Host::H_STDERR);
+    set_string(params + 0x24, widen(slash == std::string::npos ? std::string() : exe.substr(0, slash + 1)));
+    set_string(params + 0x38, widen(exe));
+    set_string(params + 0x40, widen(guest.cmdline.empty() ? exe : guest.cmdline));
+    mem.w32(params + 0x48, guest.env_w_ptr);
+    mem.w32(PEB_ADDR + 0x10, params);
+    return params;
+}
 // PE32 watchdog for traced runs: a background thread that reports a host call with no
 // heartbeat for `stall` (5 s by default). It reads only the atomic Cpu::WatchSnapshot,
 // never the live Cpu. The destructor joins the thread, so run_image joins it on every
@@ -962,6 +988,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
         init_process(mem, cpu, img);
         guest.image_entry = img.entry;
         guest.sync_ldr();  // PEB.Ldr lists the executable and the preloaded DLLs before any DllMain runs
+        init_process_parameters(guest);  // PEB.ProcessParameters is set before any DllMain runs
         guest.tls_images.clear();
         // Slot 0 is the executable's, as on Windows (MSVC thread-safe statics read slot 0); DLLs follow in load order.
         if (img.tls.present) guest.tls_images.push_back(&img);

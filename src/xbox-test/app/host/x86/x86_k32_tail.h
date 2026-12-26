@@ -146,7 +146,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
 
     const uint32_t extra = need - old_size;
     // Try in-place expansion into a following free block.
-    if (idx + 1 < g.heap.blocks.size() && g.heap.blocks[idx + 1].free &&
+    if (idx + 1 < g.heap.blocks.size() && g.heap.blocks[idx + 1].free && h + old_size == g.heap.blocks[idx + 1].addr &&
         uint64_t(old_size) + g.heap.blocks[idx + 1].size >= need) {
         const uint32_t next_size = g.heap.blocks[idx + 1].size;
         const uint32_t remain = next_size - extra;
@@ -164,7 +164,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
     }
     // Try in-place expansion at the end of the arena.
     if (idx + 1 == g.heap.blocks.size() && g.heap.top == h + old_size &&
-        uint64_t(g.heap.top) + extra <= 0x10000000ull) {
+        uint64_t(g.heap.top) + extra <= g.heap.limit && g.heap.room_to(uint64_t(g.heap.top) + extra)) {
         g.heap.map_upto(g.heap.top + extra);
         g.heap.blocks[idx].size = need;
         g.heap.top += extra;
@@ -174,7 +174,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
     }
     // Relocate only when MOVEABLE is allowed.
     if (!(flags & kMoveable)) { g.set_last_error(kErrNotEnoughMemory); return 0; }
-    if (uint64_t(g.heap.top) + need > 0x10000000ull) {
+    if (uint64_t(g.heap.top) + need > g.heap.limit) {
         bool fits_free = false;
         for (const auto& b : g.heap.blocks) if (b.free && b.size >= need) { fits_free = true; break; }
         if (!fits_free) { g.set_last_error(kErrNotEnoughMemory); return 0; }
