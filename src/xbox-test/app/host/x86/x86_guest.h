@@ -385,7 +385,9 @@ struct Guest {
     std::map<uint32_t, WakeQueue> condition_queues, address_queues;
     std::map<uint32_t, uint32_t> init_once_context;  // INIT_ONCE word -> context of its completed init
     std::map<uint32_t, uint64_t> file_handles;         // guest handle -> Play host HANDLE
-    std::set<uint32_t> writable_file_handles;          // guest file handles opened with write access (file mappings need one)
+    std::map<uint32_t, uint32_t> process_snapshots;     // CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) handle -> next entry cursor
+    uint32_t process_snapshot_serial = 0;
+    std::set<uint32_t> writable_file_handles;        // guest file handles opened with write access (file mappings need one)
     uint32_t error_mode = 0;                           // SetErrorMode: the process error mode, returned as the previous mode
     std::map<uint32_t, uint32_t> version_text;         // VerQueryValueA text block address -> narrow copy in the guest heap
     std::map<int32_t, uint32_t> std_handles{{-10, Host::H_STDIN}, {-11, Host::H_STDOUT}, {-12, Host::H_STDERR}};
@@ -800,7 +802,7 @@ struct Guest {
             // A worker's INFINITE wait gets one bounded slice for host producers (native events, dsound
             // completions); only a timeout there parks the body, so the creator is never blocked by it.
             const bool park=in_thread_body&&timeout==0xffffffffu;
-            const uint32_t wait_ms=park?Host::WORKER_PARK_SLICE_MS:timeout;
+            const uint32_t wait_ms=in_thread_body?std::min<uint32_t>(timeout,Host::WORKER_PARK_SLICE_MS):timeout;
             if(!host.native_events.wait_multiple&&host.dsound_wait){
                 uint32_t waited=host.dsound_wait(c,h,wait_ms);
                 if(waited!=Host::DSOUND_WAIT_UNHANDLED){
@@ -818,7 +820,7 @@ struct Guest {
         if(o.kind==SyncKind::Semaphore&&o.count){--o.count;return 0;}
         if(o.kind==SyncKind::Mutex&&(!o.owner||o.owner==tid)){uint32_t r=o.abandoned?0x80u:0u;o.abandoned=false;o.owner=tid;++o.recursion;return r;}
         if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForSingleObject");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h));}
-        if(timeout) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+        if(timeout&&!in_thread_body) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));  // a worker body never sleeps on a guest-only wait
         return 258u;
     }
     // validate_only checks the handle array (unknown handles, wait-all duplicates) and returns 0 or 0xffffffff,
@@ -832,7 +834,7 @@ struct Guest {
         if(!validate_only){run_pending_threads(c);c.wait_heartbeat(timeout);}
         if(!count){
             if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
-            sleep_until(deadline);
+            if(!in_thread_body)sleep_until(deadline);
             return 258u;
         }
         struct WaitEntry {
@@ -933,13 +935,13 @@ struct Guest {
             for(uint32_t i=0;i<count;++i)if(entries[i].aux_event)push_native(entries[i].aux_event,i,true);
             if(!native_count){
                 if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
-                sleep_until(deadline);
+                if(!in_thread_body)sleep_until(deadline);
                 return 258u;
             }
             uint32_t rem=remaining_timeout(deadline,timeout);
             if(!rem)return 258u;
             const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slice for host producers; park only on its timeout
-            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,park?Host::WORKER_PARK_SLICE_MS:rem);
+            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,in_thread_body?std::min<uint32_t>(rem,Host::WORKER_PARK_SLICE_MS):rem);
             if(waited<native_count){
                 uint32_t guest_idx=native_to_guest[waited];
                 if(native_is_aux[waited]&&host.dsound_aux_process){
@@ -961,7 +963,7 @@ struct Guest {
         for(uint32_t i=0;i<count;++i){
             if(!entries[i].native_event&&!guest_ready(entries[i])){
                 if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
-                sleep_until(deadline);
+                if(!in_thread_body)sleep_until(deadline);
                 return 258u;
             }
         }
@@ -986,17 +988,17 @@ struct Guest {
             uint32_t waited=258u;
             const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slices for host producers; park only after an idle one
             if(!aux_count){
-                waited=native_event_wait_multiple(native_handles,native_count,true,park?Host::WORKER_PARK_SLICE_MS:remaining_timeout(deadline,timeout));
+                waited=native_event_wait_multiple(native_handles,native_count,true,in_thread_body?std::min<uint32_t>(remaining_timeout(deadline,timeout),Host::WORKER_PARK_SLICE_MS):remaining_timeout(deadline,timeout));
             } else {
                 bool idle_slice=false;  // the last aux slice saw no completion
                 for(;;){
                     waited=native_event_wait_multiple(native_handles,native_count,true,0);
                     if(waited!=258u)break;
                     // Re-polled above; still unsignaled after a full idle slice, so no host producer is going to finish it.
-                    if(park&&idle_slice)park_unsatisfiable_worker("WaitForMultipleObjects");
+                    if(in_thread_body&&idle_slice){if(park)park_unsatisfiable_worker("WaitForMultipleObjects");break;}  // a finite worker wait ends after one idle slice
                     uint32_t rem=remaining_timeout(deadline,timeout);
                     if(!rem)break;
-                    uint32_t slice=park?Host::WORKER_PARK_SLICE_MS:(rem==0xffffffffu||rem>10u)?10u:rem;
+                    uint32_t slice=in_thread_body?std::min<uint32_t>(rem,Host::WORKER_PARK_SLICE_MS):(rem==0xffffffffu||rem>10u)?10u:rem;
                     uint32_t aux_w=native_event_wait_multiple(aux_handles,aux_count,false,slice);
                     if(aux_w<aux_count&&host.dsound_aux_process){
                         host.dsound_aux_process(c,entries[aux_entries[aux_w]].handle);  // completes the wait's native event
@@ -1364,8 +1366,8 @@ struct Guest {
         run_pending_threads(c);
         bool woken = done && done();
         if (!woken && q.wakes > 0) { --q.wakes; woken = true; }
-        if (!woken && timeout == 0xffffffffu) { --q.waiters; throw Fault(FaultKind::Unsupported, c.eip, key, std::string(what) + ": unsignaled infinite wait"); }
-        if (!woken) sleep_until(deadline);
+        if (!woken && timeout == 0xffffffffu) { --q.waiters; park_unsatisfiable_worker(what); throw Fault(FaultKind::Unsupported, c.eip, key, std::string(what) + ": unsignaled infinite wait"); }
+        if (!woken && !in_thread_body) sleep_until(deadline);  // a worker body never sleeps on a guest-only wait
         --q.waiters;
         return woken;
     }
@@ -3032,7 +3034,7 @@ inline void Guest::register_all() {
     auto get_env=[this](Cpu& c,bool wide)->uint32_t { std::string name;if(wide){auto w=wstr(c.arg(0));for(char16_t ch:w)name.push_back(char(ch));}else name=str(c.arg(0));auto it=guest_environment.find(env_key(name));if(it==guest_environment.end()){set_last_error(203);return 0;}uint32_t cap=c.arg(2),dst=c.arg(1);if(wide){std::u16string value(it->second.begin(),it->second.end());if(!dst||!cap)return uint32_t(value.size()+1);if(cap<=value.size()){set_last_error(122);return uint32_t(value.size()+1);}for(size_t i=0;i<value.size();++i)mem.w(dst+uint32_t(i*2),value[i],2);mem.w(dst+uint32_t(value.size()*2),0,2);set_last_error(0);return uint32_t(value.size());}const auto& value=it->second;if(!dst||!cap)return uint32_t(value.size()+1);if(cap<=value.size()){set_last_error(122);return uint32_t(value.size()+1);}mem.write_bytes(dst,value.c_str(),uint32_t(value.size()+1));set_last_error(0);return uint32_t(value.size());};
     reg.add("kernel32.dll","GetEnvironmentVariableA",Conv::Stdcall,3,[get_env](Cpu& c){return get_env(c,false);});
     reg.add("kernel32.dll","GetEnvironmentVariableW",Conv::Stdcall,3,[get_env](Cpu& c){return get_env(c,true);});
-    auto set_env=[this](Cpu& c,bool wide)->uint32_t {std::string name,value;if(wide){auto wn=wstr(c.arg(0));for(char16_t ch:wn)name.push_back(char(ch));}else name=str(c.arg(0));if(name.empty()||name.find('=')!=std::string::npos){set_last_error(87);return 0;}std::string key=env_key(name);if(!c.arg(1)){guest_environment.erase(key);guest_environment_names.erase(key);}else {if(wide){auto wv=wstr(c.arg(1));for(char16_t ch:wv)value.push_back(char(ch));}else value=str(c.arg(1));if(!guest_environment.count(key))guest_environment_names[key]=name;guest_environment[key]=value;}rebuild_environment();set_last_error(0);return 1;};
+    auto set_env=[this](Cpu& c,bool wide)->uint32_t {std::string name,value;if(wide){auto wn=wstr(c.arg(0));for(char16_t ch:wn)name.push_back(char(ch));}else name=str(c.arg(0));if(name.empty()||name=="="||name.find('=',1)!=std::string::npos){set_last_error(87);return 0;}std::string key=env_key(name);if(!c.arg(1)){guest_environment.erase(key);guest_environment_names.erase(key);}else {if(wide){auto wv=wstr(c.arg(1));for(char16_t ch:wv)value.push_back(char(ch));}else value=str(c.arg(1));if(!guest_environment.count(key))guest_environment_names[key]=name;guest_environment[key]=value;}rebuild_environment();set_last_error(0);return 1;};
     reg.add("kernel32.dll","SetEnvironmentVariableA",Conv::Stdcall,2,[set_env](Cpu& c){return set_env(c,false);});
     reg.add("kernel32.dll","SetEnvironmentVariableW",Conv::Stdcall,2,[set_env](Cpu& c){return set_env(c,true);});
     reg.add("kernel32.dll", "GetModuleHandleA", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
@@ -5285,9 +5287,26 @@ inline void Guest::register_all() {
         if(!c.arg(1)||!c.arg(2)){set_last_error(87);return 0;}Host::FileCall q{Host::FileCall::Kind::TimeLocal};q.operation=Host::FileCall::Operation::SystemToTzLocal;q.data=mem.read_bytes(c.arg(1),16);q.args[0]=c.arg(0)!=0;
         if(c.arg(0)){auto tz=mem.read_bytes(c.arg(0),172);q.data.insert(q.data.end(),tz.begin(),tz.end());}
         if(!call_file(q)){set_last_error(q.error?q.error:87);return 0;}mem.write_bytes(c.arg(2),q.data.data(),16);return 1; });
-    reg.add("kernel32.dll", "WriteFile", Conv::Stdcall, 5, [this](Cpu& c) -> uint32_t {
+    reg.add("kernel32.dll", "WriteFile", Conv::Stdcall, 5, [this,native_file](Cpu& c) -> uint32_t {
         uint32_t handle = c.arg(0), buf = c.arg(1), n = c.arg(2), written = c.arg(3);
-        if (handle != Host::H_STDOUT && handle != Host::H_STDERR) { set_last_error(6); return 0; }  // ERROR_INVALID_HANDLE
+        if (handle != Host::H_STDOUT && handle != Host::H_STDERR) {
+            // Disk handle: written through the host in 16 MiB chunks, like ReadFile. A 0-byte write still
+            // reaches the host so it enforces handle writability.
+            if (c.arg(4) || uint64_t(buf) + n > (1ull << 32) || (n && !mem.range_accessible(buf, n, PROT_R)) || (written && !mem.range_accessible(written, 4, PROT_W))) { set_last_error(87); return 0; }
+            uint32_t done = 0;
+            do {
+                const uint32_t want = std::min(n - done, 1u << 24);
+                Host::FileCall q{Host::FileCall::Kind::Write}; if (!native_file(handle, q)) return 0;
+                if (want) q.data = mem.read_bytes(buf + done, want);
+                const bool ok = call_file(q);
+                const uint32_t got = ok ? std::min(q.args[0], want) : 0u;
+                done += got;
+                if (!ok) { if (written) mem.w32(written, done); set_last_error(q.error ? q.error : 120); return 0; }
+                if (got < want) break;
+            } while (done < n);
+            if (written) mem.w32(written, done);
+            set_last_error(0); return 1;
+        }
         if (n > (1u << 24)) { set_last_error(87); return 0; }
         auto bytes = mem.read_bytes(buf, n);
         emit(handle == Host::H_STDOUT ? 1 : 2, std::string(bytes.begin(), bytes.end()));
@@ -5304,6 +5323,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "FlushFileBuffers", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 1; });
     reg.add("kernel32.dll", "CloseHandle", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         auto it=file_handles.find(c.arg(0));if(it!=file_handles.end()){Host::FileCall q{Host::FileCall::Kind::Close};q.handle=it->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}file_handles.erase(it);writable_file_handles.erase(c.arg(0));return 1;}
+        if(process_snapshots.erase(c.arg(0)))return 1;
         auto find=find_handles.find(c.arg(0));if(find!=find_handles.end()){Host::FileCall q{Host::FileCall::Kind::FindClose};q.handle=find->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}find_handles.erase(find);return 1;}
         if(process_handles.erase(c.arg(0)))return 1;
         if(close_mapping(c.arg(0)))return 1;

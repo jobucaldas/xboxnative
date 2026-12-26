@@ -245,6 +245,32 @@ inline uint32_t no_handle(Guest& g, Cpu&) { return fail(g, kErrInvalidHandle); }
 
 // ---- kernel32.dll ----
 
+// Process32First/Next over a TH32CS_SNAPPROCESS snapshot, which lists only this process. The cursor is the
+// number of entries already returned. A short or unwritable PROCESSENTRY32 fails and keeps the caller's dwSize.
+inline uint32_t process32(Guest& g, Cpu& c, bool first) {
+    constexpr uint32_t kEntrySize = 296u, kErrBadLength = 24u, kErrNoMoreFiles = 18u;
+    auto snapshot = g.process_snapshots.find(c.arg(0));
+    if (snapshot == g.process_snapshots.end()) return fail(g, kErrInvalidHandle);
+    const uint32_t entry = c.arg(1);
+    if (!writable(g.mem, entry, kEntrySize)) return fail(g, kErrNoAccess);
+    const uint32_t size = g.mem.r32(entry);
+    if (size < kEntrySize) return fail(g, kErrBadLength);
+    if (first) snapshot->second = 0;
+    if (snapshot->second >= 1u) return fail(g, kErrNoMoreFiles);
+    const std::string& path = g.exe_path;
+    const size_t slash = path.find_last_of("\\/");
+    const std::string name = path.substr(slash == std::string::npos ? 0 : slash + 1);
+    const uint8_t zero[kEntrySize - 4] = {};
+    g.mem.write_bytes(entry + 4, zero, sizeof zero);
+    g.mem.w32(entry + 8, g.process_id);
+    g.mem.w32(entry + 20, 1u);
+    g.mem.w32(entry + 28, 8u);
+    const uint32_t chars = uint32_t(std::min<size_t>(name.size(), 259u));
+    if (chars) g.mem.write_bytes(entry + 36, name.data(), chars);
+    snapshot->second = 1u;
+    return fail(g, 0u, 1u);
+}
+
 // The ANSI path forms widen the input and copy the wide result back when it fits the caller's buffer.
 inline uint32_t long_path_a(Guest& g, Cpu& c) {
     const uint32_t out = c.arg(1), cch = c.arg(2);
@@ -731,8 +757,8 @@ inline void register_wave4_routes(Guest& g) {
     g.reg.add("kernel32.dll", "GetDriveTypeA", Conv::Stdcall, 1, [&g](Cpu& c) -> uint32_t { return wave4::drive_type_a(g, c); });
     g.reg.add("kernel32.dll", "GetTempPathA", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::temp_path_a(g, c); });
     g.reg.add("kernel32.dll", "OpenMutexA", Conv::Stdcall, 3, [&g](Cpu& c) -> uint32_t { return wave4::open_mutex_a(g, c); });
-    g.reg.add("kernel32.dll", "Process32First", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::no_handle(g, c); });
-    g.reg.add("kernel32.dll", "Process32Next", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::no_handle(g, c); });
+    g.reg.add("kernel32.dll", "Process32First", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::process32(g, c, true); });
+    g.reg.add("kernel32.dll", "Process32Next", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::process32(g, c, false); });
     g.reg.add("kernel32.dll", "GetConsoleCursorInfo", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::no_handle(g, c); });
     g.reg.add("kernel32.dll", "GetConsoleScreenBufferInfo", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::no_handle(g, c); });
     g.reg.add("kernel32.dll", "SetConsoleCursorInfo", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t { return wave4::no_handle(g, c); });

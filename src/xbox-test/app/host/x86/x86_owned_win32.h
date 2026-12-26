@@ -578,7 +578,13 @@ inline void register_kernel32(Guest& g) {
     add_route(g, "kernel32.dll", "CreateToolhelp32Snapshot", Conv::Stdcall, 2, [](Guest& g, Cpu& c) -> uint32_t {
         const uint32_t flags = c.arg(0);
         if (!flags || (flags & ~0x8000001Fu)) { g.set_last_error(kInvalidParameter); return kInvalidHandleValue; }
-        g.set_last_error(kNotSupported);  // no process, thread, module or heap list is exposed to the guest
+        if (flags & 0x2u) {  // TH32CS_SNAPPROCESS: a one-entry list holding this process
+            const uint32_t h = 0x79000000u + (++g.process_snapshot_serial);
+            g.process_snapshots[h] = 0;
+            g.set_last_error(0);
+            return h;
+        }
+        g.set_last_error(kNotSupported);  // no thread, module or heap list is exposed to the guest
         return kInvalidHandleValue;
     });
     auto thread_handle = [](Guest& g, uint32_t h) { return h == 0xfffffffeu || g.thread_ids.count(h) != 0; };
