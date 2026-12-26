@@ -979,14 +979,15 @@ inline void register_castle_and_sys(GuestT& g) {
 
     // ---- wintrust.dll (4 exports: no Authenticode trust provider) ----
     // Only WINTRUST_ACTION_GENERIC_VERIFY_V2 on a WTD_CHOICE_FILE naming a module the guest loader has mapped (or a staged
-    // Steam provider module) is trusted. Everything else has no trust provider.
+    // Steam provider module, or steam.dll when a staged Steam client serves it) is trusted. Everything else has no trust provider.
     reg.add("wintrust.dll", "WinVerifyTrust", Conv::Stdcall, 3, [&g, &mem](Cpu& c) -> uint32_t {
         if (!can_read(mem, c.arg(1), 16) || !c.arg(2)) return kEInvalidArg;
         static const uint8_t generic_verify_v2[16] = {0x6b, 0xc5, 0xaa, 0x00, 0x44, 0xcd, 0xd0, 0x11, 0x8c, 0xc2, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee};
         for (uint32_t i = 0; i < 16; ++i) if (mem.r8(c.arg(1) + i) != generic_verify_v2[i]) return kTrustEProviderUnknown;
         const uint32_t data = c.arg(2);
-        if (!can_read(mem, data, 40) || mem.r32(data) < 40 || mem.r32(data + 24) != 1u) return kTrustEProviderUnknown;
-        const uint32_t file = mem.r32(data + 28);
+        // 32-bit WINTRUST_DATA: dwUnionChoice at +20, the pFile union member at +24.
+        if (!can_read(mem, data, 40) || mem.r32(data) < 40 || mem.r32(data + 20) != 1u) return kTrustEProviderUnknown;
+        const uint32_t file = mem.r32(data + 24);
         if (!can_read(mem, file, 16) || mem.r32(file) < 16) return kTrustEProviderUnknown;
         std::u16string wide;
         if (!read_wstr_checked(mem, mem.r32(file + 4), wide)) return kTrustEProviderUnknown;
@@ -996,6 +997,8 @@ inline void register_castle_and_sys(GuestT& g) {
         path = normal(path);
         if (path.empty()) return kTrustEProviderUnknown;
         const std::string root = normal(g.host.app_root);
+        // The legacy steam.dll is trusted by its file name, and only when this launch staged a Steam client that serves it.
+        if (path.substr(path.rfind('/') + 1) == "steam.dll" && g.os_served("steam.dll")) return 0;
         if (path == normal(g.exe_path)) return 0;
         for (const auto& module : g.module_paths) if (path == normal(module.second)) return 0;  // includes staged Steam provider modules
         for (const auto& dll : g.dlls) {

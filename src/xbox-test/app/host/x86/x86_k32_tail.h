@@ -811,7 +811,7 @@ inline void register_k32_tail(Guest& g) {
         return dst;
     });
     reg.add("kernel32.dll", "lstrlenA", Conv::Stdcall, 1, [&g](Cpu& c) -> uint32_t {
-        // Windows answers 0 for a string it cannot read, so an unreadable byte ends the walk without a fault.
+        // A defensive guard in the manner of lstrlenW's wide_length: an unreadable byte ends the walk with 0, never a host fault.
         const uint32_t p = c.arg(0);
         if (!p) return 0;
         for (uint64_t n = 0; uint64_t(p) + n < 0x100000000ull; ++n) {

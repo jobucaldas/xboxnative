@@ -415,7 +415,9 @@ struct Cpu {
         if (exited) return 0;
         if (depth >= 64) throw Fault(FaultKind::Unsupported, eip, fn, "guest callback nesting too deep");
         uint32_t saved_eip = eip, saved_esp = reg[ESP], keep[8]; memcpy(keep, reg, sizeof keep);
-        eflags &= ~uint32_t(DF);  // the ABI hands every callee DF clear; an SEH handler's CONTEXT keeps the faulting eflags
+        // The x86 ABI hands every callee DF clear. It is cleared on entry and the pre-call DF is not restored afterwards;
+        // an SEH handler's CONTEXT keeps the faulting eflags, which resume() restores.
+        eflags &= ~uint32_t(DF);
         // Guest code a host call runs (a DllMain under LoadLibrary) is not a stalled host call:
         // the watchdog stays quiet until it returns, and the dispatch loop's heartbeat covers it.
         struct GuestTime {
@@ -484,7 +486,7 @@ struct Cpu {
             uint32_t frame = teb_readable ? mem.r32(fs_base) : 0xffffffffu, prev_frame = 0;
             for (unsigned count = 0; count != 1024 && frame != 0xffffffffu; ++count) {
                 if (frame == 0 || (frame & 3u) != 0 || (count != 0 && frame <= prev_frame)) break;
-                if (stack_base > stack_limit && (frame < stack_limit || frame > stack_base - 8)) break;
+                if (stack_base >= 8 && stack_base > stack_limit && (frame < stack_limit || frame > stack_base - 8)) break;
                 if (!mem.range_accessible(frame, 8, PROT_R)) break;
                 prev_frame = frame;
                 uint32_t next = mem.r32(frame), handler = mem.r32(frame + 4);

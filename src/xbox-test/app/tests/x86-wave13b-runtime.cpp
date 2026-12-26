@@ -99,12 +99,22 @@ static void test_format_message() {
         EXPECT(fm(kFromSystem, 0, 5, kReadOnly, 64) == 0 && r.error() == 998, "%s unwritable buffer (err %u)", fn, r.error());
         EXPECT(fm(kFromSystem, 0, 5, kUnmapped, 64) == 0 && r.error() == 998, "%s unmapped buffer (err %u)", fn, r.error());
 
-        // An unknown code still yields a message.
-        const std::string unknown = "Unknown error 0x12345678.\r\n";
-        EXPECT(fm(kFromSystem, 0, 0x12345678u, out, 64) == unknown.size() && r.read_text(out, wide) == unknown, "%s unknown code", fn);
-        // Every listed code is non-empty.
-        for (uint32_t code : {0u, 2u, 3u, 5u, 6u, 8u, 13u, 50u, 87u, 122u, 126u, 127u, 183u, 259u, 998u, 1400u})
-            EXPECT(fm(kFromSystem, 0, code, out, 128) > 0 && r.read_text(out, wide).find("Unknown error") == std::string::npos, "%s code %u", fn, code);
+        // Every table code has its own message.
+        for (uint32_t code : {0u, 1u, 2u, 3u, 5u, 6u, 8u, 12u, 13u, 14u, 15u, 18u, 21u, 32u, 50u, 80u, 87u, 112u, 120u, 122u, 123u, 126u, 127u, 183u,
+                              193u, 203u, 206u, 234u, 258u, 259u, 998u, 1114u, 1157u, 1400u, 1401u, 1456u})
+            EXPECT(fm(kFromSystem, 0, code, out, 128) > 0 && r.read_text(out, wide).find("System error") == std::string::npos, "%s code %u", fn, code);
+        // Another Win32 code, and the HRESULT form of one, still format cleanly.
+        EXPECT(fm(kFromSystem, 0, 500, out, 64) == 19 && r.read_text(out, wide) == "System error 500.\r\n", "%s system range code", fn);
+        EXPECT(fm(kFromSystem, 0, 0x80070005u, out, 64) == denied.size() && r.read_text(out, wide) == denied, "%s HRESULT form", fn);
+        EXPECT(fm(kFromSystem, 0, 15999, out, 64) > 0, "%s highest system range code", fn);
+        // FROM_HMODULE together with FROM_SYSTEM falls back to the system message.
+        EXPECT(fm(kFromHmodule | kFromSystem, 0, 193, out, 64) > 0 && r.read_text(out, wide) == "%1 is not a valid Win32 application.\r\n", "%s hmodule and system", fn);
+        // An ID outside the system ranges has no message: ERROR_MR_MID_NOT_FOUND, and an ALLOCATE_BUFFER pointer is NULL.
+        EXPECT(fm(kFromSystem, 0, 0xDEADBEEFu, out, 64) == 0 && r.error() == 317, "%s bogus ID (err %u)", fn, r.error());
+        EXPECT(fm(kFromSystem, 0, 16000, out, 64) == 0 && r.error() == 317, "%s first ID past the system range (err %u)", fn, r.error());
+        EXPECT(fm(kFromSystem, 0, 0x12345678u, out, 64) == 0 && r.error() == 317, "%s unmapped high ID (err %u)", fn, r.error());
+        r.mem.w32(slot, 0xdeadbeefu);
+        EXPECT(fm(kAllocate | kFromSystem, 0, 0xDEADBEEFu, slot, 0) == 0 && r.error() == 317 && r.mem.r32(slot) == 0, "%s allocate bogus ID", fn);
 
         // FROM_STRING copies the source, and an unreadable or NULL source is ERROR_INVALID_PARAMETER.
         const uint32_t hello = text("hello");
@@ -398,7 +408,9 @@ static void test_win_verify_trust() {
     constexpr uint32_t kNoProvider = 0x800B0001u;
     r.mem.write_bytes(guid, generic_v2, 16);
     auto verify = [&](const char16_t* path, uint32_t choice = 1) {
-        r.mem.w32(data, 0x30); r.mem.w32(data + 24, choice); r.mem.w32(data + 28, file);
+        // 32-bit WINTRUST_DATA: cbStruct at +0, dwUnionChoice at +20, pFile at +24.
+        for (uint32_t at = 0; at < 0x30; at += 4) r.mem.w32(data + at, 0);
+        r.mem.w32(data, 0x30); r.mem.w32(data + 20, choice); r.mem.w32(data + 24, file);
         r.mem.w32(file, 16); r.mem.w32(file + 4, r.g.put_wstr(path));
         return r.call("wintrust.dll", "WinVerifyTrust", {0, guid, data});
     };
@@ -413,13 +425,24 @@ static void test_win_verify_trust() {
     r.g.module_paths["steamclient.dll"] = "C:\\Staged\\steamclient.dll";
     EXPECT(verify(u"C:\\Staged\\steamclient.dll") == 0, "a staged steamclient.dll");
     EXPECT(verify(u"C:\\Staged\\steamclient64.dll") == kNoProvider, "steamclient64.dll stays untrusted until staged");
+    // The legacy steam.dll is trusted by its file name only once a staged Steam client serves it.
+    EXPECT(verify(u"C:\\Elsewhere\\steam.dll") == kNoProvider, "an unstaged steam.dll stays fail-closed");
+    r.reg.add("steam.dll", "SteamStartup", Conv::Cdecl, 0, [](Cpu&) -> uint32_t { return 0; });
+    EXPECT(verify(u"C:\\Elsewhere\\Steam.DLL") == 0 && verify(u"steam.dll") == 0, "a staged steam.dll");
+    EXPECT(verify(u"C:\\Elsewhere\\steam.dll.bak") == kNoProvider && verify(u"C:\\Elsewhere\\mysteam.dll") == kNoProvider, "only the exact file name matches");
+    EXPECT(verify(u"C:\\Elsewhere\\other.dll") == kNoProvider, "a staged steam.dll does not open other files");
+    // Data laid out at the old offsets (union choice at +24, pFile at +28) fails closed.
+    for (uint32_t at = 0; at < 0x30; at += 4) r.mem.w32(data + at, 0);
+    r.mem.w32(data, 0x30); r.mem.w32(data + 24, 1); r.mem.w32(data + 28, file);
+    r.mem.w32(file, 16); r.mem.w32(file + 4, r.g.put_wstr(u"C:\\Game\\app.exe"));
+    EXPECT(r.call("wintrust.dll", "WinVerifyTrust", {0, guid, data}) == kNoProvider, "wrong offsets fail closed");
     // Another action GUID, a short or unreadable structure, a missing file info.
     r.mem.w8(guid + 15, 0xef);
     EXPECT(verify(u"C:\\Game\\app.exe") == kNoProvider, "another action GUID");
     r.mem.w8(guid + 15, 0xee);
-    r.mem.w32(data, 0x30); r.mem.w32(data + 24, 1); r.mem.w32(data + 28, kUnmapped);
+    r.mem.w32(data, 0x30); r.mem.w32(data + 20, 1); r.mem.w32(data + 24, kUnmapped);
     EXPECT(r.call("wintrust.dll", "WinVerifyTrust", {0, guid, data}) == kNoProvider, "unreadable WINTRUST_FILE_INFO");
-    r.mem.w32(data + 28, file); r.mem.w32(data, 0x10);
+    r.mem.w32(data + 24, file); r.mem.w32(data, 0x10);
     EXPECT(r.call("wintrust.dll", "WinVerifyTrust", {0, guid, data}) == kNoProvider, "short WINTRUST_DATA");
     r.mem.w32(data, 0x30); r.mem.w32(file, 8);
     EXPECT(r.call("wintrust.dll", "WinVerifyTrust", {0, guid, data}) == kNoProvider, "short WINTRUST_FILE_INFO");

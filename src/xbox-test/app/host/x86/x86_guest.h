@@ -3453,25 +3453,39 @@ inline void Guest::register_all() {
             else {
                 std::string narrow;
                 read = castle_sys::read_cstr_checked(mem, source, narrow);
-                for (unsigned char ch : narrow) text.push_back(char16_t(ch));
+                for (char ch : narrow) text.push_back(char16_t(static_cast<unsigned char>(ch)));
             }
             if (!read) { set_last_error(87); return 0; }
-        } else if (flags & 0x1000u) {  // FORMAT_MESSAGE_FROM_SYSTEM
+        } else if (flags & 0x1000u) {  // FORMAT_MESSAGE_FROM_SYSTEM (also when FROM_HMODULE is set, as on Windows)
             static const std::map<uint32_t, const char*> known = {
-                {0, "The operation completed successfully."}, {2, "The system cannot find the file specified."},
-                {3, "The system cannot find the path specified."}, {5, "Access is denied."},
-                {6, "The handle is invalid."}, {8, "Not enough memory resources are available to process this command."},
-                {13, "The data is invalid."}, {50, "The request is not supported."},
-                {87, "The parameter is incorrect."}, {122, "The data area passed to a system call is too small."},
+                {0, "The operation completed successfully."}, {1, "Incorrect function."},
+                {2, "The system cannot find the file specified."}, {3, "The system cannot find the path specified."},
+                {5, "Access is denied."}, {6, "The handle is invalid."},
+                {8, "Not enough memory resources are available to process this command."}, {12, "The access code is invalid."},
+                {13, "The data is invalid."}, {14, "Not enough storage is available to complete this operation."},
+                {15, "The system cannot find the drive specified."}, {18, "There are no more files."},
+                {21, "The device is not ready."}, {32, "The process cannot access the file because it is being used by another process."},
+                {50, "The request is not supported."}, {80, "The file exists."},
+                {87, "The parameter is incorrect."}, {112, "There is not enough space on the disk."},
+                {120, "This function is not supported on this system."}, {122, "The data area passed to a system call is too small."},
+                {123, "The filename, directory name, or volume label syntax is incorrect."},
                 {126, "The specified module could not be found."}, {127, "The specified procedure could not be found."},
-                {183, "Cannot create a file when that file already exists."}, {259, "No more data is available."},
-                {998, "Invalid access to memory location."}, {1400, "Invalid window handle."},
+                {183, "Cannot create a file when that file already exists."}, {193, "%1 is not a valid Win32 application."},
+                {203, "The system could not find the environment option that was entered."}, {206, "The filename or extension is too long."},
+                {234, "More data is available."}, {258, "The wait operation timed out."}, {259, "No more data is available."},
+                {998, "Invalid access to memory location."}, {1114, "A dynamic link library (DLL) initialization routine failed."},
+                {1157, "One of the library files needed to run this application cannot be found."},
+                {1400, "Invalid window handle."}, {1401, "Invalid menu handle."}, {1456, "A menu item was not found."},
             };
+            // A Win32 code, or its HRESULT_FROM_WIN32 form, names a system message; any other ID has none (ERROR_MR_MID_NOT_FOUND).
+            const bool hresult = (id & 0xFFFF0000u) == 0x80070000u;
+            const uint32_t code = hresult ? (id & 0xFFFFu) : id;
+            if (!hresult && id >= 16000u) { set_last_error(317); return 0; }
             std::string narrow;
-            auto it = known.find(id);
+            auto it = known.find(code);
             if (it != known.end()) narrow = std::string(it->second) + "\r\n";
-            else { char unknown[40]; snprintf(unknown, sizeof unknown, "Unknown error 0x%08X.\r\n", id); narrow = unknown; }
-            for (unsigned char ch : narrow) text.push_back(char16_t(ch));
+            else { char generic[40]; snprintf(generic, sizeof generic, "System error %u.\r\n", code); narrow = generic; }
+            for (char ch : narrow) text.push_back(char16_t(static_cast<unsigned char>(ch)));
         } else { set_last_error(15100); return 0; }
         const uint32_t char_size = wide ? 2u : 1u, len = uint32_t(text.size()), need_chars = len + 1;
         auto put = [&](uint32_t at) {
