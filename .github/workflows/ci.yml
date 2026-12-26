@@ -666,6 +666,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-msvcrt-ext.sh
       - name: "x86 SEH dispatch stack growth near the committed limit"
         run: bash src/xbox-test/app/tests/x86-seh-raise.sh
+      - name: "x86 SEH unwind through nested dispatches and host callbacks"
+        run: bash src/xbox-test/app/tests/x86-seh-unwind.sh
       - name: "x86 recursive LoadLibrary DllMain order and msvcrt locale data"
         run: bash src/xbox-test/app/tests/x86-dyn-dllmain.sh
       - name: "x86 cooperative worker waits, MsgWait heartbeat and watchdog"

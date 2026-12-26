@@ -92,7 +92,9 @@ struct Cpu {
     // dispatch_exception called, when the target lies outside that handler's own stack. It
     // abandons every host call() frame between the handler and the dispatcher, so recovery code
     // that later returns to the shared sentinel is never mistaken for the handler returning.
-    struct SehTransfer {};
+    // outer_dispatches counts the further live dispatch_exception calls (a handler that itself
+    // raised) the target lies outside of; each rethrows it once until the last one resumes.
+    struct SehTransfer { unsigned outer_dispatches = 0; };
     // One active dispatch_exception: its call depth, the ESP its handlers' frames grow below
     // (guest frames at or above it belong to the faulting code), and the entry ESP of the host
     // call() that enclosed the dispatch (0 at top level).
@@ -101,6 +103,9 @@ struct Cpu {
     std::vector<uint32_t> call_entry_esps;  // entry ESP of each live call()
     uint32_t unhandled_filter = 0;          // SetUnhandledExceptionFilter's guest top-level filter
     bool unhandled_filter_active = false;
+    // What the last dispatch_exception that found no taker walked: FS:[0] handlers called and the last one.
+    unsigned seh_walked = 0;
+    uint32_t seh_last_handler = 0;
     bool in_seh_handler() const { return !seh_frames.empty() && depth > seh_frames.back().depth; }
     bool trace_fault_context = false;
     // PE32 lifecycle heartbeat, only while trace_fault_context is set. The dispatch
@@ -250,23 +255,26 @@ struct Cpu {
         reg[ESP] = saved_esp; eip = saved_eip; reg[ECX] = keep[ECX]; reg[EDX] = keep[EDX];
         return r;
     }
+    // Windows commits stack below ESP on demand while it builds the record/CONTEXT, so an exception
+    // raised just above the committed limit still dispatches: touch the pages of [low, low+bytes)
+    // top-down to grow the guard. Used by SEH dispatch and RtlUnwind for their scratch blocks.
+    void grow_stack(uint32_t low, uint32_t bytes) {
+        for (uint32_t p = (low + bytes - 1) & ~(Memory::PAGE - 1), first = low & ~(Memory::PAGE - 1);; p -= Memory::PAGE) {
+            try { mem.at(p, PROT_W, FaultKind::AccessViolation); } catch (const Fault&) { break; }
+            if (p == first) break;
+        }
+    }
     // Walks the guest FS:[0] chain for one exception, then the SetUnhandledExceptionFilter
     // filter. Returns true when control resumed (a handler returned ExceptionContinueExecution
     // or unwound to a recovery IP, or the filter continued): registers/EIP are then the new
     // guest state. Returns false when nothing handled it. caller_esp is the ESP the CONTEXT
     // resumes with, exception_eip both ExceptionAddress and the resume EIP.
     bool dispatch_exception(uint32_t code, uint32_t flags, uint32_t exception_eip, uint32_t nparams, const uint32_t* params, uint32_t caller_esp) {
+        seh_walked = 0; seh_last_handler = 0;
         if (!fs_base) return false;
         if (seh_frames.size() >= 16) throw Fault(FaultKind::Unsupported, exception_eip, code, "SEH dispatch nesting limit exceeded (16 active dispatches) for exception " + hex32(code));
         const uint32_t saved_esp = reg[ESP], scratch = (saved_esp - 1024 - 864) & ~15u;
-        // Windows commits stack below ESP on demand while it builds the record/CONTEXT, so an exception
-        // raised just above the committed limit still dispatches: touch the pages top-down to grow the guard.
-        if (scratch < saved_esp) {  // no 32-bit wrap
-            for (uint32_t p = (scratch + 863) & ~(Memory::PAGE - 1), low = scratch & ~(Memory::PAGE - 1);; p -= Memory::PAGE) {
-                try { mem.at(p, PROT_W, FaultKind::AccessViolation); } catch (const Fault&) { break; }
-                if (p == low) break;
-            }
-        }
+        if (scratch < saved_esp) grow_stack(scratch, 864);  // no 32-bit wrap
         if (!mem.range_accessible(scratch, 864, PROT_W)) return false;
         const uint32_t record = scratch, context = scratch + 96, dispatcher = scratch + 816, pointers = scratch + 852;
         nparams = std::min(nparams, 15u); flags &= 1u;
@@ -291,6 +299,7 @@ struct Cpu {
         };
         seh_frames.push_back({depth, scratch, call_entry_esps.empty() ? 0u : call_entry_esps.back()});
         struct Pop { std::vector<ActiveSeh>& v; ~Pop() { v.pop_back(); } } pop{seh_frames};
+        unsigned walked = 0; uint32_t last_handler = 0;
         try {
             reg[ESP] = scratch;  // handler frames grow below the record/CONTEXT, never over them
             uint32_t frame = mem.r32(fs_base);
@@ -301,6 +310,7 @@ struct Cpu {
                 mem.w32(dispatcher + 20, context); mem.w32(dispatcher + 24, handler);
                 uint32_t disposition = call(handler, {record, frame, context, dispatcher});
                 if (exited) return true;
+                ++walked; last_handler = handler;
                 if (disposition == SEH_CONTINUE_EXECUTION) { resume(); return true; }
                 if (disposition != SEH_CONTINUE_SEARCH)
                     throw Fault(FaultKind::Unsupported, exception_eip, handler, "guest SEH handler returned unsupported disposition " + std::to_string(disposition) + " (nested/collided unwind) for exception " + hex32(code));
@@ -314,10 +324,12 @@ struct Cpu {
                 if (exited) return true;
                 if (verdict == 0xffffffffu) { resume(); return true; }  // EXCEPTION_CONTINUE_EXECUTION
             }
-        } catch (const SehTransfer&) {
+        } catch (SehTransfer& transfer) {
+            if (transfer.outer_dispatches) { --transfer.outer_dispatches; throw; }  // the target is beyond this dispatch too
             host_transfer_requested = false; return true;  // RtlUnwind already set EIP/ESP/EAX
         } catch (...) { reg[ESP] = saved_esp; throw; }
         reg[ESP] = saved_esp;
+        seh_walked = walked; seh_last_handler = last_handler;
         return false;
     }
     static std::string hex32(uint32_t v) { char b[16]; snprintf(b, sizeof b, "0x%08X", v); return b; }

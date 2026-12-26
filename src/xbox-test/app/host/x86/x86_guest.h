@@ -3046,15 +3046,26 @@ inline void Guest::register_all() {
             frames.push_back({frame,handler});frame=next;
         }
         if(!found)throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: target frame is not on the guest SEH chain");
-        // Does this unwind leave the handler dispatch_exception is running? Then recovery code
-        // must not return into that dead call(), so the host frames are abandoned below. A
-        // target inside the handler's own stack (a local unwind) just resumes in place.
-        const bool crosses_seh=c.in_seh_handler()&&(!target||target>=c.seh_frames.back().esp);
-        const uint32_t host_floor=crosses_seh?c.seh_frames.back().outer_call_esp:(c.call_entry_esps.empty()?0u:c.call_entry_esps.back());
-        if(target&&host_floor&&target>=host_floor)
-            throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: cannot unwind across a host callback frame");
+        // Which live call() frames does this unwind leave? A handler call of dispatch_exception (its
+        // entry ESP is the dispatch scratch) is guest code run on the host's behalf and is abandoned
+        // with its dispatch, so recovery code never returns into that dead call(). That includes a
+        // handler that raised again and unwound past both dispatches. Any other call() is a host
+        // callback whose C++ frame cannot be abandoned: refused. A target inside the handler's own
+        // stack (a local unwind) leaves nothing and just resumes in place. target==0 leaves the
+        // innermost dispatch only.
+        size_t left=0; uint32_t host_entry=0;
+        if(!target)left=c.in_seh_handler()?1:0;
+        else for(size_t i=c.call_entry_esps.size();i--;){
+            const uint32_t entry=c.call_entry_esps[i];
+            if(target<entry)break;
+            if(left<c.seh_frames.size()&&entry==c.seh_frames[c.seh_frames.size()-1-left].esp){++left;continue;}
+            host_entry=entry;break;
+        }
+        if(host_entry)
+            throw Fault(FaultKind::Unsupported,c.eip,target,"RtlUnwind: cannot unwind across a host callback frame (target "+Cpu::hex32(target)+", host call entry "+Cpu::hex32(host_entry)+")");
         // Record/CONTEXT/dispatcher live on the guest stack below the handler frames, not the heap.
         uint32_t scratch=(saved_esp-256-832)&~15u;
+        if(scratch<saved_esp)c.grow_stack(scratch,832);  // nested dispatches can leave it below the committed limit
         if(!mem.range_accessible(scratch,832,PROT_W))throw Fault(FaultKind::AccessViolation,c.eip,scratch,"RtlUnwind: no guest stack for unwind scratch");
         uint32_t own_record=scratch+752,context=scratch,dispatcher=scratch+716;
         for(uint32_t i=0;i!=832;i+=4)mem.w32(scratch+i,0);
@@ -3077,7 +3088,7 @@ inline void Guest::register_all() {
         mem.w32(c.fs_base,target?target:0xffffffffu);c.reg[EAX]=return_value;
         // stdcall return state: the 4 arguments are popped and the callee-saved registers are the caller's.
         c.resume_at(target_ip?target_ip:return_eip,caller_esp);
-        if(crosses_seh)throw Cpu::SehTransfer{};
+        if(left)throw Cpu::SehTransfer{unsigned(left-1)};
         return 0;
     };
     reg.add("kernel32.dll","RtlUnwind",Conv::Stdcall,4,rtl_unwind);
@@ -3119,7 +3130,8 @@ inline void Guest::register_all() {
     // A handler that continues restores the CONTEXT; one that unwinds already moved EIP/ESP.
     auto raise_guest = [](Cpu& c, uint32_t code, uint32_t flags, uint32_t nparams, const uint32_t* params, uint32_t return_eip, uint32_t caller_esp) -> uint32_t {
         if (c.dispatch_exception(code, flags, return_eip, nparams, params, caller_esp)) { c.host_transfer_requested = true; return 0; }
-        throw Fault(FaultKind::Unsupported, return_eip, code, "unhandled guest exception " + Cpu::hex32(code) + " (no FS:[0] handler or top-level filter continued it)");
+        throw Fault(FaultKind::Unsupported, return_eip, code, "unhandled guest exception " + Cpu::hex32(code) + " (no FS:[0] handler or top-level filter continued it; "
+                    + std::to_string(c.seh_walked) + " handlers returned CONTINUE_SEARCH, last " + Cpu::hex32(c.seh_last_handler) + ")");
     };
     reg.add("kernel32.dll", "RaiseException", Conv::Stdcall, 4, [this, raise_guest](Cpu& c) -> uint32_t {
         uint32_t code = c.arg(0), flags = c.arg(1) & 1u, n = c.arg(2), args = c.arg(3), params[15] = {};
