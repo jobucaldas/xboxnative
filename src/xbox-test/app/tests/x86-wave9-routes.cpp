@@ -167,7 +167,7 @@ static uint32_t errno_cell(Rig& r) { return r.mem.r32(r.guest.errno_ptr); }
 static void clear_errno(Rig& r) { r.mem.w32(r.guest.errno_ptr, 0u); }
 
 int main() {
-    // ---- against Guest::register_all(): none of the 39 names or 5 ordinals is bound there, so all of them are added ----
+    // ---- against Guest::register_all(): all 39 names and 5 ordinals are already wired, and a second call adds nothing ----
     {
         Memory mem;
         mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X);
@@ -179,17 +179,19 @@ int main() {
         guest.cur_teb = 0x1000;
         guest.register_all();
         const size_t names = reg.map.size(), ords = reg.ordinals.size();
-        register_wave9_routes(guest);
-        CHECK(reg.map.size() == names + 39u);
-        CHECK(reg.ordinals.size() == ords + 5u);
         for (const Expected& e : expected) {
             auto it = reg.map.find({std::string(e.dll), Registry::key_sym(e.name)});
             CHECK(it != reg.map.end());
             if (it != reg.map.end()) CHECK(it->second.argc == e.argc && it->second.conv == e.conv);
         }
+        for (const ExpectedOrdinal& o : ordinals) {
+            auto it = reg.ordinals.find({std::string("oleaut32.dll"), o.ordinal});
+            CHECK(it != reg.ordinals.end());
+            if (it != reg.ordinals.end()) CHECK(it->second == Registry::key_sym(o.name));
+        }
         register_wave9_routes(guest);
-        CHECK(reg.map.size() == names + 39u);
-        CHECK(reg.ordinals.size() == ords + 5u);
+        CHECK(reg.map.size() == names);
+        CHECK(reg.ordinals.size() == ords);
     }
 
     // ---- registration: a blank registry gets all 39 names and 5 ordinals, and a second call adds nothing ----

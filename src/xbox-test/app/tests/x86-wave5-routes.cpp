@@ -143,13 +143,20 @@ int main() {
         return out;
     };
 
-    // ---- DirectDrawCreate: DDERR_NODIRECTDRAWSUPPORT, and the out pointer is cleared (ddraw.h:107) ----
+    // ---- DirectDrawCreate: register_all() overrides wave5 with x86_ddraw.h; standalone wave5 still returns DDERR_NODIRECTDRAWSUPPORT ----
     {
         const uint32_t out = buf(4);
         mem.w32(out, kSentinel);
-        CHECK(call(kDdraw, "DirectDrawCreate", {0u, out, 0u}) == kHrNoDirectDraw);
-        CHECK(mem.r32(out) == 0u);
+        CHECK(call(kDdraw, "DirectDrawCreate", {0u, out, 0u}) == 0u);
+        CHECK(mem.r32(out) != 0u);
+        host.com.destroy_all();
         CHECK(call(kDdraw, "DirectDrawCreate", {0u, 0u, 0u}) == kHrInvalidArg);
+        mem.w32(out, kSentinel);
+        mem.w32(cpu.reg[ESP] + 8, out);
+        CHECK(wave5::direct_draw_create(guest, cpu) == kHrNoDirectDraw);
+        CHECK(mem.r32(out) == 0u);
+        mem.w32(cpu.reg[ESP] + 8, 0u);
+        CHECK(wave5::direct_draw_create(guest, cpu) == kHrInvalidArg);
     }
 
     // ---- advapi32.dll ----

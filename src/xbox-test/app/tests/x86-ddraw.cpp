@@ -56,7 +56,6 @@ int main() {
     mem.map(code_at, 0x1000, PROT_R | PROT_W | PROT_X);
     mem.map(data_page, 0x1000, PROT_R);  // readable, not writable, not executable
     ThunkTable table; Host host; Registry reg; Guest guest(mem, host, reg); guest.cur_teb = 0x1000; guest.register_all();
-    register_wave5_routes(guest);
     Cpu cpu(mem, table); cpu.reg[ESP] = 0x2f000;
     map_thunk_page(mem, table);
     const uint32_t stack_top = cpu.reg[ESP];
@@ -102,18 +101,34 @@ int main() {
     CHECK(ddraw::e_nointerface == hr_noiface && ddraw::e_pointer == hr_ptr && ddraw::class_e_noaggregation == hr_noagg);
     CHECK(ddraw::primary_monitor == kD3d9PrimaryMonitor && ddraw::max_objects == 64);
 
-    // Before registration the wave 5 stub answers DirectDrawCreate. After it, the shim does, and binds the two new names.
-    const uint32_t old_create = route("DirectDrawCreate");
-    mem.w32(out_at, sentinel);
-    CHECK(gcall(old_create, {0, out_at, 0}) == hr_nodd && mem.r32(out_at) == 0 && esp_ok);
+    // Standalone override: before register_ddraw_routes(), wave5 answers DirectDrawCreate with DDERR_NODIRECTDRAWSUPPORT.
+    {
+        Memory m2; m2.map(0x1000, 0x30000, PROT_R | PROT_W); m2.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
+        ThunkTable t2; Host h2; Registry r2; Guest g2(m2, h2, r2); g2.cur_teb = 0x1000;
+        register_wave5_routes(g2);
+        Cpu c2(m2, t2); c2.reg[ESP] = 0x2f000;
+        map_thunk_page(m2, t2);
+        const Thunk old_dd = r2.map.at({"ddraw.dll", Registry::key_sym("DirectDrawCreate")});
+        m2.w32(c2.reg[ESP] + 8, out_at);
+        m2.w32(out_at, sentinel);
+        CHECK(old_dd.fn(c2) == hr_nodd && m2.r32(out_at) == 0);
+        register_ddraw_routes(g2);
+        const Thunk new_dd = r2.map.at({"ddraw.dll", Registry::key_sym("DirectDrawCreate")});
+        m2.w32(out_at, sentinel);
+        CHECK(new_dd.fn(c2) == 0 && m2.r32(out_at) != 0);
+        h2.com.destroy_all();
+    }
+
+    // Guest::register_all() already wired the shim; calling register_ddraw_routes() again is idempotent.
+    const size_t reg_names = reg.map.size();
     register_ddraw_routes(guest);
+    CHECK(reg.map.size() == reg_names);
     for (const char* name : {"DirectDrawCreate", "DirectDrawCreateEx", "DirectDrawEnumerateExA"}) {
         const Thunk& thunk = reg.map.at({"ddraw.dll", Registry::key_sym(name)});
         CHECK(thunk.conv == Conv::Stdcall);
         CHECK(thunk.argc == (std::string(name) == "DirectDrawCreateEx" ? 4u : 3u));
     }
     const uint32_t create = route("DirectDrawCreate"), create_ex = route("DirectDrawCreateEx"), enumerate = route("DirectDrawEnumerateExA");
-    CHECK(create != old_create);
 
     // Both interfaces are registered with the slot counts of Wine's ddraw.h
     const ComSpace::Iface& dd = host.com.by_name("IDirectDraw");

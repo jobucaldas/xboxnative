@@ -711,4 +711,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wave8-routes.sh
       - name: "x86 PUSHAW/POPAW frames, CreateDCW display contract, ThrowInfo trace and heartbeat wall_ms (ASan and UBSan)"
         run: bash src/xbox-test/app/tests/x86-pushaw-createdcw-diag.sh
+      - name: "x86 Win32 wave 9 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave9-routes.sh
+      - name: "x86 DirectDraw COM query shim (ASan and UBSan)"
+        run: bash src/xbox-test/app/tests/x86-ddraw.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

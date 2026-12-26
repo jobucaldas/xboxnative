@@ -16,11 +16,13 @@
 //  - Fails closed with the Win32, HRESULT or errno code for the surface: ERROR_CALL_NOT_IMPLEMENTED where there is no backend
 //    (deferred window positions, menus, type libraries, font objects, DirectDraw devices and running objects), and
 //    ERROR_INVALID_HANDLE where no handle of that kind can exist here (BeginDeferWindowPos never mints an HDWP).
+//    When Guest::register_all() runs, register_ddraw_routes() overrides the two ddraw.dll fallback stubs.
 //  - Checks every guest range before use. A range that ends past 4 GiB is refused, so a wrapped pointer fails.
 //
 // Known limits. SetScrollRange fails closed, because the scroll state lives in x86_wave6_routes.h, which this header cannot
-// write, so GetScrollRange keeps the range it has. EnumThreadWindows and DirectDrawEnumerateExA validate nothing they cannot
-// check, and never call back, since no window or display device is enumerated here. lstrcatA has no buffer size to check, so
+// write, so GetScrollRange keeps the range it has. EnumThreadWindows validates nothing it cannot check, and never calls back,
+// since no window is enumerated here. In standalone registration, DirectDrawEnumerateExA likewise never calls back; inside
+// Guest::register_all(), register_ddraw_routes() replaces both ddraw.dll stubs. lstrcatA has no buffer size to check, so
 // it bounds each string at 32 KiB and the write at the guest mapping. _fcvt and _gcvt round with the host printf.
 #pragma once
 #include <algorithm>
@@ -385,7 +387,7 @@ inline uint32_t polygon(Guest& g, Cpu& c) { return no_state(g, c.arg(0u)); }
 // ---- ddraw.dll ----
 
 // No DirectDraw device is modeled, so no object is created. The output is cleared when it is writable. A NULL or unwritable output
-// is E_INVALIDARG, and any other call reports DDERR_NODIRECTDRAWSUPPORT.
+// is E_INVALIDARG, and any other call reports DDERR_NODIRECTDRAWSUPPORT. (Overridden by register_ddraw_routes() in Guest::register_all().)
 inline uint32_t direct_draw_create_ex(Guest& g, Cpu& c) {
     const uint32_t out = c.arg(1u);
     if (!writable(g.mem, out, 4u)) return kHrInvalidArg;
