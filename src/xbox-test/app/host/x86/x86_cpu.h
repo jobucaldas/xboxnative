@@ -310,14 +310,17 @@ struct Cpu {
         }
     }
     std::string dbt_fallback_key(uint32_t pc, const char* reason) const {
-        uint8_t bytes[4] = {};
+        uint8_t bytes[8] = {};
         unsigned available = 0;
         try {
             for (; available != sizeof bytes; ++available) bytes[available] = mem.fetch8(pc + available);
         } catch (...) {}
         unsigned prefix = 0;
-        while (prefix < available && (bytes[prefix] == 0x66 || bytes[prefix] == 0xf2 || bytes[prefix] == 0xf3 ||
-                                      bytes[prefix] == 0x64 || bytes[prefix] == 0x65 || bytes[prefix] == 0xf0)) ++prefix;
+        auto legacy_prefix = [](uint8_t b) {
+            return b == 0x66 || b == 0x67 || b == 0xf0 || b == 0xf2 || b == 0xf3 || b == 0x64 || b == 0x65 ||
+                   b == 0x26 || b == 0x2e || b == 0x36 || b == 0x3e;
+        };
+        while (prefix < available && legacy_prefix(bytes[prefix])) ++prefix;
         unsigned opcode = prefix < available ? bytes[prefix] : 0;
         unsigned opcode_bytes = 1;
         if (opcode == 0x0f && prefix + 1 < available) { opcode = (opcode << 8) | bytes[prefix + 1]; opcode_bytes = 2; }
@@ -327,8 +330,14 @@ struct Cpu {
             (opcode >= 0x80 && opcode <= 0x8f) || opcode == 0xc0 || opcode == 0xc1 ||
             (opcode >= 0xd0 && opcode <= 0xd3) || opcode == 0xf6 || opcode == 0xf7 ||
             opcode == 0xfe || opcode == 0xff;
-        char key[128];
-        int n = snprintf(key, sizeof key, "opcode=%04x", opcode);
+        char key[160];
+        int n = 0;
+        if (prefix) {  // the prefix bytes, in order, ahead of the opcode
+            n += snprintf(key, sizeof key, "prefix=");
+            for (unsigned i = 0; i != prefix; ++i) n += snprintf(key + n, sizeof key - size_t(n), "%02x", bytes[i]);
+            n += snprintf(key + n, sizeof key - size_t(n), " ");
+        }
+        n += snprintf(key + n, sizeof key - size_t(n), "opcode=%04x", opcode);
         if (modrm && prefix + opcode_bytes < available)
             n += snprintf(key + n, sizeof key - size_t(n), " /%u", (bytes[prefix + opcode_bytes] >> 3) & 7);
         snprintf(key + n, sizeof key - size_t(n), " reason=%s", reason);
@@ -337,8 +346,10 @@ struct Cpu {
 
     // --- host-facing helpers (thunk handlers) ---
     uint32_t arg(unsigned i) const { return mem.r32(reg[ESP] + 4 + 4 * i); }  // valid inside a thunk handler
-    void push(uint32_t v) { reg[ESP] -= 4; mem.w32(reg[ESP], v); }
+    void push(uint32_t v) { mem.w32(reg[ESP] - 4, v); reg[ESP] -= 4; }
     uint32_t pop() { uint32_t v = mem.r32(reg[ESP]); reg[ESP] += 4; return v; }
+    void push16(uint16_t v) { mem.w(reg[ESP] - 2, v, 2); reg[ESP] -= 2; }
+    uint16_t pop16() { uint16_t v = uint16_t(mem.r(reg[ESP], 2)); reg[ESP] += 2; return v; }
     // Host -> guest call (callbacks: WndProc, qsort comparator, TLS callbacks, DllMain...). Re-entrant.
     // Callee-saved registers and ESP are restored; EAX is the result either calling convention.
     uint32_t call(uint32_t fn, std::initializer_list<uint32_t> args) {
@@ -440,10 +451,12 @@ struct Cpu {
     static std::string hex32(uint32_t v) { char b[16]; snprintf(b, sizeof b, "0x%08X", v); return b; }
     bool dispatch_seh(const Fault& fault) {
         uint32_t code, params[2] = {fault.write ? 1u : 0u, fault.addr};
-        switch (fault.kind) {  // never Unsupported, InstructionLimit or unresolved imports
+        switch (fault.kind) {  // never InstructionLimit or unresolved imports; Unsupported only with a status
             case FaultKind::AccessViolation: return dispatch_exception(0xC0000005u, 0, fault.eip, 2, params, reg[ESP]);
             case FaultKind::DivideError: code = 0xC0000094u; break;
             case FaultKind::InvalidOpcode: code = 0xC000001Du; break;
+            case FaultKind::Breakpoint: return dispatch_exception(0x80000003u, 0, fault.eip, 0, params, reg[ESP]);
+            case FaultKind::Unsupported: if (!fault.status) return false; code = fault.status; break;  // privileged instructions
             default: return false;
         }
         return dispatch_exception(code, 0, fault.eip, 0, params, reg[ESP]);
@@ -667,7 +680,7 @@ struct Cpu {
                     if (state_live) sync_state();
                     ++interpreted_blocks; step(); continue;
                 }
-                state.fallback_eip = 0xffffffffu; state.exit_eip = 0xffffffffu;
+                state.fallback_eip = 0xffffffffu; state.exit_eip = 0xffffffffu; state.fs_base = fs_base;
                 if (!state_live) {
                     std::memcpy(state.reg, reg, sizeof reg);
                     if (block_ptr->uses_xmm) {
@@ -796,11 +809,12 @@ struct Cpu {
     uint32_t start = 0, seg = 0; unsigned osz = 4, rep = 0; bool lock = false, p66 = false;
     uint8_t fetch() { mem.fault_eip = start; return mem.fetch8(eip++); }
     uint32_t fetchn(unsigned n) { uint32_t v = 0; for (unsigned i = 0; i < n; ++i) v |= uint32_t(fetch()) << (8 * i); return v; }
-    [[noreturn]] void unsupported(const char* what) {
+    [[noreturn]] void unsupported(const char* what, uint32_t status = 0) {
         char b[160]; int k = snprintf(b, sizeof b, "unsupported x86 instruction (%s) at 0x%08x:", what, start);
         for (unsigned i = 0; i < 6 && k < int(sizeof b) - 4; ++i) { try { k += snprintf(b + k, sizeof b - k, " %02x", mem.fetch8(start + i)); } catch (...) { break; } }
-        throw Fault(FaultKind::Unsupported, start, 0, b);
+        Fault fault(FaultKind::Unsupported, start, 0, b); fault.status = status; throw fault;
     }
+    [[noreturn]] void privileged(const char* what) { unsupported(what, 0xC0000096u); }  // STATUS_PRIVILEGED_INSTRUCTION
     struct Rm { bool isreg; uint32_t v; unsigned regno; uint32_t ea; };
     uint32_t modrm_reg = 0;
     Rm modrm() {
@@ -865,12 +879,12 @@ struct Cpu {
             pop(); for (int i : {EBX, EDX, ECX, EAX}) reg[i] = pop(); return; }
         case 0x62: unsupported("bound");
         case 0x63: unsupported("arpl");
-        case 0x6C: case 0x6D: case 0x6E: case 0x6F: unsupported("ins/outs");
+        case 0x6C: case 0x6D: case 0x6E: case 0x6F: privileged("ins/outs");
         case 0x9B: return;  // fwait: the interpreter is synchronous
         case 0x9C: {  // pushfd/pushfw
-            uint32_t v = eflags | 2u; if (n == 2) push(v & 0xffff); else push(v); return; }
+            uint32_t v = eflags | 2u; if (n == 2) push16(uint16_t(v)); else push(v); return; }
         case 0x9D: {  // popfd/popfw
-            uint32_t v = n == 2 ? (pop() & 0xffff) : pop();
+            uint32_t v = n == 2 ? pop16() : pop();
             eflags = (eflags & ~0x0cd5u) | (v & 0x0cd5u) | 2u; return; }
         case 0x9E: {  // sahf
             uint32_t ah = (reg[EAX] >> 8) & 0xff;
@@ -898,21 +912,19 @@ struct Cpu {
             return; }
         case 0xE3: { int32_t d = int8_t(fetch()); if (!reg[ECX]) eip += d; return; }  // jecxz
         case 0xE4: case 0xE5: case 0xE6: case 0xE7: case 0xEC: case 0xED: case 0xEE: case 0xEF:
-            unsupported("in/out");
+            privileged("in/out");
         case 0xF5: setf(CF, !f(CF)); return;  // cmc
-        case 0xFA: case 0xFB: return;  // cli/sti: no interrupts in the interpreter
+        case 0xFA: case 0xFB: privileged("cli/sti");
         case 0x40: case 0x41: case 0x42: case 0x43: case 0x44: case 0x45: case 0x46: case 0x47:
             setreg(op & 7, n, incdec(false, getreg(op & 7, n), n)); return;
         case 0x48: case 0x49: case 0x4A: case 0x4B: case 0x4C: case 0x4D: case 0x4E: case 0x4F:
             setreg(op & 7, n, incdec(true, getreg(op & 7, n), n)); return;
         case 0x50: case 0x51: case 0x52: case 0x53: case 0x54: case 0x55: case 0x56: case 0x57:
-            if (n != 4) unsupported("16-bit push");
-            push(reg[op & 7]); return;
+            if (n == 2) push16(uint16_t(reg[op & 7])); else push(reg[op & 7]); return;
         case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
-            if (n != 4) unsupported("16-bit pop");
-            { uint32_t v = pop(); reg[op & 7] = v; } return;
-        case 0x68: push(fetchn(4)); return;
-        case 0x6A: push(sx(fetch(), 1)); return;
+            if (n == 2) setreg(op & 7, 2, pop16()); else { uint32_t v = pop(); reg[op & 7] = v; } return;
+        case 0x68: { uint32_t v = fetchn(n == 2 ? 2 : 4); if (n == 2) push16(uint16_t(v)); else push(v); return; }
+        case 0x6A: { uint32_t v = sx(fetch(), 1); if (n == 2) push16(uint16_t(v)); else push(v); return; }
         case 0x69: case 0x6B: {
             Rm r = modrm(); uint32_t a = rd(r, n), b = op == 0x69 ? fetchn(n == 2 ? 2 : 4) : sx(fetch(), 1);
             setreg(modrm_reg, n, imul2(a, b, n)); return; }
@@ -928,7 +940,11 @@ struct Cpu {
         case 0x88: case 0x89: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); wr(r, sz, getreg(modrm_reg, sz)); return; }
         case 0x8A: case 0x8B: { unsigned sz = (op & 1) ? n : 1; Rm r = modrm(); setreg(modrm_reg, sz, rd(r, sz)); return; }
         case 0x8D: { Rm r = modrm(); if (r.isreg) unsupported("lea reg"); setreg(modrm_reg, n, r.ea); return; }
-        case 0x8F: { Rm r = modrm(); if (modrm_reg) unsupported("8f /n"); uint32_t v = pop(); wr(r, 4, v); return; }
+        case 0x8F: {  // a memory destination is written before ESP moves, so a fault leaves ESP alone; POP ESP keeps x86 semantics
+            Rm r = modrm(); if (modrm_reg) unsupported("8f /n");
+            if (r.isreg) { uint32_t v = n == 2 ? pop16() : pop(); wr(r, n, v); }
+            else { uint32_t v = mem.r(reg[ESP], n); wr(r, n, v); reg[ESP] += n; }
+            return; }
         case 0x90: return;  // nop / pause
         case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: { uint32_t a = getreg(0, n), b = getreg(op & 7, n); setreg(0, n, b); setreg(op & 7, n, a); return; }
         case 0x98: if (n == 4) reg[EAX] = sx(reg[EAX], 2); else setreg(0, 2, sx(reg[EAX], 1)); return;
@@ -952,7 +968,7 @@ struct Cpu {
         case 0xE8: { int32_t d = int32_t(fetchn(4)); push(eip); eip += d; return; }
         case 0xE9: { int32_t d = int32_t(fetchn(4)); eip += d; return; }
         case 0xEB: { int32_t d = int8_t(fetch()); eip += d; return; }
-        case 0xF4: unsupported("hlt");
+        case 0xF4: unsupported("hlt");  // 0xF4 is the test harness stop sentinel: a plain Unsupported fault, never SEH
         case 0xF8: setf(CF, 0); return; case 0xF9: setf(CF, 1); return;
         case 0xFC: setf(DF, 0); return; case 0xFD: setf(DF, 1); return;
         case 0xF6: case 0xF7: group3((op & 1) ? n : 1); return;
@@ -1040,7 +1056,7 @@ struct Cpu {
         switch (sop) {
         case 2: { uint32_t t = rd(r, 4); push(eip); eip = t; return; }
         case 4: eip = rd(r, 4); return;
-        case 6: { uint32_t v = rd(r, 4); push(v); return; }
+        case 6: { uint32_t v = rd(r, n); if (n == 2) push16(uint16_t(v)); else push(v); return; }
         default: unsupported("ff far/ill");
         }
     }

@@ -18,7 +18,7 @@ int main() {
     // The other helpers keep their meaning: VC90 is part of neither.
     CHECK(!is_vc100_dll("msvcr90.dll"));
     CHECK(!is_vc110_vc120_dll("msvcp90.dll"));
-    CHECK(!is_x86_runtime_dll("msvcr80.dll"));
+    CHECK(!is_vc90_dll("msvcr80.dll"));
 
     std::vector<std::string> logged;
     DllOriginLogger log = [&logged](const std::string& name, const char* origin) {
@@ -40,7 +40,7 @@ int main() {
     CHECK(gameCalls == 1 && runtimeCalls == 0);
     CHECK(source("msvcp90.dll") == runtimeBytes);    // runtime/x86 fallback
     CHECK(gameCalls == 2 && runtimeCalls == 1);
-    CHECK(source("msvcr80.dll").empty());            // not a donor, never read
+    CHECK(source("msvcrt.dll").empty());             // not a donor, never read
     CHECK(gameCalls == 2 && runtimeCalls == 1);
     CHECK(logged.size() == 2);
     if (logged.size() == 2) {

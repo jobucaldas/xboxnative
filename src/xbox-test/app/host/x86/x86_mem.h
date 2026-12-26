@@ -27,6 +27,7 @@ enum : uint8_t { PROT_R = 1, PROT_W = 2, PROT_X = 4, PROT_COW = 8 };
 enum class FaultKind { AccessViolation, ExecuteViolation, DivideError, InvalidOpcode, Unsupported, Breakpoint, InstructionLimit, BadThunk, UnresolvedImport };
 struct Fault : std::runtime_error {
     FaultKind kind; uint32_t eip, addr; bool write = false;
+    uint32_t status = 0;  // NTSTATUS raised through guest SEH; 0 keeps the fault unraisable
     Fault(FaultKind k, uint32_t e, uint32_t a, const std::string& m) : std::runtime_error(m), kind(k), eip(e), addr(a) {}
 };
 struct Memory {

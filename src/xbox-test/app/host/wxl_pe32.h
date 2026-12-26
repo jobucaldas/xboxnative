@@ -111,20 +111,31 @@ struct Pe32 {
             auto id=directory(index); if(!id.second) continue;
             bool delay=index==13, ended=false; unsigned stride=delay?32:20;
             for(size_t pos=id.first,end=pos+id.second;range(pos,stride,end);pos+=stride) {
-                uint32_t name=read(bytes,pos+(delay?4:12));
+                // grAttrs bit 0 clear: the descriptor's addresses are VAs. Base relocations ran above, so a
+                // stored VA now reads logical + RVA; convert against the logical base, never the preferred one.
+                bool va=delay && !(read(bytes,pos)&1);
+                auto to_rva=[&](uint32_t v) -> uint32_t {
+                    if(!va||!v) return v;
+                    if(v<logical||v-logical>=size) throw std::runtime_error("PE32 delay VA outside image");
+                    return v-logical;
+                };
+                auto field=[&](size_t offset) { return to_rva(read(bytes,pos+offset)); };
+                uint32_t name=field(delay?4:12);
                 if(!name) {
                     for(unsigned j=0;j<stride;j+=4) if(read(bytes,pos+j)) throw std::runtime_error("PE32 partial import terminator");
                     ended=true; break;
                 }
-                if(delay && read(bytes,pos)!=1) throw std::runtime_error("PE32 VA delay imports unsupported");
+                if(delay && (read(bytes,pos)&~1u)) throw std::runtime_error("PE32 delay descriptor attributes unsupported");
                 auto dll=string(name); for(auto& c:dll) if(c>='A'&&c<='Z') c+=32;
-                size_t src=read(bytes,pos+(delay?16:0)), dst=read(bytes,pos+(delay?12:16));
+                size_t src=field(delay?16:0), dst=field(delay?12:16);
+                if(va) { field(8); field(20); field(24); }   // hmod, bound IAT, unload IAT: VA image bounds only
                 if(!dst) throw std::runtime_error("PE32 missing IAT");
                 if(!src) src=dst;
                 bool terminated=false;
                 for(unsigned j=0;j<65536;++j) {
                     uint32_t t=read(bytes,src+size_t(j)*4); read(bytes,dst+size_t(j)*4);
                     if(!t) { terminated=true; break; }
+                    if(!(t&0x80000000u)) t=to_rva(t);  // VA form: non-ordinal thunks hold VAs too
                     if(!(t&0x80000000u) && t>UINT32_MAX-2) throw std::runtime_error("PE32 import name overflow");
                     auto sym=(t&0x80000000u)?"#"+std::to_string(t&65535):string(t+2);
                     imports.emplace(dll,sym);

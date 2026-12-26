@@ -296,9 +296,10 @@ static void runtime_compare(const std::vector<uint8_t>& code, unsigned instructi
                             const uint32_t initial[8], uint32_t flags, const uint8_t data[3 * PAGE],
                             uint64_t& translated_cases, uint32_t compared_flags = FLAG_MASK,
                             const uint32_t initial_xmm[8][4] = nullptr,
-                            const Fpu* initial_fpu = nullptr) {
+                            const Fpu* initial_fpu = nullptr, uint32_t fs_base = 0) {
     static RuntimeMachine translated, interpreted;
     translated.load(code); interpreted.load(code);
+    translated.cpu.fs_base = interpreted.cpu.fs_base = fs_base;
     translated.memory.write_bytes(DATA, data, 3 * PAGE); interpreted.memory.write_bytes(DATA, data, 3 * PAGE);
     std::memcpy(translated.cpu.reg, initial, sizeof translated.cpu.reg);
     std::memcpy(interpreted.cpu.reg, initial, sizeof interpreted.cpu.reg);
@@ -315,7 +316,7 @@ static void runtime_compare(const std::vector<uint8_t>& code, unsigned instructi
     std::memcpy(state.reg, initial, sizeof state.reg);
     if (initial_xmm) std::memcpy(state.xmm, initial_xmm, sizeof state.xmm);
     if (initial_fpu) state.fpu = *initial_fpu;
-    state.eip = CODE; state.eflags = flags; state.memory = translated.memory.base();
+    state.eip = CODE; state.eflags = flags; state.memory = translated.memory.base(); state.fs_base = fs_base;
     std::vector<uint8_t> translated_code = dbt::runtime_translate(code, CODE);
     dbt::Executable executable(translated_code);
     uint32_t next = executable(state);
@@ -1993,6 +1994,330 @@ static void new_family_fallback_contract() {
     std::printf("X86-DBT PASS: prefixed, segment, LOCK, AH..BH and reserved-group forms of the hot families fell back (%zu forms)\n", forms.size());
 }
 
+static void append32(std::vector<uint8_t>& code, uint32_t v) { for (unsigned k = 0; k != 4; ++k) code.push_back(uint8_t(v >> (8 * k))); }
+static uint32_t sext8(uint8_t v) { return uint32_t(int32_t(int8_t(v))); }
+// Register value with the 16-bit boundaries mixed into the low word.
+static uint32_t word_edge_value(std::mt19937& rng) {
+    static const uint32_t words[] = {0u, 1u, 0x7fu, 0x80u, 0xffu, 0x7fffu, 0x8000u, 0xffffu, 0xff80u};
+    if (rng() & 1) return edge_value(rng);
+    return (uint32_t(rng()) & 0xffff0000u) | words[rng() % 9];
+}
+// ModRM tail addressing `target` as [disp32] or [ebx].
+static std::vector<uint8_t> plain_operand(std::mt19937& rng, uint8_t field, uint32_t regs[8], uint32_t target) {
+    std::vector<uint8_t> out;
+    if (rng() & 1) { out.push_back(uint8_t((field << 3) | 5)); append32(out, target); }
+    else { regs[EBX] = target; out.push_back(uint8_t((field << 3) | 3)); }
+    return out;
+}
+// ModRM tail for an FS: operand. fs_base is chosen so that fs_base + address (mod 2^32) is `target`, with the address
+// taken from [disp32], [ebx + disp8] or [esp + disp8]; regs are set to match (ESP must already hold its final value).
+static std::vector<uint8_t> fs_operand(std::mt19937& rng, uint8_t field, uint32_t regs[8], uint32_t target, uint32_t& fs_base) {
+    std::vector<uint8_t> out;
+    const uint8_t d8 = uint8_t(rng());
+    switch (rng() % 3) {
+    case 0: { const uint32_t disp = uint32_t(rng()); out.push_back(uint8_t((field << 3) | 5)); append32(out, disp); fs_base = target - disp; break; }
+    case 1: regs[EBX] = uint32_t(rng()); out.push_back(uint8_t(0x40 | (field << 3) | 3)); out.push_back(d8); fs_base = target - (regs[EBX] + sext8(d8)); break;
+    default: out.push_back(uint8_t(0x40 | (field << 3) | 4)); out.push_back(0x24); out.push_back(d8); fs_base = target - (regs[ESP] + sext8(d8)); break;
+    }
+    return out;
+}
+
+// 66-prefixed MOV r/m16, r16 / MOV r16, r/m16 / CMP r/m16, r16 / CMP r16, r/m16 / TEST r/m16, r16 / ALU r/m16, imm8 (all
+// eight groups) / MOV r/m16, imm16, in register and memory forms with 16-bit edge values and random incoming flags (AF
+// included). The upper halves of the 32-bit registers and every flag must match the interpreter.
+static void randomized_word_differential() {
+    std::mt19937 rng(0x57443136u); uint8_t data[3 * PAGE];
+    static const uint8_t opcodes[] = {0x89, 0x8B, 0x39, 0x3B, 0x85, 0x83, 0xC7};
+    uint64_t cases[7] = {};
+    for (unsigned k = 0; k != 7; ++k) {
+        const uint8_t op = opcodes[k];
+        for (unsigned n = 0; n != 5000; ++n) {
+            uint32_t regs[8];
+            for (uint32_t& r : regs) r = word_edge_value(rng);
+            for (uint8_t& b : data) b = uint8_t(rng());
+            const uint8_t field = op == 0xC7 ? uint8_t(0) : uint8_t(rng() & 7);
+            const bool memory = (rng() & 1) != 0;
+            const uint8_t rm = uint8_t(rng() & 7);
+            std::vector<uint8_t> code = {0x66, op};
+            if (memory) { const auto tail = address_bytes(rng, field, regs); code.insert(code.end(), tail.begin(), tail.end()); }
+            else code.push_back(uint8_t(0xC0 | (field << 3) | rm));
+            uint8_t imm = 0;
+            if (op == 0x83) { imm = uint8_t(rng()); code.push_back(imm); }
+            if (op == 0xC7) { code.push_back(uint8_t(rng())); code.push_back(uint8_t(rng())); }
+            if (!memory && (rng() & 3) == 0) {  // equal low words, so CMP, SUB and XOR reach zero
+                const uint32_t other = op == 0x83 ? sext8(imm) : regs[field];
+                regs[rm] = (regs[rm] & 0xffff0000u) | (other & 0xffffu);
+            }
+            runtime_compare(code, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, cases[k]);
+        }
+    }
+    std::printf("X86-DBT PASS: 66-prefixed MOV, CMP, TEST, ALU imm8 and MOV imm16 kept the upper halves and matched the interpreter flags (mov_st=%llu mov_ld=%llu cmp_rm=%llu cmp_r=%llu test=%llu alu=%llu mov_imm=%llu)\n",
+                (unsigned long long)cases[0], (unsigned long long)cases[1], (unsigned long long)cases[2], (unsigned long long)cases[3],
+                (unsigned long long)cases[4], (unsigned long long)cases[5], (unsigned long long)cases[6]);
+}
+
+// FS: MOV eAX, [moffs32] / MOV [moffs32], eAX / MOV [m32], r32 / MOV r32, [m32] / PUSH m32 / POP m32 and PUSH m32 at a
+// computed address without a prefix. The FS base wraps modulo 2^32, the operand may be the stack slot itself, and ESP-based
+// operands use ESP from before the push or pop.
+static void randomized_fs_and_push_differential() {
+    std::mt19937 rng(0x46535053u); uint8_t data[3 * PAGE]; uint64_t cases[7] = {};
+    static const uint8_t ops[] = {0xA1, 0xA3, 0x89, 0x8B, 0xFF, 0x8F, 0xFF};
+    for (unsigned k = 0; k != 7; ++k) {
+        for (unsigned n = 0; n != 5000; ++n) {
+            uint32_t regs[8];
+            for (uint32_t& r : regs) r = edge_value(rng);
+            for (uint8_t& b : data) b = uint8_t(rng());
+            regs[ESP] = DATA + PAGE + 0x100 + 4 * uint32_t(rng() % 0x1c0);
+            uint32_t target = DATA + 4 * uint32_t(rng() % 0x300), fs_base = 0;
+            if ((rng() & 7) == 0) target = k == 5 ? regs[ESP] : regs[ESP] - 4;  // the operand is the stack slot itself
+            std::vector<uint8_t> code;
+            if (k < 2) {
+                const uint32_t disp = uint32_t(rng());
+                code = {0x64, ops[k]}; append32(code, disp); fs_base = target - disp;
+            } else if (k == 6) {
+                code = {0xFF}; const auto tail = address_bytes(rng, 6, regs); code.insert(code.end(), tail.begin(), tail.end());
+            } else {
+                const uint8_t field = k == 4 ? uint8_t(6) : k == 5 ? uint8_t(0) : uint8_t(rng() & 7);
+                code = {0x64, ops[k]}; const auto tail = fs_operand(rng, field, regs, target, fs_base);
+                code.insert(code.end(), tail.begin(), tail.end());
+            }
+            runtime_compare(code, 1, rng, regs, uint32_t(2u | (rng() & FLAG_MASK)), data, cases[k], FLAG_MASK, nullptr, nullptr, fs_base);
+        }
+    }
+    std::printf("X86-DBT PASS: FS: A1/A3/89/8B/FF /6/8F /0 and plain PUSH m32 matched the interpreter with a wrapping FS base (a1=%llu a3=%llu mov_st=%llu mov_ld=%llu push_fs=%llu pop_fs=%llu push=%llu)\n",
+                (unsigned long long)cases[0], (unsigned long long)cases[1], (unsigned long long)cases[2], (unsigned long long)cases[3],
+                (unsigned long long)cases[4], (unsigned long long)cases[5], (unsigned long long)cases[6]);
+}
+
+// Runs `code` (ending in HLT) through the translating dispatcher and through the interpreter from the same state.
+struct PairRun { bool translated_faulted = false, interpreted_faulted = false; uint32_t translated_addr = 0, interpreted_addr = 0; };
+static PairRun run_pair(RuntimeMachine& translated, RuntimeMachine& interpreted, const std::vector<uint8_t>& code,
+                        const uint32_t regs[8], uint32_t flags, uint32_t fs_base) {
+    translated.load(code); interpreted.load(code);
+    for (RuntimeMachine* m : {&translated, &interpreted}) {
+        m->cpu.clear_dbt_cache(); m->cpu.dbt_fallbacks.clear();
+        std::memcpy(m->cpu.reg, regs, sizeof m->cpu.reg);
+        m->cpu.eflags = flags; m->cpu.fs_base = fs_base;
+    }
+    PairRun run; const uint32_t stop = CODE + uint32_t(code.size() - 1);
+    try { translated.cpu.run(stop); } catch (const Fault& f) { run.translated_faulted = true; run.translated_addr = f.addr; }
+    try { interpreted.cpu.run(stop); } catch (const Fault& f) { run.interpreted_faulted = true; run.interpreted_addr = f.addr; }
+    return run;
+}
+// Resets the three DATA pages to `data` and then gives page i the protection prot[i].
+static void prepare_pages(RuntimeMachine& m, const uint8_t data[3 * PAGE], const uint8_t prot[3]) {
+    m.memory.protect(DATA, 3 * PAGE, PROT_R | PROT_W);
+    m.memory.write_bytes(DATA, data, 3 * PAGE);
+    for (unsigned i = 0; i != 3; ++i) m.memory.protect(DATA + i * PAGE, PAGE, prot[i]);
+}
+// True when registers, flags or any readable DATA page differ.
+static bool pair_state_differs(RuntimeMachine& translated, RuntimeMachine& interpreted, const uint8_t prot[3]) {
+    if (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof translated.cpu.reg) ||
+        ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK)) return true;
+    for (unsigned i = 0; i != 3; ++i)
+        if ((prot[i] & PROT_R) && std::memcmp(translated.memory.base() + DATA + i * PAGE, interpreted.memory.base() + DATA + i * PAGE, PAGE)) return true;
+    return false;
+}
+
+// Word and FS: operands on unreadable, read-only and write-only pages, unwritable or unreadable stack slots, and a word
+// access that straddles into an unreadable page. The translated run must fault at the interpreter's address with the
+// interpreter's registers, flags and memory, and a PUSH whose source faults must leave ESP alone.
+static void word_and_fs_fault_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x57464654u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    static const uint8_t word_reads[] = {0x8B, 0x39, 0x3B, 0x85, 0x83};
+    static const uint8_t word_writes[] = {0x89, 0xC7, 0x83};
+    for (unsigned n = 0; n != 13000; ++n) {
+        const unsigned form = n % 13;
+        uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = uint32_t(rng());
+        regs[ESP] = DATA + 2 * PAGE + 0x100 + 4 * uint32_t(rng() % 0x100);
+        const uint32_t initial_esp = regs[ESP];
+        const uint32_t target = DATA + PAGE + uint32_t(rng() % (PAGE - 4));  // page 1 is the faulting page
+        const uint32_t fine = DATA + 4 * uint32_t(rng() % 0x200);            // an accessible operand in page 0
+        uint32_t fs_base = 0;
+        std::vector<uint8_t> code;
+        auto word = [&](uint8_t op, uint32_t address, bool compare_only = false) {
+            const uint8_t field = op == 0xC7 ? uint8_t(0) : op == 0x83 ? uint8_t(compare_only ? 7 : rng() % 7) : uint8_t(rng() & 7);
+            code = {0x66, op};
+            const auto tail = plain_operand(rng, field, regs, address); code.insert(code.end(), tail.begin(), tail.end());
+            if (op == 0x83) code.push_back(uint8_t(rng()));
+            if (op == 0xC7) { code.push_back(uint8_t(rng())); code.push_back(uint8_t(rng())); }
+        };
+        auto fs_moffs = [&](uint8_t op, uint32_t address) {
+            const uint32_t disp = uint32_t(rng()); code = {0x64, op}; append32(code, disp); fs_base = address - disp;
+        };
+        auto fs_rm = [&](uint8_t op, uint8_t field, uint32_t address) {
+            code = {0x64, op}; const auto tail = fs_operand(rng, field, regs, address, fs_base);
+            code.insert(code.end(), tail.begin(), tail.end());
+        };
+        switch (form) {
+        case 0: prot[1] = 0; word(word_reads[rng() % 5], target, true); break;                                                       // reads, CMP for 83
+        case 1: prot[1] = PROT_R; word(word_writes[rng() % 3], target); break;                                                     // writes
+        case 2: prot[1] = PROT_W; word(0x83, target); break;                                                                       // RMW on a write-only page
+        case 3: prot[1] = 0; if (rng() & 1) fs_moffs(0xA1, target); else fs_rm(0x8B, uint8_t(rng() & 7), target); break;
+        case 4: prot[1] = PROT_R; if (rng() & 1) fs_moffs(0xA3, target); else fs_rm(0x89, uint8_t(rng() & 7), target); break;
+        case 5: prot[1] = 0; fs_rm(0xFF, 6, target); break;                                                                        // PUSH source unreadable
+        case 6: prot[2] = PROT_R; fs_rm(0xFF, 6, fine); break;                                                                     // PUSH stack slot unwritable
+        case 7: prot[1] = PROT_R; fs_rm(0x8F, 0, target); break;                                                                   // POP destination read-only
+        case 8: prot[2] = 0; fs_rm(0x8F, 0, fine); break;                                                                          // POP stack slot unreadable
+        case 9: prot[1] = 0; code = {0xFF}; { const auto tail = plain_operand(rng, 6, regs, target); code.insert(code.end(), tail.begin(), tail.end()); } break;
+        case 10: prot[2] = PROT_R; code = {0xFF}; { const auto tail = plain_operand(rng, 6, regs, fine); code.insert(code.end(), tail.begin(), tail.end()); } break;
+        case 11: { const bool store = (rng() & 1) != 0; prot[1] = store ? uint8_t(PROT_R) : uint8_t(0); word(store ? 0x89 : 0x8B, DATA + PAGE - 1); } break;  // straddles into page 1
+        default: prot[1] = PROT_R; code = {0x8F}; { const auto tail = plain_operand(rng, 0, regs, target); code.insert(code.end(), tail.begin(), tail.end()); } break;  // plain POP m32 into a read-only page
+        }
+        code.push_back(0xF4);
+        for (uint8_t& b : data) b = uint8_t(rng());
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        const uint32_t flags = uint32_t(2u | (rng() & FLAG_MASK));
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags, fs_base);
+        if (!run.translated_faulted || !run.interpreted_faulted || run.translated_addr != run.interpreted_addr)
+            throw std::runtime_error("word or FS: access to an inaccessible page did not fault like the interpreter");
+        if (pair_state_differs(translated, interpreted, prot))
+            throw std::runtime_error("word or FS: fault left registers, flags or memory different from the interpreter");
+        if (form >= 5 && form != 11 && (translated.cpu.reg[ESP] != initial_esp || interpreted.cpu.reg[ESP] != initial_esp))
+            throw std::runtime_error("PUSH or POP that faulted moved ESP");
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: word and FS: operands on inaccessible pages faulted like the interpreter, and a faulting PUSH or POP left ESP alone (%llu cases)\n",
+                (unsigned long long)cases);
+}
+
+// Translated word, FS: and PUSH/POP m32 forms through the dispatcher: no interpreter fallback, same registers, flags, memory
+// and EIP, and a store into a PROT_X page leaves the block with the page generation advanced like the interpreter's write.
+static void word_and_fs_dispatch_differential() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x57464453u); uint8_t data[3 * PAGE]; uint64_t cases = 0, code_stores = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    for (unsigned n = 0; n != 20000; ++n) {
+        const unsigned form = n % 10;
+        const bool executable = ((n / 10) & 1) != 0;
+        uint8_t prot[3] = {PROT_R | PROT_W, uint8_t(PROT_R | PROT_W | (executable ? PROT_X : 0)), PROT_R | PROT_W};
+        uint32_t regs[8];
+        for (uint32_t& r : regs) r = word_edge_value(rng);
+        const uint32_t target = DATA + PAGE + 4 * uint32_t(rng() % 0x3f0);   // page 1
+        const uint32_t fine = DATA + 4 * uint32_t(rng() % 0x200);            // page 0
+        regs[ESP] = DATA + PAGE + 0x100 + 4 * uint32_t(rng() % 0x1c0);       // page 1, so a PUSH can store into code
+        uint32_t fs_base = 0; bool writes_page1 = true;
+        std::vector<uint8_t> code;
+        auto fs_rm = [&](uint8_t op, uint8_t field, uint32_t address) {
+            code = {0x64, op}; const auto tail = fs_operand(rng, field, regs, address, fs_base);
+            code.insert(code.end(), tail.begin(), tail.end());
+        };
+        switch (form) {
+        case 0: {  // 66 89 / C7 / 83 RMW to page 1
+            static const uint8_t ops[] = {0x89, 0xC7, 0x83};
+            const uint8_t op = ops[rng() % 3]; code = {0x66, op};
+            const auto tail = plain_operand(rng, op == 0xC7 ? uint8_t(0) : op == 0x83 ? uint8_t(rng() % 7) : uint8_t(rng() & 7), regs, target);
+            code.insert(code.end(), tail.begin(), tail.end());
+            if (op == 0x83) code.push_back(uint8_t(rng()));
+            if (op == 0xC7) { code.push_back(uint8_t(rng())); code.push_back(uint8_t(rng())); }
+            break; }
+        case 1: {  // 66 8B / 39 / 3B / 85 / 83 /7 from page 1
+            static const uint8_t ops[] = {0x8B, 0x39, 0x3B, 0x85, 0x83};
+            const uint8_t op = ops[rng() % 5]; code = {0x66, op}; writes_page1 = false;
+            const auto tail = plain_operand(rng, op == 0x83 ? uint8_t(7) : uint8_t(rng() & 7), regs, target);
+            code.insert(code.end(), tail.begin(), tail.end());
+            if (op == 0x83) code.push_back(uint8_t(rng()));
+            break; }
+        case 2: { const uint32_t disp = uint32_t(rng()); code = {0x64, 0xA1}; append32(code, disp); fs_base = target - disp; writes_page1 = false; break; }
+        case 3: { const uint32_t disp = uint32_t(rng()); code = {0x64, 0xA3}; append32(code, disp); fs_base = target - disp; break; }
+        case 4: fs_rm(0x89, uint8_t(rng() & 7), target); break;
+        case 5: fs_rm(0x8B, uint8_t(rng() & 7), target); writes_page1 = false; break;
+        case 6: fs_rm(0xFF, 6, fine); break;                                          // PUSH fs:[page 0]; the stack is in page 1
+        case 7: { code = {0xFF}; const auto tail = plain_operand(rng, 6, regs, fine); code.insert(code.end(), tail.begin(), tail.end()); break; }
+        case 8: regs[ESP] = DATA + 2 * PAGE + 0x100 + 4 * uint32_t(rng() % 0x100); fs_rm(0x8F, 0, target); break;  // POP fs:[page 1]
+        default: {  // POP [page 1] without a prefix, at a fixed address or through EBX
+            regs[ESP] = DATA + 2 * PAGE + 0x100 + 4 * uint32_t(rng() % 0x100); code = {0x8F};
+            const auto tail = plain_operand(rng, 0, regs, target); code.insert(code.end(), tail.begin(), tail.end()); break; }
+        }
+        code.push_back(0xF4);
+        for (uint8_t& b : data) b = uint8_t(rng());
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        const uint32_t generation_before = translated.memory.page_generation(DATA + PAGE);
+        const uint32_t interpreted_generation_before = interpreted.memory.page_generation(DATA + PAGE);
+        const uint64_t native_before = translated.cpu.translated_blocks, interpreted_before = translated.cpu.interpreted_blocks;
+        const PairRun run = run_pair(translated, interpreted, code, regs, uint32_t(2u | (rng() & FLAG_MASK)), fs_base);
+        if (run.translated_faulted || run.interpreted_faulted)
+            throw std::runtime_error("word, FS: or PUSH/POP access to accessible memory faulted");
+        if (translated.cpu.translated_blocks == native_before || translated.cpu.interpreted_blocks != interpreted_before ||
+            !translated.cpu.dbt_fallbacks.empty())
+            throw std::runtime_error("word, FS: or PUSH/POP m32 form fell back to the interpreter instead of translating");
+        if (pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip)
+            throw std::runtime_error("word, FS: or PUSH/POP m32 form differed from the interpreter");
+        if (executable && writes_page1) {
+            const bool translated_moved = translated.memory.page_generation(DATA + PAGE) != generation_before;
+            const bool interpreted_moved = interpreted.memory.page_generation(DATA + PAGE) != interpreted_generation_before;
+            if (!translated_moved || !interpreted_moved)
+                throw std::runtime_error(std::string("store into a PROT_X page did not advance the page generation (form ") +
+                                         std::to_string(form) + (translated_moved ? "" : ", translated") + (interpreted_moved ? "" : ", interpreter") + ")");
+            ++code_stores;
+        }
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: word, FS: and PUSH/POP m32 forms translated and matched the interpreter, including %llu stores into PROT_X pages (%llu cases)\n",
+                (unsigned long long)code_stores, (unsigned long long)cases);
+}
+
+// FS: on anything but A1/A3/89/8B/FF /6/8F /0 memory forms, a second prefix, other segments, LOCK, and 66 forms outside the
+// translated set must not translate; the fallback key must keep the segment and LOCK prefixes out of the opcode.
+static void word_and_fs_fallback_contract() {
+    const std::vector<uint8_t> abs4 = {0, 0, 0, 0};
+    auto with_tail = [&](std::vector<uint8_t> head) { head.insert(head.end(), abs4.begin(), abs4.end()); return head; };
+    const std::vector<std::vector<uint8_t>> forms = {
+        {0x64, 0x8B, 0xC0}, {0x64, 0x89, 0xC0}, {0x64, 0xFF, 0xF0}, {0x64, 0x8F, 0xC0},     // FS: register operands
+        with_tail({0x64, 0x03, 0x05}), with_tail({0x64, 0x01, 0x05}), with_tail({0x64, 0x3B, 0x05}),   // FS: other ALU
+        with_tail({0x64, 0x8D, 0x05}), with_tail({0x64, 0x88, 0x05}), with_tail({0x64, 0x8A, 0x05}),   // FS: LEA, byte MOV
+        with_tail({0x64, 0xA0}), with_tail({0x64, 0xA2}),                                               // FS: byte moffs
+        with_tail({0x64, 0xFF, 0x15}), with_tail({0x64, 0xFF, 0x25}), with_tail({0x64, 0xFF, 0x05}),   // FS: call, jmp, inc
+        with_tail({0x64, 0x8F, 0x0D}), with_tail({0x64, 0x0F, 0xB6, 0x05}), with_tail({0x64, 0x0F, 0x40, 0x05}),
+        with_tail({0x64, 0x66, 0x8B, 0x05}), with_tail({0x66, 0x64, 0x8B, 0x05}), with_tail({0x64, 0x64, 0x8B, 0x05}),  // stacked prefixes
+        with_tail({0x65, 0x8B, 0x05}), with_tail({0x65, 0xA1}), with_tail({0x65, 0xFF, 0x35}), with_tail({0x65, 0x89, 0x05}),  // GS:
+        {0xF0, 0x01, 0x08}, with_tail({0xF0, 0x89, 0x05}), {0xF0, 0xFF, 0x30}, with_tail({0xF0, 0x64, 0xA1}),  // LOCK
+        {0x66, 0xC7, 0x08, 1, 0}, {0x66, 0xC7, 0x48, 0x04, 1, 0},                                       // C7 /1
+        {0x66, 0x01, 0xC8}, {0x66, 0x29, 0xC8}, {0x66, 0x31, 0xC8}, {0x66, 0x09, 0xC8},                 // 66 ADD/SUB/XOR/OR
+        {0x66, 0x8D, 0x00}, {0x66, 0x81, 0xC0, 1, 0}, {0x66, 0xFF, 0x30}, {0x66, 0x8F, 0x00},          // LEA r16, 81 /0 iw, push/pop word
+        {0x66, 0xF7, 0xC0, 1, 0}, with_tail({0x66, 0xA1}), {0x66, 0x0F, 0xB6, 0xC0},                    // TEST imm16, moffs16, movzx
+        {0xF3, 0x89, 0xC0}, {0xF2, 0x8B, 0xC0}, {0xF3, 0xC7, 0xC0, 1, 0, 0, 0}, {0xF2, 0x83, 0xC0, 1},  // F2/F3 on the same opcodes
+    };
+    for (const auto& code : forms) {
+        bool fell_back = false;
+        try { (void)dbt::runtime_translate(code, CODE); } catch (const std::runtime_error&) { fell_back = true; }
+        if (!fell_back) throw std::runtime_error("FS:, GS:, LOCK or unsupported 66 form was translated instead of falling back");
+    }
+    static RuntimeMachine m;
+    const std::pair<std::vector<uint8_t>, const char*> keys[] = {
+        {with_tail({0x64, 0xFF, 0x15}), "prefix=64 opcode=00ff /2 reason=r"}, {with_tail({0x65, 0x8B, 0x05}), "prefix=65 opcode=008b /0 reason=r"},
+        {{0xF0, 0x01, 0x08}, "prefix=f0 opcode=0001 /1 reason=r"}, {with_tail({0x64, 0xA1}), "prefix=64 opcode=00a1 reason=r"},
+        {with_tail({0x66, 0x89, 0x05}), "prefix=66 opcode=0089 /0 reason=r"}, {{0xF3, 0x0F, 0xAF, 0xC8}, "prefix=f3 opcode=0faf /1 reason=r"},
+        {{0x66, 0xF0, 0x64, 0x01, 0x08}, "prefix=66f064 opcode=0001 /1 reason=r"},  // stacked prefixes keep their order
+        {{0x64, 0x65, 0x8F, 0x00}, "prefix=6465 opcode=008f /0 reason=r"},
+        {{0x2E, 0x3E, 0x67, 0x66, 0x89, 0x00}, "prefix=2e3e6766 opcode=0089 /0 reason=r"}, {{0x36, 0x26, 0x8B, 0x00}, "prefix=3626 opcode=008b /0 reason=r"},
+        {with_tail({0x8B, 0x05}), "opcode=008b /0 reason=r"}, {{0x0F, 0xAF, 0xC0}, "opcode=0faf /0 reason=r"}, {{0x90}, "opcode=0090 reason=r"},  // unprefixed
+    };
+    for (const auto& entry : keys) {
+        m.load(entry.first);
+        const std::string key = m.cpu.dbt_fallback_key(CODE, "r");
+        if (key != entry.second) throw std::runtime_error("fallback key for a segment or LOCK prefixed instruction was " + key);
+    }
+    // End to end: the dispatcher records the same key and still executes the instruction.
+    RuntimeMachine& run = m;
+    run.cpu.dbt_enabled = true; run.cpu.clear_dbt_cache(); run.cpu.dbt_fallbacks.clear();
+    std::vector<uint8_t> program = {0x65, 0x8B, 0x05}; append32(program, DATA);   // mov eax, gs:[DATA]  (GS base is 0)
+    program.insert(program.end(), {0xF0, 0x01, 0x08, 0xF4});                      // lock add [eax], ecx
+    run.load(program);
+    uint8_t pointer[4]; for (unsigned k = 0; k != 4; ++k) pointer[k] = uint8_t((DATA + 0x100) >> (8 * k));
+    run.memory.write_bytes(DATA, pointer, 4);
+    const uint8_t zero[4] = {}; run.memory.write_bytes(DATA + 0x100, zero, 4);
+    run.cpu.reg[ECX] = 0x1234; run.cpu.run(CODE + uint32_t(program.size() - 1));
+    if (run.cpu.dbt_fallbacks["prefix=65 opcode=008b /0 reason=unsupported DBT opcode"] != 1 ||
+        run.cpu.dbt_fallbacks["prefix=f0 opcode=0001 /1 reason=unsupported DBT opcode"] != 1 || run.memory.r32(DATA + 0x100) != 0x1234u)
+        throw std::runtime_error("dispatcher did not record and interpret the GS: and LOCK fallbacks");
+    std::printf("X86-DBT PASS: FS:, GS:, LOCK, stacked-prefix and unsupported 66 forms fell back (%zu forms), and the fallback key names the real opcode\n", forms.size());
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -2044,6 +2369,11 @@ int main(int argc, char** argv) {
         new_family_fault_differential();
         new_family_store_exit_differential();
         new_family_fallback_contract();
+        randomized_word_differential();
+        randomized_fs_and_push_differential();
+        word_and_fs_fault_differential();
+        word_and_fs_dispatch_differential();
+        word_and_fs_fallback_contract();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;

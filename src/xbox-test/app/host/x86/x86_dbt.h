@@ -134,6 +134,7 @@ struct RuntimeState {
     Fpu fpu;
     uint32_t fallback_eip = 0xffffffffu;
     uint32_t exit_eip = 0xffffffffu;
+    uint32_t fs_base = 0; // added to FS:-prefixed effective addresses; kept last so the offsets above stay fixed
 };
 static_assert(offsetof(RuntimeState, eip) == 32, "DBT state layout");
 static_assert(offsetof(RuntimeState, eflags) == 36, "DBT state layout");
@@ -589,6 +590,21 @@ inline void runtime_emit_memory_check(Emitter& out, const uint8_t* prot, uint8_t
     out.patch32(skip_fallback, int32_t(valid - (skip_fallback + 4)));
     if (cow_valid) out.patch32(cow_valid, int32_t(valid - (cow_valid + 4)));
 }
+// FS: operand: R11 = r12 + ((effective address + state->fs_base) mod 2^32). Uses R13 as scratch and leaves the flags alone.
+inline void runtime_emit_fs_ea(Emitter& out, const RuntimeAddress& a, uint8_t state_slot) {
+    runtime_emit_ea(out, a, false);
+    runtime_mov_reg_mem64(out, 13, 4, state_slot);                                                        // r13 = State*
+    out.rex(13, 0, 13); out.b(0x8B); out.modrm(2, 13, 13); out.d(uint32_t(offsetof(RuntimeState, fs_base))); // r13d = fs_base
+    out.rex(11, 13, 11); out.b(0x8D); out.modrm(0, 11, 4); out.b(uint8_t(((13 & 7) << 3) | (11 & 7)));    // lea r11d, [r11 + r13] wraps at 2^32
+    out.rex(11, 11, 12, true); out.b(0x8D); out.modrm(0, 11, 4); out.b(0x1C);                              // r11 = r12 + r11
+}
+// R14 = protection byte of the page holding the host address in R11, as a memory check leaves it for the store-into-code
+// tail. Needed when a later check has replaced R14. Flags are preserved.
+inline void runtime_emit_page_protection(Emitter& out, const uint8_t* prot) {
+    if (!prot) return;
+    out.b(0x9c); runtime_mov_reg_reg(out, 13, 11); runtime_regop(out, 0x29, 13, 12);
+    out.rex(0, 0, 13); out.b(0xc1); out.modrm(3, 5, 13); out.b(12); runtime_movzx_indexed(out, 14, 15, 13, 0); out.b(0x9d);
+}
 // Legacy aligned SSE memory forms #GP on a misaligned address (R11, host = guest mod 16);
 // the interpreter accepts any address, so hand that instruction to it.
 inline void runtime_emit_align16_check(Emitter& out, uint32_t guest_eip, uint8_t state_slot, std::vector<size_t>& fallback_jumps) {
@@ -673,10 +689,39 @@ inline void runtime_emit_guest_pop_reg(Emitter& out, uint8_t guest_reg) {
 inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
                                   uint32_t& memory_ea, bool& memory_operand, bool& absolute_memory,
                                   bool& memory_write, uint8_t& memory_size) {
-    size_t p = start; uint8_t prefix = 0;
-    if (p < b.size() && (b[p] == 0x66 || b[p] == 0xf2 || b[p] == 0xf3)) prefix = runtime_u8(b, p);
+    size_t p = start; uint8_t prefix = 0; bool fs = false;
+    if (p < b.size() && b[p] == 0x64) { fs = true; ++p; }
+    else if (p < b.size() && (b[p] == 0x66 || b[p] == 0xf2 || b[p] == 0xf3)) prefix = runtime_u8(b, p);
     uint8_t op = runtime_u8(b, p);
     memory_operand = false; absolute_memory = false; memory_write = false; memory_size = 0;
+    if (fs) {
+        // FS: only on MOV eAX/r32 <-> m32, PUSH m32 and POP m32. The operand is fs_base + address, known only at run time,
+        // so it is never a fixed absolute and is always checked by the generated code.
+        if (op == 0xA1 || op == 0xA3) runtime_u32(b, p);
+        else if (op == 0x89 || op == 0x8B || op == 0xFF || op == 0x8F) {
+            uint8_t m = runtime_u8(b, p); unsigned group = (m >> 3) & 7;
+            if ((m >> 6) == 3 || (op == 0xFF && group != 6) || (op == 0x8F && group != 0))
+                throw std::runtime_error("unsupported DBT FS: override form");
+            runtime_address(b, p, m);
+        } else throw std::runtime_error("unsupported DBT FS: override opcode");
+        memory_operand = true; memory_size = 4;
+        memory_write = op != 0x8B && op != 0xA1; // PUSH m32 stores to the stack, which is why it counts as a write here
+        return p - start;
+    }
+    if (prefix == 0x66 && (op == 0x89 || op == 0x8B || op == 0x39 || op == 0x3B || op == 0x85 || op == 0x83 || op == 0xC7)) {
+        // 16-bit MOV, CMP, TEST, ALU r/m16, imm8 and MOV r/m16, imm16.
+        uint8_t m = runtime_u8(b, p); unsigned group = (m >> 3) & 7;
+        if (op == 0xC7 && group != 0) throw std::runtime_error("unsupported mov immediate group");
+        if ((m >> 6) != 3) {
+            RuntimeAddress a = runtime_address(b, p, m); memory_operand = true; memory_size = 2;
+            memory_write = op == 0x89 || op == 0xC7 || (op == 0x83 && group != 7);
+            // A read-modify-write is checked for PROT_R and PROT_W at run time even at a fixed address.
+            if (runtime_fixed_absolute(a) && !(op == 0x83 && memory_write)) { memory_ea = a.displacement; absolute_memory = true; }
+        }
+        if (op == 0x83) runtime_u8(b, p);
+        else if (op == 0xC7) { runtime_u8(b, p); runtime_u8(b, p); }
+        return p - start;
+    }
     if (prefix) {
         if ((prefix != 0x66 && prefix != 0xf2 && prefix != 0xf3) || op != 0x0F)
             throw std::runtime_error("unsupported DBT prefix");
@@ -827,13 +872,15 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         bool unary = op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF;
         if ((m >> 6) != 3) {
             RuntimeAddress a = runtime_address(b, p, m); memory_operand = op != 0x8d;
-            if (runtime_fixed_absolute(a)) { memory_ea = a.displacement; absolute_memory = true; }
+            // PUSH m32 is checked at run time even at a fixed address, so the stack store can see translated code.
+            if (runtime_fixed_absolute(a) && !(op == 0xFF && group == 6)) { memory_ea = a.displacement; absolute_memory = true; }
             memory_size = ((op <= 0x3b && !(op & 1)) || op == 0x84 || op == 0x86 || op == 0x88 || op == 0x8A || op == 0x80 || op == 0xf6 || op == 0xfe || op == 0xC6) ? 1 : 4;
             memory_write = op == 0x86 || op == 0x88 || op == 0x89 || op == 0xC7 || op == 0xC6 ||
                 ((op <= 0x3b) && ((op & 7) == 1) && op != 0x39) ||
                 ((op == 0x80 || op == 0x81 || op == 0x83) && group != 7) ||
                 ((op == 0xf6 || op == 0xf7) && (group == 2 || group == 3)) ||
-                ((op == 0xfe || op == 0xff) && group < 2);
+                ((op == 0xfe || op == 0xff) && group < 2) ||
+                (op == 0xff && group == 6);  // PUSH m32 stores to the stack
         }
         if (op == 0x81 || (op == 0xF7 && group == 0) || (op == 0xC7 && group == 0)) runtime_u32(b, p);
         else if (op == 0x80 || op == 0x83 || op == 0xC6 || (op == 0xF6 && group == 0)) runtime_u8(b, p);
@@ -933,7 +980,9 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         size_t begin = p; uint8_t prefix = 0;
         const size_t map_index = instruction_map ? instruction_map->size() : 0;
         if (instruction_map) instruction_map->push_back({out.bytes.size(), guest_pc + uint32_t(begin), false, 0});
-        if (guest[p] == 0x66 || guest[p] == 0xf2 || guest[p] == 0xf3) prefix = runtime_u8(guest, p);
+        const bool fs = guest[p] == 0x64;
+        if (fs) ++p;
+        else if (guest[p] == 0x66 || guest[p] == 0xf2 || guest[p] == 0xf3) prefix = runtime_u8(guest, p);
         uint8_t op = runtime_u8(guest, p);
         auto mark_memory = [&](bool write, uint8_t size) {
             if (instruction_map) {
@@ -962,7 +1011,75 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             if (dynamic && write) runtime_emit_dynamic_store_tail(out, prot, generation,
                                                                    guest_pc + uint32_t(p), state_slot, exit_jumps);
         };
-        if (prefix) {
+        // R11 = host address of the operand; FS: adds fs_base to the guest address first.
+        auto emit_address = [&](const RuntimeAddress& a, bool segment) {
+            if (segment) runtime_emit_fs_ea(out, a, state_slot); else runtime_emit_ea(out, a);
+        };
+        // PUSH m32 at a computed or FS: address. The source is read and the stack slot checked before ESP moves, so a
+        // fault or fallback leaves ESP alone; the store to the stack leaves the block when it lands on translated code.
+        auto emit_push_memory = [&](const RuntimeAddress& a, bool segment) {
+            runtime_emit_guest_stack_check(out, prot, true, -4, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
+            emit_address(a, segment); check_memory(true, false, 4); mark_memory(false, 4);
+            out.rex(13, 0, 11); out.b(0x8B); out.modrm(0, 13, 3); // r13d = source dword
+            runtime_emit_guest_stack_adjust(out, true); runtime_emit_guest_stack_address(out);
+            out.rex(13, 0, 11); out.b(0x89); out.modrm(0, 13, 3); // [esp] = r13d
+            runtime_emit_page_protection(out, prot);
+            exit_dynamic_store(true, true);
+        };
+        // POP m32 at a computed or FS: address. The address is formed from the registers before ESP moves, as the interpreter does.
+        auto emit_pop_memory = [&](const RuntimeAddress& a, bool segment) {
+            runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
+            emit_address(a, segment); check_memory(true, true, 4); mark_memory(true, 4);
+            out.rex(13, runtime_reg(4), 12, true); out.b(0x8D); out.modrm(0, 13, 4); out.b(uint8_t(((runtime_reg(4) & 7) << 3) | (12 & 7))); // r13 = r12 + esp
+            runtime_mov_reg_mem(out, 13, 13, 0);                  // r13d = [esp]; R11 still holds the destination
+            out.rex(13, 0, 11); out.b(0x89); out.modrm(0, 13, 3); // [destination] = r13d
+            runtime_emit_guest_stack_adjust(out, false);
+            runtime_emit_page_protection(out, prot);              // R13 and R14 were reused for the value
+            exit_dynamic_store(true, true);
+        };
+        if (fs) {
+            // FS: MOV eAX, [moffs32] / MOV [moffs32], eAX / MOV r32, r/m32 / MOV r/m32, r32 / PUSH m32 / POP m32.
+            // runtime_xmm_mask has already decoded the block, and runtime_instruction rejects every other opcode and register form.
+            RuntimeAddress a; uint8_t m = 0;
+            if (op == 0xA1 || op == 0xA3) { a.modrm = 0x05; a.absolute = true; a.displacement = runtime_u32(guest, p); }
+            else { m = runtime_u8(guest, p); a = runtime_address(guest, p, m); }
+            if (op == 0xFF) emit_push_memory(a, true);
+            else if (op == 0x8F) emit_pop_memory(a, true);
+            else {
+                const bool store = op == 0xA3 || op == 0x89;
+                const uint8_t reg = runtime_reg(op == 0xA1 || op == 0xA3 ? 0u : unsigned((m >> 3) & 7));
+                emit_address(a, true); check_memory(true, store, 4); mark_memory(store, 4);
+                out.rex(reg, 0, 11); out.b(op == 0xA1 || op == 0x8B ? 0x8B : 0x89); out.modrm(0, reg, 3);
+                if (store) exit_dynamic_store(true, true);
+            }
+        } else if (prefix == 0x66 && (op == 0x89 || op == 0x8B || op == 0x39 || op == 0x3B || op == 0x85 || op == 0x83 || op == 0xC7)) {
+            // 16-bit MOV, CMP, TEST, ALU r/m16, imm8 and MOV r/m16, imm16 as native 66-prefixed forms: the host leaves the
+            // upper half of the register alone and sets the flags the way the interpreter's 16-bit alu() does.
+            uint8_t m = runtime_u8(guest, p), group = uint8_t((m >> 3) & 7); bool memory = (m >> 6) != 3;
+            RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
+            const bool store = op == 0x89 || op == 0xC7 || (op == 0x83 && group != 7);
+            const bool load = op != 0x89 && op != 0xC7;
+            const bool dynamic = memory && (!runtime_fixed_absolute(a) || (op == 0x83 && store));
+            uint8_t rm = memory ? 11 : runtime_reg(m & 7);
+            if (memory) {
+                runtime_emit_ea(out, a);
+                if (load) check_memory(dynamic, false, 2);
+                if (store) check_memory(dynamic, true, 2);
+                mark_memory(store, 2);
+            }
+            const bool group_field = op == 0x83 || op == 0xC7;
+            const uint8_t reg = group_field ? uint8_t(op == 0xC7 ? 0 : group) : runtime_reg(group);
+            out.b(0x66); out.rex(group_field ? 0 : reg, 0, rm); out.b(op); out.modrm(memory ? 0 : 3, reg, rm);
+            if (op == 0x83) out.b(runtime_u8(guest, p));
+            else if (op == 0xC7) { out.b(runtime_u8(guest, p)); out.b(runtime_u8(guest, p)); }
+            if (op == 0x85 || (op == 0x83 && (group == 1 || group == 4 || group == 6))) {  // TEST/OR/AND/XOR clear AF in the interpreter
+                out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
+            }
+            if (memory && store) {
+                if (!dynamic) touch_static(a, 2);
+                exit_dynamic_store(dynamic, true);
+            }
+        } else if (prefix) {
             if ((prefix != 0x66 && prefix != 0xf2 && prefix != 0xf3) || op != 0x0F)
                 throw std::runtime_error("unsupported DBT prefix");
             uint8_t op2 = runtime_u8(guest, p), m = runtime_u8(guest, p);
@@ -1056,9 +1173,11 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         } else if (op == 0x8F) {
             uint8_t m = runtime_u8(guest, p); RuntimeAddress a;
             if ((m >> 3) & 7) throw std::runtime_error("unsupported pop group");
-            runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
-            if ((m >> 6) != 3) { a = runtime_address(guest, p, m); runtime_emit_guest_stack_address(out); out.rex(14, 0, 11); out.b(0x8B); out.modrm(0, 14, 3); runtime_emit_guest_stack_adjust(out, false); if (!runtime_fixed_absolute(a)) throw std::runtime_error("unsupported translated pop memory form"); out.rex(14, 0, 12); out.b(0x89); out.modrm(2, 14, 4); out.b(0x24); out.d(a.displacement); touch_static(a, 4); }
-            else { runtime_emit_guest_pop_reg(out, m & 7); }
+            if ((m >> 6) != 3) { a = runtime_address(guest, p, m); emit_pop_memory(a, false); }  // checks PROT_W and leaves the block on a store into code
+            else {
+                runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
+                runtime_emit_guest_pop_reg(out, m & 7);
+            }
         } else if (op == 0xC2 || op == 0xC3) {
             uint32_t cleanup = op == 0xC2 ? runtime_u8(guest, p) | (uint32_t(runtime_u8(guest, p)) << 8) : 0;
             runtime_emit_guest_stack_check(out, prot, false, 0, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
@@ -1307,7 +1426,9 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         } else if (op == 0x80 || op == 0x81 || op == 0x83 || op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF) {
             uint8_t m = runtime_u8(guest, p), group = uint8_t((m >> 3) & 7); bool memory = (m >> 6) != 3;
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
-            if (op == 0xFF && (group == 2 || group == 4 || group == 6)) {
+            if (op == 0xFF && group == 6 && memory) {
+                emit_push_memory(a, false);  // only /2 and /4 are indirect control transfers
+            } else if (op == 0xFF && (group == 2 || group == 4 || group == 6)) {
                 if (memory && !runtime_fixed_absolute(a)) throw std::runtime_error("dynamic indirect control transfer needs the interpreter");
                 if (group == 2 || group == 6) runtime_emit_guest_stack_check(out, prot, true, -4, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
                 if (memory) { runtime_emit_ea(out, a); out.rex(13, 0, 11); out.b(0x8B); out.modrm(0, 13, 3); }

@@ -172,6 +172,7 @@ jobs:
           bash src/tools/build-wine-donors.sh --dry-run
           bash src/xbox-test/app/tests/x86-vc100-policy.sh
           bash src/xbox-test/app/tests/x86-vc90-policy.sh
+          bash src/xbox-test/app/tests/x86-va-delay-vc80.sh
           bash src/tools/fetch-boxedwine.sh --dry-run
           bash src/tools/build-mesa-d3d12.sh --dry-run
           bash src/tools/tests/test_build_mesa_d3d12.sh
@@ -575,6 +576,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-gdi32.sh
       - name: "x86 remaining user32 import contracts"
         run: bash src/xbox-test/app/tests/x86-user32.sh
+      - name: "x86 NT environment, SHFOLDER.DLL and MessageBox default buttons (ASan and UBSan)"
+        run: bash src/xbox-test/app/tests/x86-nt-env-shfolder.sh
       - name: "x86 Winsock and XInput ordinal contracts"
         run: bash src/xbox-test/app/tests/x86-socket-input.sh
       - name: "x86 Winsock2 forwarders end-to-end (Win64 host + i686 guest under Wine)"
@@ -647,12 +650,16 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-gdi-advapi-ws2.sh
       - name: "x86 owned-game kernel32, user32, dbghelp and comdlg32 route contracts"
         run: bash src/xbox-test/app/tests/x86-owned-routes-2.sh
+      - name: "x86 thread-local WH_GETMESSAGE hooks (install, dispatch, CallNextHookEx, unhook, cap, fail-closed kinds)"
+        run: bash src/xbox-test/app/tests/x86-wh-getmessage.sh
       - name: "x86 Qt5, LDAP, WinINet, CRT, COM and media tail route contracts"
         run: bash src/xbox-test/app/tests/x86-qt-misc-routes.sh
       - name: "x86 kernel32 tail route contracts"
         run: bash src/xbox-test/app/tests/x86-k32-tail.sh
       - name: "x86 user32 tail route contracts"
         run: bash src/xbox-test/app/tests/x86-u32-tail.sh
+      - name: "x86 D3D9 monitor handle contract"
+        run: bash src/xbox-test/app/tests/x86-d3d9-monitor.sh
       - name: "x86 PEB.Ldr ntdll and kernel32 preseed"
         run: bash src/xbox-test/app/tests/x86-ldr-preseed.sh
       - name: "x86 nested app-local DLL path rules"
@@ -673,6 +680,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-seh-raise.sh
       - name: "x86 SEH unwind through nested dispatches and host callbacks"
         run: bash src/xbox-test/app/tests/x86-seh-unwind.sh
+      - name: "x86 66-prefixed stack operands and privileged/breakpoint SEH delivery (ASan and UBSan)"
+        run: bash src/xbox-test/app/tests/x86-push16-seh.sh
       - name: "x86 DIB depths and PE32 diagnostic logging (ASan and UBSan)"
         run: bash src/xbox-test/app/tests/x86-dib-diag.sh
       - name: "x86 recursive LoadLibrary DllMain order and msvcrt locale data"
@@ -689,10 +698,14 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-perf-guards.sh
       - name: "x86 VirtualAlloc granularity, release, decommit and re-reserve"
         run: bash src/xbox-test/app/tests/x86-virtual-alloc.sh
+      - name: "x86 file-backed CreateFileMapping and MapViewOfFile"
+        run: bash src/xbox-test/app/tests/x86-file-mapping.sh
       - name: "x86 Win32 wave 6 route contracts"
         run: bash src/xbox-test/app/tests/x86-wave6-routes.sh
       - name: "x86 GDI+, WinMM and MSACM32 route contracts"
         run: bash src/xbox-test/app/tests/x86-wave6-media-routes.sh
       - name: "x86 msvcrt exception and wide filesystem route contracts"
         run: bash src/xbox-test/app/tests/x86-msvcrt-ext3.sh
+      - name: "x86 Win32 wave 8 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave8-routes.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.
