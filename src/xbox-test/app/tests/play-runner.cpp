@@ -354,6 +354,8 @@ int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
     wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring root=path;root.resize(root.find_last_of(L"\\/"));
     g_dir=root;
     regb::init(root,logline); // guest registry: <runner dir>\registry.sqlite
+    {const std::wstring installRoot=runner_env(L"PRUN_GAME_ROOT");
+     if(!installRoot.empty())steam_install_vdf::seed_from_game_root(installRoot,logline);}
     if(std::string(args)=="game32") {
         wchar_t gameRoot[32768];DWORD n=GetEnvironmentVariableW(L"PRUN_GAME_ROOT",gameRoot,32768);
         if(!n||n>=32768)return 2;

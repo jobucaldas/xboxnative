@@ -17,6 +17,7 @@
 #include "x86_route.h"
 #include "installs.h"
 #include "steam_interfaces_txt.h"
+#include "steam_install_vdf.h"
 
 struct LaunchState {
     std::atomic<int> phase{0};          // 0 never, 1 starting, 2 finished, 3 guest running
@@ -441,7 +442,7 @@ static bool stage_steam_provider_x86(uint32_t appid,const std::wstring& exePath,
         write_text(dir+L"\\steam_settings\\configs.main.ini","[main::connectivity]\ndisable_networking=1\n");
         // The interface versions the game names in its own DLL: beside the exe first, then the game root (issue #532).
         steam_interfaces_txt::write_from_folders_if_missing({std::filesystem::path(exePath).parent_path(),std::filesystem::path(gameRoot)},L"steam_api.dll",dir+L"\\steam_settings");
-        if(wrapped)x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(target));
+        if(x86::is_steam_client_path(play_runtime::narrow(target)))x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(target));
         // The staged DLL's own module path is where gbe reads steam_settings (the dll_source serves the same name).
         x86::set_staged_module_path(wrapped?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
         staged=true;
@@ -1260,6 +1261,7 @@ static bool x86_mesa_map() {
 static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& exe) {
     char line[512];
     regb::init(g_dir,lp_sink); // guest registry (PlayerPrefs) for the PE32 route too: LocalState\registry.sqlite
+    steam_install_vdf::seed_from_game_root(c.root,lp_sink);
     x86::set_steam_client_registry(0,"");x86::clear_staged_module_paths();
     const bool steamstub=steamstub_wrapped(path);
     bool steamProvider=stage_steam_provider_x86(c.appid,path,c.root);
@@ -1432,6 +1434,7 @@ static void lp_run_impl(LpCtx& c) {
                                    [](HMODULE h,const char* name,WORD ordinal){return donor_pe::from_handle(h,name,ordinal);});
     if(!user32_core::test(lp_sink)) {c.failName="u32c-test.exe";lp_sink("U32C FAIL regression PE; no game code executed");return;}
     regb::init(g_dir,lp_sink); // guest registry (PlayerPrefs): LocalState\registry.sqlite
+    steam_install_vdf::seed_from_game_root(c.root,lp_sink);
     const bool steamProvider=stage_steam_provider(c.appid,exeDir+L"\\"+exe,c.root);
     if(steamProvider) {
         try{cloud_sync(c.appid,c.root,false,0);}catch(...){lp_sink("STEAM cloud download: exception");}
