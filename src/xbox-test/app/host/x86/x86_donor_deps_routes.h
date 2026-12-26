@@ -15,6 +15,15 @@
 //
 // Calling conventions and dword counts follow the Wine .spec tables. Where a route is narrower than the native code,
 // the comment on that route says so.
+//
+// Where this header differs from the native code:
+//  - SHStrDupW reads at most 0x8000 UTF-16 units. A longer or unterminated string fails with E_INVALIDARG.
+//  - SHCreateStreamOnFileW returns E_NOTIMPL for read modes, because no stream layer exists. A write, read-write or
+//    create mode asks the destructive file guard first, and fails with E_ACCESSDENIED when the guard denies it.
+//  - _scprintf refuses %n, and any width or precision above 4096, whether it is written in the format or comes from a
+//    `*` argument. A refused call returns -1 with EINVAL. The j and t length modifiers are read as z.
+//  - _wfsopen and SHCreateStreamOnFileW canonicalize names lexically. A leading .. on a relative name is kept, and on a
+//    rooted name it stops at the root.
 #pragma once
 #include <cmath>
 #include <cstdint>
@@ -113,7 +122,8 @@ inline double read_double(const Cpu& c, unsigned at) {
 }
 
 // A file name's lexical form: forward slashes become backslashes, "." segments drop, ".." removes the segment before
-// it and never climbs past the root. A drive letter and a leading "\" or "\\" are kept as the root.
+// it. A leading .. on a relative name stays, so ..\..\x never becomes x. On a rooted name (a leading "\" or "\\", or a
+// drive followed by "\") a .. stops at the root. A drive letter and a leading "\" or "\\" are kept as the root.
 inline std::u16string canonical_path(const std::u16string& in) {
     std::u16string s = in;
     for (char16_t& ch : s) if (ch == u'/') ch = u'\\';
@@ -129,12 +139,14 @@ inline std::u16string canonical_path(const std::u16string& in) {
     else if (slashes == 1) root += u"\\";
     at += slashes;
     std::vector<std::u16string> parts;
+    const bool rooted = !root.empty() && root.back() == u'\\';
     while (at <= s.size()) {
         size_t end = s.find(u'\\', at);
         if (end == std::u16string::npos) end = s.size();
         const std::u16string part = s.substr(at, end - at);
         if (part == u"..") {
-            if (!parts.empty()) parts.pop_back();
+            if (!parts.empty() && parts.back() != u"..") parts.pop_back();
+            else if (!rooted) parts.push_back(part);
         } else if (!part.empty() && part != u".") {
             parts.push_back(part);
         }
@@ -554,6 +566,97 @@ inline void zero_out_pointer(Memory& m, uint32_t p) {
     if (writable(m, p, 4)) m.w32(p, 0u);
 }
 
+// The width and precision _scprintf accepts, literal or from a `*` argument.
+constexpr uint32_t kPrintfCap = 4096u;
+
+// Reads a width or precision run of digits. False when the run is above kPrintfCap, which is checked before the value
+// can grow past it.
+inline bool read_count(const std::string& fmt, size_t& i, uint64_t& value) {
+    value = 0;
+    while (i < fmt.size() && fmt[i] >= '0' && fmt[i] <= '9') {
+        value = value * 10u + uint64_t(fmt[i] - '0');
+        if (value > kPrintfCap) return false;
+        ++i;
+    }
+    return true;
+}
+
+// Walks a printf format the way Guest::format reads it. Refuses %n, a literal width or precision above kPrintfCap, and a
+// `*` width whose magnitude is above kPrintfCap (INT_MIN included) or a `*` precision above it. The vararg slots are
+// taken in order from argument 1, so each `*` and each conversion reads the slot Guest::format will read. The j and t
+// length modifiers are written as z in `sanitized`, which Guest::format reads as one slot. False on refusal.
+inline bool check_printf_format(const Cpu& c, const std::string& fmt, std::string& sanitized) {
+    sanitized = fmt;
+    unsigned slot = 1u;
+    size_t i = 0;
+    while (i < fmt.size()) {
+        if (fmt[i++] != '%') continue;
+        if (i < fmt.size() && fmt[i] == '%') {
+            ++i;
+            continue;
+        }
+        while (i < fmt.size() && (fmt[i] == '-' || fmt[i] == '+' || fmt[i] == ' ' || fmt[i] == '#' || fmt[i] == '0')) ++i;
+        uint64_t count = 0;
+        if (i < fmt.size() && fmt[i] == '*') {
+            ++i;
+            const int64_t width = int64_t(int32_t(c.arg(slot++)));
+            const int64_t magnitude = width < 0 ? -width : width;  // int64, so INT_MIN does not overflow
+            if (magnitude > int64_t(kPrintfCap)) return false;
+        } else if (!read_count(fmt, i, count)) {
+            return false;
+        }
+        if (i < fmt.size() && fmt[i] == '.') {
+            ++i;
+            if (i < fmt.size() && fmt[i] == '*') {
+                ++i;
+                const int64_t precision = int64_t(int32_t(c.arg(slot++)));
+                if (precision > int64_t(kPrintfCap)) return false;
+            } else if (!read_count(fmt, i, count)) {
+                return false;
+            }
+        }
+        bool wide = false;  // an 8-byte integer: ll or I64
+        if (i < fmt.size()) {
+            const char len = fmt[i];
+            if (len == 'h') {
+                ++i;
+                if (i < fmt.size() && fmt[i] == 'h') ++i;
+            } else if (len == 'l') {
+                ++i;
+                if (i < fmt.size() && fmt[i] == 'l') {
+                    ++i;
+                    wide = true;
+                }
+            } else if (len == 'L' || len == 'z') {
+                ++i;
+            } else if (len == 'j' || len == 't') {
+                sanitized[i] = 'z';
+                ++i;
+            } else if (len == 'I') {
+                ++i;
+                if (i + 1 < fmt.size() && fmt[i] == '6' && fmt[i + 1] == '4') {
+                    i += 2;
+                    wide = true;
+                } else if (i + 1 < fmt.size() && fmt[i] == '3' && fmt[i + 1] == '2') {
+                    i += 2;
+                }
+            }
+        }
+        if (i >= fmt.size()) break;
+        const char conv = fmt[i++];
+        if (conv == 'n') return false;
+        unsigned slots = 0;
+        switch (conv) {
+        case 'd': case 'i': case 'u': case 'o': case 'x': case 'X': slots = wide ? 2u : 1u; break;
+        case 'c': case 's': case 'p': slots = 1u; break;
+        case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': slots = 2u; break;
+        default: slots = 0u; break;  // Guest::format copies these through without a vararg
+        }
+        slot += slots;
+    }
+    return true;
+}
+
 // Registers the 62 donor dependency routes. Names already bound are skipped.
 inline void register_donor_deps_routes_impl(Guest& g) {
     struct State {
@@ -599,8 +702,13 @@ inline void register_donor_deps_routes_impl(Guest& g) {
             set_errno(g, kErrnoEinval);
             return 0xFFFFFFFFu;
         }
+        std::string sanitized;
+        if (!check_printf_format(c, fmt, sanitized)) {
+            set_errno(g, kErrnoEinval);
+            return 0xFFFFFFFFu;
+        }
         unsigned arg_index = 1;
-        const std::string text = g.format(Guest::FmtArgs{[&c, &arg_index]() -> uint32_t { return c.arg(arg_index++); }}, fmt);
+        const std::string text = g.format(Guest::FmtArgs{[&c, &arg_index]() -> uint32_t { return c.arg(arg_index++); }}, sanitized);
         return uint32_t(text.size());
     });
     bind_donor(g, "msvcrt.dll", "_strtoi64", Conv::Cdecl, 3, [&g](Cpu& c) -> uint32_t { return strto_int64(g, c, true); });

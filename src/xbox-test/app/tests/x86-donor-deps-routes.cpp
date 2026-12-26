@@ -321,6 +321,14 @@ static void check_msvcrt_files_and_mbs() {
     CHECK(allowed.ret == 0u && allowed.err == kErrFileNotFound);  // no FILE layer: still ENOENT
     CHECK(guard_calls == 2);
 
+    // A leading .. on a relative name is kept, so the guard sees the climb; a .. after a segment still resolves.
+    guard_allow = false;
+    CHECK(invoke(r, "msvcrt.dll", "_wfsopen", {put_wide(r, u"..\\..\\secret.txt"), put_wide(r, u"w"), 0u}).err == kErrAccessDenied);
+    CHECK(guard_path == std::u16string(u"..\\..\\secret.txt"));
+    CHECK(invoke(r, "msvcrt.dll", "_wfsopen", {put_wide(r, u"a/../../b.txt"), put_wide(r, u"w"), 0u}).err == kErrAccessDenied);
+    CHECK(guard_path == std::u16string(u"..\\b.txt"));
+    CHECK(guard_calls == 4);
+
     // mbstowcs_s: args are (pRet, dst, sizeInWords, src, count).
     const uint32_t ret = alloc_zero(r, 4);
     const uint32_t dst = alloc_zero(r, 32);
@@ -333,6 +341,12 @@ static void check_msvcrt_files_and_mbs() {
     CHECK(overflow.ret == kErrnoErange && r.mem.r32(ret) == 0u && r.mem.r(dst, 2) == 0u);
     const Outcome trunc = invoke(r, "msvcrt.dll", "mbstowcs_s", {ret, dst, 3u, put_ansi(r, "abcdef"), kTruncate});
     CHECK(trunc.ret == kStrunctate && r.mem.r32(ret) == 3u && get_wide(r, dst) == u"ab");
+    // Without _TRUNCATE a source longer than count converts count characters and a terminator when they fit.
+    CHECK(invoke(r, "msvcrt.dll", "mbstowcs_s", {ret, dst, 4u, put_ansi(r, "abcdef"), 3u}).ret == 0u);
+    CHECK(r.mem.r32(ret) == 4u && get_wide(r, dst) == u"abc");
+    // sizeInWords <= count cannot hold count characters and the terminator: ERANGE, dst[0] zeroed.
+    CHECK(invoke(r, "msvcrt.dll", "mbstowcs_s", {ret, dst, 3u, put_ansi(r, "abcdef"), 3u}).ret == kErrnoErange);
+    CHECK(r.mem.r32(ret) == 0u && r.mem.r(dst, 2) == 0u);
     CHECK(invoke(r, "msvcrt.dll", "mbstowcs_s", {ret, dst, 8u, 0u, 8u}).ret == kErrnoEinval);
     CHECK(r.mem.r32(ret) == 0u);
     CHECK(invoke(r, "msvcrt.dll", "mbstowcs_s", {ret, dst, 0u, abc, 8u}).ret == kErrnoEinval);
@@ -496,8 +510,38 @@ static void check_rpc_and_shlwapi() {
     guard_calls = 0;
     CHECK(invoke(r, "shlwapi.dll", "SHCreateStreamOnFileW", {put_wide(r, u"C:\\x.bin"), 0x1000u, stream}).ret == kHrAccessDenied);
     CHECK(guard_calls == 1 && guard_op == "SHCreateStreamOnFileW" && guard_path == std::u16string(u"C:\\x.bin"));
+    CHECK(invoke(r, "shlwapi.dll", "SHCreateStreamOnFileW", {put_wide(r, u"..\\..\\secret.txt"), 0x1000u, stream}).ret == kHrAccessDenied);
+    CHECK(guard_path == std::u16string(u"..\\..\\secret.txt"));
     guard_allow = true;
     CHECK(invoke(r, "shlwapi.dll", "SHCreateStreamOnFileW", {put_wide(r, u"C:\\x.bin"), 2u, stream}).ret == kHrNotImpl);
+}
+
+// _scprintf refuses %n and any width or precision above 4096, literal or from a `*` argument, and never lets an
+// out-of-range count reach the formatter.
+static void check_scprintf_limits() {
+    Rig r;
+    setup(r);
+    const uint32_t target = alloc_zero(r, 4);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%n"), target}).ret == 0xFFFFFFFFu);
+    CHECK(r.mem.r32(r.guest.errno_ptr) == kErrnoEinval && r.mem.r32(target) == 0u);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%5n"), target}).ret == 0xFFFFFFFFu);
+    CHECK(r.mem.r32(target) == 0u);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%999999999d"), 1u}).ret == 0xFFFFFFFFu);
+    CHECK(r.mem.r32(r.guest.errno_ptr) == kErrnoEinval);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%9999999999d"), 1u}).ret == 0xFFFFFFFFu);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%.999999999s"), put_ansi(r, "x")}).ret == 0xFFFFFFFFu);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%4097d"), 1u}).ret == 0xFFFFFFFFu);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%4096d"), 1u}).ret == 4096u);  // the cap itself is allowed
+
+    // A `*` width above the cap, and INT_MIN, are refused. A negative width is left-justified at its magnitude.
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%*d"), 5000u, 7u}).ret == 0xFFFFFFFFu);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%*d"), 0x80000000u, 7u}).ret == 0xFFFFFFFFu);
+    CHECK(r.mem.r32(r.guest.errno_ptr) == kErrnoEinval);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%*d"), 0xFFFFFFFBu, 7u}).ret == 5u);  // "7    "
+
+    // A `*` precision above the cap is refused before the double is read. j reads as z, one slot.
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%.*f"), 5000u}).ret == 0xFFFFFFFFu);
+    CHECK(invoke(r, "msvcrt.dll", "_scprintf", {put_ansi(r, "%jd"), 42u}).ret == 2u);
 }
 
 int main() {
@@ -508,6 +552,7 @@ int main() {
     check_fail_closed_and_rpc_ole();
     check_propsys();
     check_rpc_and_shlwapi();
+    check_scprintf_limits();
     std::printf("x86-donor-deps-routes: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }
