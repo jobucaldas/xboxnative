@@ -8,7 +8,7 @@ trap 'rm -rf "$work"' EXIT
 bin="$work/steam-interfaces-txt"
 scratch="$work/scratch"
 mkdir -p "$scratch"
-"${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Werror \
+"${CXX:-c++}" -std=c++17 -O1 -g -Wall -Wextra -Wconversion -Wsign-conversion -Wshadow -Werror \
   -fsanitize=address,undefined -fno-sanitize-recover=all \
   "$here/steam-interfaces-txt.cpp" -o "$bin"
 "$bin" "$scratch"

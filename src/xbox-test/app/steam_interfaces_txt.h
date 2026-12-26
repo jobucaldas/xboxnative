@@ -91,14 +91,28 @@ inline std::string render(const std::vector<std::string>& names) {
     return out;
 }
 
+// The settings folder beside a provider DLL, or an empty path when the provider
+// has no parent folder. A relative provider path must not send the file to the
+// working directory, so an empty result means "write nothing".
+inline std::filesystem::path settings_beside(const std::filesystem::path& provider) {
+    const std::filesystem::path parent = provider.parent_path();
+    if (parent.empty()) return {};
+    return parent / "steam_settings";
+}
+
 // Writes <settingsDir>/steam_interfaces.txt from the names in `dll` when that
 // file does not exist yet. Returns the number of names written, 0 when nothing
-// was written: no readable DLL, no names, a file already present, or an I/O error.
+// was written: an empty settings folder, no readable DLL, no names, a file
+// already present (or one whose existence cannot be checked), or an I/O error.
+// The file is built beside its final name and renamed into place, so a crash
+// mid-write never leaves a truncated steam_interfaces.txt.
 inline std::size_t write_from_dll_if_missing(const std::filesystem::path& dll,
                                              const std::filesystem::path& settingsDir) {
+    if (settingsDir.empty()) return 0;
     std::error_code ec;
     const std::filesystem::path target = settingsDir / "steam_interfaces.txt";
-    if (std::filesystem::exists(target, ec)) return 0;
+    const bool present = std::filesystem::exists(target, ec);
+    if (ec || present) return 0;
     std::ifstream in(dll, std::ios::binary);
     if (!in) return 0;
     in.seekg(0, std::ios::end);
@@ -110,21 +124,37 @@ inline std::size_t write_from_dll_if_missing(const std::filesystem::path& dll,
     const std::vector<std::string> names = find_in_image(image);
     if (names.empty()) return 0;
     std::filesystem::create_directories(settingsDir, ec);
-    if (!std::filesystem::is_directory(settingsDir, ec)) return 0;
-    std::ofstream out(target, std::ios::binary | std::ios::trunc);
-    if (!out) return 0;
-    out << render(names);
-    out.close();
-    return out ? names.size() : 0;
+    if (ec || !std::filesystem::is_directory(settingsDir, ec)) return 0;
+    const std::filesystem::path temp = settingsDir / "steam_interfaces.txt.tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) return 0;
+        out << render(names);
+        out.close();
+        if (out.fail()) {
+            std::filesystem::remove(temp, ec);
+            return 0;
+        }
+    }
+    std::filesystem::rename(temp, target, ec);
+    if (ec) {
+        std::error_code removeEc;
+        std::filesystem::remove(temp, removeEc);
+        return 0;
+    }
+    return names.size();
 }
 
 // Tries `dllName` in each folder in order and writes from the first one that
-// names interfaces. Returns the count written, as write_from_dll_if_missing.
+// names interfaces. Callers list the DLL's own folder before the game root.
+// Returns the count written, as write_from_dll_if_missing.
 inline std::size_t write_from_folders_if_missing(std::initializer_list<std::filesystem::path> folders,
                                                 const std::filesystem::path& dllName,
                                                 const std::filesystem::path& settingsDir) {
-    for (const std::filesystem::path& folder : folders)
+    for (const std::filesystem::path& folder : folders) {
+        if (folder.empty()) continue;  // a bare name would open the DLL from the working directory
         if (std::size_t written = write_from_dll_if_missing(folder / dllName, settingsDir)) return written;
+    }
     return 0;
 }
 

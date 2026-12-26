@@ -3,6 +3,7 @@
 // play-runner.cpp and drives this bridge with an owned fixture or game.
 #include <windows.h>
 #include <string>
+#include "../steam_interfaces_txt.h"
 static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& providerDir);
 static BOOL WINAPI hostProtect(void* p,SIZE_T n,DWORD flags,DWORD* old) {
     using Fn=BOOL(WINAPI*)(void*,SIZE_T,DWORD,DWORD*);
@@ -18,6 +19,16 @@ static HMODULE WINAPI hostPackaged(LPCWSTR name,DWORD) {
 #define PLAY_RUNNER_OFFDEVICE_X86_STEAM
 #include "../main.cpp"
 
+// An environment value of any length, without a fixed stack buffer; empty when unset.
+static std::wstring runner_env(const wchar_t* name) {
+    const DWORD needed=GetEnvironmentVariableW(name,nullptr,0);
+    if(!needed)return {};
+    std::wstring value(needed,L'\0');
+    const DWORD got=GetEnvironmentVariableW(name,&value[0],needed);
+    if(!got||got>=needed)return {};
+    value.resize(got);
+    return value;
+}
 static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& providerDir) {
     wchar_t offDir[1024];DWORD offLen=GetEnvironmentVariableW(L"PRUN_STEAM_PROVIDER_DIR",offDir,1024);
     if(!offLen||offLen>=1024)return false;
@@ -25,9 +36,14 @@ static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& provider
     const std::wstring target=candidate+(steamstub?L"\\steamclient.dll":L"\\steam_api.dll");
     if(GetFileAttributesW(target.c_str())==INVALID_FILE_ATTRIBUTES)return false;
     providerDir=candidate;
-    // The game's own steam_api.dll names the interface versions it wants (issue #532).
-    wchar_t gameRoot[32768];DWORD gameLen=GetEnvironmentVariableW(L"PRUN_GAME_ROOT",gameRoot,32768);
-    if(gameLen&&gameLen<32768)steam_interfaces_txt::write_from_dll_if_missing(std::filesystem::path(std::wstring(gameRoot,gameLen))/L"steam_api.dll",std::filesystem::path(candidate)/L"steam_settings");
+    // The game's own steam_api.dll names the interface versions it wants: beside its exe first, then the game root (issue #532).
+    const std::wstring gameRoot=runner_env(L"PRUN_GAME_ROOT"),gameExe=runner_env(L"PRUN_GAME_EXE");
+    if(!gameRoot.empty()) {
+        const std::filesystem::path root(gameRoot);
+        const std::filesystem::path exeDir=gameExe.empty()?root:(root/gameExe).parent_path();
+        steam_interfaces_txt::write_from_folders_if_missing({exeDir,root},L"steam_api.dll",
+            steam_interfaces_txt::settings_beside(std::filesystem::path(candidate)/L"steam_api.dll"));
+    }
     if(steamstub)x86::set_steam_client_registry(22202u,play_runtime::narrow(target));
     x86::set_staged_module_path(steamstub?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
     lp_sink("PRUN PE32 off-device Steam provider staged (fixture account)");

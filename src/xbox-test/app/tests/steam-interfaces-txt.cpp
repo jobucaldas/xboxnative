@@ -96,10 +96,68 @@ static void write_rules(const fs::path& scratch) {
     CHECK(slurp(fallback / "steam_interfaces.txt") == "SteamUtils006\n");
 }
 
+static void atomic_rules(const fs::path& scratch) {
+    // A stale temp file from an earlier crash is replaced, and no temp file is left behind.
+    const fs::path settings = scratch / "atomic" / "steam_settings";
+    fs::create_directories(settings);
+    spit(settings / "steam_interfaces.txt.tmp", "TRUNCATED GARBAGE\n");
+    spit(scratch / "atomic.dll", bytes_of({"SteamUtils006", "SteamUser023"}));
+    CHECK(write_from_dll_if_missing(scratch / "atomic.dll", settings) == 2);
+    CHECK(slurp(settings / "steam_interfaces.txt") == "SteamUser023\nSteamUtils006\n");
+    CHECK(!fs::exists(settings / "steam_interfaces.txt.tmp"));
+
+    // A settings folder that cannot be created is a clean no-op: nothing written, no error escapes.
+    spit(scratch / "plainfile", "not a folder");
+    CHECK(write_from_dll_if_missing(scratch / "atomic.dll", scratch / "plainfile" / "steam_settings") == 0);
+    CHECK(!fs::exists(scratch / "plainfile" / "steam_settings" / "steam_interfaces.txt"));
+}
+
+static void precedence_rules(const fs::path& scratch) {
+    const fs::path exeDir = scratch / "prec" / "exe";
+    const fs::path root = scratch / "prec" / "root";
+    fs::create_directories(exeDir);
+    fs::create_directories(root);
+    spit(exeDir / "steam_api64.dll", bytes_of({"SteamUtils006"}));
+    spit(root / "steam_api64.dll", bytes_of({"SteamUser023", "SteamClient017"}));
+
+    // The DLL beside the exe wins over the one in the game root.
+    const fs::path both = scratch / "prec" / "both";
+    CHECK(write_from_folders_if_missing({exeDir, root}, "steam_api64.dll", both) == 1);
+    CHECK(slurp(both / "steam_interfaces.txt") == "SteamUtils006\n");
+
+    // No DLL beside the exe: the game root is used.
+    const fs::path bare = scratch / "prec" / "bare";
+    fs::create_directories(bare);
+    const fs::path rootOnly = scratch / "prec" / "rootonly";
+    CHECK(write_from_folders_if_missing({bare, root}, "steam_api64.dll", rootOnly) == 2);
+    CHECK(slurp(rootOnly / "steam_interfaces.txt") == "SteamClient017\nSteamUser023\n");
+
+    // An empty folder entry is skipped, never opened as a bare name in the working directory.
+    const fs::path emptyEntry = scratch / "prec" / "emptyentry";
+    CHECK(write_from_folders_if_missing({fs::path(), root}, "steam_api64.dll", emptyEntry) == 2);
+}
+
+static void settings_rules(const fs::path& scratch) {
+    // The settings folder sits beside the provider DLL.
+    CHECK(steam_interfaces_txt::settings_beside(fs::path("dir") / "steam_api64.dll") == fs::path("dir") / "steam_settings");
+
+    // A provider with no parent folder must not send the file to the working directory.
+    const fs::path bareProvider("steam_api64.dll");
+    CHECK(steam_interfaces_txt::settings_beside(bareProvider).empty());
+    const fs::path dll = scratch / "prec" / "root" / "steam_api64.dll";
+    CHECK(write_from_dll_if_missing(dll, steam_interfaces_txt::settings_beside(bareProvider)) == 0);
+    CHECK(!fs::exists("steam_interfaces.txt"));
+    CHECK(write_from_folders_if_missing({fs::path("."), scratch / "prec" / "root"}, "steam_api64.dll",
+                                        steam_interfaces_txt::settings_beside(bareProvider)) == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) { std::puts("usage: steam-interfaces-txt <scratch-dir>"); return 2; }
     scan_rules();
     write_rules(argv[1]);
+    atomic_rules(argv[1]);
+    precedence_rules(argv[1]);
+    settings_rules(argv[1]);
     if (failures) { std::printf("STEAM-INTERFACES-TXT FAIL: %d check(s)\n", failures); return 1; }
     std::puts("STEAM-INTERFACES-TXT PASS: names are whole, versioned, deduplicated and sorted; output is written only when missing");
     return 0;
