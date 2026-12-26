@@ -30,6 +30,8 @@ struct Env {
     Memory mem; ThunkTable table; Host host; Registry reg; Guest guest{mem, host, reg}; Cpu cpu{mem, table};
     std::map<uint64_t, std::vector<uint8_t>> files; std::map<uint64_t, uint64_t> pos;
     unsigned writes = 0;  // host Write calls
+    bool fail_writes = false;  // host Write fails without touching the file
+    uint32_t last_access = 0;  // access mask of the last CreateFileA
     std::vector<std::pair<uint32_t, uint32_t>> invalidated;
     Env() {
         guest.register_all();
@@ -37,8 +39,14 @@ struct Env {
         mem.map(TEB, PAGE, PROT_R | PROT_W);
         cpu.fs_base = TEB; cpu.reg[ESP] = TEB + 0x800;
         guest.invalidate_dbt = [this](uint32_t base, uint32_t size) { invalidated.emplace_back(base, size); };
+        host.destructive_file_guard = [](const char*, const std::u16string&) { return true; };
         host.file_call = [this](Host::FileCall& q) {
+            if (q.kind == Host::FileCall::Kind::CreateA) {  // every open is a fresh 4 KiB file
+                last_access = q.args[0]; const uint64_t n = 0x9000 + files.size();
+                files[n] = std::vector<uint8_t>(0x1000, 0x5a); pos[n] = 0; q.value = n; q.succeeded = true; return;
+            }
             auto it = files.find(q.handle); if (it == files.end()) { q.error = 6; return; }
+            if (q.kind == Host::FileCall::Kind::Close) { q.succeeded = true; return; }  // the contents stay for the assertions
             auto& f = it->second; uint64_t& p = pos[q.handle];
             switch (q.kind) {
             case Host::FileCall::Kind::Size: q.value = uint32_t(f.size()); q.args[1] = uint32_t(f.size() >> 32); q.succeeded = true; break;
@@ -51,6 +59,7 @@ struct Env {
                 q.args[1] = n; p += n; q.succeeded = true; break; }
             case Host::FileCall::Kind::Write:
                 ++writes;
+                if (fail_writes) { q.error = 29; break; }
                 if (p + q.data.size() > f.size()) f.resize(p + q.data.size());
                 std::copy(q.data.begin(), q.data.end(), f.begin() + p);
                 q.args[0] = uint32_t(q.data.size()); p += q.data.size(); q.succeeded = true; break;
@@ -283,6 +292,62 @@ static void test_access_and_cap() {
     EXPECT(e.create(c, P_RW, 0) != 0, "closing a mapping did not release its budget (%u)", e.err());
 }
 
+// Pagefile mappings draw on the same 256 MiB budget as file-backed ones, and CloseHandle gives it back.
+static void test_pagefile_cap() {
+    Env e;
+    const uint32_t a = e.create(INVALID, P_RW, 0x8000000), b = e.create(INVALID, P_RW, 0x7FFF000);
+    EXPECT(a != 0 && b != 0, "pagefile mappings within the budget failed (%u)", e.err());
+    EXPECT(e.create(INVALID, P_RW, 0x2000) == 0 && e.err() == 8, "pagefile mapping over the cap: error %u (want 8)", e.err());
+    const uint32_t f = e.add_file(pattern(0x2000));
+    EXPECT(e.create(f, P_RW, 0) == 0 && e.err() == 8, "file mapping over a pagefile-filled budget: error %u (want 8)", e.err());
+    EXPECT(e.create(INVALID, P_RW, 0x1000) != 0, "a mapping that fits the remaining budget failed (%u)", e.err());
+    e.call("closehandle", {a});
+    EXPECT(e.create(INVALID, P_RW, 0x2000) != 0, "closing a pagefile mapping did not release its budget (%u)", e.err());
+}
+
+// CreateFileA decides writability from the access mask: GENERIC_WRITE, MAXIMUM_ALLOWED and GENERIC_ALL allow a writable
+// mapping, GENERIC_READ does not.
+static void test_create_file_access() {
+    Env e; const uint32_t name = e.guest.put_str("a.bin");
+    const struct { uint32_t access; bool writable; const char* what; } cases[] = {
+        {0x80000000u, false, "GENERIC_READ"}, {0x40000000u, true, "GENERIC_WRITE"}, {0xC0000000u, true, "GENERIC_READ|WRITE"},
+        {0x02000000u, true, "MAXIMUM_ALLOWED"}, {0x10000000u, true, "GENERIC_ALL"}, {0x00000002u, true, "FILE_WRITE_DATA"},
+        {0x00000004u, true, "FILE_APPEND_DATA"}, {0x00000001u, false, "FILE_READ_DATA"},
+    };
+    for (const auto& k : cases) {
+        const uint32_t h = e.call("createfilea", {name, k.access, 3, 0, 3, 0, 0});
+        EXPECT(h != INVALID && e.last_access == k.access, "CreateFileA(%s) failed or lost its access mask", k.what);
+        if (h == INVALID) continue;
+        const uint32_t m = e.create(h, P_RW, 0);
+        if (k.writable) EXPECT(m != 0, "%s: PAGE_READWRITE refused (%u)", k.what, e.err());
+        else EXPECT(m == 0 && e.err() == 5, "%s: PAGE_READWRITE gave error %u (want 5)", k.what, e.err());
+        EXPECT(e.create(h, P_RO, 0) != 0, "%s: PAGE_READONLY refused (%u)", k.what, e.err());
+        EXPECT(e.call("closehandle", {h}) == 1 && !e.guest.writable_file_handles.count(h), "%s: CloseHandle left the handle writable", k.what);
+    }
+}
+
+// A host write that fails leaves the file, the file position and the snapshot alone, so the next flush writes the same
+// dirty bytes; UnmapViewOfFile still unmaps the view when its write-back fails.
+static void test_failed_write() {
+    Env e; auto data = pattern(0x20000);
+    const uint32_t f = e.add_file(data), m = e.create(f, P_RW, 0), v = e.map(m, F_WRITE);
+    e.guest_write(f, 200, 0x77); data[200] = 0x77; const uint64_t cursor = e.pos[e.native(f)];
+    e.mem.w8(v + 3, 0xaa); e.mem.w8(v + 0x10000, 0xbb); data[3] = 0xaa; data[0x10000] = 0xbb;
+    e.fail_writes = true;
+    EXPECT(e.call("flushviewoffile", {v, 0}) == 0 && e.err() == 29, "flush with a failing host write: error %u (want 29)", e.err());
+    EXPECT(e.pos[e.native(f)] == cursor, "a failed write moved the file position");
+    EXPECT(e.files[e.native(f)][3] != 0xaa && e.files[e.native(f)][0x10000] != 0xbb, "a failed write reached the file");
+    e.fail_writes = false;
+    EXPECT(e.call("flushviewoffile", {v, 0}) == 1, "retry flush failed (%u)", e.err());
+    EXPECT(e.files[e.native(f)] == data, "retry flush did not write the dirty bytes (or touched others)");
+    EXPECT(e.pos[e.native(f)] == cursor, "the retry moved the file position");
+    // Unmap with a failing write-back: the view is gone, the mapping handle still works.
+    e.mem.w8(v + 5, 0xcc); e.fail_writes = true;
+    EXPECT(e.call("unmapviewoffile", {v}) == 1 && !e.mem.mapped(v), "a failed write-back left the view mapped");
+    e.fail_writes = false;
+    EXPECT(e.map(m, F_READ) != 0, "mapping unusable after a failed unmap write-back (%u)", e.err());
+}
+
 int main() {
     test_read_only();
     test_offset_and_partial();
@@ -292,6 +357,9 @@ int main() {
     test_dirty_runs();
     test_view_arena();
     test_access_and_cap();
+    test_pagefile_cap();
+    test_create_file_access();
+    test_failed_write();
     if (failures) { printf("x86-file-mapping: %d failure(s)\n", failures); return 1; }
     printf("x86-file-mapping: ok\n");
     return 0;

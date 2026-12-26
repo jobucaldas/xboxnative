@@ -598,11 +598,12 @@ struct Guest {
         }
         uint32_t ignored=0; file_seek(native,old,0,at,ignored); return ok;
     }
-    // Host bytes held by live mappings (file-backed ones are copied whole at creation; pagefile ones fill in on write).
+    // Host bytes live mappings can hold, file-backed and pagefile alike, charged at their full size: a file-backed mapping
+    // is copied whole at creation and a pagefile one fills in as views write back. They share one 256 MiB budget.
     static constexpr uint64_t kMappingHostCap = 0x10000000ull;
-    uint64_t mapping_host_bytes() const { uint64_t n=0; for(const auto& [id,m]:mappings) n+=m.data.size(); return n; }
+    uint64_t mapping_host_bytes() const { uint64_t n=0; for(const auto& [id,m]:mappings) n+=m.size; return n; }
     // CreateFileMapping over a file the guest opened. The mapping copies the file into host memory once, here (the guest may
-    // close its handle afterwards); live mappings share a 256 MiB budget. A read-only or copy-on-write mapping cannot outgrow
+    // close its handle afterwards); live mappings, pagefile ones included, share a 256 MiB budget. A read-only or copy-on-write mapping cannot outgrow
     // its file, a writable one extends the file as Windows does and needs a handle opened for writing.
     uint32_t create_file_mapping(Cpu& c, bool wide) {
         const uint32_t protect=c.arg(2)&0xffu; const uint64_t native=file_handles[c.arg(0)];
@@ -637,13 +638,14 @@ struct Guest {
         }
         if(protect!=0x02&&protect!=0x04&&protect!=0x08){set_last_error(87);return 0;}
         if(!size){set_last_error(87);return 0;}
-        if(size>0x10000000ull){set_last_error(8);return 0;}
+        if(size>kMappingHostCap){set_last_error(8);return 0;}
         const std::u16string name=c.arg(5)?sync_name(c.arg(5),wide):std::u16string();
         if(!name.empty()) {
             auto it=mapping_names.find(name);
             if(it!=mapping_names.end()){set_last_error(183);return add_mapping_handle(it->second);}
             if(sync_names.count(name)){set_last_error(6);return 0;}
         }
+        if(mapping_host_bytes()+size>kMappingHostCap){set_last_error(8);return 0;}
         const uint32_t id=++mapping_serial; FileMapping m; m.size=uint32_t(size); m.protect=protect; m.name=name; mappings[id]=m;
         if(!name.empty()) mapping_names[name]=id;
         set_last_error(0); return add_mapping_handle(id);
@@ -4795,14 +4797,14 @@ inline void Guest::register_all() {
         const uint32_t writes=0x40000000u|0x10000000u|0x02000000u|0x00000002u|0x00000004u|0x00000010u|0x00000100u|0x00010000u;
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileA",narrow_path(q.path_a)))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
-        if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x50000006u)!=0); });
+        if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x52000006u)!=0); });
     reg.add("kernel32.dll", "CreateFileW", Conv::Stdcall, 7, [this,guard_file](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0xffffffffu;}Host::FileCall q{Host::FileCall::Kind::CreateW}; q.path_w=wstr(c.arg(0));
         q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5);
         const uint32_t writes=0x40000000u|0x10000000u|0x02000000u|0x00000002u|0x00000004u|0x00000010u|0x00000100u|0x00010000u;
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileW",q.path_w))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
-        if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x50000006u)!=0); });
+        if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x52000006u)!=0); });
     reg.add("kernel32.dll", "ReadFile", Conv::Stdcall, 5, [this,native_file](Cpu& c) -> uint32_t {
         // Windows has no ReadFile size cap: a whole-file read of a module over
         // 16 MiB must succeed. The host read goes in 16 MiB chunks until EOF.
