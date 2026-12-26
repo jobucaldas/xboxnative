@@ -354,7 +354,7 @@ static std::wstring runner_env(const wchar_t* name) {
 int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
     wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring root=path;root.resize(root.find_last_of(L"\\/"));
     g_dir=root;
-    regb::init(root,logline); // guest registry: <runner dir>\registry.sqlite
+    if(std::string(args)!="game32") regb::init(root,logline); // guest registry: <runner dir>\registry.sqlite
     // game32 goes through play_runner_pe32, which seeds right after its own regb::init.
     if(std::string(args)!="game32"){const std::wstring installRoot=runner_env(L"PRUN_GAME_ROOT");
      if(!installRoot.empty())steam_install_vdf::seed_from_game_root(installRoot,logline);}
