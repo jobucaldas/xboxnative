@@ -33,7 +33,7 @@
 #include "x86_guest.h"
 
 namespace x86 {
-namespace wave6 {
+namespace wave6_media {
 
 // GpStatus (gdiplustypes.h), PixelFormat32bppARGB (gdipluspixelformats.h), Unit and TextRenderingHint (gdiplusenums.h).
 constexpr uint32_t kGpOk = 0u, kGpInvalidParameter = 2u, kGpOutOfMemory = 3u, kGpNotImplemented = 6u;
@@ -559,69 +559,69 @@ inline void bind_route(Guest& g, const char* dll, const char* name, unsigned arg
     g.reg.add(dll, name, Conv::Stdcall, argc, std::move(fn));
 }
 
-}  // namespace wave6
+}  // namespace wave6_media
 
 // Registers the 52 exports above. Names that are already bound are left alone, so a second call changes nothing.
 inline void register_wave6_media_routes(Guest& g) {
-    auto st = std::make_shared<wave6::State>();
+    auto st = std::make_shared<wave6_media::State>();
 
     // gdiplus.dll (23)
-    wave6::bind_route(g, "gdiplus.dll", "GdipAlloc", 1, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_alloc(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipFree", 1, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_free(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipCreateBitmapFromScan0", 6, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_create_bitmap_from_scan0(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipCloneImage", 2, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_clone_image(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipDisposeImage", 1, [st](Cpu& c) -> uint32_t { return wave6::erase_handle(st->images, c.arg(0)); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipGetImageWidth", 2, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_image_size(g, *st, c, true); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipGetImageHeight", 2, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_image_size(g, *st, c, false); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipBitmapGetPixel", 4, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_bitmap_get_pixel(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipBitmapSetPixel", 4, [st](Cpu& c) -> uint32_t { return wave6::gdip_bitmap_set_pixel(*st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipGetImageGraphicsContext", 2, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_get_image_graphics_context(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipDeleteGraphics", 1, [st](Cpu& c) -> uint32_t { return wave6::erase_handle(st->graphics, c.arg(0)); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipDrawImageRectI", 6, [st](Cpu& c) -> uint32_t { return wave6::gdip_draw_image_rect_i(*st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipCreateFontFamilyFromName", 3, [&g](Cpu& c) -> uint32_t { return wave6::gdip_create_font_family_from_name(g, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipGetGenericFontFamilySansSerif", 1, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_get_generic_sans_serif(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipDeleteFontFamily", 1, [st](Cpu& c) -> uint32_t { return wave6::gdip_delete_font_family(*st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipCreateFont", 5, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_create_font(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipDeleteFont", 1, [st](Cpu& c) -> uint32_t { return wave6::erase_handle(st->fonts, c.arg(0)); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipCreateSolidFill", 2, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_create_solid_fill(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipDeleteBrush", 1, [st](Cpu& c) -> uint32_t { return wave6::erase_handle(st->brushes, c.arg(0)); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipStringFormatGetGenericTypographic", 1, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_get_generic_typographic(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipSetTextRenderingHint", 2, [st](Cpu& c) -> uint32_t { return wave6::gdip_set_text_rendering_hint(*st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipMeasureString", 9, [&g, st](Cpu& c) -> uint32_t { return wave6::gdip_measure_string(g, *st, c); });
-    wave6::bind_route(g, "gdiplus.dll", "GdipDrawString", 7, [st](Cpu& c) -> uint32_t { return wave6::gdip_draw_string(*st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipAlloc", 1, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_alloc(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipFree", 1, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_free(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipCreateBitmapFromScan0", 6, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_create_bitmap_from_scan0(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipCloneImage", 2, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_clone_image(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipDisposeImage", 1, [st](Cpu& c) -> uint32_t { return wave6_media::erase_handle(st->images, c.arg(0)); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipGetImageWidth", 2, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_image_size(g, *st, c, true); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipGetImageHeight", 2, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_image_size(g, *st, c, false); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipBitmapGetPixel", 4, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_bitmap_get_pixel(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipBitmapSetPixel", 4, [st](Cpu& c) -> uint32_t { return wave6_media::gdip_bitmap_set_pixel(*st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipGetImageGraphicsContext", 2, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_get_image_graphics_context(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipDeleteGraphics", 1, [st](Cpu& c) -> uint32_t { return wave6_media::erase_handle(st->graphics, c.arg(0)); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipDrawImageRectI", 6, [st](Cpu& c) -> uint32_t { return wave6_media::gdip_draw_image_rect_i(*st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipCreateFontFamilyFromName", 3, [&g](Cpu& c) -> uint32_t { return wave6_media::gdip_create_font_family_from_name(g, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipGetGenericFontFamilySansSerif", 1, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_get_generic_sans_serif(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipDeleteFontFamily", 1, [st](Cpu& c) -> uint32_t { return wave6_media::gdip_delete_font_family(*st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipCreateFont", 5, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_create_font(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipDeleteFont", 1, [st](Cpu& c) -> uint32_t { return wave6_media::erase_handle(st->fonts, c.arg(0)); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipCreateSolidFill", 2, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_create_solid_fill(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipDeleteBrush", 1, [st](Cpu& c) -> uint32_t { return wave6_media::erase_handle(st->brushes, c.arg(0)); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipStringFormatGetGenericTypographic", 1, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_get_generic_typographic(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipSetTextRenderingHint", 2, [st](Cpu& c) -> uint32_t { return wave6_media::gdip_set_text_rendering_hint(*st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipMeasureString", 9, [&g, st](Cpu& c) -> uint32_t { return wave6_media::gdip_measure_string(g, *st, c); });
+    wave6_media::bind_route(g, "gdiplus.dll", "GdipDrawString", 7, [st](Cpu& c) -> uint32_t { return wave6_media::gdip_draw_string(*st, c); });
 
     // winmm.dll (23)
-    wave6::bind_route(g, "winmm.dll", "midiInAddBuffer", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
-    wave6::bind_route(g, "winmm.dll", "midiInClose", 1, [](Cpu& c) -> uint32_t { return wave6::bad_handle(c); });
-    wave6::bind_route(g, "winmm.dll", "midiInGetDevCapsA", 3, [&g](Cpu& c) -> uint32_t { return wave6::midi_in_get_dev_caps_a(g, c); });
-    wave6::bind_route(g, "winmm.dll", "midiInGetErrorTextA", 3, [&g](Cpu& c) -> uint32_t { return wave6::midi_in_get_error_text_a(g, c); });
-    wave6::bind_route(g, "winmm.dll", "midiInGetNumDevs", 0, [](Cpu& c) -> uint32_t { return wave6::zero_count(c); });
-    wave6::bind_route(g, "winmm.dll", "midiInOpen", 5, [&g](Cpu& c) -> uint32_t { return wave6::midi_in_open(g, c); });
-    wave6::bind_route(g, "winmm.dll", "midiInPrepareHeader", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
-    wave6::bind_route(g, "winmm.dll", "midiInReset", 1, [](Cpu& c) -> uint32_t { return wave6::bad_handle(c); });
-    wave6::bind_route(g, "winmm.dll", "midiInStart", 1, [](Cpu& c) -> uint32_t { return wave6::bad_handle(c); });
-    wave6::bind_route(g, "winmm.dll", "midiInStop", 1, [](Cpu& c) -> uint32_t { return wave6::bad_handle(c); });
-    wave6::bind_route(g, "winmm.dll", "midiInUnprepareHeader", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
-    wave6::bind_route(g, "winmm.dll", "mixerClose", 1, [](Cpu& c) -> uint32_t { return wave6::bad_handle(c); });
-    wave6::bind_route(g, "winmm.dll", "mixerGetControlDetailsA", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
-    wave6::bind_route(g, "winmm.dll", "mixerGetLineControlsA", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
-    wave6::bind_route(g, "winmm.dll", "mixerGetLineInfoA", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
-    wave6::bind_route(g, "winmm.dll", "mixerGetNumDevs", 0, [](Cpu& c) -> uint32_t { return wave6::zero_count(c); });
-    wave6::bind_route(g, "winmm.dll", "mixerOpen", 5, [&g](Cpu& c) -> uint32_t { return wave6::mixer_open(g, c); });
-    wave6::bind_route(g, "winmm.dll", "mmioAscend", 3, [&g](Cpu& c) -> uint32_t { return wave6::mmio_chunk(g, c); });
-    wave6::bind_route(g, "winmm.dll", "mmioDescend", 4, [&g](Cpu& c) -> uint32_t { return wave6::mmio_chunk(g, c); });
-    wave6::bind_route(g, "winmm.dll", "mmioGetInfo", 3, [&g](Cpu& c) -> uint32_t { return wave6::mmio_get_info(g, c); });
-    wave6::bind_route(g, "winmm.dll", "mmioOpenA", 3, [&g](Cpu& c) -> uint32_t { return wave6::mmio_open_a(g, c); });
-    wave6::bind_route(g, "winmm.dll", "mmioRead", 3, [](Cpu& c) -> uint32_t { return wave6::mmio_failed(c); });
-    wave6::bind_route(g, "winmm.dll", "mmioSeek", 3, [](Cpu& c) -> uint32_t { return wave6::mmio_failed(c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInAddBuffer", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInClose", 1, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle(c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInGetDevCapsA", 3, [&g](Cpu& c) -> uint32_t { return wave6_media::midi_in_get_dev_caps_a(g, c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInGetErrorTextA", 3, [&g](Cpu& c) -> uint32_t { return wave6_media::midi_in_get_error_text_a(g, c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInGetNumDevs", 0, [](Cpu& c) -> uint32_t { return wave6_media::zero_count(c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInOpen", 5, [&g](Cpu& c) -> uint32_t { return wave6_media::midi_in_open(g, c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInPrepareHeader", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInReset", 1, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle(c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInStart", 1, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle(c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInStop", 1, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle(c); });
+    wave6_media::bind_route(g, "winmm.dll", "midiInUnprepareHeader", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "winmm.dll", "mixerClose", 1, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle(c); });
+    wave6_media::bind_route(g, "winmm.dll", "mixerGetControlDetailsA", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "winmm.dll", "mixerGetLineControlsA", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "winmm.dll", "mixerGetLineInfoA", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "winmm.dll", "mixerGetNumDevs", 0, [](Cpu& c) -> uint32_t { return wave6_media::zero_count(c); });
+    wave6_media::bind_route(g, "winmm.dll", "mixerOpen", 5, [&g](Cpu& c) -> uint32_t { return wave6_media::mixer_open(g, c); });
+    wave6_media::bind_route(g, "winmm.dll", "mmioAscend", 3, [&g](Cpu& c) -> uint32_t { return wave6_media::mmio_chunk(g, c); });
+    wave6_media::bind_route(g, "winmm.dll", "mmioDescend", 4, [&g](Cpu& c) -> uint32_t { return wave6_media::mmio_chunk(g, c); });
+    wave6_media::bind_route(g, "winmm.dll", "mmioGetInfo", 3, [&g](Cpu& c) -> uint32_t { return wave6_media::mmio_get_info(g, c); });
+    wave6_media::bind_route(g, "winmm.dll", "mmioOpenA", 3, [&g](Cpu& c) -> uint32_t { return wave6_media::mmio_open_a(g, c); });
+    wave6_media::bind_route(g, "winmm.dll", "mmioRead", 3, [](Cpu& c) -> uint32_t { return wave6_media::mmio_failed(c); });
+    wave6_media::bind_route(g, "winmm.dll", "mmioSeek", 3, [](Cpu& c) -> uint32_t { return wave6_media::mmio_failed(c); });
 
     // msacm32.dll (6)
-    wave6::bind_route(g, "msacm32.dll", "acmFormatSuggest", 5, [&g](Cpu& c) -> uint32_t { return wave6::acm_format_suggest(g, c); });
-    wave6::bind_route(g, "msacm32.dll", "acmStreamClose", 2, [](Cpu& c) -> uint32_t { return wave6::bad_handle(c); });
-    wave6::bind_route(g, "msacm32.dll", "acmStreamConvert", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
-    wave6::bind_route(g, "msacm32.dll", "acmStreamOpen", 8, [&g](Cpu& c) -> uint32_t { return wave6::acm_stream_open(g, c); });
-    wave6::bind_route(g, "msacm32.dll", "acmStreamPrepareHeader", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
-    wave6::bind_route(g, "msacm32.dll", "acmStreamUnprepareHeader", 3, [](Cpu& c) -> uint32_t { return wave6::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "msacm32.dll", "acmFormatSuggest", 5, [&g](Cpu& c) -> uint32_t { return wave6_media::acm_format_suggest(g, c); });
+    wave6_media::bind_route(g, "msacm32.dll", "acmStreamClose", 2, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle(c); });
+    wave6_media::bind_route(g, "msacm32.dll", "acmStreamConvert", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "msacm32.dll", "acmStreamOpen", 8, [&g](Cpu& c) -> uint32_t { return wave6_media::acm_stream_open(g, c); });
+    wave6_media::bind_route(g, "msacm32.dll", "acmStreamPrepareHeader", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
+    wave6_media::bind_route(g, "msacm32.dll", "acmStreamUnprepareHeader", 3, [](Cpu& c) -> uint32_t { return wave6_media::bad_handle_with_struct(c); });
 }
 
 }  // namespace x86

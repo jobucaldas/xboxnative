@@ -64,6 +64,8 @@
 #include <string>
 #include <utility>
 #include <vector>
+// Delay x86_msvcrt_ext3.h until namespace x86::msvcrt_ext2 below is defined.
+#define X86_DELAY_EXT3_INCLUDE
 #include "x86_guest.h"
 #include "x86_qt_and_misc_routes.h"
 
@@ -1389,3 +1391,8 @@ inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu&, int32_t fd) {
 }
 
 }  // namespace x86
+
+#ifdef X86_DELAY_EXT3_INCLUDE
+#undef X86_DELAY_EXT3_INCLUDE
+#include "x86_msvcrt_ext3.h"
+#endif

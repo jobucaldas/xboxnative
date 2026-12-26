@@ -445,8 +445,8 @@ static void check_registration() {
     full.guest.register_all();
     const size_t names = full.reg.map.size(), ordinals = full.reg.ordinals.size();
     register_wave6_routes(full.guest);
-    CHECK(full.reg.map.size() == names + 118);      // none of the 118 was bound by register_all
-    CHECK(full.reg.ordinals.size() == ordinals + 4);
+    CHECK(full.reg.map.size() == names);             // register_all() already wired all 118 routes
+    CHECK(full.reg.ordinals.size() == ordinals);     // and all 4 ordinals
     for (const Expected& e : expected) {
         auto it = full.reg.map.find({std::string(e.dll), Registry::key_sym(e.name)});
         CHECK(it != full.reg.map.end());

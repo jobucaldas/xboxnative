@@ -1839,6 +1839,9 @@ inline void register_msvcrt_ext2_routes(Guest& g);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_read(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu& c, int32_t fd);  // x86_msvcrt_ext2.h
+inline void register_wave6_routes(Guest& g);  // x86_wave6_routes.h
+inline void register_wave6_media_routes(Guest& g);  // x86_wave6_media_routes.h
+inline void register_msvcrt_ext3_routes(Guest& g);  // x86_msvcrt_ext3.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -5573,7 +5576,8 @@ inline void Guest::register_all() {
     // under WINEDEBUG=-all, store the resolved 0 so later checks skip the call
     // and the argument formatting.
     auto quiet_channel = [this](uint32_t channel) {
-        if (channel && mem.range_accessible(channel, 1, PROT_W) && (mem.r8(channel) & 0x80u)) mem.w8(channel, 0);
+        if (channel && mem.range_accessible(channel, 1, PROT_R) && mem.range_accessible(channel, 1, PROT_W) && (mem.r8(channel) & 0x80u))
+            mem.w8(channel, 0);
         return 0u;
     };
     reg.add("ntdll.dll", "__wine_dbg_get_channel_flags", Conv::Cdecl, 1, [quiet_channel](Cpu& c) -> uint32_t { return quiet_channel(c.arg(0)); });
@@ -5864,6 +5868,9 @@ inline void Guest::register_all() {
     register_msvcrt_ext_routes(*this);
     register_wave5_routes(*this);
     register_msvcrt_ext2_routes(*this);
+    register_wave6_routes(*this);
+    register_wave6_media_routes(*this);
+    register_msvcrt_ext3_routes(*this);
 }
 
 }
@@ -5878,3 +5885,8 @@ inline void Guest::register_all() {
 #include "x86_msvcrt_ext.h"
 #include "x86_wave5_routes.h"
 #include "x86_msvcrt_ext2.h"
+#include "x86_wave6_routes.h"
+#include "x86_wave6_media_routes.h"
+#ifndef X86_DELAY_EXT3_INCLUDE
+#include "x86_msvcrt_ext3.h"
+#endif

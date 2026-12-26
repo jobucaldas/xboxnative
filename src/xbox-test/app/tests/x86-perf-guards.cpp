@@ -57,6 +57,7 @@ static void test_noop_protect_keeps_generation() {
 // VirtualProtect answers the first page's real old protection, so a guest's restore is exact.
 static void test_virtual_protect_old_value() {
     Memory mem; ThunkTable table; Host host; Registry reg; Guest guest(mem, host, reg); guest.register_all();
+    guest.cur_teb = 0x2000;
     mem.map(0x2000, PAGE, PROT_R | PROT_W);
     mem.map(0x40000, PAGE, PROT_R | PROT_X);
     Cpu cpu(mem, table); cpu.reg[ESP] = 0x2800;
@@ -78,6 +79,14 @@ static void test_virtual_protect_old_value() {
     EXPECT(mem.page_generation(0x40000) == gen, "no-op VirtualProtect moved the page generation");
     mem.protect(0x40000, PAGE, PROT_R | PROT_COW);
     EXPECT(protect(0x02) == 0x08, "copy-on-write page did not report PAGE_WRITECOPY");
+    // A range extending past 4 GiB must fail with ERROR_INVALID_ADDRESS instead of overflowing page tables.
+    mem.map(0xFFFFF000u, PAGE, PROT_R | PROT_W);
+    const uint32_t oob[4] = {0xFFFFF000u, 0x2000u, 0x02u, 0x2f00u};
+    for (unsigned i = 0; i < 4; ++i) mem.w32(cpu.reg[ESP] + 4 + 4 * i, oob[i]);
+    mem.w32(0x2034, 0u);
+    cpu.fs_base = 0x2000;
+    EXPECT(it->second.fn(cpu) == 0, "VirtualProtect past 4 GiB should fail");
+    EXPECT(mem.r32(0x2034) == 487u, "VirtualProtect past 4 GiB last error %u, want 487", mem.r32(0x2034));
 }
 
 // Invalidating one code page drops only its blocks and clears chain links into them.
@@ -125,6 +134,7 @@ static void test_rejected_block_keeps_prefix() {
 // Wine's macros only call in while the channel's flags byte holds the lazy-init bit.
 static void test_wine_channel_flags_resolve_off() {
     Memory mem; ThunkTable table; Host host; Registry reg; Guest guest(mem, host, reg); guest.register_all();
+    guest.cur_teb = 0x2000;
     mem.map(0x2000, PAGE, PROT_R | PROT_W);
     mem.map(0x5000, PAGE, PROT_R);
     Cpu cpu(mem, table); cpu.reg[ESP] = 0x2800;

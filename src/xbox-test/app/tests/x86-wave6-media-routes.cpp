@@ -81,17 +81,22 @@ int main() {
     cpu.reg[ESP] = kStack;
     cpu.fs_base = 0x1000;
 
-    // Registration. A name that is already bound keeps its route. The other 51 are added, and a second call adds nothing.
+    // Registration. register_all() already binds all 52 routes; a second call adds nothing.
     guest.register_all();
     const size_t before = reg.map.size();
-    reg.add("winmm.dll", "midiInGetNumDevs", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 7u; });
     register_wave6_media_routes(guest);
-    CHECK(reg.map.size() == before + 52);  // the stub, plus the 51 names that were not bound
-    auto stub = reg.map.find({std::string("winmm.dll"), Registry::key_sym("midiInGetNumDevs")});
-    CHECK(stub != reg.map.end() && stub->second.fn(cpu) == 7u);
-    reg.map.erase(stub);
-    register_wave6_media_routes(guest);
-    CHECK(reg.map.size() == before + 52);
+    CHECK(reg.map.size() == before);
+    // On a blank registry, a pre-bound route stays untouched and only the other 51 names are added.
+    {
+        Registry blank;
+        Guest g2(mem, host, blank);
+        g2.cur_teb = 0x1000;
+        blank.add("winmm.dll", "midiInGetNumDevs", Conv::Stdcall, 0, [](Cpu&) -> uint32_t { return 7u; });
+        register_wave6_media_routes(g2);
+        CHECK(blank.map.size() == 52);
+        auto stub = blank.map.find({std::string("winmm.dll"), Registry::key_sym("midiInGetNumDevs")});
+        CHECK(stub != blank.map.end() && stub->second.fn(cpu) == 7u);
+    }
     const size_t names = reg.map.size(), ordinals = reg.ordinals.size();
     size_t gdi_bound = 0, winmm_bound = 0, acm_bound = 0;
     for (const Expected& e : expected) {
@@ -401,7 +406,7 @@ int main() {
 
     // ---- handles: the last valid handle is issued once, then 0, and the counter never wraps ----
     {
-        wave6::State spent;
+        wave6_media::State spent;
         spent.next = 0xfffffff0u;
         CHECK(spent.handle() == 0xfffffff0u);
         CHECK(spent.handle() == 0u);
@@ -410,7 +415,7 @@ int main() {
         const uint32_t typo_out = buf(4);
         mem.w32(typo_out, kSentinel);
         mem.w32(cpu.reg[ESP] + 4, typo_out);
-        CHECK(wave6::gdip_get_generic_typographic(guest, spent, cpu) == kGpOutOfMemory && mem.r32(typo_out) == 0u);
+        CHECK(wave6_media::gdip_get_generic_typographic(guest, spent, cpu) == kGpOutOfMemory && mem.r32(typo_out) == 0u);
     }
 
     // ---- winmm.dll: no MIDI input, mixer or mmio device exists ----

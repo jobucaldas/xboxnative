@@ -550,12 +550,12 @@ inline uint32_t init_common_controls_ex(Guest& g, Cpu& c) {
 
 // ---- gdiplus.dll ----
 
-// GDI+ is not implemented. The token is cleared, as it is on failure, and the status says so.
+// Issues a token so callers reach the in-memory GDI+ bitmap, font and graphics routes.
 inline uint32_t gdiplus_startup(Guest& g, Cpu& c) {
     const uint32_t token = c.arg(0);
     if (!writable(g.mem, token, 4)) return kGdiplusInvalidParameter;
-    g.mem.w32(token, 0u);
-    return kGdiplusNotImplemented;
+    g.mem.w32(token, 1u);
+    return 0u;
 }
 
 inline uint32_t gdiplus_shutdown(Guest&, Cpu&) { return 0u; }

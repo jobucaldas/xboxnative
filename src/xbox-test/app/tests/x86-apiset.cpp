@@ -52,7 +52,17 @@ static const std::set<std::string> kMsvcrtOnly = {
     "_strlwr", "_strnicmp", "_strupr", "_unlink", "_utime", "abs", "acos", "atan", "atan2",
     "cos", "ctime", "difftime", "exp", "fabs", "fgetc", "fgets", "fmod", "freopen", "fseek",
     "ftell", "gmtime", "localtime", "log", "mktime", "pow", "raise", "remove", "rename", "sqrt",
-    "strcspn", "strncat", "strpbrk", "strspn", "strtok", "strtol", "tan"};
+    "strcspn", "strncat", "strpbrk", "strspn", "strtok", "strtol", "tan",
+    // x86_msvcrt_ext3.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
+    "??0exception@@qae@abqbd@z", "??0exception@@qae@abv0@@z", "??1exception@@uae@xz",
+    "??1type_info@@uae@xz", "??4exception@@qaeaav0@abv0@@z", "?what@exception@@ubepbdxz",
+    "__crtcomparestringa", "__crtlcmapstringa", "_cicosh", "_cisinh", "_citanh",
+    "_cxxthrowexception", "_fpclass", "_getdays", "_getmonths", "_gettnames", "_kbhit",
+    "_mbsspn", "_open_osfhandle", "_pipe", "_strftime", "_waccess", "_wchdir", "_wchmod",
+    "_wcreat", "_wfindfirst", "_wfindnext", "_wfreopen", "_wfullpath", "_wmkdir", "_wopen",
+    "_wputenv", "_wremove", "_wrmdir", "_wspawnv", "_wspawnve", "_wspawnvp", "_wspawnvpe",
+    "_wstat", "_wunlink", "_wutime", "asctime", "bsearch", "fgetwc", "fputwc", "perror",
+    "rewind", "wcscat", "wcschr", "wcscmp", "wcscpy", "wcsrchr", "wcstombs"};
 
 // Served names that must stay unresolved for ABI/layout reasons, including lconv.
 static const std::set<std::string> kServedAbiSensitive = {"time", "_filelengthi64", "_lseeki64", "localeconv"};

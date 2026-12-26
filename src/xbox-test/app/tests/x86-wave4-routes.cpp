@@ -427,13 +427,13 @@ int main() {
         const Result icc_null = run(kComctl32, "InitCommonControlsEx", {0u});
         CHECK(icc_null.ret == 0u && icc_null.err == kErrInvalidParameter);
 
-        // GDI+ is not implemented: the token is cleared and the status is NotImplemented (6).
+        // GDI+ startup issues a non-zero token and returns Ok (0) so callers reach the GDI+ routes.
         const uint32_t token = buf(4);
         mem.w32(token, 0xffffffffu);
-        CHECK(call(kGdiplus, "GdiplusStartup", {token, 0u, 0u}) == 6u);
-        CHECK(mem.r32(token) == 0u);
+        CHECK(call(kGdiplus, "GdiplusStartup", {token, 0u, 0u}) == 0u);
+        CHECK(mem.r32(token) == 1u);
         CHECK(call(kGdiplus, "GdiplusStartup", {0u, 0u, 0u}) == 2u);
-        CHECK(call(kGdiplus, "GdiplusShutdown", {0u}) == 0u);
+        CHECK(call(kGdiplus, "GdiplusShutdown", {1u}) == 0u);
 
         CHECK(call(kImm32, "ImmDisableIME", {1u}) == 1u);
         CHECK(call(kImm32, "ImmGetDefaultIMEWnd", {kHwnd}) == 0u);
