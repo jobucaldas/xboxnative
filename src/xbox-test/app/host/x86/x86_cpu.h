@@ -671,7 +671,7 @@ struct Cpu {
                     if (state_live) sync_state();
                     ++interpreted_blocks; step(); continue;
                 }
-                state.fallback_eip = 0xffffffffu; state.exit_eip = 0xffffffffu;
+                state.fallback_eip = 0xffffffffu; state.exit_eip = 0xffffffffu; state.fs_base = fs_base;
                 if (!state_live) {
                     std::memcpy(state.reg, reg, sizeof reg);
                     if (block_ptr->uses_xmm) {
