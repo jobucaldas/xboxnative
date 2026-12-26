@@ -817,7 +817,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         return p - start;
     }
     if ((!prefix || (prefix == 0x66 && op == 0xC1)) && (op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD2)) {
-        // Shifts and rotates of r/m8 (C0 imm8, D0 by one, D2 by CL, rotates only), r/m16 (66 C1) and r/m32 (C1) with the
+        // Shifts and rotates of r/m8 (C0 imm8, D0 by one, D2 by CL: D2 takes ROL and ROR only, the rest take every group), r/m16 (66 C1) and r/m32 (C1) with the
         // interpreter's flags (see x86_cpu.h shift()). A memory operand is read and written at run time, never a fixed absolute.
         // What the translated flags cannot reproduce stays with the interpreter: a count of the operand width or more, and
         // a zero count on memory (the interpreter still reads and writes it back, which can fault or retire code).
@@ -1022,7 +1022,8 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         if ((m >> 6) != 3) {
             RuntimeAddress a = runtime_address(b, p, m); memory_operand = op != 0x8d;
             // PUSH m32 is checked at run time even at a fixed address, so the stack store can see translated code.
-            if (runtime_fixed_absolute(a) && !(op == 0xFF && group == 6)) { memory_ea = a.displacement; absolute_memory = true; }
+            // ADD..XOR r/m8, r8 read and write: never a fixed absolute either, so PROT_R and PROT_W are checked at run time.
+            if (runtime_fixed_absolute(a) && !(op == 0xFF && group == 6) && !(op <= 0x30 && !(op & 7))) { memory_ea = a.displacement; absolute_memory = true; }
             memory_size = ((op <= 0x3b && !(op & 1)) || op == 0x84 || op == 0x86 || op == 0x88 || op == 0x8A || op == 0x80 || op == 0xf6 || op == 0xfe || op == 0xC6) ? 1 : 4;
             memory_write = op == 0x86 || op == 0x88 || op == 0x89 || op == 0xC7 || op == 0xC6 ||
                 ((op <= 0x3b) && ((op & 7) == 1) && op != 0x39) ||
@@ -1248,7 +1249,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 if (high && rm == 13) runtime_insert_high(out, runtime_byte_parent(7), rm);
                 if (op == 0xD2) runtime_emit_rotate_cl_flags(out);
                 else runtime_emit_flags_merge(out, (host_group < 4 ? runtime_CF : runtime_CF | runtime_SF | runtime_ZF | runtime_PF) | (count == 1 ? runtime_OF : 0u));
-                if (memory) { runtime_emit_page_protection(out, prot); exit_dynamic_store(true, true); }  // the merge reused R13 and R14
+                if (memory) { runtime_emit_page_protection(out, prot); exit_dynamic_store(true, true); }  // the merge reused R13 (and R14 for ROL/ROR by CL)
             }
         } else if (prefix == 0x66 && (op == 0x89 || op == 0x8B || op == 0x39 || op == 0x3B || op == 0x85 || op == 0x83 || op == 0xC7 ||
                                       op == 0x81 || op == 0xF7)) {
@@ -1513,7 +1514,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 out.b(0x9C);
                 out.rex(0, 0, rm); out.b(0x0F); out.b(0xBA); out.modrm(memory ? 0 : 3, group, rm); out.b(runtime_u8(guest, p));
                 runtime_emit_flags_merge(out, runtime_CF);
-                if (memory && store) { runtime_emit_page_protection(out, prot); exit_dynamic_store(true, true); }  // the merge reused R13 and R14
+                if (memory && store) { runtime_emit_page_protection(out, prot); exit_dynamic_store(true, true); }  // the merge reused R13, the page the store tail needs
             } else {
                 RuntimeAddress a; bool memory = (m >> 6) != 3;
                 uint8_t dst = runtime_reg((m >> 3) & 7), src = memory ? 11 : runtime_reg(m & 7);
@@ -1624,21 +1625,19 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             }
         } else if (op <= 0x30 && !(op & 7)) {
             // ADD/OR/ADC/SBB/AND/SUB/XOR r/m8, r8: a read-modify-write of the destination, so a memory operand is checked for
-            // PROT_R and PROT_W first (nothing has moved if either fails). AH..BH are staged by emit_byte_modrm, and a high-byte
-            // source reused R13, the page the store tail needs. The host leaves AF undefined where OR/AND/XOR clear it.
+            // PROT_R and PROT_W at run time, even at a fixed address (nothing has moved if either fails). AH..BH are staged by
+            // emit_byte_modrm, and a high-byte source reused R13, the page the store tail needs. The host leaves AF undefined
+            // where OR/AND/XOR clear it.
             uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
             if (memory) {
                 runtime_emit_ea(out, a);
-                check_memory(!runtime_fixed_absolute(a), false, 1); check_memory(!runtime_fixed_absolute(a), true, 1); mark_memory(true, 1);
+                check_memory(true, false, 1); check_memory(true, true, 1); mark_memory(true, 1);
             }
             emit_byte_modrm(op, m, memory, true, false, true, true);
-            if (memory && !runtime_fixed_absolute(a) && ((m >> 3) & 7) >= 4) runtime_emit_page_protection(out, prot);  // before AF clearing reuses R11
+            if (memory && ((m >> 3) & 7) >= 4) runtime_emit_page_protection(out, prot);  // before AF clearing reuses R11
             if (op == 0x08 || op == 0x20 || op == 0x30) runtime_emit_clear_af(out);
-            if (memory) {
-                if (runtime_fixed_absolute(a)) touch_static(a, 1);
-                exit_dynamic_store(!runtime_fixed_absolute(a), true);
-            }
+            if (memory) exit_dynamic_store(true, true);
         } else if (op == 0x38 || op == 0x3A || op == 0x32 || op == 0x1A || op == 0x2A || op == 0x0A || op == 0x02) {
             // CMP r/m8, r8 / CMP r8, r/m8, XOR r8, r/m8, SBB r8, r/m8, SUB r8, r/m8, OR r8, r/m8 and ADD r8, r/m8; AH..BH are staged by emit_byte_modrm.
             uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;

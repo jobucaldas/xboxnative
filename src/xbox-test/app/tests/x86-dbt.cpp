@@ -3113,6 +3113,63 @@ static void byte_alu_rm_r8_differential() {
                 (unsigned long long)cases);
 }
 
+// ADD..XOR [disp32], r8 at a fixed address is a read-modify-write like any other: the dispatcher must not treat it as an absolute store
+// (which only asks for PROT_W), so a write-only, read-only, unreadable or unmapped page faults exactly as in the interpreter and changes
+// nothing, and a store into a PROT_X page advances that page's generation as the interpreter's write does and no other page's.
+static void byte_alu_fixed_address_rmw() {
+    static RuntimeMachine translated, interpreted;
+    std::mt19937 rng(0x42463131u); uint8_t data[3 * PAGE]; uint64_t cases = 0, faults = 0, code_stores = 0;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    static const uint8_t ops[] = {0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30};
+    constexpr unsigned stored_page = (DATA + PAGE) >> 12;
+    for (unsigned n = 0; n != 7 * 6 * 80; ++n) {
+        const uint8_t op = ops[n % 7];
+        const unsigned mode = (n / 7) % 6;  // 0 write-only, 1 read-only, 2 unreadable, 3 unmapped, 4 and 5 plain and PROT_X read-write
+        uint8_t prot[3] = {PROT_R | PROT_W, PROT_R | PROT_W, PROT_R | PROT_W};
+        uint32_t target = DATA + PAGE + uint32_t(rng() % PAGE);
+        switch (mode) {
+        case 0: prot[1] = PROT_W; break;
+        case 1: prot[1] = PROT_R; break;
+        case 2: prot[1] = 0; break;
+        case 3: target = DATA + 3 * PAGE + uint32_t(rng() % PAGE); break;
+        case 4: break;
+        default: prot[1] = PROT_R | PROT_W | PROT_X; break;
+        }
+        uint32_t regs[8]; for (uint32_t& r : regs) r = byte_edge_reg(rng);
+        fresh_data(rng, data);
+        std::vector<uint8_t> code = {op, uint8_t((rng() & 7) << 3 | 5)};  // [disp32], any AL..BH source
+        append32(code, target); code.push_back(0xF4);
+        const std::string tag = " (op " + std::to_string(op) + ", mode " + std::to_string(mode) + ")";
+        prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
+        const Generations before_t = generations_of(translated), before_i = generations_of(interpreted);
+        const PairRun run = run_pair(translated, interpreted, code, regs, flags_with_af(rng, (n & 1) != 0), 0);
+        if (run.translated_faulted != run.interpreted_faulted || (run.interpreted_faulted && run.translated_addr != run.interpreted_addr))
+            throw std::runtime_error("fixed-address byte RMW did not fault like the interpreter" + tag);
+        if (pair_state_differs(translated, interpreted, prot) || translated.cpu.eip != interpreted.cpu.eip)
+            throw std::runtime_error("fixed-address byte RMW differed from the interpreter" + tag);
+        if (mode < 4) {
+            if (!run.interpreted_faulted) throw std::runtime_error("fixed-address byte RMW on an inaccessible page did not fault" + tag);
+            ++faults;
+            if (std::memcmp(translated.cpu.reg, regs, sizeof regs)) throw std::runtime_error("a faulting byte RMW changed a register" + tag);
+            for (unsigned i = 0; i != 3; ++i)
+                if ((prot[i] & PROT_R) && std::memcmp(translated.memory.base() + DATA + i * PAGE, data + i * PAGE, PAGE))
+                    throw std::runtime_error("a faulting byte RMW modified memory" + tag);
+        } else {
+            if (run.translated_faulted) throw std::runtime_error("fixed-address byte RMW on a read-write page faulted" + tag);
+            const Generations after_t = generations_of(translated), after_i = generations_of(interpreted);
+            for (unsigned p = 0; p != WATCHED_PAGES; ++p) {
+                const uint32_t moved_t = after_t.page[p] - before_t.page[p], moved_i = after_i.page[p] - before_i.page[p];
+                if (p == stored_page ? (mode == 5 && (moved_t == 0 || moved_t != moved_i)) : moved_t != moved_i)
+                    throw std::runtime_error("fixed-address byte RMW moved the generation of page " + std::to_string(p) + " wrongly" + tag);
+            }
+            if (mode == 5) ++code_stores;
+        }
+        ++cases;
+    }
+    std::printf("X86-DBT PASS: ADD..XOR [disp32], r8 faulted like the interpreter on write-only, read-only, unreadable and unmapped pages (%llu faults) and advanced the generation of PROT_X pages (%llu stores, %llu cases)\n",
+                (unsigned long long)faults, (unsigned long long)code_stores, (unsigned long long)cases);
+}
+
 // TEST EAX, imm32 (AF cleared like every TEST), MOV AL, [moffs32] and MOV [moffs32], AL at any address inside DATA.
 static void eax_test_and_al_moffs_differential() {
     std::mt19937 rng(0x41394130u); uint8_t data[3 * PAGE]; uint64_t cases = 0;
@@ -3412,7 +3469,7 @@ static void sweep11_fault_differential() {
         regs[ESP] = DATA + 2 * PAGE + 0x100;
         fresh_data(rng, data);
         bool stores = true;
-        std::vector<uint8_t> code = sweep11_form(form, rng, regs, target, stores, mode == 2 && form < 2);  // forms 0 and 1: ADD..XOR r/m8 and D1
+        std::vector<uint8_t> code = sweep11_form(form, rng, regs, target, stores, mode == 2 && form == 1);  // form 1: D1, whose fixed address is checked for PROT_W only
         code.push_back(0xF4);
         const std::string tag = " (form " + std::to_string(form) + ", mode " + std::to_string(mode) + ")";
         prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
@@ -3580,6 +3637,7 @@ int main(int argc, char** argv) {
         d1_memory_store_advances_its_own_generation();
         f6_f7_test_groups_differential();
         byte_alu_rm_r8_differential();
+        byte_alu_fixed_address_rmw();
         eax_test_and_al_moffs_differential();
         word_immediate_differential();
         prefetch_and_movdqu_differential();
