@@ -249,7 +249,7 @@ int main() {
         CHECK(call(kKernel32, "IsBadCodePtr", {0u}) == 1u);
         CHECK(call(kKernel32, "IsBadCodePtr", {kUnmapped}) == 1u);
 
-        // Console and toolhelp handles never exist here.
+        // Console handles never exist here, and a handle that is not a process snapshot is invalid for Process32First/Next.
         const Result con[] = {
             run(kKernel32, "Process32First", {kHwnd, buf(296)}),
             run(kKernel32, "Process32Next", {kHwnd, buf(296)}),

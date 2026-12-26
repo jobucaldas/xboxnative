@@ -421,8 +421,12 @@ int main() {
         CHECK(call(k, "DeviceIoControl", {file, 0x9c40, 0, 0, 0, 0, 0, 0}) == 0 && error() == 50);
         CHECK(call(k, "DeviceIoControl", {0x6666, 0x9c40, 0, 0, 0, 0, returned, 0}) == 0 && error() == 6);
         CHECK(call(k, "DeviceIoControl", {file, 0x9c40, 0, 0, 0, 0, kReadOnly, 0}) == 0 && error() == 998);
-        CHECK(call(k, "CreateToolhelp32Snapshot", {2, 0}) == kNo && error() == 50 && call(k, "CreateToolhelp32Snapshot", {0xf, 0}) == kNo && error() == 50);
-        CHECK(call(k, "CreateToolhelp32Snapshot", {0x80000002u, 0}) == kNo && error() == 50);
+        // Only the process list exists. A heap, thread or module list alone is still unsupported.
+        for (uint32_t flags : {1u, 4u, 8u, 0xdu, 0x80000008u}) CHECK(call(k, "CreateToolhelp32Snapshot", {flags, 0}) == kNo && error() == 50);
+        for (uint32_t flags : {2u, 0xfu, 0x80000002u}) {
+            const uint32_t snap = call(k, "CreateToolhelp32Snapshot", {flags, 0});
+            CHECK(snap >= 0x79000000u && snap != kNo && error() == 0 && call(k, "CloseHandle", {snap}) == 1);
+        }
         CHECK(call(k, "CreateToolhelp32Snapshot", {0, 0}) == kNo && error() == 87 && call(k, "CreateToolhelp32Snapshot", {0x100, 0}) == kNo && error() == 87);
         guest.thread_ids[0x7001] = 42; guest.host.known_thread_ids.insert(77);
         for (uint32_t good : {0xfffffffeu, 0x7001u}) {

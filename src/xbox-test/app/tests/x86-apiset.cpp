@@ -64,7 +64,9 @@ static const std::set<std::string> kMsvcrtOnly = {
     "_wstat", "_wunlink", "_wutime", "asctime", "bsearch", "fgetwc", "fputwc", "perror",
     "rewind", "wcscat", "wcschr", "wcscmp", "wcscpy", "wcsrchr", "wcstombs",
     // x86_wave9_routes.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
-    "_chdir", "_chdrive", "_fcvt", "_gcvt", "_heapmin", "_ltoa", "_makepath", "_msize"};
+    "_chdir", "_chdrive", "_fcvt", "_gcvt", "_heapmin", "_ltoa", "_makepath", "_msize",
+    // x86_wave11_routes.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
+    "_citan", "_getdrives", "_snwprintf", "log10", "wcstoul", "wctomb"};
 
 // Served names that must stay unresolved for ABI/layout reasons, including lconv.
 static const std::set<std::string> kServedAbiSensitive = {"time", "_filelengthi64", "_lseeki64", "localeconv"};

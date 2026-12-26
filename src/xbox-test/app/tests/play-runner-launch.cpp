@@ -4,7 +4,7 @@
 #include <windows.h>
 #include <string>
 #include "../steam_interfaces_txt.h"
-static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& providerDir);
+static bool play_runner_stage_x86_provider(uint32_t appid,bool steamstub,std::wstring& providerDir);
 static BOOL WINAPI hostProtect(void* p,SIZE_T n,DWORD flags,DWORD* old) {
     using Fn=BOOL(WINAPI*)(void*,SIZE_T,DWORD,DWORD*);
     auto f=(Fn)GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"VirtualProtect");return f(p,n,flags,old);
@@ -29,7 +29,7 @@ static std::wstring runner_env(const wchar_t* name) {
     value.resize(got);
     return value;
 }
-static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& providerDir) {
+static bool play_runner_stage_x86_provider(uint32_t appid,bool steamstub,std::wstring& providerDir) {
     wchar_t offDir[1024];DWORD offLen=GetEnvironmentVariableW(L"PRUN_STEAM_PROVIDER_DIR",offDir,1024);
     if(!offLen||offLen>=1024)return false;
     std::wstring candidate(offDir,offLen);
@@ -48,7 +48,7 @@ static bool play_runner_stage_x86_provider(bool steamstub,std::wstring& provider
     const std::wstring client=candidate+L"\\steamclient.dll";
     if(GetFileAttributesW(client.c_str())!=INVALID_FILE_ATTRIBUTES) {
         x86::set_staged_module_path("steamclient.dll",play_runtime::narrow(client));
-        x86::set_steam_client_registry(22202u,play_runtime::narrow(client));
+        x86::set_steam_client_registry(22202u,play_runtime::narrow(client),appid);
     }
     x86::set_staged_module_path(steamstub?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
     lp_sink("PRUN PE32 off-device Steam provider staged (fixture account)");

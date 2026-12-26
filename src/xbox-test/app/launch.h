@@ -442,14 +442,14 @@ static bool stage_steam_provider_x86(uint32_t appid,const std::wstring& exePath,
         write_text(dir+L"\\steam_settings\\configs.main.ini","[main::connectivity]\ndisable_networking=1\n");
         // The interface versions the game names in its own DLL: beside the exe first, then the game root (issue #532).
         steam_interfaces_txt::write_from_folders_if_missing({std::filesystem::path(exePath).parent_path(),std::filesystem::path(gameRoot)},L"steam_api.dll",dir+L"\\steam_settings");
-        if(x86::is_steam_client_path(play_runtime::narrow(target)))x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(target));
+        if(x86::is_steam_client_path(play_runtime::narrow(target)))x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(target),appid);
         // The staged DLL's own module path is where gbe reads steam_settings (the dll_source serves the same name).
         x86::set_staged_module_path(wrapped?"steamclient.dll":"steam_api.dll",play_runtime::narrow(target));
         if(!wrapped) {   // an exe without .bind may still look steamclient.dll up through ActiveProcess
             const std::wstring clientSource=package+L"steam-provider\\gbe\\steamclient.dll",clientTarget=dir+L"\\steamclient.dll";
             if(GetFileAttributesW(clientSource.c_str())!=INVALID_FILE_ATTRIBUTES&&SUCCEEDED(CopyFile2(clientSource.c_str(),clientTarget.c_str(),&copy))) {
                 x86::set_staged_module_path("steamclient.dll",play_runtime::narrow(clientTarget));
-                x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(clientTarget));
+                x86::set_steam_client_registry(uint32_t(session->steamid),play_runtime::narrow(clientTarget),appid);
             }
         }
         staged=true;
@@ -1275,7 +1275,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
     std::wstring providerDir=provider_dir(c.appid);
     bool offdeviceProvider=false;
 #ifdef PLAY_RUNNER_OFFDEVICE_X86_STEAM
-    if(!steamProvider&&play_runner_stage_x86_provider(steamstub,providerDir)) {
+    if(!steamProvider&&play_runner_stage_x86_provider(c.appid,steamstub,providerDir)) {
         steamProvider=true;
         offdeviceProvider=true;
     }

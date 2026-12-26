@@ -681,7 +681,7 @@ struct Cpu {
                             }
                             starts.emplace_back(pc, opcode);
                             pc += len;
-                            if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB ||
+                            if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB || opcode == 0xE2 ||
                                 (opcode == 0xFF && (((bytes[pc - len + 1] >> 3) & 7) == 2 || ((bytes[pc - len + 1] >> 3) & 7) == 4))) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
@@ -695,7 +695,7 @@ struct Cpu {
                         for (;;) {
                             try {
                                 native = dbt::runtime_translate(bytes, eip, &instruction_map,
-                                                                needs_prot ? mem.prot.data() : nullptr,
+                                                                (needs_prot || needs_generation) ? mem.prot.data() : nullptr,
                                                                 needs_generation ? mem.generation.data() : nullptr);
                                 break;
                             } catch (const std::runtime_error&) {
