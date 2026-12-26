@@ -253,6 +253,11 @@ struct Guest {
     uint32_t virtual_top = 0x60000000u;
     // Windows reserves in 64 KiB units: a region owns its pages and the tail up to the next 64 KiB boundary.
     static uint64_t virtual_span_end(uint32_t base, uint32_t size) { return (uint64_t(base) + size + 0xffffu) & ~uint64_t(0xffffu); }
+    // A search hint is always 64 KiB aligned and never below the arena: a region reserved below it (an explicit
+    // low address) must not drag the NULL search into the DLL relocation arena.
+    static uint32_t virtual_hint(uint64_t addr) {
+        return uint32_t(std::min<uint64_t>(std::max<uint64_t>((addr + 0xffffu) & ~uint64_t(0xffffu), 0x60000000u), 0xffff0000u));
+    }
     std::map<uint32_t, uint32_t>::iterator virtual_region_at(uint32_t addr) {
         auto it = virtual_alloc.upper_bound(addr);
         if (it == virtual_alloc.begin()) return virtual_alloc.end();
@@ -269,7 +274,7 @@ struct Guest {
     }
     // First 64 KiB-aligned range of `size` bytes (page multiple) at or above virtual_top; 0 when none is left.
     uint32_t virtual_find(uint32_t size) {
-        uint64_t span = (uint64_t(size) + 0xffffu) & ~uint64_t(0xffffu), cand = virtual_top;
+        uint64_t span = (uint64_t(size) + 0xffffu) & ~uint64_t(0xffffu), cand = virtual_hint(virtual_top);
         for (;;) {
             if (cand + span > Memory::ADDRESS_SPACE_SIZE) return 0;
             auto next = virtual_alloc.upper_bound(uint32_t(cand));
@@ -3584,42 +3589,62 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "GlobalFree", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
     // Virtual memory
     reg.add("kernel32.dll", "VirtualAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
-        uint32_t req = c.arg(0), type = c.arg(2), prot = c.arg(3);
-        uint64_t want64 = (uint64_t(c.arg(1)) + 0xfffu) & ~uint64_t(0xfffu);  // 64-bit: a size near 4 GiB must not wrap to 0
-        if (!want64) want64 = 0x1000;
-        if (want64 >= Memory::ADDRESS_SPACE_SIZE) { set_last_error(8); return 0; }
-        uint32_t want = uint32_t(want64);
+        // Supported: MEM_COMMIT 0x1000, MEM_RESERVE 0x2000 (with the MEM_TOP_DOWN 0x100000 hint, ignored) and a
+        // lone MEM_RESET 0x80000. Anything else, including type 0, is ERROR_INVALID_PARAMETER.
+        uint32_t req = c.arg(0), size = c.arg(1), type = c.arg(2), prot = c.arg(3);
+        const bool commit = (type & 0x1000u) != 0, reserve = (type & 0x2000u) != 0, reset = type == 0x80000u;
+        if (!reset && ((!commit && !reserve) || (type & ~0x103000u))) { set_last_error(87); return 0; }
         uint8_t access = (prot & 0x01) ? 0 : PROT_R;
         if (prot & (0x04 | 0x08 | 0x40 | 0x80)) access |= PROT_W;
         if (prot & (0x10 | 0x20 | 0x40 | 0x80)) access |= PROT_X;
+        auto commit_pages = [&](uint64_t first, uint64_t end) {  // map what is missing, re-protect what is mapped
+            for (uint64_t a = first; a < end; a += 0x1000u) {
+                if (!mem.mapped(uint32_t(a))) mem.map(uint32_t(a), 0x1000u, access);
+                else mem.protect(uint32_t(a), 0x1000u, access);
+            }
+        };
+        if (reset && !req) { set_last_error(87); return 0; }
         if (req) {
-            uint32_t base = req & ~0xfffu;
-            if (uint64_t(base) + want > Memory::ADDRESS_SPACE_SIZE) { set_last_error(487); return 0; }
-            auto region = virtual_region_at(base);
+            // Pages covering [req, req + size); the arithmetic is 64-bit so a huge size cannot wrap.
+            const uint64_t first = req & ~0xfffu, end = (uint64_t(req) + (size ? size : 1u) + 0xfffu) & ~uint64_t(0xfffu);
+            if (end > Memory::ADDRESS_SPACE_SIZE) { set_last_error(487); return 0; }
+            if (reserve) {
+                // A new reservation starts on a 64 KiB boundary, may not touch any region or mapped page, and
+                // never silently lands somewhere else: the caller asked for this address.
+                const uint32_t base = req & ~0xffffu;
+                if (base < 0x10000u || !virtual_range_free(base, uint32_t(end - base))) { set_last_error(487); return 0; }
+                virtual_alloc[base] = uint32_t(end - base);
+                if (!commit) return base;
+                commit_pages(first, end);
+                return uint32_t(first);
+            }
+            // MEM_COMMIT or MEM_RESET only: inside one reservation, including pages an earlier MEM_DECOMMIT dropped.
+            auto region = virtual_region_at(uint32_t(first));
             if (region != virtual_alloc.end()) {
-                // (Re)commit inside a reservation, including pages an earlier MEM_DECOMMIT dropped.
-                if (uint64_t(base) + want > uint64_t(region->first) + region->second) { set_last_error(487); return 0; }
-                for (uint32_t off = 0; off < want; off += 0x1000u) {
-                    if (!mem.mapped(base + off)) mem.map(base + off, 0x1000u, access);
-                    else mem.protect(base + off, 0x1000u, access);
-                }
-                return base;
+                if (end > uint64_t(region->first) + region->second) { set_last_error(487); return 0; }
+            } else {
+                // Outside any reservation only memory that is already mapped (stack, image, heap pages the
+                // interpreter owns) may be re-protected; unmapped pages are free and cannot be committed.
+                for (uint64_t a = first; a < end; a += 0x1000u)
+                    if (!mem.mapped(uint32_t(a))) { set_last_error(487); return 0; }
             }
-            bool fresh = virtual_range_free(base, want);
-            if ((type & 0x3000u) == 0x1000u || (fresh && (type & 0x2000u))) {
-                for (uint32_t off = 0; off < want; off += 0x1000u) {
-                    if (!mem.mapped(base + off)) mem.map(base + off, 0x1000u, access);
-                    else mem.protect(base + off, 0x1000u, access);
-                }
-                // Only a range this call made from scratch becomes a region VirtualFree may release.
-                if (fresh) virtual_alloc[base] = want;
-                return base;
+            if (reset) {  // MEM_RESET discards contents; the interpreter keeps them, which is a valid answer
+                for (uint64_t a = first; a < end; a += 0x1000u)
+                    if (!mem.mapped(uint32_t(a))) { set_last_error(487); return 0; }
+                return uint32_t(first);
             }
+            commit_pages(first, end);
+            return uint32_t(first);
         }
+        uint64_t want64 = (uint64_t(size) + 0xfffu) & ~uint64_t(0xfffu);  // 64-bit: a size near 4 GiB must not wrap to 0
+        if (!want64) want64 = 0x1000;
+        if (want64 >= Memory::ADDRESS_SPACE_SIZE) { set_last_error(8); return 0; }
+        uint32_t want = uint32_t(want64);
         uint32_t p = virtual_find(want);
         if (!p) { set_last_error(8); return 0; }
-        mem.map(p, want, access); virtual_alloc[p] = want;
-        if (p == virtual_top) virtual_top = uint32_t(std::min<uint64_t>(virtual_span_end(p, want), 0xffff0000u));
+        if (commit) mem.map(p, want, access);  // a lone MEM_RESERVE records the range and maps nothing
+        virtual_alloc[p] = want;
+        if (p == virtual_hint(virtual_top)) virtual_top = virtual_hint(virtual_span_end(p, want));
         return p; });
     reg.add("kernel32.dll", "VirtualFree", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
         uint32_t addr = c.arg(0), size = c.arg(1), type = c.arg(2);
@@ -3631,7 +3656,7 @@ inline void Guest::register_all() {
             if (invalidate_dbt) invalidate_dbt(base, reserved);
             mem.unmap(base, reserved);
             virtual_alloc.erase(region);
-            virtual_top = std::min(virtual_top, base);
+            virtual_top = std::min(virtual_hint(virtual_top), virtual_hint(base));
             return 1;
         }
         if (type == 0x4000u) {  // MEM_DECOMMIT: page-aligned sub-range; the reservation stays
@@ -3680,9 +3705,21 @@ inline void Guest::register_all() {
         // Real images allocate as writecopy (0x80); report that.
         // MEMORY_BASIC_INFORMATION32: BaseAddress(0) AllocationBase(4)
         // AllocationProtect(8) RegionSize(12) State(16) Protect(20) Type(24).
-        mem.w32(p + 0, base); mem.w32(p + 4, base); mem.w32(p + 8, win ? 0x80u : 0u);
+        uint32_t allocation_base = base, alloc_protect = win ? 0x80u : 0u, state = mem.mapped(a) ? 0x1000u : 0x10000u;  // MEM_COMMIT / MEM_FREE
+        auto region = virtual_region_at(a);
+        if (region != virtual_alloc.end()) {
+            // Inside a VirtualAlloc reservation: pages the guest decommitted or never committed are MEM_RESERVE,
+            // never MEM_FREE, and the region runs over the following pages that share state and protection.
+            allocation_base = region->first;
+            if (!mem.mapped(a)) { state = 0x2000u; alloc_protect = 0x04u; }  // MEM_RESERVE
+            const uint64_t region_end = uint64_t(region->first) + region->second;
+            uint64_t end = uint64_t(base) + 0x1000u;
+            while (end < region_end && mem.mapped(uint32_t(end)) == mem.mapped(a) && (!mem.mapped(a) || mem.protect_of(uint32_t(end)) == pr)) end += 0x1000u;
+            size = uint32_t(end - base);
+        }
+        mem.w32(p + 0, base); mem.w32(p + 4, allocation_base); mem.w32(p + 8, alloc_protect);
         mem.w32(p + 12, size);
-        mem.w32(p + 16, mem.mapped(a) ? 0x1000u : 0x10000u);  // MEM_COMMIT / MEM_FREE
+        mem.w32(p + 16, state);
         mem.w32(p + 20, win);                                  // Protect: the real protection
         mem.w32(p + 24, 0x20000);                              // Type: MEM_PRIVATE
         return 28; });
