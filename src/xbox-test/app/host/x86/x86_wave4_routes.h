@@ -14,7 +14,7 @@
 //  - WaitForInputIdle returns 0 for the current process pseudo-handle; GetKeyboardLayoutList exposes the fixed US layout.
 //  - No network exists. Any non-null handle fails to connect with ERROR_INTERNET_CANNOT_CONNECT; a null handle is invalid.
 //  - No IME, mixer device, multimedia file, AVI stream or video compressor exists. Each reports its "no such handle".
-//  - GDI+ is not implemented. GdiplusStartup returns GdiplusStatus NotImplemented.
+//  - GdiplusStartup writes token 1 and returns Ok so callers can proceed to the wave6 GDI+ bitmap/handle routes.
 //  - ANSI text widens one byte per character. The guest code page is not modeled.
 #pragma once
 #include <cstdint>
@@ -39,7 +39,7 @@ constexpr uint32_t kErrBufferOverflow = 111u;
 constexpr uint32_t kHrOk = 0u, kHrNoInterface = 0x80004002u, kHrPointer = 0x80004003u;
 constexpr uint32_t kHrInvalidArg = 0x80070057u, kHrOutOfMemory = 0x8007000Eu;
 constexpr uint32_t kWaitObject0 = 0u, kWaitFailed = 0xffffffffu, kGdiError = 0xffffffffu;
-constexpr uint32_t kGdiplusInvalidParameter = 2u, kGdiplusNotImplemented = 6u;
+constexpr uint32_t kGdiplusInvalidParameter = 2u;
 constexpr uint32_t kMmsysErrInvalHandle = 5u, kMmsysErrInvalParam = 11u;
 constexpr uint32_t kIcErrBadHandle = 0xfffffff8u;  // ICERR_BADHANDLE is -8, as an LRESULT
 

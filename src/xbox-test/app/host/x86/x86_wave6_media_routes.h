@@ -9,8 +9,8 @@
 //    graphics object made from a bitmap draws into it with a nearest-neighbour copy and no blending. GdipAlloc and GdipFree
 //    use the guest heap. Font families, fonts, brushes and string formats are handles that keep their settings. No font is
 //    installed, so only the generic sans-serif family opens. Text layout and drawing are not modeled, so GdipMeasureString
-//    and GdipDrawString return NotImplemented once their arguments check out. GdiplusStartup is bound by wave4 and returns
-//    NotImplemented, so a program that checks its status stops before these routes.
+//    and GdipDrawString return NotImplemented once their arguments check out. GdiplusStartup is bound by wave4 and writes
+//    token 1 returning Ok, so callers reach these routes.
 //  - winmm.dll: no MIDI input, mixer or mmio device exists. Every open fails with the MMSYSERR or MMIOERR code for a missing
 //    device, every other handle is invalid, and the device counts are zero.
 //  - msacm32.dll: no ACM driver exists. Format suggestion and stream open fail with ACMERR_NOTPOSSIBLE, and every other

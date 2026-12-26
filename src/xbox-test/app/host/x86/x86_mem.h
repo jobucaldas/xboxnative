@@ -151,7 +151,6 @@ struct Memory {
         if (addr % PAGE) throw std::runtime_error("x86 protect: unaligned");
         if (uint64_t(addr) + size > 0x100000000ull) throw std::runtime_error("x86 protect: out of range");
         uint64_t end = (uint64_t(addr) + size + PAGE - 1) & ~uint64_t(PAGE - 1);
-        if (end > 0x100000000ull) throw std::runtime_error("x86 protect: out of range");
         for (uint64_t a = addr; a < end; a += PAGE) if (!page[a >> 12]) throw std::runtime_error("x86 protect: unmapped");
         // Only a page whose protection really changes moves its generation: a no-op
         // re-protect must not invalidate the translated blocks cached on it.

@@ -51,6 +51,7 @@ static const Expected expected[] = {
     {"imm32.dll", "ImmIsIME", 1}, {"imm32.dll", "ImmReleaseContext", 2}, {"imm32.dll", "ImmSetCompositionFontW", 2},
     {"imm32.dll", "ImmSetCompositionWindow", 2}, {"imm32.dll", "ImmSetConversionStatus", 3}, {"imm32.dll", "ImmSetOpenStatus", 2},
     {"ws2_32.dll", "WSAConnect", 7}, {"ws2_32.dll", "WSASocketA", 6}, {"ws2_32.dll", "getservbyname", 2}, {"ws2_32.dll", "getservbyport", 2},
+    {"ws2_32.dll", "WSAAsyncGetHostByName", 5}, {"ws2_32.dll", "WSACancelAsyncRequest", 1},
     {"wsock32.dll", "WSACancelBlockingCall", 0}, {"wsock32.dll", "WSAAsyncGetHostByName", 5}, {"wsock32.dll", "WSACancelAsyncRequest", 1},
     {"shell32.dll", "DragFinish", 1}, {"shell32.dll", "DragQueryFileW", 4}, {"shell32.dll", "ShellExecuteExA", 1},
     {"bcrypt.dll", "BCryptCloseAlgorithmProvider", 2}, {"bcrypt.dll", "BCryptOpenAlgorithmProvider", 4},
@@ -59,7 +60,7 @@ static const Expected expected[] = {
     {"iphlpapi.dll", "FreeMibTable", 1}, {"iphlpapi.dll", "GetUnicastIpAddressTable", 2},
     {"shlwapi.dll", "PathIsDirectoryW", 1}, {"faultrep.dll", "ReportFault", 2}, {"d3d8.dll", "Direct3DCreate8", 1},
 };
-static_assert(sizeof expected / sizeof expected[0] == 118, "118 route names: the 114 listed exports plus the 4 names behind the ordinal entries");
+static_assert(sizeof expected / sizeof expected[0] == 120, "120 route names: the 114 listed exports plus the 6 bindings behind the ordinal entries");
 
 // Guest addresses: the stack sits at kStack and grows down, and every buffer comes from the guest heap.
 constexpr uint32_t kStack = 0x2f000;
@@ -445,8 +446,8 @@ static void check_registration() {
     full.guest.register_all();
     const size_t names = full.reg.map.size(), ordinals = full.reg.ordinals.size();
     register_wave6_routes(full.guest);
-    CHECK(full.reg.map.size() == names);             // register_all() already wired all 118 routes
-    CHECK(full.reg.ordinals.size() == ordinals);     // and all 4 ordinals
+    CHECK(full.reg.map.size() == names);             // register_all() already wired all 120 routes
+    CHECK(full.reg.ordinals.size() == ordinals);     // and all 6 ordinals
     for (const Expected& e : expected) {
         auto it = full.reg.map.find({std::string(e.dll), Registry::key_sym(e.name)});
         CHECK(it != full.reg.map.end());
@@ -454,10 +455,14 @@ static void check_registration() {
     }
     auto ws_ord55 = full.reg.ordinals.find({std::string(kWs2), uint16_t(55)});
     auto ws_ord56 = full.reg.ordinals.find({std::string(kWs2), uint16_t(56)});
+    auto ws_ord103 = full.reg.ordinals.find({std::string(kWs2), uint16_t(103)});
+    auto ws_ord108 = full.reg.ordinals.find({std::string(kWs2), uint16_t(108)});
     auto wsock103 = full.reg.ordinals.find({std::string(kWsock), uint16_t(103)});
     auto wsock108 = full.reg.ordinals.find({std::string(kWsock), uint16_t(108)});
     CHECK(ws_ord55 != full.reg.ordinals.end() && ws_ord55->second == "getservbyname");
     CHECK(ws_ord56 != full.reg.ordinals.end() && ws_ord56->second == "getservbyport");
+    CHECK(ws_ord103 != full.reg.ordinals.end() && ws_ord103->second == "wsaasyncgethostbyname");
+    CHECK(ws_ord108 != full.reg.ordinals.end() && ws_ord108->second == "wsacancelasyncrequest");
     CHECK(wsock103 != full.reg.ordinals.end() && wsock103->second == "wsaasyncgethostbyname");
     CHECK(wsock108 != full.reg.ordinals.end() && wsock108->second == "wsacancelasyncrequest");
     const size_t after_names = full.reg.map.size(), after_ordinals = full.reg.ordinals.size();
@@ -465,13 +470,13 @@ static void check_registration() {
     CHECK(full.reg.map.size() == after_names && full.reg.ordinals.size() == after_ordinals);
 }
 
-// A route bound before the call is kept, and only the other 117 names are added.
+// A route bound before the call is kept, and only the other 119 names are added.
 static void check_skip_bound() {
     Rig pre;
     pre.reg.add(kUser, "CharLowerA", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0x5au; });
     const size_t before = pre.reg.map.size();
     register_wave6_routes(pre.guest);
-    CHECK(pre.reg.map.size() == before + 117);
+    CHECK(pre.reg.map.size() == before + 119);
     auto it = pre.reg.map.find({std::string(kUser), std::string("charlowera")});
     CHECK(it != pre.reg.map.end() && it->second.fn(pre.cpu) == 0x5au);
 }

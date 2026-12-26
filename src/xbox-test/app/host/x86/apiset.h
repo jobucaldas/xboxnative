@@ -153,7 +153,10 @@ inline const UcrtDecl kUcrtDeclared[] = {
 //                  the thunk allocates/writes only 48 bytes, so an UCRT caller would
 //                  read past it. Keep the API-set import unresolved.
 //
-// Declared, not served: a guard for a later thunk; they bind to nothing today.
+// Excluded from api-ms-win-crt-* aliasing (even when literal msvcrt.dll routes serve
+// their legacy 32-bit time_t/off_t ABI, such as _stat, _wstat, _findfirst, _wfindfirst,
+// _findnext, _wfindnext, _ftime, _utime, ctime, difftime, gmtime, localtime, and mktime)
+// so UCRT callers stay on the ucrtbase.dll donor.
 //  time_t parameter or return (32 vs 64-bit time_t, time.h:54-57): _time32 time.h:160,
 //    _time64 time.h:186, mktime time.h:247, _mktime64 time.h:184, localtime time.h:241,
 //    _localtime64 time.h:182, gmtime time.h:243, _gmtime64 time.h:180, difftime
@@ -188,10 +191,10 @@ inline const char* const kBehaviorSensitive[] = {
 inline const char* const kWidthSensitive[] = {
     // served and excluded
     "time", "_filelengthi64", "_lseeki64", "localeconv",
-    // declared, not served: time_t parameter or return
+    // excluded from API-set aliasing: time_t parameter or return (may still be served on literal msvcrt.dll)
     "_time32", "_time64", "mktime", "_mktime64", "localtime", "_localtime64", "gmtime",
     "_gmtime64", "difftime", "_difftime64", "ctime",
-    // declared, not served: struct with time_t or _off_t fields
+    // excluded from API-set aliasing: struct with time_t or _off_t fields (may still be served on literal msvcrt.dll)
     "_ftime", "_ftime32", "_ftime64",
     "stat", "fstat", "wstat", "_stat", "_stat32", "_stat32i64", "_stat64", "_stat64i32",
     "_wstat", "_wstat32", "_wstat32i64", "_wstat64", "_wstat64i32",
