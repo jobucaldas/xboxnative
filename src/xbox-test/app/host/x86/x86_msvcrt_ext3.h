@@ -4,7 +4,7 @@
 // register_msvcrt_ext3_routes(*this) goes inside Guest::register_all(), right after register_msvcrt_ext2_routes(*this),
 // so that it runs after the data table is cleared. A name that is already bound, as a route or as data, is left alone
 // and counted as skipped, so a second call adds nothing. msvcrt_ext3::register_routes() does the same work and returns
-// the added and skipped counts. The header includes x86_guest.h, x86_msvcrt_ext.h and x86_msvcrt_ext2.h; it shares the
+// the added and skipped counts. The header includes x86_guest.h and x86_msvcrt_ext2.h; it shares the
 // per-Guest State of x86_msvcrt_ext2.h (descriptor table, find handles, errno helpers, guard helper).
 //
 // Calling conventions:
@@ -61,18 +61,30 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 #include "x86_guest.h"
-#include "x86_msvcrt_ext.h"
 #include "x86_msvcrt_ext2.h"
 
 namespace x86 {
 namespace msvcrt_ext3 {
 
 namespace e2 = ::x86::msvcrt_ext2;
+
+// Local copy of the _CI* x87 unary helper so ext3 does not depend on ext1
+// (breaking the ext -> guest -> ext2 -> ext3 -> ext include cycle).
+inline uint32_t ci_unary(Cpu& c, double (*fn)(double)) {
+    if (c.fpu.is_empty(0)) {
+        c.fpu.push(static_cast<Wide>(std::numeric_limits<double>::quiet_NaN()));
+        return c.reg[EAX];
+    }
+    const double x = static_cast<double>(c.fpu.get(0));
+    c.fpu.set(0, static_cast<Wide>(fn(x)));
+    return c.reg[EAX];
+}
 
 constexpr const char* kDll = "msvcrt.dll";
 constexpr uint32_t kEilseq = 42u;
@@ -941,9 +953,9 @@ inline Report register_routes(Guest& g) {
     add("_CxxThrowException", Conv::Stdcall, 2, [](Cpu& c) -> uint32_t { return throw_route(c); });
 
     // x87 hyperbolic intrinsics (3)
-    route("_CIcosh", 0, [](Cpu& c) -> uint32_t { return msvcrt_ext::ci_unary(c, [](double v) { return std::cosh(v); }); });
-    route("_CIsinh", 0, [](Cpu& c) -> uint32_t { return msvcrt_ext::ci_unary(c, [](double v) { return std::sinh(v); }); });
-    route("_CItanh", 0, [](Cpu& c) -> uint32_t { return msvcrt_ext::ci_unary(c, [](double v) { return std::tanh(v); }); });
+    route("_CIcosh", 0, [](Cpu& c) -> uint32_t { return ci_unary(c, [](double v) { return std::cosh(v); }); });
+    route("_CIsinh", 0, [](Cpu& c) -> uint32_t { return ci_unary(c, [](double v) { return std::sinh(v); }); });
+    route("_CItanh", 0, [](Cpu& c) -> uint32_t { return ci_unary(c, [](double v) { return std::tanh(v); }); });
 
     // wide filesystem and spawning (20)
     route("_waccess", 2, [&g, st](Cpu& c) -> uint32_t { return waccess_route(g, *st, c); });
