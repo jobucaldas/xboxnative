@@ -20,7 +20,8 @@
 //  - The one device is "default": 48 kHz, 2 channels, 16-bit PCM. Zero channels or zero rate picks those values.
 //
 // Every slot is bound with its exact stdcall stack-dword count (this included), so a refused call keeps ESP balanced.
-// At most 16 engines and 256 voices per engine are alive at once. Past that, creation returns E_OUTOFMEMORY.
+// At most 16 engines are alive at once, 256 voices per engine, and 4096 voices in total. The total counts voices whose
+// engine was already released. Past a cap, creation returns E_OUTOFMEMORY.
 // Every XAudio2 failure zeroes the out pointer when it is writable. A class this file does not serve returns
 // REGDB_E_CLASSNOTREG and also zeroes its out pointer, as CoCreateInstance does on failure.
 #pragma once
@@ -156,7 +157,8 @@ inline std::atomic<unsigned>& live_voice_count() { static std::atomic<unsigned> 
 inline unsigned live_engines() { return live_engine_count().load(); }
 inline unsigned live_voices() { return live_voice_count().load(); }
 
-// Voices charged to one engine. Each voice holds the charge, so a released engine keeps counting its voices.
+// Voices charged to one engine. Each voice holds the charge, so a released engine keeps counting its voices until they
+// are destroyed. A new engine starts at zero, which is why make_voice also checks the total.
 struct Charge { unsigned voices = 0; };
 
 struct Engine {
@@ -224,7 +226,7 @@ inline uint32_t publish_voice(ComSpace& space, Cpu& cpu, uint32_t out, const cha
 
 inline uint32_t make_voice(Proxy& p, Cpu& c, uint32_t out, const VoiceSpec& spec) {
     Engine& engine = engine_of(p);
-    if (engine.charge->voices >= max_voices) return e_outofmemory;
+    if (engine.charge->voices >= max_voices || live_voices() >= max_engines * max_voices) return e_outofmemory;
     auto voice = std::make_unique<Voice>(engine.charge);
     voice->creation_flags = spec.flags;
     voice->channels = spec.channels;
@@ -463,11 +465,20 @@ inline void bind_iface(ComSpace& space, const char* iface, unsigned slots) {
     if (!space.ifaces.count(iface)) space.interface_(iface, slots);  // keeps an already built vtable on a second call
 }
 
+// Dispatch finds a proxy by its guest this pointer alone, so a slot of one interface can run on a proxy of another.
+// Every slot checks the proxy's interface first and refuses a mismatch before it reads p.host. Void slots also get
+// XAUDIO2_E_INVALID_CALL, which their callers ignore.
 struct Bind {
     ComSpace& space;
     const char* iface;
     unsigned next;
-    void operator()(unsigned argc, Marshaller fn) { space.method(iface, next++, argc, std::move(fn)); }
+    void operator()(unsigned argc, Marshaller fn) {
+        const char* name = iface;
+        space.method(iface, next++, argc, [name, fn](Proxy& p, Cpu& c) -> uint32_t {
+            if (std::strcmp(p.iface, name) != 0) return invalid_call;
+            return fn(p, c);
+        });
+    }
 };
 
 inline void bind_engine(ComSpace& space) {

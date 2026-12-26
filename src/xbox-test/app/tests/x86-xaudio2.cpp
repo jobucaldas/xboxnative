@@ -390,6 +390,32 @@ int main() {
     const uint32_t legacy = mem.r32(out_at);
     CHECK(legacy != 0 && mem.r32(legacy) == host.com.by_name("IXAudio2SourceVoice.pre24").vtable);
 
+    // Interface guard: dispatch finds a proxy by its this pointer alone. A slot called on a proxy of another interface is
+    // refused without touching the object, so no slot reads the wrong layout.
+    const unsigned engines_now = xa::live_engines(), voices_now = xa::live_voices();
+    bool refused_all = true;
+    auto refuse_all = [&](uint32_t obj, uint32_t other, const std::vector<unsigned>& argc) {
+        for (unsigned s = 0; s < argc.size(); ++s) {
+            std::vector<uint32_t> args(argc[s], 0u);
+            args[0] = other;
+            if (gcall(vslot(obj, s), args) != hr_call || !esp_ok) refused_all = false;
+        }
+    };
+    const std::vector<unsigned> source_layout = join(vec(voice_base_modern), vec(source_modern));
+    refuse_all(voice, eng, source_layout);                                  // SubmitSourceBuffer, DestroyVoice, ...
+    refuse_all(mastering, eng, vec(voice_base_modern));                     // DestroyVoice on a mastering voice
+    refuse_all(legacy, eng0, join(vec(voice_base_legacy), vec(source_legacy)));
+    refuse_all(voice, mastering, source_layout);                            // a voice of another kind
+    refuse_all(eng, voice, vec(engine_argc));                               // QueryInterface, CreateSourceVoice, Release
+    refuse_all(eng, mastering, vec(engine_argc));
+    CHECK(refused_all);
+    mem.w32(state_at, sentinel);
+    CHECK(vcall(voice, 25, {state_at}) == 0 && mem.r32(state_at + 8) == 256);  // no submit got through
+    CHECK(xa::live_engines() == engines_now && xa::live_voices() == voices_now);
+    CHECK(mem.r32(eng) == host.com.by_name("IXAudio2").vtable && mem.r32(voice) == host.com.by_name("IXAudio2SourceVoice").vtable);
+    mem.w32(out_at, sentinel);
+    CHECK(vcall(eng, 8, {out_at, format_at, 0, fbits(2.0f), 0, 0, 0}) == 0 && mem.r32(out_at) != sentinel);
+
     // 6. Voice cap: 256 voices per engine, and a destroyed voice frees its slot.
     const uint32_t eng3 = new_engine(7);
     std::vector<uint32_t> capped;
@@ -445,6 +471,21 @@ int main() {
     probe(eng0, 1, vec(voice_base_legacy), 16);
     probe(eng0, 2, vec(voice_base_legacy), 16);
     CHECK(loop_ok);
+
+    // Global voice cap: released engines leave their voices live, so the total is bounded by engines times voices.
+    const unsigned engines_pre_cap = xa::live_engines();
+    bool global_refused = false;
+    for (unsigned cycle = 0; cycle < 64 && !global_refused; ++cycle) {
+        const uint32_t e = new_engine(7);
+        for (unsigned i = 0; i < xa::max_voices && !global_refused; ++i) {
+            mem.w32(out_at, sentinel);
+            const uint32_t hr = vcall(e, 10, {out_at, 0, 0, 0, 0, 0});
+            if (hr != 0) global_refused = hr == hr_nomem && mem.r32(out_at) == 0;
+        }
+        CHECK(vcall(e, 2, {}) == 0 && esp_ok);  // the engine goes, its voices stay live
+    }
+    CHECK(global_refused && xa::live_voices() == xa::max_engines * xa::max_voices);
+    CHECK(xa::live_engines() == engines_pre_cap);
 
     // Teardown: the engines and voices still held are released by the space, with nothing left behind
     CHECK(xa::live_engines() > 0 && xa::live_voices() > 0);
