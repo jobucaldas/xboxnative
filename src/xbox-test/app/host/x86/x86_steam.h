@@ -6,10 +6,10 @@
 #include <string>
 
 namespace x86 {
-struct SteamClientRegistry { uint32_t account=0; std::string client; };
+struct SteamClientRegistry { uint32_t account=0; std::string client; uint32_t appid=0; };
 inline SteamClientRegistry& steam_client_registry_config() { static SteamClientRegistry config; return config; }
-inline void set_steam_client_registry(uint32_t account,const std::string& client) {
-    steam_client_registry_config()={account,client};
+inline void set_steam_client_registry(uint32_t account,const std::string& client,uint32_t appid=0) {
+    steam_client_registry_config()={account,client,appid};
 }
 // A staged steamclient.dll publishes HKCU\Software\Valve\Steam\ActiveProcess (pid,
 // SteamClientDll, ActiveUser), whether or not the exe carries a .bind section.
