@@ -110,6 +110,11 @@ inline constexpr uint8_t gdi_glyphs[95][8] = {
 struct GuestHeap {
     Memory& mem;
     uint32_t base, mapped_end = 0, top = 0;
+    // The arena never grows to `limit`, where the DLL relocation and VirtualAlloc arenas start, and maps at most
+    // `max_mapped` bytes in total, so a bogus request fails instead of exhausting host memory. Pages that something
+    // else already mapped (a DLL at its preferred base, say) are skipped, so the arena may be non-contiguous.
+    uint32_t limit = 0x38000000u;
+    uint64_t mapped_bytes = 0, max_mapped = 0x30000000ull;
     struct Block { uint32_t addr, size; bool free; };
     std::vector<Block> blocks;
     GuestHeap(Memory& m, uint32_t at) : mem(m), base(at) {}
@@ -119,6 +124,34 @@ struct GuestHeap {
         uint32_t want = ((end - a) + 0xffffu) & ~0xffffu;
         mem.map(a, want, PROT_R | PROT_W);
         mapped_end = a + want;
+        mapped_bytes += want;
+    }
+    // True when the mapped run can reach `end` as it is, or by mapping free pages up to `end`, within the caps.
+    bool room_to(uint64_t end) const {
+        if (end <= mapped_end) return true;
+        const uint32_t from = mapped_end ? mapped_end : base;
+        const uint64_t want = ((end - from) + 0xffffu) & ~uint64_t(0xffff);
+        return from + want <= limit && mapped_bytes + want <= max_mapped && mem.free_range(from, uint32_t(want));
+    }
+    // The pages after the mapped run are taken: continue in the next free 64 KiB aligned range that holds `n` bytes.
+    // The unused tail of the old run becomes a free block; blocks stay ordered by address.
+    void skip_to_free_range(uint32_t n) {
+        const uint64_t want = (uint64_t(n) + 0xffffu) & ~uint64_t(0xffff);
+        if (mapped_bytes + want > max_mapped) throw std::runtime_error("PE32 heap exhausted");
+        uint64_t cand = (uint64_t(mapped_end) + 0xffffu) & ~uint64_t(0xffff);
+        for (;;) {
+            if (cand + want > limit) throw std::runtime_error("PE32 heap exhausted");
+            uint64_t a = cand;
+            while (a < cand + want && !mem.mapped(uint32_t(a))) a += Memory::PAGE;
+            if (a >= cand + want) break;
+            cand = (a + 0x10000u) & ~uint64_t(0xffff);
+        }
+        if (top < mapped_end) {
+            const Block tail{top, mapped_end - top, true};
+            if (!blocks.empty() && blocks.back().free && blocks.back().addr + blocks.back().size == tail.addr) blocks.back().size += tail.size;
+            else blocks.push_back(tail);
+        }
+        top = mapped_end = uint32_t(cand);
     }
     uint32_t alloc(uint32_t n) {
         if (n > 0x7ffffff0u) throw std::runtime_error("PE32 heap allocation exceeds limit");
@@ -133,8 +166,9 @@ struct GuestHeap {
             } else blocks[i].free = false;
             return a;
         }
-        if (!top) top = base;
-        if (uint64_t(top) + n > 0x7ff00000ull) throw std::runtime_error("PE32 heap exhausted");
+        if (!top) top = mapped_end = base;
+        if (uint64_t(top) + n > limit) throw std::runtime_error("PE32 heap exhausted");
+        if (!room_to(uint64_t(top) + n)) skip_to_free_range(n);
         map_upto(top + n);
         uint32_t a = top;
         blocks.push_back(Block{a, n, false});
@@ -152,10 +186,11 @@ struct GuestHeap {
         for (size_t i = 0; i < blocks.size(); ++i) {
             if (blocks[i].addr != addr) continue;
             blocks[i].free = true;
-            for (size_t j = i + 1; j < blocks.size() && blocks[j].free; ++j) {  // coalesce forward
-                blocks[i].size += blocks[j].size; blocks.erase(blocks.begin() + long(j)); --j;
+            // Coalesce only blocks that touch: two free blocks either side of an unmapped gap stay separate
+            while (i + 1 < blocks.size() && blocks[i + 1].free && blocks[i].addr + blocks[i].size == blocks[i + 1].addr) {  // forward
+                blocks[i].size += blocks[i + 1].size; blocks.erase(blocks.begin() + long(i) + 1);
             }
-            if (i && blocks[i - 1].free) {  // coalesce backward
+            if (i && blocks[i - 1].free && blocks[i - 1].addr + blocks[i - 1].size == blocks[i].addr) {  // backward
                 blocks[i - 1].size += blocks[i].size; blocks.erase(blocks.begin() + long(i));
             }
             return;
@@ -172,6 +207,9 @@ struct GuestHeap {
         try { return realloc(addr, n); } catch (const std::exception&) { return 0; }
     }
 };
+
+// The one volume the guest sees: its serial number is the same in GetVolumeInformation and GetFileInformationByHandle
+constexpr uint32_t kGuestVolumeSerial = 0x12345678u;
 
 // ---- the guest process surface ----
 struct Guest {
@@ -393,7 +431,8 @@ struct Guest {
     // stack, below the 0x10000000 base mingw/MSVC give every DLL by default —
     // a DLL at its preferred base and later heap growth must never fight over
     // the same pages (mem.map throws on overlap; Bugbot 4559749442). The
-    // 128 MiB headroom is the heap's before it could reach the first DLL.
+    // 128 MiB headroom is the heap's before it reaches the first DLL; past
+    // it the arena skips whatever is mapped (see GuestHeap).
     Guest(Memory& m, Host& h, Registry& r) : mem(m), host(h), reg(r), heap(m, 0x08000000u) {}
     void register_all();
     // Module names are case-insensitive on Windows, and GetModuleHandleA
@@ -1524,11 +1563,82 @@ struct Guest {
     }
     // A path under the app root ("platforms\qwindows.dll", or that path made
     // absolute with the app root) keeps its sub-directory in the key
-    // ("platforms/qwindows.dll"); the host sees the same key. Empty = rejected.
+    // ("platforms/qwindows.dll"); the host sees the same key. An absolute path
+    // outside it keys by its validated full path ("c:/temp/mrt1.tmp/foo.dll"),
+    // unless its file name is one an app-local directory may never supply: that
+    // keeps the file-name key. Empty = rejected.
     std::string dll_key(const std::string& requested) const {
         DllPath path = classify_dll_path(requested, host.app_root);
         if (path.kind == DllPath::Rejected) return {};
-        return path.kind == DllPath::Nested ? path.key : module_key(requested);
+        if (path.kind == DllPath::Nested) return path.key;
+        if (path.kind == DllPath::External) {
+            const std::string key = external_dll_key(requested);
+            if (key.empty()) return {};
+            if (!is_app_local_dll_blocked(key.substr(key.rfind('/') + 1))) return key;
+        }
+        return module_key(requested);
+    }
+    // The bytes of an external DLL the guest file layer can read: the validated
+    // key of an absolute path under %TEMP%, %TMP% or %LOCALAPPDATA% (so a name
+    // without an extension reads its ".dll" file, as the key does). Every folder
+    // below the allowed root (trusted, not checked) down to the leaf must exist and carry no
+    // reparse point (a junction or symbolic link refuses the read), and the leaf
+    // must be a file, not a folder. The leaf is opened read-only with
+    // FILE_FLAG_OPEN_REPARSE_POINT, at most 64 MiB. Not detected: a hard link to a
+    // file elsewhere, which needs a file-index check this layer does not make.
+    // Empty when refused, absent, unreadable or out of range; the caller then
+    // falls back to the file-name lookup.
+    std::vector<uint8_t> read_external_dll(const std::string& requested) {
+        constexpr uint64_t max_bytes = uint64_t(64) << 20;
+        const std::string key = external_dll_key(requested);
+        if (key.empty() || !host.file_call) return {};
+        size_t root_len = 0;  // the shortest allowed root that holds the key: the checks below start under it
+        for (const char* var : {"TEMP", "TMP", "LOCALAPPDATA"}) {
+            const char* dir = std::getenv(var);
+            const std::string root = dir ? external_dir_key(dir) : std::string();
+            if (external_dll_under(key, root) && (root_len == 0 || root.size() < root_len)) root_len = root.size();
+        }
+        if (root_len == 0) return {};
+        std::string win = key;  // same length: only the separators change
+        for (auto& c : win) if (c == '/') c = '\\';
+        // FILE_ATTRIBUTE_REPARSE_POINT (0x400) refuses; a folder on the way is a folder (0x10), the leaf is not.
+        auto plain = [this](const std::string& path, bool folder) {
+            Host::FileCall attributes(Host::FileCall::Kind::AttributesA);
+            attributes.path_a = path;
+            if (!call_file(attributes)) return false;
+            const uint32_t bits = uint32_t(attributes.value);
+            if (bits & 0x400u) return false;
+            return ((bits & 0x10u) != 0) == folder;
+        };
+        for (size_t sep = win.find('\\', root_len + 1); sep != std::string::npos; sep = win.find('\\', sep + 1))
+            if (!plain(win.substr(0, sep), true)) return {};
+        if (!plain(win, false)) return {};
+        std::u16string path;
+        for (char c : win) path.push_back(char16_t((unsigned char)c));
+        Host::FileCall create(Host::FileCall::Kind::CreateW);
+        create.path_w = path;
+        create.args[0] = 0x80000000u;  // GENERIC_READ
+        create.args[1] = 0x1u;         // FILE_SHARE_READ
+        create.args[2] = 3u;           // OPEN_EXISTING
+        create.args[3] = 0x00200080u;  // FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT: a link is read as itself, never followed
+        if (!call_file(create)) return {};
+        std::vector<uint8_t> bytes;
+        Host::FileCall size_query(Host::FileCall::Kind::Size);
+        size_query.handle = create.value;
+        size_query.args[0] = 1;  // also return the high dword
+        if (call_file(size_query)) {
+            const uint64_t length = (uint64_t(size_query.args[1]) << 32) | size_query.value;
+            if (length > 0 && length <= max_bytes) {
+                Host::FileCall read_query(Host::FileCall::Kind::Read);
+                read_query.handle = create.value;
+                read_query.args[0] = uint32_t(length);
+                if (call_file(read_query) && read_query.data.size() == length) bytes = std::move(read_query.data);
+            }
+        }
+        Host::FileCall close_query(Host::FileCall::Kind::Close);
+        close_query.handle = create.value;
+        call_file(close_query);
+        return bytes;
     }
     // The loaded nested module a bare file name answers to: the earliest loaded
     // one whose file name is `name`, or dlls.end(). The loader hands a bare name
@@ -1545,6 +1655,8 @@ struct Guest {
     uint32_t module_by_name(const std::string& name, ThunkTable& table) {
         std::string n = dll_key(name);
         if (n.empty()) { set_last_error(126); return 0; }
+        // The running executable named by its full path answers its base outside the app root too, as load_guest_dll does.
+        if (image_base && n.find(':') != std::string::npos && n == external_dll_key(exe_path)) return image_base;
         auto it = modules.find(n);
         if (it != modules.end()) return it->second;
         auto d = dlls.find(n);
@@ -1589,6 +1701,15 @@ struct Guest {
         std::string lower = dll_key(requested);
         if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         if (host.route_trace) host.route_trace("LoadLibrary " + lower);
+        // The running executable named by its full path answers its base, as its file name does.
+        if (image_base && lower.find(':') != std::string::npos && lower == external_dll_key(exe_path)) return image_base;
+        // An external module (its key carries a drive) loads from its own file when the guest file layer reads it from
+        // an allowed folder; otherwise the name falls back to the file-name lookup below, as before.
+        std::vector<uint8_t> external;
+        if (lower.find(':') != std::string::npos && dlls.find(lower) == dlls.end()) {
+            external = read_external_dll(requested);
+            if (external.empty()) lower = module_key(requested);
+        }
         // The running executable is already mapped: answer its base, never map it a second time.
         if (image_base) { auto exe = modules.find(lower); if (exe != modules.end() && exe->second == image_base) return image_base; }
         auto it = dlls.find(lower);
@@ -1597,8 +1718,8 @@ struct Guest {
         if (it == dlls.end() && lower.find('/') == std::string::npos) it = nested_with_basename(lower);
         if (it != dlls.end()) { it->second.refs++; sync_ldr(); return it->second.image.base; }
         if (os_served(lower)) return os_module_handle(lower, table);
-        if (!dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
-        std::vector<uint8_t> bytes = dll_source(lower);
+        if (external.empty() && !dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
+        std::vector<uint8_t> bytes = external.empty() ? dll_source(lower) : std::move(external);
         if (bytes.empty()) { set_last_error(126); return 0; }
         const size_t first_new = dll_order.size();  // load_dll appends the dependencies it maps past this point
         try {
@@ -1632,7 +1753,7 @@ struct Guest {
             if (slash != std::string::npos) {  // a nested module also answers to its file name, as on Windows
                 modules.emplace(name.substr(slash + 1), mod_base);
                 if (!host.app_root.empty()) {
-                    std::string full = host.app_root + "\\" + name;
+                    std::string full = name.find(':') != std::string::npos ? name : host.app_root + "\\" + name;  // an external module is its own full path
                     std::replace(full.begin(), full.end(), '/', '\\');
                     module_paths[name] = full;
                 }
@@ -2065,6 +2186,7 @@ inline void register_msvcrt_ext3_routes(Guest& g);  // x86_msvcrt_ext3.h
 inline void register_wave8_routes(Guest& g);  // x86_wave8_routes.h
 inline void register_wave9_routes(Guest& g);  // x86_wave9_routes.h
 inline void register_ddraw_routes(Guest& g);  // x86_ddraw.h
+inline void register_wave10_routes(Guest& g);  // x86_wave10_routes.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -3244,9 +3366,30 @@ inline void Guest::register_all() {
     // on Windows when no message is found.
     reg.add("kernel32.dll", "FormatMessageA", Conv::Stdcall, 7, [this](Cpu&) -> uint32_t { set_last_error(15100); return 0; });
     reg.add("kernel32.dll", "FormatMessageW", Conv::Stdcall, 7, [this](Cpu&) -> uint32_t { set_last_error(15100); return 0; });
-    // File info / module enumeration used by C++ runtimes' diagnostics paths:
+    // BY_HANDLE_FILE_INFORMATION (52 bytes): the host answers size and times for a file handle; the attributes, volume
+    // serial and file index are fixed, stable values (the file index is the guest handle, so it is per open, not per file).
+    // A console handle is ERROR_INVALID_FUNCTION and an unknown one ERROR_INVALID_HANDLE, as for GetFileInformationByHandleEx.
+    reg.add("kernel32.dll", "GetFileInformationByHandle", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
+        const uint32_t h = c.arg(0), out = c.arg(1);
+        auto file = file_handles.find(h);
+        if (file == file_handles.end()) { set_last_error(h == Host::H_STDIN || h == Host::H_STDOUT || h == Host::H_STDERR ? 1u : 6u); return 0; }
+        if (!out || !mem.range_accessible(out, 52, PROT_W)) { set_last_error(998); return 0; }  // ERROR_NOACCESS
+        Host::FileCall q{Host::FileCall::Kind::Size}; q.handle = file->second; q.args[0] = 1;
+        if (!call_file(q)) { set_last_error(q.error ? q.error : 120); return 0; }
+        uint8_t info[52] = {};
+        const uint32_t attributes = 0x80u, links = 1u, high = q.args[1], low = uint32_t(q.value);  // FILE_ATTRIBUTE_NORMAL
+        std::memcpy(info, &attributes, 4);
+        Host::FileCall t{Host::FileCall::Kind::Time}; t.handle = file->second; t.args[0] = t.args[1] = t.args[2] = 1;
+        if (call_file(t) && t.data.size() >= 24) std::memcpy(info + 4, t.data.data(), 24);  // creation, access, write; zero when unknown
+        std::memcpy(info + 28, &kGuestVolumeSerial, 4);
+        std::memcpy(info + 32, &high, 4); std::memcpy(info + 36, &low, 4);
+        std::memcpy(info + 40, &links, 4);
+        std::memcpy(info + 48, &h, 4);  // nFileIndexHigh stays 0
+        mem.write_bytes(out, info, 52);
+        set_last_error(0);
+        return 1; });
+    // Module enumeration used by C++ runtimes' diagnostics paths:
     // answer "not available" the way the API does on a real failure.
-    reg.add("kernel32.dll", "GetFileInformationByHandle", Conv::Stdcall, 2, [this](Cpu&) -> uint32_t { set_last_error(6); return 0; });
     reg.add("kernel32.dll", "K32EnumProcessModules", Conv::Stdcall, 4, [this](Cpu&) -> uint32_t { set_last_error(6); return 0; });
     reg.add("kernel32.dll", "GetLogicalProcessorInformationEx", Conv::Stdcall, 3, [this](Cpu&) -> uint32_t { set_last_error(122); return 0; });
     // Documented: a found module gains a reference like LoadLibrary unless UNCHANGED_REFCOUNT (0x2); PIN (0x1) keeps it loaded.
@@ -5518,7 +5661,7 @@ inline void Guest::register_all() {
         if (total) { auto z = std::vector<uint8_t>(size_t(total), 0); mem.write_bytes(p, z.data(), uint32_t(total)); }
         return p; });
     reg.add("msvcrt.dll", "free", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
-    reg.add("msvcrt.dll", "realloc", Conv::Cdecl, 2, [this](Cpu& c) -> uint32_t { return heap.realloc(c.arg(0), c.arg(1)); });
+    reg.add("msvcrt.dll", "realloc", Conv::Cdecl, 2, [this](Cpu& c) -> uint32_t { return heap.try_realloc(c.arg(0), c.arg(1)); });
     reg.add("msvcrt.dll", "_malloc", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t { return heap.alloc(c.arg(0)); });
     reg.add("msvcrt.dll", "_free", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t { heap.release(c.arg(0)); return 0; });
     // rotate intrinsics the MSVC CRT exports (games call them via _lrotl)
@@ -6217,6 +6360,7 @@ inline void Guest::register_all() {
     register_msvcrt_ext3_routes(*this);
     register_wave8_routes(*this);
     register_wave9_routes(*this);
+    register_wave10_routes(*this);
     register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
 }
 
@@ -6236,6 +6380,7 @@ inline void Guest::register_all() {
 #include "x86_wave6_media_routes.h"
 #include "x86_wave8_routes.h"
 #include "x86_wave9_routes.h"
+#include "x86_wave10_routes.h"
 #include "x86_ddraw.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"

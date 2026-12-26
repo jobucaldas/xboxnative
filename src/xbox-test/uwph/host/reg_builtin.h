@@ -19,16 +19,17 @@
 namespace regb {
 struct Value { std::wstring name; DWORD type=REG_NONE; std::vector<BYTE> data; };
 struct Key { std::wstring path; std::map<std::wstring,Value> values; };  // values keyed by lowercase name
-static std::mutex lock;
-static std::wstring file;     // legacy registry.json (one-time import source)
-static std::wstring dbfile;   // registry.sqlite
-static sqlite3* db=nullptr;
-static bool db_ok=false;      // false: persistent mutations fail with ERROR_WRITE_FAULT
-static std::map<std::wstring,Key> keys;          // lowercase full path "hkcu\software\..." -> key
-static std::map<uintptr_t,std::wstring> handles;  // fake handle -> lowercase full path
-static uintptr_t next_handle=0x5ED00004;
-static bool loaded=false;
-static void (*logger)(const char*)=nullptr;
+// inline (C++17): every translation unit that includes this header shares one state, one SQLite connection and one cache.
+inline std::mutex lock;
+inline std::wstring file;     // legacy registry.json (one-time import source)
+inline std::wstring dbfile;   // registry.sqlite
+inline sqlite3* db=nullptr;
+inline bool db_ok=false;      // false: persistent mutations fail with ERROR_WRITE_FAULT
+inline std::map<std::wstring,Key> keys;          // lowercase full path "hkcu\software\..." -> key
+inline std::map<uintptr_t,std::wstring> handles;  // fake handle -> lowercase full path
+inline uintptr_t next_handle=0x5ED00004;
+inline bool loaded=false;
+inline void (*logger)(const char*)=nullptr;
 static void note(const char* m) { if(logger) logger(m); }
 
 static std::wstring lower(std::wstring s) { for(auto& c:s) c=(wchar_t)towlower(c); return s; }
@@ -200,11 +201,11 @@ static bool parse_json_file() {
     return true;
 }
 static void open_db() {
-    if(db) { sqlite3_close(db); db=nullptr; } db_ok=false;
+    if(db) { sqlite3_close_v2(db); db=nullptr; } db_ok=false;
     std::string path=utf8(dbfile);
     for(int attempt=0;attempt<2;attempt++) {   // attempt 0: normal WAL (shared wal-index); attempt 1: WAL with EXCLUSIVE locking (wal-index in heap, no shm mapping)
         if(sqlite3_open_v2(path.c_str(),&db,SQLITE_OPEN_READWRITE|SQLITE_OPEN_CREATE|SQLITE_OPEN_NOMUTEX,nullptr)!=SQLITE_OK) {
-            char m[300]; snprintf(m,sizeof m,"REGB sqlite open failed: %s",db?sqlite3_errmsg(db):"no handle"); note(m); sqlite3_close(db); db=nullptr; return; }
+            char m[300]; snprintf(m,sizeof m,"REGB sqlite open failed: %s",db?sqlite3_errmsg(db):"no handle"); note(m); sqlite3_close_v2(db); db=nullptr; return; }
         sqlite3_busy_timeout(db,2000);
         if(attempt==1) sql("PRAGMA locking_mode=EXCLUSIVE");
         std::string jm=pragma_text("PRAGMA journal_mode=WAL");
@@ -215,7 +216,7 @@ static void open_db() {
             return;
         }
         char m[200]; snprintf(m,sizeof m,"REGB sqlite WAL setup failed (journal_mode=%s, attempt %d)%s",jm.c_str(),attempt,attempt?"":"; retrying with exclusive locking"); note(m);
-        sqlite3_close(db); db=nullptr;
+        sqlite3_close_v2(db); db=nullptr;
     }
     note("REGB sqlite UNAVAILABLE: persistent registry writes will fail");
 }
@@ -258,7 +259,7 @@ static void load_file() { loaded=true; keys.clear(); open_db(); if(db_ok) { impo
 // Call before any guest runs. dir = LocalState folder.
 static void init(const std::wstring& dir, void (*log)(const char*)) {
     std::lock_guard<std::mutex> g(lock); file=dir+L"\\registry.json"; dbfile=dir+L"\\registry.sqlite"; logger=log; loaded=false; handles.clear();
-    if(db) { sqlite3_close(db); db=nullptr; } db_ok=false;   // a re-init (tests) reopens and reloads from disk
+    if(db) { sqlite3_close_v2(db); db=nullptr; } db_ok=false;   // a re-init (tests) reopens and reloads from disk
 }
 static void ensure() { if(!loaded) load_file(); }
 

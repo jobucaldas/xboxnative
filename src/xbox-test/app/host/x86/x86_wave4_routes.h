@@ -620,11 +620,7 @@ inline uint32_t malloc_realloc(Guest& g, Cpu& c) {
         return 0u;
     }
     if (size > kMaxAllocBytes) return 0u;
-    try {
-        return g.heap.realloc(old, size);
-    } catch (const std::exception&) {
-        return 0u;
-    }
+    return g.heap.try_realloc(old, size);
 }
 
 inline uint32_t malloc_free(Guest& g, Cpu& c) {

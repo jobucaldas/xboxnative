@@ -699,6 +699,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-perf-guards.sh
       - name: "x86 VirtualAlloc granularity, release, decommit and re-reserve"
         run: bash src/xbox-test/app/tests/x86-virtual-alloc.sh
+      - name: "x86 file information, volume information, PEB process parameters and non-contiguous heap (ASan and UBSan)"
+        run: bash src/xbox-test/app/tests/x86-fileinfo-peb-heap.sh
       - name: "x86 file-backed CreateFileMapping and MapViewOfFile"
         run: bash src/xbox-test/app/tests/x86-file-mapping.sh
       - name: "x86 Win32 wave 6 route contracts"
@@ -715,4 +717,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wave9-routes.sh
       - name: "x86 DirectDraw COM query shim (ASan and UBSan)"
         run: bash src/xbox-test/app/tests/x86-ddraw.sh
+      - name: "x86 Win32 wave 10 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave10-routes.sh
+      - name: "uwph shared regb state guard"
+        run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

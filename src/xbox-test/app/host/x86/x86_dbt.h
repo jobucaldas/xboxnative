@@ -630,17 +630,64 @@ inline void runtime_emit_div32(Emitter& out, uint8_t rm, bool memory, uint32_t g
     out.rex(0, 0, rm); out.b(0xf7); out.modrm(memory ? 0 : 3, 6, rm);  // div r/m32
     out.b(0x9d);
 }
-// MUL r/m32 (EDX:EAX = EAX * source) sets only CF and OF in the interpreter, which leaves SF, ZF, AF and PF alone, while
-// the host leaves those four undefined. The incoming flags are kept in R13 minus CF/OF and the host CF/OF are merged in
-// after the multiply. rm is the host register holding the source, or R11 when the operand is memory already resolved
-// into R11. R11 and R13 are scratch, and R11 is only overwritten once the multiply has consumed it.
-inline void runtime_emit_mul32(Emitter& out, uint8_t rm, bool memory) {
+// MUL/IMUL r/m (the one-operand forms: F7 /4 /5 on EDX:EAX, F6 /4 /5 on AX) set only CF and OF in the interpreter, which
+// leaves SF, ZF, AF and PF alone, while the host leaves those four undefined. The incoming flags are kept in R13 minus
+// CF/OF and the host CF/OF are merged in after the multiply. rm is the host register holding the source, or R11 when the
+// operand is memory already resolved into R11; it must not be R13. legacy encodes rm as the host's own AH, CH or DH, which
+// cannot take a REX prefix. R11 and R13 are scratch, and R11 is only overwritten once the multiply has consumed it.
+inline void runtime_emit_mul(Emitter& out, uint8_t op, uint8_t group, uint8_t rm, bool memory, bool legacy = false) {
     out.b(0x9C); out.b(0x41); out.b(0x5D);                                                      // pushfq; pop r13
     out.b(0x41); out.b(0x81); out.b(0xE5); out.d(~uint32_t(0x801u));                           // and r13d, ~(CF|OF)
-    out.rex(0, 0, rm); out.b(0xF7); out.modrm(memory ? 0 : 3, 4, rm);                          // mul r/m32
+    if (!legacy) { if (op == 0xF6 && !memory && rm == 6) out.b(0x40); out.rex(0, 0, rm); }      // guest BL is host SIL, not DH
+    out.b(op); out.modrm(memory ? 0 : 3, group, rm);                                           // mul/imul r/m
     out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(0x801u); // pushfq; pop r11; and r11d, CF|OF
     out.b(0x45); out.b(0x09); out.b(0xDD);                                                      // or r13d, r11d
     out.b(0x41); out.b(0x55); out.b(0x9D);                                                      // push r13; popfq
+}
+// Guest byte registers: AL..BL (0..3) are the low byte of host RAX, RCX, RDX and RSI, AH..BH (4..7) bits 8..15 of the same
+// four. The host AH, CH and DH are exactly guest AH, CH and DH but cannot be named in an instruction that has a REX prefix,
+// and RSI has no high byte at all. An instruction whose operands are all AL, CL, DL, AH, CH, DH (and immediates) is encoded
+// as is with no REX; any other one moves each high byte through R13 or R14 with the flag-free helpers below.
+inline uint8_t runtime_byte_parent(unsigned field) { return runtime_reg(field & 3); }
+inline bool runtime_byte_native(unsigned field) { return field != 3 && field != 7; }
+// Low byte of dst (R13 or R14) = guest high byte of the host register parent. push, movzx and lea leave every flag alone.
+inline void runtime_extract_high(Emitter& out, uint8_t parent, uint8_t dst) {
+    out.rex(0, 0, parent); out.b(uint8_t(0x50 + (parent & 7)));                                  // push parent
+    out.rex(dst, 0, 0); out.b(0x0F); out.b(0xB6); out.modrm(1, dst, 4); out.b(0x24); out.b(1);  // movzx dst32, byte [rsp+1]
+    out.b(0x48); out.b(0x8D); out.b(0x64); out.b(0x24); out.b(8);                                // lea rsp, [rsp+8]
+}
+// Guest high byte of the host register parent = low byte of src, which needs a REX-encodable low byte (AL, CL, DL, SIL,
+// R13B, R14B). The rest of parent and every flag stay as they are.
+inline void runtime_insert_high(Emitter& out, uint8_t parent, uint8_t src) {
+    out.rex(0, 0, parent); out.b(uint8_t(0x50 + (parent & 7)));                                  // push parent
+    out.b(uint8_t(0x40 | ((src >> 3) << 2))); out.b(0x88); out.modrm(1, src, 4); out.b(0x24); out.b(1);  // mov [rsp+1], src8
+    out.rex(0, 0, parent); out.b(uint8_t(0x58 + (parent & 7)));                                  // pop parent
+}
+// Guest high byte of the host register parent: the opcode (C6 /0 or 0F 9x) with an imm8 operand, or none, applied to
+// [rsp+1] while parent sits on the stack, so BH needs no host high-byte register. Flags are read by SETcc and untouched by C6.
+inline void runtime_high_in_memory(Emitter& out, uint8_t parent, const uint8_t* opcode, size_t length, bool imm, uint8_t value) {
+    out.rex(0, 0, parent); out.b(uint8_t(0x50 + (parent & 7)));                                  // push parent
+    for (size_t i = 0; i != length; ++i) out.b(opcode[i]);
+    out.modrm(1, 0, 4); out.b(0x24); out.b(1); if (imm) out.b(value);                           // [rsp+1]
+    out.rex(0, 0, parent); out.b(uint8_t(0x58 + (parent & 7)));                                  // pop parent
+}
+// SHLD/SHRD r/m32, r32, CL. The interpreter masks the count to five bits and changes neither the destination nor a flag for
+// a zero count. Otherwise CF, SF, ZF and PF are the host's, AF is cleared, and OF is the sign change of the destination for
+// every count, where the host defines it for a count of one only. rm is the host register of the destination, or R11 when it
+// is memory already resolved into R11, and it is never ECX (the fix-up reads CL back). R13 is scratch.
+inline void runtime_emit_shld32(Emitter& out, bool right, uint8_t rm, bool memory, uint8_t src) {
+    out.rex(13, 0, rm); out.b(0x8B); out.modrm(memory ? 0 : 3, 13, rm);                         // mov r13d, dst (old value)
+    out.rex(src, 0, rm); out.b(0x0F); out.b(right ? 0xAD : 0xA5); out.modrm(memory ? 0 : 3, src, rm);  // shrd/shld dst, src, cl
+    out.b(0x9C);                                                                                // pushfq
+    out.b(0xF6); out.b(0xC1); out.b(0x1F);                                                      // test cl, 31
+    const size_t zero_count = runtime_jcc(out, 0x84);                                           // jz: the host left the flags alone
+    out.rex(13, 0, rm); out.b(0x33); out.modrm(memory ? 0 : 3, 13, rm);                         // xor r13d, dst (old ^ new)
+    out.b(0x41); out.b(0xC1); out.b(0xED); out.b(31);                                           // shr r13d, 31
+    out.b(0x41); out.b(0xC1); out.b(0xE5); out.b(11);                                           // shl r13d, 11: OF
+    out.b(0x81); out.b(0x24); out.b(0x24); out.d(~uint32_t(0x810u));                            // and dword [rsp], ~(OF|AF)
+    out.b(0x44); out.b(0x09); out.b(0x2C); out.b(0x24);                                         // or dword [rsp], r13d
+    out.patch32(zero_count, int32_t(out.bytes.size() - (zero_count + 4)));
+    out.b(0x9D);                                                                                // popfq
 }
 // CALL r/m32 has stored its return address at the host address in R11 and holds the branch target in R13. A store into a
 // PROT_X page advances that page's generation like the interpreter's write, so translated code there is retired. The
@@ -756,9 +803,9 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
             op2 == 0x76 || op2 == 0x7f || op2 == 0xdb || op2 == 0xeb || op2 == 0xf4 ||
             op2 == 0xfa || op2 == 0xfe || op2 == 0x62 || op2 == 0x58 || op2 == 0x59 ||
             op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 || op2 == 0xc6 ||
-            (op2 == 0x7e && prefix == 0x66) || (op2 == 0xd6 && prefix == 0x66);
-        // F3 0F 7F is MOVDQU m128, xmm; the other scalar prefixes keep to their arithmetic and move forms.
-        if (!valid || (scalar && op2 != 0x10 && op2 != 0x11 && op2 != 0x58 && op2 != 0x59 && !(prefix == 0xf3 && op2 == 0x7f)))
+            (op2 == 0x7e && (prefix == 0x66 || prefix == 0xf3)) || (op2 == 0xd6 && prefix == 0x66);
+        // F3 0F 7F is MOVDQU m128, xmm and F3 0F 7E is MOVQ xmm, xmm/m64; the other scalar prefixes keep to their arithmetic and move forms.
+        if (!valid || (scalar && op2 != 0x10 && op2 != 0x11 && op2 != 0x58 && op2 != 0x59 && !(prefix == 0xf3 && (op2 == 0x7f || op2 == 0x7e))))
             throw std::runtime_error("unsupported DBT SSE opcode");
         uint8_t m = runtime_u8(b, p);
         // 66 0F D6 is MOVQ m64, xmm: the interpreter has no register form, so that one stays with it.
@@ -767,7 +814,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
             RuntimeAddress a = runtime_address(b, p, m); memory_operand = true;
             if (runtime_fixed_absolute(a)) { memory_ea = a.displacement; absolute_memory = true; }
             memory_write = op2 == 0x7f || op2 == 0x11 || op2 == 0xd6 || (op2 == 0x7e && prefix == 0x66);
-            memory_size = op2 == 0x7e ? 4 : op2 == 0xd6 ? 8 : op2 == 0x7f ? 16 : prefix == 0xf2 ? 8 : prefix == 0xf3 ? 4 : 16;
+            memory_size = op2 == 0x7e ? (prefix == 0xf3 ? 8 : 4) : op2 == 0xd6 ? 8 : op2 == 0x7f ? 16 : prefix == 0xf2 ? 8 : prefix == 0xf3 ? 4 : 16;
         }
         if ((op2 == 0x70 || op2 == 0x72 || op2 == 0x73) && (m >> 6) != 3)
             throw std::runtime_error("unsupported DBT SSE memory form");
@@ -778,7 +825,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
     if (op >= 0x50 && op <= 0x5F) return p - start;
     if (op == 0x90 || op == 0x99) return p - start;  // NOP, CDQ (the 66-prefixed CWD never gets here)
     if (op <= 0x3D && (op & 7) == 5) { runtime_u32(b, p); return p - start; } // ADD..CMP eAX, imm32
-    if (op == 0x2C || op == 0x3C || op == 0xA8) { runtime_u8(b, p); return p - start; } // SUB/CMP/TEST AL, imm8
+    if ((op <= 0x3C && (op & 7) == 4) || op == 0xA8) { runtime_u8(b, p); return p - start; } // ADD..CMP/TEST AL, imm8
     if (op == 0xA1 || op == 0xA3) { // MOV eAX, moffs32 / MOV moffs32, eAX
         memory_ea = runtime_u32(b, p); memory_operand = true; absolute_memory = true; memory_size = 4;
         memory_write = op == 0xA3; return p - start;
@@ -822,10 +869,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         return p - start;
     }
     if (op >= 0xB8 && op <= 0xBF) { runtime_u32(b, p); return p - start; }
-    if (op >= 0xB0 && op <= 0xB7) { // MOV r8, imm8: AH..BH go to the interpreter
-        if ((op & 7) >= 4) throw std::runtime_error("high-byte register needs the interpreter");
-        runtime_u8(b, p); return p - start;
-    }
+    if (op >= 0xB0 && op <= 0xB7) { runtime_u8(b, p); return p - start; }  // MOV r8, imm8, AH..BH included
     if (op == 0x0F) {
         uint8_t op2 = runtime_u8(b, p);
         if (op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
@@ -868,10 +912,9 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
             }
             return p - start;
         }
-        if (op2 >= 0x90 && op2 <= 0x9F) {  // SETcc r/m8: /0 only, and AH..BH stay with the interpreter
+        if (op2 >= 0x90 && op2 <= 0x9F) {  // SETcc r/m8: /0 only
             uint8_t m = runtime_u8(b, p);
             if (((m >> 3) & 7) != 0) throw std::runtime_error("unsupported setcc form");
-            if ((m >> 6) == 3 && (m & 7) >= 4) throw std::runtime_error("high-byte register needs the interpreter");
             if ((m >> 6) != 3) {
                 RuntimeAddress a = runtime_address(b, p, m); memory_operand = true;
                 if (runtime_fixed_absolute(a)) { memory_ea = a.displacement; absolute_memory = true; }
@@ -883,6 +926,14 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
             uint8_t m = runtime_u8(b, p);
             if (((m >> 3) & 7) != 0) throw std::runtime_error("unsupported multi-byte nop group");
             if ((m >> 6) != 3) runtime_address(b, p, m);
+            return p - start;
+        }
+        if (op2 == 0xA5 || op2 == 0xAD) {  // SHLD/SHRD r/m32, r32, CL
+            uint8_t m = runtime_u8(b, p);
+            // A register destination of ECX would change the count the flag fix-up reads back, so that form stays with the interpreter.
+            if ((m >> 6) == 3 && (m & 7) == 1) throw std::runtime_error("shld/shrd with an ECX destination needs the interpreter");
+            // Read and written: never a fixed absolute, so PROT_R and PROT_W are checked at run time.
+            if ((m >> 6) != 3) { runtime_address(b, p, m); memory_operand = true; memory_write = true; memory_size = 4; }
             return p - start;
         }
         if (op2 >= 0xC8 && op2 <= 0xCF) return p - start;  // BSWAP r32
@@ -900,8 +951,6 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         op == 0xFE || op == 0xFF;
     if (modrm_op) {
         uint8_t m = runtime_u8(b, p); unsigned group = (m >> 3) & 7;
-        if ((op == 0x88 || op == 0x8A || op == 0x84 || op == 0x38 || op == 0x3A || op == 0x32 || op == 0x1A || op == 0x86 || op == 0x2A || op == 0x0A || op == 0x02) && (group >= 4 || ((m >> 6) == 3 && (m & 7) >= 4)))
-            throw std::runtime_error("high-byte register needs the interpreter");
         if ((op == 0xC7 || op == 0xC6) && group != 0) throw std::runtime_error("unsupported mov immediate group");
         bool unary = op == 0xF6 || op == 0xF7 || op == 0xFE || op == 0xFF;
         if ((m >> 6) != 3) {
@@ -918,11 +967,10 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         }
         if (op == 0x81 || (op == 0xF7 && group == 0) || (op == 0xC7 && group == 0)) runtime_u32(b, p);
         else if (op == 0x80 || op == 0x83 || op == 0xC6 || (op == 0xF6 && group == 0)) runtime_u8(b, p);
-        if (unary && group > 3 && !(op == 0xFF && (group == 4 || group == 6)) && !(op == 0xF7 && (group == 4 || group == 6))) throw std::runtime_error("unsupported unary DBT group");
+        if (unary && group > 3 && !(op == 0xFF && (group == 4 || group == 6)) && !(op == 0xF7 && (group == 4 || group == 5 || group == 6)) &&
+            !(op == 0xF6 && (group == 4 || group == 5))) throw std::runtime_error("unsupported unary DBT group");
         if (op == 0xFF && group == 3) throw std::runtime_error("far call needs the interpreter");
         if (op == 0xFE && group > 1) throw std::runtime_error("unsupported byte unary DBT group");
-        if ((op == 0x80 || op == 0xF6 || op == 0xFE || op == 0xC6) && (m >> 6) == 3 && (m & 7) >= 4)
-            throw std::runtime_error("high-byte register needs the interpreter");
         return p - start;
     }
     if (op == 0x69 || op == 0x6B) {  // IMUL r32, r/m32, imm32 or imm8
@@ -1050,6 +1098,24 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         auto emit_address = [&](const RuntimeAddress& a, bool segment) {
             if (segment) runtime_emit_fs_ea(out, a, state_slot); else runtime_emit_ea(out, a);
         };
+        // A byte instruction with a ModRM reg and r/m operand (88, 8A, 86, 84, 38, 3A, 32, 1A, 2A, 0A, 02). Guest AL..BL are
+        // used in place, and AH..BH are staged through R13 (reg field) and R14 (r/m field, only when both are high bytes, so
+        // never next to a memory operand whose check left R14 holding the page protection). A memory operand has been
+        // resolved into R11 and checked. Staging moves no flag and no register until the instruction itself runs, so a fault or
+        // fallback leaves the guest state untouched; the *_in flags say an operand is read, the *_out flags that it is written.
+        auto emit_byte_modrm = [&](uint8_t byte_op, uint8_t m, bool memory, bool reg_in, bool reg_out, bool rm_in, bool rm_out) {
+            const unsigned rf = (m >> 3) & 7, mf = m & 7;
+            if (!memory && runtime_byte_native(rf) && runtime_byte_native(mf) && (rf >= 4 || mf >= 4)) {
+                out.b(byte_op); out.modrm(3, uint8_t(rf), uint8_t(mf)); return;  // only AL, CL, DL, AH, CH, DH: the host encodes it as is
+            }
+            const uint8_t reg = rf < 4 ? runtime_reg(rf) : uint8_t(13);
+            const uint8_t rm = memory ? uint8_t(11) : mf < 4 ? runtime_reg(mf) : uint8_t(rf >= 4 ? 14 : 13);
+            if (rf >= 4 && reg_in) runtime_extract_high(out, runtime_byte_parent(rf), reg);
+            if (!memory && mf >= 4 && rm_in) runtime_extract_high(out, runtime_byte_parent(mf), rm);
+            out.b(uint8_t(0x40 | ((reg >> 3) << 2) | (rm >> 3))); out.b(byte_op); out.modrm(memory ? 0 : 3, reg, rm);  // REX always: host SIL, not DH
+            if (rf >= 4 && reg_out) runtime_insert_high(out, runtime_byte_parent(rf), reg);
+            if (!memory && mf >= 4 && rm_out) runtime_insert_high(out, runtime_byte_parent(mf), rm);
+        };
         // PUSH m32 at a computed or FS: address. The source is read and the stack slot checked before ESP moves, so a
         // fault or fallback leaves ESP alone; the store to the stack leaves the block when it lands on translated code.
         auto emit_push_memory = [&](const RuntimeAddress& a, bool segment) {
@@ -1121,11 +1187,10 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 throw std::runtime_error("unsupported DBT prefix");
             uint8_t op2 = runtime_u8(guest, p), m = runtime_u8(guest, p);
             bool memory = (m >> 6) != 3; RuntimeAddress a;
-            const uint8_t memory_size = op2 == 0x7e ? 4 : op2 == 0xd6 ? 8 : op2 == 0x7f ? 16 : prefix == 0xf2 ? 8 : prefix == 0xf3 ? 4 : 16;
-            const bool memory_write = op2 == 0x7f || op2 == 0x11 || op2 == 0x7e || op2 == 0xd6;
+            const uint8_t memory_size = op2 == 0x7e ? (prefix == 0xf3 ? 8 : 4) : op2 == 0xd6 ? 8 : op2 == 0x7f ? 16 : prefix == 0xf2 ? 8 : prefix == 0xf3 ? 4 : 16;
+            const bool memory_write = op2 == 0x7f || op2 == 0x11 || (op2 == 0x7e && prefix == 0x66) || op2 == 0xd6;
             uint8_t dst = uint8_t((m >> 3) & 7), src = uint8_t(m & 7);
-            if (op2 == 0x7e) {
-                if (prefix != 0x66) throw std::runtime_error("unsupported DBT movq form");
+            if (op2 == 0x7e && prefix == 0x66) {  // MOVD r/m32, xmm; F3 0F 7E (MOVQ xmm, xmm/m64) is a plain load below
                 if (memory) {
                     a = runtime_address(guest, p, m); runtime_emit_ea(out, a);
                     check_memory(!runtime_fixed_absolute(a), true, memory_size); mark_memory(true, memory_size);
@@ -1231,9 +1296,14 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             out.rex(13, 0, 11); out.b(0x89); out.modrm(0, 13, 3); runtime_mov_imm(out, 11, return_eip + uint32_t(rel));
             branch_terminated = true; break;
         } else if (op >= 0xB0 && op <= 0xB7) {
-            // MOV r8, imm8 on AL..BL; REX always, so host RSI is SIL rather than DH.
-            const uint8_t reg = runtime_reg(op & 7);
-            out.b(uint8_t(0x40 | (reg >> 3))); out.b(uint8_t(0xB0 + (reg & 7))); out.b(runtime_u8(guest, p));
+            // MOV r8, imm8. AL..BL: REX always, so host RSI is SIL rather than DH. AH, CH, DH are the host's own; BH is stored
+            // into RSI's second byte on the stack. No flag changes.
+            if ((op & 7) == 7) { static const uint8_t mov_imm8[] = {0xC6}; runtime_high_in_memory(out, runtime_byte_parent(7), mov_imm8, 1, true, runtime_u8(guest, p)); }
+            else if ((op & 7) >= 4) { out.b(op); out.b(runtime_u8(guest, p)); }
+            else {
+                const uint8_t reg = runtime_reg(op & 7);
+                out.b(uint8_t(0x40 | (reg >> 3))); out.b(uint8_t(0xB0 + (reg & 7))); out.b(runtime_u8(guest, p));
+            }
         } else if (op >= 0xB8 && op <= 0xBF) runtime_mov_imm(out, runtime_reg(op - 0xB8), runtime_u32(guest, p));
         else if (op == 0x0F && p < guest.size() && (guest[p] & 0xF0) == 0x80) {
             uint8_t cc = runtime_u8(guest, p);
@@ -1257,15 +1327,20 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             }
             out.rex(dst, 0, src); out.b(0x0F); out.b(uint8_t(0x40 | (op2 & 0x0F))); out.modrm(memory ? 0 : 3, dst, memory ? 3 : src);
         } else if (op == 0x0F && p < guest.size() && (guest[p] & 0xF0) == 0x90) {
-            // SETcc r/m8 (/0) leaves the flags alone. Guest BL is host RSI, so a register BL gets REX (SIL, not DH).
+            // SETcc r/m8 (/0) leaves the flags alone. Guest BL is host RSI, so a register BL gets REX (SIL, not DH). AH, CH and
+            // DH are the host's own, and BH is set in RSI's second byte on the stack.
             uint8_t op2 = runtime_u8(guest, p), m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
             uint8_t rm = memory ? 11 : runtime_reg(m & 7);
             if (memory) {
                 runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), true, 1); mark_memory(true, 1);
             }
+            if (!memory && (m & 7) == 7) { const uint8_t setcc[] = {0x0F, uint8_t(0x90 | (op2 & 0x0F))}; runtime_high_in_memory(out, runtime_byte_parent(7), setcc, 2, false, 0); }
+            else if (!memory && (m & 7) >= 4) { out.b(0x0F); out.b(uint8_t(0x90 | (op2 & 0x0F))); out.modrm(3, 0, uint8_t(m & 7)); }
+            else {
             if (!memory && rm == 6) out.b(0x40);
             out.rex(0, 0, rm); out.b(0x0F); out.b(uint8_t(0x90 | (op2 & 0x0F))); out.modrm(memory ? 0 : 3, 0, memory ? 3 : rm);
+            }
             if (memory) {
                 if (runtime_fixed_absolute(a)) touch_static(a, 1);
                 exit_dynamic_store(!runtime_fixed_absolute(a), true);
@@ -1306,6 +1381,16 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             } else if (op2 == 0x1F) {
                 // Multi-byte NOP /0: only the operand length matters, so nothing is emitted and no memory is touched.
                 if ((m >> 6) != 3) runtime_address(guest, p, m);
+            } else if (op2 == 0xA5 || op2 == 0xAD) {
+                // SHLD/SHRD r/m32, r32, CL with the interpreter's flags (runtime_emit_shld32). A memory destination is read
+                // and written, so PROT_R and PROT_W are both checked before the shift, and a store into code leaves the block.
+                bool memory = (m >> 6) != 3; RuntimeAddress a;
+                if (memory) {
+                    a = runtime_address(guest, p, m); runtime_emit_ea(out, a);
+                    check_memory(true, false, 4); check_memory(true, true, 4); mark_memory(true, 4);
+                }
+                runtime_emit_shld32(out, op2 == 0xAD, memory ? uint8_t(11) : runtime_reg(m & 7), memory, runtime_reg((m >> 3) & 7));
+                if (memory) { runtime_emit_page_protection(out, prot); exit_dynamic_store(true, true); }  // the shift reused R13, the page the store tail needs
             } else {
                 RuntimeAddress a; bool memory = (m >> 6) != 3;
                 uint8_t dst = runtime_reg((m >> 3) & 7), src = memory ? 11 : runtime_reg(m & 7);
@@ -1324,9 +1409,13 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 if (!memory && !high_byte && (op2 == 0xB6 || op2 == 0xBE) && src >= 4 && src < 8 && dst < 8) out.b(0x40);
                 out.rex(dst, 0, src); out.b(0x0F); out.b(op2); out.modrm(memory ? 0 : 3, dst, memory || high_byte ? 3 : src);
             }
-        } else if (op == 0x2C || op == 0x3C) {
-            // SUB/CMP AL, imm8 as the group-80 form on host RAX (AL needs no REX).
-            out.b(0x80); out.modrm(3, op == 0x2C ? 5 : 7, runtime_reg(0)); out.b(runtime_u8(guest, p));
+        } else if (op <= 0x3C && (op & 7) == 4) {
+            // ADD/OR/ADC/SBB/AND/SUB/XOR/CMP AL, imm8 as the group-80 form on host RAX (AL needs no REX).
+            const uint8_t group = uint8_t(op >> 3);
+            out.b(0x80); out.modrm(3, group, runtime_reg(0)); out.b(runtime_u8(guest, p));
+            if (group == 1 || group == 4 || group == 6) {  // OR/AND/XOR clear AF in the interpreter; the host leaves it undefined
+                out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
+            }
         } else if (op == 0x90) {
             // NOP: nothing to emit.
         } else if (op == 0x99) {
@@ -1353,30 +1442,31 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 exit_dynamic_store(!runtime_fixed_absolute(a), true);
             }
         } else if (op == 0x88 || op == 0x8A) {
-            // MOV r/m8, r8 / MOV r8, r/m8 on the low bytes only; the decoder sends AH..BH to the interpreter.
+            // MOV r/m8, r8 / MOV r8, r/m8; AH..BH go through emit_byte_modrm, which keeps the flags and the upper 24 bits.
             uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
-            uint8_t reg = runtime_reg((m >> 3) & 7), rm = memory ? 11 : runtime_reg(m & 7);
             if (memory) {
                 runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), op == 0x88, 1); mark_memory(op == 0x88, 1);
             }
-            // Always emit REX: host regs 4-7 mean SPL..DIL with it, not AH..BH; guest BL lives in host RSI.
-            out.b(uint8_t(0x40 | ((reg >> 3) << 2) | (rm >> 3)));
-            out.b(op); out.modrm(memory ? 0 : 3, reg, rm);
+            // REX unless every operand is natively encodable: host regs 4-7 mean SPL..DIL with it, not AH..BH; guest BL lives in host RSI.
+            emit_byte_modrm(op, m, memory, op == 0x88, op == 0x8A, op == 0x8A, op == 0x88);
             if (memory && op == 0x88) {
                 if (runtime_fixed_absolute(a)) touch_static(a, 1);
+                else if (((m >> 3) & 7) >= 4) runtime_emit_page_protection(out, prot);  // staging a high byte reused R13, the page the store tail needs
                 exit_dynamic_store(!runtime_fixed_absolute(a), true);
             }
         } else if (op == 0xC6) {
-            // MOV r/m8, imm8 (group 0 only; the decoder rejects the other groups and AH..BH).
+            // MOV r/m8, imm8 (group 0 only; the decoder rejects the other groups). AH, CH and DH are the host's own, BH is
+            // stored into RSI's second byte on the stack.
             uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
             uint8_t rm = memory ? 11 : runtime_reg(m & 7);
             if (memory) {
                 runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), true, 1); mark_memory(true, 1);
             }
-            out.b(uint8_t(0x40 | (rm >> 3)));
-            out.b(0xC6); out.modrm(memory ? 0 : 3, 0, rm); out.b(runtime_u8(guest, p));
+            if (!memory && (m & 7) == 7) { static const uint8_t mov_imm8[] = {0xC6}; runtime_high_in_memory(out, runtime_byte_parent(7), mov_imm8, 1, true, runtime_u8(guest, p)); }
+            else if (!memory && (m & 7) >= 4) { out.b(0xC6); out.modrm(3, 0, uint8_t(m & 7)); out.b(runtime_u8(guest, p)); }
+            else { out.b(uint8_t(0x40 | (rm >> 3))); out.b(0xC6); out.modrm(memory ? 0 : 3, 0, rm); out.b(runtime_u8(guest, p)); }
             if (memory) {
                 if (runtime_fixed_absolute(a)) touch_static(a, 1);
                 exit_dynamic_store(!runtime_fixed_absolute(a), true);
@@ -1395,30 +1485,27 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 exit_dynamic_store(!runtime_fixed_absolute(a), true);
             }
         } else if (op == 0x86) {
-            // XCHG r/m8, r8 on AL..BL only; the decoder sends AH..BH to the interpreter. The memory check is a
-            // write check, so a read-only page falls back before either operand changes.
+            // XCHG r/m8, r8. The memory check is a write check, so a read-only page falls back before either operand
+            // changes, and AH..BH are staged by emit_byte_modrm (flags untouched, as XCHG leaves them).
             uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
-            uint8_t reg = runtime_reg((m >> 3) & 7), rm = memory ? 11 : runtime_reg(m & 7);
             if (memory) {
                 runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), true, 1); mark_memory(true, 1);
             }
-            out.b(uint8_t(0x40 | ((reg >> 3) << 2) | (rm >> 3)));  // byte form: REX so host RSI is SIL
-            out.b(0x86); out.modrm(memory ? 0 : 3, reg, rm);
+            emit_byte_modrm(0x86, m, memory, true, true, true, true);
             if (memory) {
                 if (runtime_fixed_absolute(a)) touch_static(a, 1);
+                else if (((m >> 3) & 7) >= 4) runtime_emit_page_protection(out, prot);  // staging a high byte reused R13, the page the store tail needs
                 exit_dynamic_store(!runtime_fixed_absolute(a), true);
             }
         } else if (op == 0x38 || op == 0x3A || op == 0x32 || op == 0x1A || op == 0x2A || op == 0x0A || op == 0x02) {
-            // CMP r/m8, r8 / CMP r8, r/m8, XOR r8, r/m8, SBB r8, r/m8, SUB r8, r/m8, OR r8, r/m8 and ADD r8, r/m8 on AL..BL only; the decoder sends AH..BH to the interpreter.
+            // CMP r/m8, r8 / CMP r8, r/m8, XOR r8, r/m8, SBB r8, r/m8, SUB r8, r/m8, OR r8, r/m8 and ADD r8, r/m8; AH..BH are staged by emit_byte_modrm.
             uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
             RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
-            uint8_t reg = runtime_reg((m >> 3) & 7), rm = memory ? 11 : runtime_reg(m & 7);
             if (memory) {
                 runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), false, 1); mark_memory(false, 1);
             }
-            out.b(uint8_t(0x40 | ((reg >> 3) << 2) | (rm >> 3)));
-            out.b(op); out.modrm(memory ? 0 : 3, reg, rm);
+            emit_byte_modrm(op, m, memory, true, op != 0x38 && op != 0x3A, true, false);
             if (op == 0x32 || op == 0x0A) { // XOR and OR leave AF clear in the interpreter; the host op leaves it undefined
                 out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
             }
@@ -1448,9 +1535,8 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 if (memory) {
                     runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), false, op == 0x84 ? 1 : 4); mark_memory(false, op == 0x84 ? 1 : 4);
                 }
-                if (op == 0x84) out.b(uint8_t(0x40 | ((reg >> 3) << 2) | (rm >> 3))); // byte form: REX so host RSI is SIL
-                else out.rex(reg, 0, rm);
-                out.b(op); out.modrm(memory ? 0 : 3, reg, rm);
+                if (op == 0x84) emit_byte_modrm(0x84, m, memory, true, false, true, false);  // byte form: REX so host RSI is SIL, AH..BH staged
+                else { out.rex(reg, 0, rm); out.b(op); out.modrm(memory ? 0 : 3, reg, rm); }
                 out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
             } else {
                 uint8_t base = uint8_t(op & 0xFC);
@@ -1492,12 +1578,17 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                     runtime_emit_call_store_generation(out, prot, generation);  // a return address stored into a PROT_X page retires its code
                     out.rex(11, 0, 13); out.b(0x8B); out.modrm(3, 11, 13); branch_terminated = true; break;
                 }
-            } else if (op == 0xF7 && group == 4) {
-                // MUL r/m32: PROT_R is checked before the multiply, and only CF and OF change (runtime_emit_mul32).
+            } else if ((op == 0xF7 || op == 0xF6) && (group == 4 || group == 5)) {
+                // MUL/IMUL r/m32 and r/m8: PROT_R is checked before the multiply, and only CF and OF change (runtime_emit_mul).
+                const bool byte = op == 0xF6;
                 if (memory) {
-                    runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), false, 4); mark_memory(false, 4);
-                }
-                runtime_emit_mul32(out, memory ? uint8_t(11) : runtime_reg(m & 7), memory);
+                    runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), false, byte ? 1 : 4); mark_memory(false, byte ? 1 : 4);
+                    runtime_emit_mul(out, op, group, 11, true);
+                } else if (byte && (m & 7) == 7) {  // BH: copied into R14 first, as R13 and R11 are the merge's scratch
+                    runtime_extract_high(out, runtime_byte_parent(7), 14);
+                    runtime_emit_mul(out, op, group, 14, false);
+                } else if (byte && (m & 7) >= 4) runtime_emit_mul(out, op, group, uint8_t(m & 7), false, true);  // AH, CH, DH
+                else runtime_emit_mul(out, op, group, runtime_reg(m & 7), false);
             } else if (op == 0xF7 && group == 6) {
                 // DIV r/m32: the divisor and quotient check runs before the native div (runtime_emit_div32).
                 if (memory) {
@@ -1512,10 +1603,17 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             if (memory) {
                 runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), memory_write, (op == 0x80 || op == 0xf6 || op == 0xfe) ? 1 : 4);
             }
-            if (!memory && (op == 0x80 || op == 0xf6 || op == 0xfe) && rm == 6) out.b(0x40); // guest BL lives in host RSI: REX selects SIL, not DH
-            out.rex(0, 0, rm); out.b(op); out.modrm(memory ? 0 : 3, group, rm);
+            const bool byte_op = op == 0x80 || op == 0xf6 || op == 0xfe;
+            const bool high = !memory && byte_op && (m & 7) >= 4;
+            // AH, CH and DH are the host's own and take no REX. BH is copied into R13 first and written back after the
+            // operation (before the flags are touched again, neither step changes one).
+            if (high && (m & 7) == 7) { rm = 13; runtime_extract_high(out, runtime_byte_parent(7), rm); }
+            if (!memory && byte_op && rm == 6) out.b(0x40); // guest BL lives in host RSI: REX selects SIL, not DH
+            if (high && (m & 7) < 7) { out.b(op); out.modrm(3, group, uint8_t(m & 7)); }
+            else { out.rex(0, 0, rm); out.b(op); out.modrm(memory ? 0 : 3, group, rm); }
             if (op == 0x81 || (op == 0xF7 && group == 0)) out.d(runtime_u32(guest, p));
             else if (op == 0x80 || op == 0x83 || (op == 0xF6 && group == 0)) out.b(runtime_u8(guest, p));
+            if (high && (m & 7) == 7 && memory_write) runtime_insert_high(out, runtime_byte_parent(7), rm);
             if ((op == 0x80 || op == 0x81 || op == 0x83) && (group == 1 || group == 4 || group == 6)) {  // OR/AND/XOR clear AF before a store exit
                 out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
             }

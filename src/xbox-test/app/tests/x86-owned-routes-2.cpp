@@ -387,17 +387,22 @@ int main() {
         CHECK(call(k, "GetFileInformationByHandleEx", {file, 1, info, 24}) == 0 && error() == 120);
     }
 
-    // kernel32: GetVolumeInformationW validates its arguments and the root, then refuses the volume facts it cannot know
+    // kernel32: GetVolumeInformationW validates its arguments and the root, then answers one fixed NTFS volume
     {
         const char* k = "kernel32.dll";
         const uint32_t label = 0x7000, serial = 0x7200, comp = 0x7204, vflags = 0x7208, fs = 0x7300;
         mem.w32(serial, 0x11111111);
         host.file_call = [](Host::FileCall& q) { q.succeeded = q.kind == Host::FileCall::Kind::DriveTypeW; q.value = q.path_w == u"C:\\" ? 3 : 1; };
-        CHECK(call(k, "GetVolumeInformationW", {wide(u"C:\\"), label, 32, serial, comp, vflags, fs, 32}) == 0 && error() == 50 && mem.r32(serial) == 0x11111111);
+        mem.w(label, 0x41, 2);
+        CHECK(call(k, "GetVolumeInformationW", {wide(u"C:\\"), label, 32, serial, comp, vflags, fs, 32}) == 1 && error() == 0);
+        CHECK(mem.r(label, 2) == 0 && mem.r32(serial) == 0x12345678u && mem.r32(comp) == 255 && mem.r32(vflags) == 0x00CF00FFu);
+        CHECK(mem.r(fs, 2) == 'N' && mem.r(fs + 2, 2) == 'T' && mem.r(fs + 4, 2) == 'F' && mem.r(fs + 6, 2) == 'S' && mem.r(fs + 8, 2) == 0);
+        CHECK(call(k, "GetVolumeInformationW", {wide(u"C:\\"), 0, 0, 0, 0, 0, fs, 4}) == 0 && error() == 24);  // "NTFS" and its NUL need 5
+        CHECK(call(k, "GetVolumeInformationW", {wide(u"C:\\"), 0, 0, 0, 0, 0, fs, 5}) == 1 && mem.r(fs + 8, 2) == 0);
         CHECK(call(k, "GetVolumeInformationW", {wide(u"Z:\\"), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 3);
         CHECK(call(k, "GetVolumeInformationW", {wide(u"C:"), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 123);
         CHECK(call(k, "GetVolumeInformationW", {wide(u""), 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 123);
-        CHECK(call(k, "GetVolumeInformationW", {0, 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 50);  // the current volume exists
+        CHECK(call(k, "GetVolumeInformationW", {0, 0, 0, 0, 0, 0, 0, 0}) == 1 && error() == 0);  // the current volume exists
         CHECK(call(k, "GetVolumeInformationW", {kUnmapped, 0, 0, 0, 0, 0, 0, 0}) == 0 && error() == 998);
         CHECK(call(k, "GetVolumeInformationW", {wide(u"C:\\"), kReadOnly, 4, 0, 0, 0, 0, 0}) == 0 && error() == 998);
         CHECK(call(k, "GetVolumeInformationW", {wide(u"C:\\"), 0, 0, kReadOnly, 0, 0, 0, 0}) == 0 && error() == 998);
