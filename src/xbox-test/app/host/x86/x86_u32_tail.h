@@ -8,7 +8,7 @@
 // x86_win32.h: without a host record they fail with ERROR_CALL_NOT_IMPLEMENTED instead of faking a result.
 // Routes that an existing route already implements forward to it, so the behaviour stays in one place.
 //
-// Honest limits, all documented at the route: hooks are never installed (SetWindowsHookExA fails closed), TrackPopupMenu
+// Honest limits, all documented at the route: only thread-local WH_GETMESSAGE hooks are installed (every other SetWindowsHookExA fails closed), TrackPopupMenu
 // shows nothing and reports a dismissed menu, dialog templates are not instantiated, the keyboard layout is a
 // US-English model, text is measured and drawn with the fixed-cell rasterizer, and IsWindowUnicode is always true
 // because every host window is a native Unicode window.
@@ -945,8 +945,13 @@ struct Ctx {
     }
     uint32_t CreateDialogParamW(Cpu& c) { return create_dialog(c, "CreateDialogParamW", false); }
     uint32_t CreateDialogIndirectParamW(Cpu& c) { return create_dialog(c, "CreateDialogIndirectParamW", true); }
-    // Hooks run inside the native message loop, which the guest cannot enter, so none is installed (as SetWindowsHookExW).
-    uint32_t SetWindowsHookExA(Cpu&) { return fail(kErrNotImplemented); }
+    // Only a WH_GETMESSAGE hook on the calling thread is installed (as SetWindowsHookExW); every other request fails closed.
+    uint32_t SetWindowsHookExA(Cpu& c) {
+        if (c.arg(0) != 3u) return fail(kErrNotImplemented);
+        uint32_t error = 0;
+        const uint32_t hook = g.host.set_msg_hook(c, c.arg(1), c.arg(3), kErrNotImplemented, error);
+        return hook ? hook : fail(error);
+    }
     // WinHelp is gone from current Windows: closing help succeeds, anything else reports that no help engine exists.
     uint32_t WinHelpW(Cpu& c) {
         if (c.arg(0) && !need_window(c.arg(0))) return 0;

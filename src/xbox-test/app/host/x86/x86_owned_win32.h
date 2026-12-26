@@ -900,16 +900,21 @@ inline void register_user32_windows(Guest& g) {
         g.set_last_error(kNotSupported);
         return 0;
     });
-    // Hooks run inside the native message loop, which the guest cannot enter, so none is installed and none can be removed
+    // Only a WH_GETMESSAGE hook on the calling thread runs (GetMessage/PeekMessage call it, hMod is ignored as for any
+    // current-thread hook). Global hooks, other threads and every other hook kind run in a native loop the guest cannot enter.
     add_route(g, "user32.dll", "SetWindowsHookExW", Conv::Stdcall, 4, [](Guest& g, Cpu& c) -> uint32_t {
         const int32_t kind = int32_t(c.arg(0));
         if (kind < -1 || kind > 14) { g.set_last_error(1426); return 0; }  // ERROR_INVALID_HOOK_FILTER
         if (!c.arg(1)) { g.set_last_error(1427); return 0; }  // ERROR_INVALID_FILTER_PROC
-        g.set_last_error(kNotSupported);
-        return 0;
+        if (kind != 3) { g.set_last_error(kNotSupported); return 0; }
+        uint32_t error = 0;
+        const uint32_t hook = g.host.set_msg_hook(c, c.arg(1), c.arg(3), kNotSupported, error);
+        if (!hook) g.set_last_error(error);
+        return hook;
     });
-    add_route(g, "user32.dll", "UnhookWindowsHookEx", Conv::Stdcall, 1, [](Guest& g, Cpu&) -> uint32_t {
-        g.set_last_error(1404);  // ERROR_INVALID_HOOK_HANDLE: no hook handle exists
+    add_route(g, "user32.dll", "UnhookWindowsHookEx", Conv::Stdcall, 1, [](Guest& g, Cpu& c) -> uint32_t {
+        if (g.host.remove_msg_hook(c.arg(0))) return 1;
+        g.set_last_error(1404);  // ERROR_INVALID_HOOK_HANDLE
         return 0;
     });
 }

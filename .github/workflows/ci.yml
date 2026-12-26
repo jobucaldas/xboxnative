@@ -648,6 +648,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-gdi-advapi-ws2.sh
       - name: "x86 owned-game kernel32, user32, dbghelp and comdlg32 route contracts"
         run: bash src/xbox-test/app/tests/x86-owned-routes-2.sh
+      - name: "x86 thread-local WH_GETMESSAGE hooks (install, dispatch, CallNextHookEx, unhook, cap, fail-closed kinds)"
+        run: bash src/xbox-test/app/tests/x86-wh-getmessage.sh
       - name: "x86 Qt5, LDAP, WinINet, CRT, COM and media tail route contracts"
         run: bash src/xbox-test/app/tests/x86-qt-misc-routes.sh
       - name: "x86 kernel32 tail route contracts"

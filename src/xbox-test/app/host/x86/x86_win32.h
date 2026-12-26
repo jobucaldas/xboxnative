@@ -359,6 +359,63 @@ struct Host {
     static constexpr size_t thread_message_quota = 10000;  // posted messages per thread queue (Windows: 10000)
     std::set<uint32_t> known_thread_ids;                    // guest thread ids a thread message may be posted to
     std::function<bool(uint32_t)> thread_exists;            // the guest's own thread table, when it keeps one
+    // Thread-local WH_GETMESSAGE hooks (SetWindowsHookEx idHook 3), the only hook kind the guest can run: GetMessage and
+    // PeekMessage call the newest hook, and CallNextHookEx walks the older ones. A thread runs one chain at a time, so a
+    // message fetched from inside a hook is not hooked again, and a hook removed mid-chain is skipped.
+    struct MsgHook { uint32_t handle = 0, proc = 0, thread = 0; };
+    struct MsgHookFrame { uint32_t wp = 0, lp = 0; std::vector<uint32_t> chain; size_t pos = 0; };  // chain: handles, newest first
+    static constexpr size_t msg_hook_cap = 64;
+    std::vector<MsgHook> msg_hooks;                         // install order, oldest first
+    std::map<uint32_t, MsgHookFrame> msg_hook_frames;       // calling thread -> chain being run
+    uint32_t next_msg_hook = 0;
+    static uint32_t hook_thread(Cpu& c) { const uint32_t id = c.fs_base ? c.mem.r32(c.fs_base + 0x24) : 0u; return id ? id : 1u; }
+    const MsgHook* find_msg_hook(uint32_t handle) const {
+        for (const auto& hook : msg_hooks) if (hook.handle == handle) return &hook;
+        return nullptr;
+    }
+    // Installs a hook for the calling thread and returns its HHOOK, or 0 with `error` set. `unsupported` is the code for a
+    // request that is not a hook on this thread (a global hook, another thread), so each route keeps its own fail-closed code.
+    uint32_t set_msg_hook(Cpu& c, uint32_t proc, uint32_t thread, uint32_t unsupported, uint32_t& error) {
+        if (!proc || !c.mem.range_accessible(proc, 1, PROT_X)) { error = 1427; return 0; }  // ERROR_INVALID_FILTER_PROC
+        if (thread != hook_thread(c)) { error = unsupported; return 0; }
+        if (msg_hooks.size() >= msg_hook_cap) { error = 8; return 0; }  // ERROR_NOT_ENOUGH_MEMORY
+        uint32_t handle;
+        do { handle = 0x000A0000u | (++next_msg_hook & 0xffffu); } while (find_msg_hook(handle));
+        msg_hooks.push_back({handle, proc, thread});
+        return handle;
+    }
+    bool remove_msg_hook(uint32_t handle) {
+        for (auto it = msg_hooks.begin(); it != msg_hooks.end(); ++it) if (it->handle == handle) { msg_hooks.erase(it); return true; }
+        return false;
+    }
+    // Hands a message GetMessage/PeekMessage just wrote at `msg` (a guest MSG) to the calling thread's newest hook.
+    void run_msg_hooks(Cpu& c, uint32_t msg, bool remove) {
+        const uint32_t tid = hook_thread(c);
+        if (msg_hooks.empty() || msg_hook_frames.count(tid)) return;
+        MsgHookFrame frame; frame.wp = remove ? 1u : 0u; frame.lp = msg;
+        for (auto it = msg_hooks.rbegin(); it != msg_hooks.rend(); ++it) if (it->thread == tid) frame.chain.push_back(it->handle);
+        if (frame.chain.empty()) return;
+        const uint32_t proc = find_msg_hook(frame.chain[0])->proc;
+        msg_hook_frames[tid] = std::move(frame);
+        struct Done { std::map<uint32_t, MsgHookFrame>& frames; uint32_t tid; ~Done() { frames.erase(tid); } } done{msg_hook_frames, tid};
+        c.call(proc, {0u /* HC_ACTION */, remove ? 1u : 0u, msg});
+    }
+    // CallNextHookEx: the next older hook that is still installed, or 0 at the end of the chain or outside a hook.
+    uint32_t call_next_msg_hook(Cpu& c, uint32_t code, uint32_t wp, uint32_t lp) {
+        auto frame = msg_hook_frames.find(hook_thread(c));
+        if (frame == msg_hook_frames.end()) return 0;
+        const size_t current = frame->second.pos;
+        for (size_t i = current + 1; i < frame->second.chain.size(); ++i) {
+            const MsgHook* hook = find_msg_hook(frame->second.chain[i]);
+            if (!hook) continue;
+            const uint32_t proc = hook->proc;
+            frame->second.pos = i;
+            const uint32_t result = c.call(proc, {code, wp, lp});
+            frame->second.pos = current;
+            return result;
+        }
+        return 0;
+    }
     // Native 64-bit RawInput handles (hDevice, HRAWINPUT) reach the guest as stable 32-bit tokens. The tables are
     // bounded: the oldest token is retired once `cap` are live.
     struct RawHandleMap {
@@ -1302,6 +1359,7 @@ inline void register_win32(Registry& r, Host& h) {
                         c.mem.w32(out+12, h.raw_input_handles.guest(q.raw_lparam));
                     } else if ((get || (c.arg(4)&1)) && message==0x00ffu)
                         h.raw_input.retire(proc);
+                    h.run_msg_hooks(c, out, get || (c.arg(4)&1));
                     if (get && message==0x0012u) return 0;
                 }
                 return uint32_t(q.result);
@@ -1615,9 +1673,9 @@ inline void register_win32(Registry& r, Host& h) {
         if (!q.supported) c.mem.w32(c.fs_base + 0x34, 120);
         return q.supported ? uint32_t(q.result) : 0;
     });
-    r.add("user32.dll", "CallNextHookEx", Conv::Stdcall, 4, [count](Cpu&) -> uint32_t {
+    r.add("user32.dll", "CallNextHookEx", Conv::Stdcall, 4, [&h, count](Cpu& c) -> uint32_t {
         count("CallNextHookEx");
-        return 0;
+        return h.call_next_msg_hook(c, c.arg(1), c.arg(2), c.arg(3));
     });
     unavailable("DialogBoxParamW", 5, uint32_t(-1));
     unavailable("EndDialog", 2);
