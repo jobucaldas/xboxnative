@@ -689,10 +689,6 @@ struct Cpu {
                                 (opcode == 0xFF && (((bytes[pc - len + 1] >> 3) & 7) == 2 || ((bytes[pc - len + 1] >> 3) & 7) == 4))) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
-                        uint32_t code_first_page = eip >> 12, code_last_page = uint32_t((uint64_t(eip) + pc - 1) >> 12);
-                        for (uint32_t page : store_pages)
-                            if (page >= code_first_page && page <= code_last_page)
-                                throw std::runtime_error("DBT store targets translated code");
                         bytes.resize(pc);
                         std::vector<dbt::InstructionMap> instruction_map;
                         std::vector<uint8_t> native;
@@ -718,11 +714,17 @@ struct Cpu {
                                 continue;
                             }
                             if (native.size() <= dbt::Executable::max_code_size()) break;
-                            // Too big for one page: end the block earlier. It still chains to the rest, so
-                            // interpreter_boundary is left as it was.
+                            // Too big for one page: end the block earlier. The instruction now at its end was
+                            // translatable, so the block chains to the rest even if the decode stopped at an
+                            // instruction that only the interpreter runs.
                             if (starts.size() < 2) throw std::runtime_error("translated block exceeds one page");
-                            pop_last();
+                            pop_last(); interpreter_boundary = false;
                         }
+                        // Checked on the final block, so a store in a popped tail does not reject the prefix.
+                        uint32_t code_first_page = eip >> 12, code_last_page = uint32_t((uint64_t(eip) + pc - 1) >> 12);
+                        for (uint32_t page : store_pages)
+                            if (page >= code_first_page && page <= code_last_page)
+                                throw std::runtime_error("DBT store targets translated code");
                         dbt::RuntimeBlock block;
                         block.guest_pc = eip; block.guest_length = uint32_t(pc); block.exit_opcode = last_opcode;
                         block.interpreter_boundary = interpreter_boundary; block.xmm_mask = dbt::runtime_xmm_mask(bytes); block.uses_xmm = block.xmm_mask != 0; block.guest_bytes = bytes;

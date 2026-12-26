@@ -220,6 +220,79 @@ static void test_oversized_block() {
         EXPECT(m.cpu.translated_blocks == 1 && m.cpu.interpreted_blocks == 0, "a small block was split into %llu", (unsigned long long)m.cpu.translated_blocks);
     }
 }
+
+// The 27 x87 instructions of oversized_block(), without the store and the padding (54 bytes, net stack depth 1).
+static std::vector<uint8_t> x87_head() {
+    std::vector<uint8_t> code = {0xD9, 0xE8};
+    for (int i = 0; i < 13; ++i) { code.push_back(0xD9); code.push_back(0xE8); code.push_back(0xDE); code.push_back(0xC1); }
+    return code;
+}
+
+// An oversized block that the decoder ends at an interpreter-only instruction (MOV EBX, FS): the size split must
+// clear the boundary flag of the first half, so it chains to the second half, which keeps the flag.
+static void test_oversized_block_before_fallback() {
+    std::vector<uint8_t> code = x87_head();
+    code.push_back(0xDD); code.push_back(0x1D);  // FSTP qword [DATA + 0x40]
+    code = addr_bytes(code, DATA + 0x40);
+    code.push_back(0x8C); code.push_back(0xE3);  // MOV EBX, FS
+    code.push_back(0xF4);
+    const uint32_t stop = CODE + uint32_t(code.size() - 1);
+    Machine translated, interpreted;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    translated.load(code); interpreted.load(code);
+    translated.cpu.run(stop); interpreted.cpu.run(stop);
+
+    EXPECT(translated.cpu.interpreted_blocks == 1 && translated.cpu.translated_blocks == 2, "%llu interpreted, %llu translated blocks",
+           (unsigned long long)translated.cpu.interpreted_blocks, (unsigned long long)translated.cpu.translated_blocks);
+    for (const auto& entry : translated.cpu.dbt_fallbacks)
+        EXPECT(entry.first.find("exceeds one page") == std::string::npos, "fallback '%s' x%llu", entry.first.c_str(), (unsigned long long)entry.second);
+    EXPECT(translated.cpu.dbt_unsupported.count(stop - 2) == 1 && translated.cpu.dbt_unsupported.size() == 1, "MOV EBX, FS was not the one fallback");
+    auto first = translated.cpu.dbt_cache.find(CODE);
+    EXPECT(first != translated.cpu.dbt_cache.end(), "no block at the entry");
+    if (first == translated.cpu.dbt_cache.end()) return;
+    const dbt::RuntimeBlock& a = first->second;
+    auto second = translated.cpu.dbt_cache.find(CODE + a.guest_length);
+    EXPECT(second != translated.cpu.dbt_cache.end(), "no block at the split point");
+    if (second == translated.cpu.dbt_cache.end()) return;
+    const dbt::RuntimeBlock& b = second->second;
+    EXPECT(!a.interpreter_boundary, "the first half still stops before the interpreter");
+    EXPECT(b.interpreter_boundary && CODE + a.guest_length + b.guest_length == stop - 2, "second half: boundary %d, %u + %u bytes", int(b.interpreter_boundary), a.guest_length, b.guest_length);
+    EXPECT(translated.cpu.reg[EBX] == 0x3Bu && std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof translated.cpu.reg) == 0 && translated.cpu.eip == stop,
+           "registers or EIP differ from the interpreter (EBX=%#x)", translated.cpu.reg[EBX]);
+    EXPECT(translated.mem.r32(DATA + 0x44) == 0x402C0000u && translated.mem.r32(DATA + 0x40) == interpreted.mem.r32(DATA + 0x40) && translated.mem.r32(DATA + 0x44) == interpreted.mem.r32(DATA + 0x44),
+           "stored %#x, wanted 14.0", translated.mem.r32(DATA + 0x44));
+
+    translated.cpu.eip = CODE; translated.cpu.eflags = 2; translated.cpu.reg[EBX] = 0;
+    translated.cpu.run(stop);
+    EXPECT(translated.cpu.dbt_cache.size() == 2 && a.linked_target == &b, "the first half is not chained to the second");
+    EXPECT(translated.cpu.translated_blocks == 4 && translated.cpu.interpreted_blocks == 2 && translated.cpu.reg[EBX] == 0x3Bu && translated.cpu.eip == stop,
+           "second run: %llu translated, %llu interpreted, EBX=%#x", (unsigned long long)translated.cpu.translated_blocks, (unsigned long long)translated.cpu.interpreted_blocks, translated.cpu.reg[EBX]);
+}
+
+// A store in the popped tail that lands on the block's own page must not reject the shrunk prefix: only the half
+// that holds the store falls back.
+static void test_oversized_block_tail_store_on_code_page() {
+    std::vector<uint8_t> code = x87_head();
+    code.push_back(0xDD); code.push_back(0x1D);  // FSTP qword [CODE + 0x800]
+    code = addr_bytes(code, CODE + 0x800);
+    for (int i = 0; i < 4; ++i) code.push_back(0x90);
+    code.push_back(0xF4);
+    const uint32_t stop = CODE + uint32_t(code.size() - 1);
+    Machine translated, interpreted;
+    translated.cpu.dbt_enabled = true; interpreted.cpu.dbt_enabled = false;
+    translated.load(code); interpreted.load(code);
+    translated.mem.protect(CODE, 0x1000, PROT_R | PROT_W | PROT_X); interpreted.mem.protect(CODE, 0x1000, PROT_R | PROT_W | PROT_X);
+    translated.cpu.run(stop); interpreted.cpu.run(stop);
+
+    auto prefix = translated.cpu.dbt_cache.find(CODE);
+    EXPECT(prefix != translated.cpu.dbt_cache.end() && prefix->second.guest_length > 0 && prefix->second.guest_length < 60 && prefix->second.store_pages.empty(),
+           "the prefix was not translated as its own block");
+    for (const auto& entry : translated.cpu.dbt_fallbacks)
+        EXPECT(entry.first.find("exceeds one page") == std::string::npos, "fallback '%s' x%llu", entry.first.c_str(), (unsigned long long)entry.second);
+    EXPECT(translated.cpu.eip == stop && translated.cpu.eip == interpreted.cpu.eip, "ended at %#x", translated.cpu.eip);
+    EXPECT(translated.mem.r32(CODE + 0x804) == 0x402C0000u && translated.mem.r32(CODE + 0x800) == interpreted.mem.r32(CODE + 0x800) && translated.mem.r32(CODE + 0x804) == interpreted.mem.r32(CODE + 0x804),
+           "stored %#x, wanted 14.0", translated.mem.r32(CODE + 0x804));
+}
 #endif
 
 // ---- (3) mbstowcs and _stricoll ----
@@ -311,6 +384,8 @@ int main() {
     test_segment_moves();
 #if defined(__linux__) && defined(__x86_64__)
     test_oversized_block();
+    test_oversized_block_before_fallback();
+    test_oversized_block_tail_store_on_code_page();
 #endif
     test_mbstowcs();
     test_stricoll();
