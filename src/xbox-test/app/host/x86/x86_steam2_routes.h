@@ -5,8 +5,8 @@
 // ERROR_MOD_NOT_FOUND. register_steam2_routes() skips a name that is already bound, so a second call changes nothing.
 //
 // Every output pointer is checked before it is written. A range that ends past 4 GiB is refused, so a wrapped pointer fails.
-// SteamIsAppSubscribed answers for the appid the launch was staged with. An appid of 0 (a two-argument caller) answers
-// subscribed for any appid.
+// SteamIsAppSubscribed answers subscribed only when the launch was staged with a nonzero matching appid. An appid of 0
+// fails closed.
 #pragma once
 #include <cstdint>
 #include <functional>
@@ -56,11 +56,14 @@ inline uint32_t steam_is_app_subscribed(Guest& g, Cpu& c) {
     const bool outputs_ok = writable(g.mem, subscribed_out, kBoolBytes) && writable(g.mem, pending_out, kBoolBytes) &&
                             (err_out == 0u || writable(g.mem, err_out, kTSteamErrorBytes));
     if (!outputs_ok) {
-        if (writable(g.mem, err_out, kTSteamErrorBytes)) g.mem.w32(err_out, kSubscribeError);
+        if (writable(g.mem, err_out, kTSteamErrorBytes)) {
+            clear_error(g.mem, err_out);
+            g.mem.w32(err_out, kSubscribeError);
+        }
         return 0u;
     }
     if (err_out) clear_error(g.mem, err_out);
-    const bool subscribed = g.steam_registry.appid == 0u || app_id == g.steam_registry.appid;
+    const bool subscribed = g.steam_registry.appid != 0u && app_id == g.steam_registry.appid;
     g.mem.w32(subscribed_out, subscribed ? 1u : 0u);
     g.mem.w32(pending_out, 0u);
     return 1u;

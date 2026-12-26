@@ -208,7 +208,7 @@ static void check_table(Registry& reg, const char* label) {
 }
 
 int main() {
-    // ---- against Guest::register_all(): none of the 64 names is pre-bound, and the registration adds exactly 64 ----
+    // ---- against Guest::register_all(): all 64 names are already wired, and a second wave11 call adds nothing ----
     {
         Memory mem;
         mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X);
@@ -220,16 +220,9 @@ int main() {
         guest.cur_teb = 0x1000;
         guest.register_all();
         const size_t before = reg.map.size();
-        size_t collisions = 0;
-        for (const Expected& e : expected) {
-            if (reg.map.count({std::string(e.dll), Registry::key_sym(e.name)})) ++collisions;
-        }
-        CHECK(collisions == 0u);
-        register_wave11_routes(guest);
-        CHECK(reg.map.size() == before + 64u);
         check_table(reg, "register_all");
         register_wave11_routes(guest);
-        CHECK(reg.map.size() == before + 64u);
+        CHECK(reg.map.size() == before);
     }
 
     // ---- a blank registry gets all 64 names with their argc and conventions, and a second call adds nothing ----

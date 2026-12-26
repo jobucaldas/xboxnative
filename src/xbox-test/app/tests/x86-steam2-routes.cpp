@@ -148,10 +148,12 @@ static void staged() {
     CHECK(invoke(r, "steam.dll", "SteamIsAppSubscribed", {kAppId, sub, pend, 0u}).ret == 1u);
     CHECK(r.mem.r32(sub) == 1u);
 
-    // Invalid outputs fail with 0 and set the error dword to 1 when pError is writable. Nothing else is written.
+    // Invalid outputs fail with 0, clear the trailing 12 bytes of pError and set its error dword to 1 when writable.
     r.mem.w32(sub, 0x55u);
+    fill(r, err2, 16u, 0xCDu);
     CHECK(invoke(r, "steam.dll", "SteamIsAppSubscribed", {kAppId, 0u, pend, err2}).ret == 0u);
     CHECK(r.mem.r32(err2) == 1u);
+    CHECK(all_bytes(r, err2 + 4u, 12u, 0u));
     CHECK(invoke(r, "steam.dll", "SteamIsAppSubscribed", {kAppId, kUnmapped, pend, err2}).ret == 0u);
     CHECK(invoke(r, "steam.dll", "SteamIsAppSubscribed", {kAppId, sub, kReadOnly, err2}).ret == 0u);
     CHECK(invoke(r, "steam.dll", "SteamIsAppSubscribed", {kAppId, sub, pend, kReadOnly}).ret == 0u);
@@ -186,22 +188,50 @@ static void keeps_earlier_binding() {
     CHECK(invoke(r, "steam.dll", "SteamCleanup", {0u}).ret == 77u);
 }
 
-// A two-argument caller sets no appid, so SteamIsAppSubscribed accepts the requested appid.
+// A two-argument caller sets no appid (0), so SteamIsAppSubscribed fails closed.
 static void legacy_two_argument_caller() {
     set_steam_client_registry(7u, "steamclient.dll");
     {
         Rig r;
         r.guest.register_all();
         CHECK(r.guest.steam_registry.appid == 0u);
-        register_steam2_routes(r.guest);
         CHECK(steam_route_count(r.reg) == 3u);
         const uint32_t sub = buf(r, 4u), pend = buf(r, 4u);
         const Outcome o = invoke(r, "steam.dll", "SteamIsAppSubscribed", {kOtherAppId, sub, pend, 0u});
         CHECK(o.ret == 1u);
-        CHECK(r.mem.r32(sub) == 1u);
+        CHECK(r.mem.r32(sub) == 0u);
+        CHECK(r.mem.r32(pend) == 0u);
+        const Outcome z = invoke(r, "steam.dll", "SteamIsAppSubscribed", {0u, sub, pend, 0u});
+        CHECK(z.ret == 1u);
+        CHECK(r.mem.r32(sub) == 0u);
         CHECK(r.mem.r32(pend) == 0u);
     }
     set_steam_client_registry(0u, "");
+}
+
+// Guest::register_all() wires steam.dll automatically when staged and leaves it unbound when unstaged.
+static void register_all_wiring() {
+    set_steam_client_registry(7u, "steamclient.dll", kAppId);
+    {
+        Rig r;
+        r.guest.register_all();
+        CHECK(steam_route_count(r.reg) == 3u);
+        CHECK(r.guest.registry_serves("steam.dll"));
+        const Outcome lib = invoke(r, "kernel32.dll", "LoadLibraryA", {put_ansi(r, "steam.dll")});
+        CHECK(lib.ret != 0u);
+        const uint32_t sub = buf(r, 4u), pend = buf(r, 4u);
+        CHECK(invoke(r, "steam.dll", "SteamIsAppSubscribed", {kAppId, sub, pend, 0u}).ret == 1u);
+        CHECK(r.mem.r32(sub) == 1u && r.mem.r32(pend) == 0u);
+    }
+    set_steam_client_registry(0u, "");
+    {
+        Rig r;
+        r.guest.register_all();
+        CHECK(steam_route_count(r.reg) == 0u);
+        CHECK(!r.guest.registry_serves("steam.dll"));
+        const Outcome lib = invoke(r, "kernel32.dll", "LoadLibraryA", {put_ansi(r, "steam.dll")});
+        CHECK(lib.ret == 0u && lib.err == kErrModNotFound);
+    }
 }
 
 // Trace helpers: the first 64 lines of each counter emit with the exact format, and later calls stay silent.
@@ -233,6 +263,7 @@ int main() {
     staged();
     keeps_earlier_binding();
     legacy_two_argument_caller();
+    register_all_wiring();
     d3d9_trace();
     std::printf("STEAM2 ROUTES checks=%d failures=%d\n", checks, failures);
     return failures ? 1 : 0;

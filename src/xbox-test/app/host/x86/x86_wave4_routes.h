@@ -7,7 +7,7 @@
 // strings and copy their output buffers back. The rest do what the host can do, or fail with the Win32 error that
 // matches the host surface:
 //  - No console exists, as GetConsoleMode already reports, so console routes fail with ERROR_INVALID_HANDLE.
-//  - No toolhelp snapshot exists (CreateToolhelp32Snapshot always fails), so Process32First and Process32Next fail.
+//  - CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) returns a self-process snapshot enumerated by Process32First and Process32Next.
 //  - No caret exists: CreateCaret is not implemented, and the other caret calls fail with ERROR_INVALID_HANDLE.
 //    Clip regions, text alignment, move-to positions and outline fonts are not implemented (ERROR_CALL_NOT_IMPLEMENTED).
 //  - No window has a point hit-test or a flash state. WindowFromPoint finds nothing and FlashWindowEx reports no flash.
