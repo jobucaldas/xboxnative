@@ -657,12 +657,12 @@ inline uint32_t heapmin_crt() { return 0u; }
 // The size is the one the guest heap recorded for the block, which is the size malloc was asked for. A pointer that is not a live
 // block is EINVAL and returns -1.
 inline uint32_t msize_crt(Guest& g, Cpu& c) {
-    const uint32_t size = g.heap.size_of(c.arg(0u));
-    if (size == 0u) {
+    const uint32_t ptr = c.arg(0u);
+    if (!g.heap.live(ptr)) {
         set_errno(g, kErrnoEinval);
         return kMinusOne;
     }
-    return size;
+    return g.heap.requested_size_of(ptr);
 }
 
 // Binds `name` in dll unless it is already bound. A bound name is left as it is.

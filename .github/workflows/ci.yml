@@ -741,6 +741,14 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-xaudio2.sh
       - name: "x86 Wine donor dependency route contracts"
         run: bash src/xbox-test/app/tests/x86-donor-deps-routes.sh
+      - name: "x86 Win32 wave 14 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave14-routes.sh
+      - name: "x86 16-bit ModR/M and x87 environment/state"
+        run: bash src/xbox-test/app/tests/x86-wave14-cpu.sh
+      - name: "x86 aliased file views, HeapReAlloc flags, FileEx APCs, _EH_prolog and worker SuspendThread"
+        run: bash src/xbox-test/app/tests/x86-wave14b-runtime.sh
+      - name: "x86 DirectInput8 keyboard and mouse proxies and D3D9Ex syntax gate"
+        run: bash src/xbox-test/app/tests/x86-dinput8-com.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

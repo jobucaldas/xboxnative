@@ -522,12 +522,19 @@ int main() {
 
         CHECK(invoke(r, "msvcrt.dll", "_heapmin", {}).ret == 0u);
 
-        // _msize: the size the guest heap recorded for a live block, and -1 with EINVAL for anything else.
+        // _msize: the requested size the guest heap recorded for a live block, and -1 with EINVAL for anything else.
         const uint32_t block = r.guest.heap.alloc(40u);
         clear_errno(r);
         CHECK(invoke(r, "msvcrt.dll", "_msize", {block}).ret == 40u);
+        const uint32_t odd_block = r.guest.heap.alloc(13u);
+        CHECK(invoke(r, "msvcrt.dll", "_msize", {odd_block}).ret == 13u);
+        const uint32_t zero_block = r.guest.heap.alloc(0u);
+        clear_errno(r);
+        CHECK(invoke(r, "msvcrt.dll", "_msize", {zero_block}).ret == 0u && errno_cell(r) == 0u);
         CHECK(invoke(r, "msvcrt.dll", "_msize", {0u}).ret == kMinusOne && errno_cell(r) == 22u);
         CHECK(invoke(r, "msvcrt.dll", "_msize", {block + 4u}).ret == kMinusOne && errno_cell(r) == 22u);
+        r.guest.heap.release(zero_block);
+        r.guest.heap.release(odd_block);
         r.guest.heap.release(block);
         CHECK(invoke(r, "msvcrt.dll", "_msize", {block}).ret == kMinusOne);
     }

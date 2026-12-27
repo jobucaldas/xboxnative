@@ -231,24 +231,19 @@ static void check_ordinals(Registry& reg, const char* label) {
 }
 
 int main() {
-    // ---- register_all binds none of the 96 names or 21 ordinals, and the register call adds exactly them ----
+    // ---- register_all already binds all 96 names and 21 ordinals, and a second call adds nothing ----
     {
         Rig r;
         r.guest.register_all();
         CHECK(r.reg.map.count({std::string("oleaut32.dll"), Registry::key_sym("VariantCopy")}) == 1u);
         const size_t names_before = r.reg.map.size(), ordinals_before = r.reg.ordinals.size();
-        for (const Expected& e : expected) CHECK(r.reg.map.count({std::string(e.dll), Registry::key_sym(e.name)}) == 0u);
-        for (const ExpectedOrdinal& o : expected_ordinals) CHECK(r.reg.ordinals.count({std::string(o.dll), o.number}) == 0u);
-        register_wave14_routes(r.guest);
-        CHECK(r.reg.map.size() == names_before + 96u);
-        CHECK(r.reg.ordinals.size() == ordinals_before + 21u);
         check_table(r.reg, "register_all");
         check_ordinals(r.reg, "register_all");
         // ordinal 10 of oleaut32 is VariantCopy, and VariantCopy is the bound name
         CHECK((r.reg.ordinals[{std::string("oleaut32.dll"), 10u}] == Registry::key_sym("VariantCopy")));
         register_wave14_routes(r.guest);
-        CHECK(r.reg.map.size() == names_before + 96u);
-        CHECK(r.reg.ordinals.size() == ordinals_before + 21u);
+        CHECK(r.reg.map.size() == names_before);
+        CHECK(r.reg.ordinals.size() == ordinals_before);
     }
 
     // ---- a blank registry gets all 96 names and 21 ordinals, and a second call adds nothing ----
