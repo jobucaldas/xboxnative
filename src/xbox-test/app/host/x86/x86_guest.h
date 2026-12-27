@@ -41,6 +41,7 @@
 #include "x86_dsound.h"
 #include "x86_x3daudio.h"
 #include "x86_xact.h"
+#include "x86_xaudio2.h"
 #include "x86_gdi_advapi_ws2.h"
 namespace x86 {
 // Loaded guest DLLs, shared between the loader and the Guest surface. Kept in
@@ -253,6 +254,7 @@ struct Guest {
     bool in_exe_image(uint32_t p) const { return p >= image_base && p - image_base < (image_size ? image_size : 0x1000000u); }
     std::map<std::string, std::string> guest_environment;
     std::map<std::string, std::string> guest_environment_names;
+    std::string dll_directory;  // SetDllDirectory: an extra DLL search directory, empty when none
     struct ResourceRef { uint32_t module=0, data=0, size=0; };
     std::map<uint32_t,ResourceRef> resource_handles;
     uint32_t resource_serial=0;
@@ -1721,6 +1723,49 @@ struct Guest {
         if (dt != reg.data.end()) return dt->second;
         return 0;
     }
+    // A DLL search directory as a lowercase '/'-separated path under the app root, or empty when it is the app root
+    // itself, lies outside it, or has an unsafe component ("..", a reserved name, a stream).
+    std::string app_relative_dir(std::string dir) const {
+        auto norm = [](std::string s) {
+            for (auto& ch : s) ch = ch == '\\' ? '/' : char(std::tolower((unsigned char)ch));
+            while (!s.empty() && s.back() == '/') s.pop_back();
+            return s;
+        };
+        dir = norm(dir);
+        const std::string root = norm(host.app_root);
+        if (dir.find(':') != std::string::npos) {
+            if (root.empty() || dir.size() <= root.size() || dir.compare(0, root.size(), root) != 0 || dir[root.size()] != '/') return {};
+            dir = dir.substr(root.size() + 1);
+        } else if (dir.empty() || dir[0] == '/') return {};
+        std::string rel;
+        for (size_t at = 0; at <= dir.size();) {
+            size_t end = dir.find('/', at); if (end == std::string::npos) end = dir.size();
+            const std::string part = dir.substr(at, end - at); at = end + 1;
+            if (part.empty() || part == ".") continue;
+            if (!is_safe_dll_component(part)) return {};
+            rel += (rel.empty() ? "" : "/") + part;
+        }
+        return rel;
+    }
+    // A bare DLL name that the app root lacks is looked up in the SetDllDirectory directory, then in each PATH entry
+    // of the guest environment, only where that directory is inside the app root. On a hit `lower` becomes the nested key.
+    std::vector<uint8_t> search_dll_dirs(std::string& lower) {
+        std::vector<std::string> dirs;
+        if (!dll_directory.empty()) dirs.push_back(dll_directory);
+        auto path = guest_environment.find("path");
+        if (path != guest_environment.end())
+            for (size_t at = 0; at <= path->second.size();) {
+                size_t end = path->second.find(';', at); if (end == std::string::npos) end = path->second.size();
+                dirs.push_back(path->second.substr(at, end - at)); at = end + 1;
+            }
+        for (const auto& dir : dirs) {
+            const std::string rel = app_relative_dir(dir);
+            if (rel.empty()) continue;
+            std::vector<uint8_t> bytes = dll_source(rel + "/" + lower);
+            if (!bytes.empty()) { lower = rel + "/" + lower; return bytes; }
+        }
+        return {};
+    }
     uint32_t load_guest_dll(Cpu* cpu, const std::string& requested, ThunkTable& table) {
         std::string lower = dll_key(requested);
         if (lower.empty()) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
@@ -1744,6 +1789,7 @@ struct Guest {
         if (os_served(lower)) return os_module_handle(lower, table);
         if (external.empty() && !dll_source) { set_last_error(126); return 0; }  // ERROR_MOD_NOT_FOUND
         std::vector<uint8_t> bytes = external.empty() ? dll_source(lower) : std::move(external);
+        if (bytes.empty() && lower.find_first_of("/:") == std::string::npos) bytes = search_dll_dirs(lower);
         if (bytes.empty()) { set_last_error(126); return 0; }
         const size_t first_new = dll_order.size();  // load_dll appends the dependencies it maps past this point
         try {
@@ -1852,7 +1898,9 @@ struct Guest {
         if(host.route_trace)host.route_trace("ResolveDelayLoadedAPI module="+str(name_addr)+"!"+delayed_name);
         uint32_t module=load_guest_dll(&c,str(name_addr),c.thunks);
         if(!module)return 0;
-        return get_proc_address(module,by_ordinal?imported&0xffffu:hint_addr+2,c.thunks);
+        const uint32_t proc=get_proc_address(module,by_ordinal?imported&0xffffu:hint_addr+2,c.thunks);
+        if(proc&&mem.range_accessible(thunk,4,PROT_W))mem.w32(thunk,proc);  // later calls through the IAT slot skip the helper
+        return proc;
     }
     // Runs DllMain(DLL_PROCESS_ATTACH) for every module of `dll_order` that has
     // an entry and has not been attached yet, in load order (dependencies
@@ -2214,6 +2262,8 @@ inline void register_wave10_routes(Guest& g);  // x86_wave10_routes.h
 inline void register_wave11_routes(Guest& g);  // x86_wave11_routes.h
 inline void register_steam2_routes(Guest& g);  // x86_steam2_routes.h
 inline void register_wave12_routes(Guest& g);  // x86_wave12_routes.h
+inline void register_wave13_routes(Guest& g);  // x86_wave13_routes.h
+inline void register_donor_deps_routes(Guest& g);  // x86_donor_deps_routes.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -2240,6 +2290,7 @@ inline void Guest::register_all() {
     register_dsound(reg, host);
     register_x3daudio(reg);
     xact::register_engine_com(host.com);
+    xaudio2::register_com(host.com);
     register_ws2(reg, host);
     register_castle_and_sys(*this);
     // GDI handles are guest tokens, never native pointers. DIB pixels live in
@@ -3389,10 +3440,87 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "DecodePointer", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return encode_ptr(c.arg(0)); });
     reg.add("kernel32.dll", "EncodeSystemPointer", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return encode_ptr(c.arg(0)); });
     reg.add("kernel32.dll", "DecodeSystemPointer", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return encode_ptr(c.arg(0)); });
-    // FormatMessage: no message tables; a caller must handle the failure, as
-    // on Windows when no message is found.
-    reg.add("kernel32.dll", "FormatMessageA", Conv::Stdcall, 7, [this](Cpu&) -> uint32_t { set_last_error(15100); return 0; });
-    reg.add("kernel32.dll", "FormatMessageW", Conv::Stdcall, 7, [this](Cpu&) -> uint32_t { set_last_error(15100); return 0; });
+    // FormatMessage: FROM_STRING and FROM_SYSTEM only (no inserts, no message tables). Any other source is
+    // ERROR_RESOURCE_LANG_NOT_FOUND, as on Windows when no message is found.
+    auto format_message = [this](Cpu& c, bool wide) -> uint32_t {
+        const uint32_t flags = c.arg(0), source = c.arg(1), id = c.arg(2), buffer = c.arg(4), size = c.arg(5);
+        if (!buffer) { set_last_error(87); return 0; }
+        const bool allocate = (flags & 0x100u) != 0;
+        if (allocate) {
+            if (!mem.range_accessible(buffer, 4, PROT_W)) { set_last_error(87); return 0; }
+            mem.w32(buffer, 0);  // a later failure leaves the caller's pointer NULL
+        }
+        std::u16string text;
+        if (flags & 0x400u) {  // FORMAT_MESSAGE_FROM_STRING
+            bool read = false;
+            if (wide) read = castle_sys::read_wstr_checked(mem, source, text);
+            else {
+                std::string narrow;
+                read = castle_sys::read_cstr_checked(mem, source, narrow);
+                for (char ch : narrow) text.push_back(char16_t(static_cast<unsigned char>(ch)));
+            }
+            if (!read) { set_last_error(87); return 0; }
+        } else if (flags & 0x1000u) {  // FORMAT_MESSAGE_FROM_SYSTEM (also when FROM_HMODULE is set, as on Windows)
+            static const std::map<uint32_t, const char*> known = {
+                {0, "The operation completed successfully."}, {1, "Incorrect function."},
+                {2, "The system cannot find the file specified."}, {3, "The system cannot find the path specified."},
+                {5, "Access is denied."}, {6, "The handle is invalid."},
+                {8, "Not enough memory resources are available to process this command."}, {12, "The access code is invalid."},
+                {13, "The data is invalid."}, {14, "Not enough storage is available to complete this operation."},
+                {15, "The system cannot find the drive specified."}, {18, "There are no more files."},
+                {21, "The device is not ready."}, {32, "The process cannot access the file because it is being used by another process."},
+                {50, "The request is not supported."}, {80, "The file exists."},
+                {87, "The parameter is incorrect."}, {112, "There is not enough space on the disk."},
+                {120, "This function is not supported on this system."}, {122, "The data area passed to a system call is too small."},
+                {123, "The filename, directory name, or volume label syntax is incorrect."},
+                {126, "The specified module could not be found."}, {127, "The specified procedure could not be found."},
+                {183, "Cannot create a file when that file already exists."}, {193, "%1 is not a valid Win32 application."},
+                {203, "The system could not find the environment option that was entered."}, {206, "The filename or extension is too long."},
+                {234, "More data is available."}, {258, "The wait operation timed out."}, {259, "No more data is available."},
+                {998, "Invalid access to memory location."}, {1114, "A dynamic link library (DLL) initialization routine failed."},
+                {1157, "One of the library files needed to run this application cannot be found."},
+                {1400, "Invalid window handle."}, {1401, "Invalid menu handle."}, {1456, "A menu item was not found."},
+            };
+            // A Win32 code, or its HRESULT_FROM_WIN32 form, names a system message; any other ID has none (ERROR_MR_MID_NOT_FOUND).
+            const bool hresult = (id & 0xFFFF0000u) == 0x80070000u;
+            const uint32_t code = hresult ? (id & 0xFFFFu) : id;
+            if (!hresult && id >= 16000u) { set_last_error(317); return 0; }
+            std::string narrow;
+            auto it = known.find(code);
+            if (it != known.end()) narrow = std::string(it->second) + "\r\n";
+            else { char generic[40]; snprintf(generic, sizeof generic, "System error %u.\r\n", code); narrow = generic; }
+            for (char ch : narrow) text.push_back(char16_t(static_cast<unsigned char>(ch)));
+        } else { set_last_error(15100); return 0; }
+        const uint32_t char_size = wide ? 2u : 1u, len = uint32_t(text.size()), need_chars = len + 1;
+        auto put = [&](uint32_t at) {
+            for (uint32_t i = 0; i <= len; ++i) {
+                const uint32_t ch = i < len ? uint32_t(text[i]) : 0u;
+                if (wide) mem.w(at + i * 2, ch, 2); else mem.w8(at + i, uint8_t(ch));
+            }
+        };
+        if (allocate) {
+            const uint64_t bytes = uint64_t(std::max<uint32_t>(size, need_chars)) * char_size;
+            const uint32_t ptr = bytes > 0xffffffffull ? 0u : heap.try_alloc(uint32_t(bytes));
+            if (!ptr) { set_last_error(8); return 0; }
+            put(ptr);
+            mem.w32(buffer, ptr);
+            return len;
+        }
+        if (size < need_chars) { set_last_error(122); return 0; }
+        const uint64_t bytes = uint64_t(need_chars) * char_size;
+        if (bytes > 0xffffffffull || !mem.range_accessible(buffer, uint32_t(bytes), PROT_W)) { set_last_error(998); return 0; }
+        put(buffer);
+        return len;
+    };
+    reg.add("kernel32.dll", "FormatMessageA", Conv::Stdcall, 7, [format_message](Cpu& c) -> uint32_t { return format_message(c, false); });
+    reg.add("kernel32.dll", "FormatMessageW", Conv::Stdcall, 7, [format_message](Cpu& c) -> uint32_t { return format_message(c, true); });
+    // SetDllDirectoryA records the extra directory load_guest_dll searches for a bare DLL name; NULL clears it.
+    reg.add("kernel32.dll", "SetDllDirectoryA", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
+        std::string dir;
+        if (c.arg(0) && !castle_sys::read_cstr_checked(mem, c.arg(0), dir, 32768)) { set_last_error(87); return 0; }
+        dll_directory = dir;
+        return 1;
+    });
     // BY_HANDLE_FILE_INFORMATION (52 bytes): the host answers size and times for a file handle; the attributes, volume
     // serial and file index are fixed, stable values (the file index is the guest handle, so it is per open, not per file).
     // A console handle is ERROR_INVALID_FUNCTION and an unknown one ERROR_INVALID_HANDLE, as for GetFileInformationByHandleEx.
@@ -4865,6 +4993,8 @@ inline void Guest::register_all() {
             if (result != 0x80040154u) return result;
             const uint32_t engine = xact::cocreate(host.com, c);  // XACT 3.7 engine stand-in, see x86_xact.h
             if (engine != 0x80040154u) return engine;
+            const uint32_t xa2 = xaudio2::cocreate(host.com, c);  // XAudio2 2.0-2.7 stand-in, see x86_xaudio2.h
+            if (xa2 != 0x80040154u) return xa2;
         }
         static const uint8_t clsid_sound8[]={0x3f,0xcc,0x01,0x39,0xb5,0x84,0xa4,0x4f,0xba,0x35,0xaa,0x81,0x72,0xb8,0xa0,0x9b};
         static const uint8_t clsid_sound[]={0x46,0xd9,0xd4,0x47,0xe8,0x62,0xcf,0x11,0x93,0xbc,0x44,0x45,0x53,0x54,0x00,0x00};
@@ -6409,6 +6539,8 @@ inline void Guest::register_all() {
     register_wave11_routes(*this);
     register_steam2_routes(*this);
     register_wave12_routes(*this);
+    register_wave13_routes(*this);
+    register_donor_deps_routes(*this);
     register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
 }
 
@@ -6434,6 +6566,8 @@ inline void Guest::register_all() {
 #ifndef X86_DELAY_WAVE12_INCLUDE
 #include "x86_wave12_routes.h"
 #endif
+#include "x86_wave13_routes.h"
+#include "x86_donor_deps_routes.h"
 #include "x86_ddraw.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"

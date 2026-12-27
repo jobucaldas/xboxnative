@@ -867,6 +867,27 @@ inline uint32_t wcstombs_route(Guest& g, e2::State& st, Cpu& c) {
     return count;
 }
 
+// mbstowcs in the C locale: each byte is one unit, zero extended. A NULL destination answers the length and ignores n;
+// a destination is NUL terminated when the converted text is shorter than n.
+inline uint32_t mbstowcs_route(Guest& g, e2::State& st, Cpu& c) {
+    const uint32_t dst = c.arg(0), src = c.arg(1), n = c.arg(2);
+    std::string text;
+    const uint32_t limit = dst == 0u ? e2::kStringLimit : std::min(n, e2::kStringLimit);
+    const e2::Text read = src == 0u ? e2::Text::unreadable : e2::read_narrow(g.mem, src, limit, text);
+    if (read == e2::Text::unreadable || (read == e2::Text::truncated && (dst == 0u || n > e2::kStringLimit))) {
+        e2::fail(g, st, e2::kEinval);
+        return e2::kFail;
+    }
+    const uint32_t count = static_cast<uint32_t>(text.size());
+    if (dst == 0u) return count;
+    const uint32_t total = count < n ? count + 1u : count;
+    if (total != 0u && !e2::writable(g.mem, dst, total * 2u)) { e2::fail(g, st, e2::kEinval); return e2::kFail; }
+    std::vector<uint8_t> units(static_cast<size_t>(total) * 2u, 0);
+    for (uint32_t i = 0; i < count; ++i) units[2u * i] = e2::byte_of(text[i]);
+    if (total != 0u) g.mem.write_bytes(dst, units.data(), total * 2u);
+    return count;
+}
+
 // ---- descriptors ----
 
 inline uint32_t open_osfhandle_route(Guest& g, e2::State& st, Cpu& c) {
@@ -1047,8 +1068,26 @@ inline Report register_routes(Guest& g) {
     return report;
 }
 
+// Later additions (mbstowcs, _stricoll), bound apart from register_routes() so its 55-name report stays as reviewed.
+inline Report register_late_routes(Guest& g) {
+    Report report;
+    const std::shared_ptr<e2::State> st = e2::state_for(g);
+    auto add = [&g, &report](const char* name, unsigned argc, std::function<uint32_t(Cpu&)> body) {
+        const std::pair<std::string, std::string> key(kDll, Registry::key_sym(name));
+        if (g.reg.map.count(key) != 0 || g.reg.data.count(key) != 0) { ++report.skipped; return; }
+        g.reg.add(kDll, name, Conv::Cdecl, argc, std::move(body));
+        ++report.added;
+    };
+    add("_stricoll", 2, [&g, st](Cpu& c) -> uint32_t { return e2::compare_nocase(g, *st, c.arg(0), c.arg(1), e2::kStringLimit); });
+    add("mbstowcs", 3, [&g, st](Cpu& c) -> uint32_t { return mbstowcs_route(g, *st, c); });
+    return report;
+}
+
 }  // namespace msvcrt_ext3
 
-inline void register_msvcrt_ext3_routes(Guest& g) { static_cast<void>(msvcrt_ext3::register_routes(g)); }
+inline void register_msvcrt_ext3_routes(Guest& g) {
+    static_cast<void>(msvcrt_ext3::register_routes(g));
+    static_cast<void>(msvcrt_ext3::register_late_routes(g));
+}
 
 }  // namespace x86

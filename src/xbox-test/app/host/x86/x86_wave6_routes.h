@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Sweep #6 PE32 routes (issue #526): 120 route names and 6 ordinal entries that Guest::register_all() and the earlier
-// route sets do not bind. The names span 15 DLLs. They are the 114 listed exports plus the 6 bindings that the ordinal
-// entries ws2_32.dll #55, #56, #103 and #108, and wsock32.dll #103 and #108, resolve to.
+// Sweep #6 PE32 routes (issue #526): 121 route names and 7 ordinal entries that Guest::register_all() and the earlier
+// route sets do not bind. The names span 15 DLLs. They are the 114 listed exports plus the 7 bindings that the ordinal
+// entries ws2_32.dll #55, #56, #103, #108 and #113, and wsock32.dll #103 and #108, resolve to.
 // register_wave6_routes() skips every name and ordinal that is already bound, so a second call changes nothing.
 //
 // Stdcall argument counts come from the Wine headers in /usr/include/wine/windows. ReportFault is declared in errorrep.h
@@ -888,7 +888,7 @@ inline void bind_ordinal(Guest& g, const char* dll, uint16_t ordinal, const char
 
 }  // namespace wave6
 
-// Registers the 118 route names (the 114 listed exports plus the 4 names behind the ordinal entries) and binds the 4
+// Registers the 121 route names (the 114 listed exports plus the 7 names behind the ordinal entries) and binds the 7
 // ordinal entries. The argument counts are the Wine-header stdcall counts.
 // Names and ordinals that are already bound are skipped, so a second call changes nothing.
 inline void register_wave6_routes(Guest& g) {
@@ -1025,7 +1025,7 @@ inline void register_wave6_routes(Guest& g) {
     wave6::bind_route(g, "imm32.dll", "ImmSetConversionStatus", 3, [&g](Cpu&) -> uint32_t { return wave6::bad_handle(g); });
     wave6::bind_route(g, "imm32.dll", "ImmSetOpenStatus", 2, [&g](Cpu&) -> uint32_t { return wave6::bad_handle(g); });
 
-    // ws2_32.dll (6 routes, with ordinals #55, #56, #103 and #108 bound to four of them)
+    // ws2_32.dll (7 routes, with ordinals #55, #56, #103, #108 and #113 bound to five of them)
     wave6::bind_route(g, "ws2_32.dll", "WSAConnect", 7, [&g](Cpu& c) -> uint32_t { return wave6::wsa_connect(g, c); });
     wave6::bind_route(g, "ws2_32.dll", "WSASocketA", 6, [&g](Cpu& c) -> uint32_t { return wave6::wsa_socket_a(g, c); });
     wave6::bind_route(g, "ws2_32.dll", "getservbyname", 2, [&g](Cpu& c) -> uint32_t { return wave6::getservbyname(g, c); });
@@ -1036,6 +1036,8 @@ inline void register_wave6_routes(Guest& g) {
     wave6::bind_ordinal(g, "ws2_32.dll", 103, "WSAAsyncGetHostByName");
     wave6::bind_route(g, "ws2_32.dll", "WSACancelAsyncRequest", 1, [&g](Cpu&) -> uint32_t { return wave6::wsa_cancel_async_request(g); });
     wave6::bind_ordinal(g, "ws2_32.dll", 108, "WSACancelAsyncRequest");
+    wave6::bind_route(g, "ws2_32.dll", "WSACancelBlockingCall", 0, [&g](Cpu&) -> uint32_t { return wave6::wsa_cancel_blocking_call(g); });
+    wave6::bind_ordinal(g, "ws2_32.dll", 113, "WSACancelBlockingCall");
 
     // wsock32.dll (3 routes, with ordinals #103 and #108 bound to two of them)
     wave6::bind_route(g, "wsock32.dll", "WSACancelBlockingCall", 0, [&g](Cpu&) -> uint32_t { return wave6::wsa_cancel_blocking_call(g); });

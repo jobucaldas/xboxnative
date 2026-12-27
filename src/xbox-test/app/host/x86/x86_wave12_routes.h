@@ -362,13 +362,15 @@ inline uint32_t lock_file_ex(Guest& g, Cpu& c) {
     return not_implemented(g);
 }
 
-// NULL restores the default search order, which is the only one here. Any other directory is not implemented, since the DLL search
-// order is not modeled.
+// NULL or an empty string clears the extra search directory. Any other is recorded for the bare-name DLL search in load_guest_dll,
+// which only follows it when it lies inside the app root. A character outside ASCII becomes '?', which no search accepts.
 inline uint32_t set_dll_directory_w(Guest& g, Cpu& c) {
-    if (c.arg(0u) == 0u) return 1u;
+    if (c.arg(0u) == 0u) { g.dll_directory.clear(); return 1u; }
     std::u16string dir;
     if (read_wide(g.mem, c.arg(0u), kMaxPathChars, dir) != WideText::ok) return fail(g, kErrInvalidParameter);
-    return not_implemented(g);
+    g.dll_directory.clear();
+    for (char16_t ch : dir) g.dll_directory.push_back(ch < 0x80 ? char(ch) : '?');
+    return 1u;
 }
 
 // The flags are the two handle flags. A handle this host holds as a file is not implemented, and any other handle is invalid.

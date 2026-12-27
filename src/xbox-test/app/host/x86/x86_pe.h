@@ -62,6 +62,7 @@ struct Image {
         uint32_t start = 0, end = 0, index_ptr = 0, callbacks = 0, zero_fill = 0;
     } tls;
     bool is_dll = false;  // IMAGE_FILE_DLL in the file header: only such an image has a DllMain to call
+    uint32_t zero_exec_pages = 0;  // full 4 KiB pages of executable sections whose file bytes are all zero
     uint16_t dll_characteristics = 0;  // optional header DllCharacteristics (0x0100 = NX_COMPAT)
     // FirstThunk entries as the file held them, keyed by their RVA, for import
     // descriptors with OriginalFirstThunk == 0. load_pe32 overwrites those slots
@@ -222,6 +223,13 @@ inline Image load_pe32(Memory& mem, ThunkTable& table, const Registry& reg, cons
     for (size_t i = 0; i < ns; ++i) {
         size_t s = secs + 40 * i; uint32_t va = u32(pe.bytes, s + 12), vs = std::max(u32(pe.bytes, s + 8), u32(pe.bytes, s + 16)), ch = u32(pe.bytes, s + 36);
         uint8_t p = PROT_R | PROT_COW | ((ch & 0x80000000u) ? PROT_W : 0) | ((ch & 0x20000000u) ? PROT_X : 0);
+        if (ch & 0x20000000u) {  // count full 4 KiB pages of raw bytes that are all zero
+            const uint64_t raw = u32(file, s + 20), span = std::min(u32(file, s + 8), u32(file, s + 16));
+            for (uint64_t page = 0; (page + 1) * 4096 <= span && raw + (page + 1) * 4096 <= file.size(); ++page) {
+                const uint8_t* at = file.data() + raw + page * 4096;
+                if (std::all_of(at, at + 4096, [](uint8_t b) { return b == 0; })) ++img.zero_exec_pages;
+            }
+        }
         if (vs) {
             const uint32_t section_start = (img.base + va) & ~(Memory::PAGE - 1);
             const uint64_t section_end = (uint64_t(img.base) + va + vs + Memory::PAGE - 1) & ~uint64_t(Memory::PAGE - 1);
@@ -297,7 +305,7 @@ inline bool is_vc2015_dll(const std::string& name) {
 // Modules served from the runtime/x86 donor directory: VC++ 80/90/100/110/120/2015+ and Wine's version.dll.
 inline bool is_x86_runtime_dll(const std::string& name) {
     std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
-    return is_vc80_dll(lower)||is_vc90_dll(lower)||is_vc100_dll(lower)||is_vc110_vc120_dll(lower)||is_vc2015_dll(lower)||lower=="version.dll";
+    return is_vc80_dll(lower)||is_vc90_dll(lower)||is_vc100_dll(lower)||is_vc110_vc120_dll(lower)||is_vc2015_dll(lower)||lower=="version.dll"||lower=="msvcp60.dll";
 }
 inline DllSource make_vc110_vc120_source(const DllReader& game, const DllReader& runtime,
                                          const DllOriginLogger& log = nullptr) {
@@ -318,7 +326,7 @@ inline bool is_d3dx9_dll(const std::string& name) {
 }
 inline bool is_d3dx9_donor_dll(const std::string& name) {
     std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
-    return is_d3dx9_dll(lower)||lower=="d3dcompiler_47.dll"||lower=="d3dxof.dll"||lower=="ucrtbase.dll";
+    return is_d3dx9_dll(lower)||lower=="d3dcompiler_47.dll"||lower=="d3dxof.dll"||lower=="ucrtbase.dll"||lower=="windowscodecs.dll";
 }
 // Windows system modules the host serves itself; an app-local copy never shadows them.
 inline bool is_host_served_system_dll(const std::string& lower) {
@@ -811,10 +819,18 @@ inline uint32_t init_tls(Memory& mem, Cpu& cpu, const Image& img, std::vector<ui
     }
     return 0;
 }
+// Calls the entry point as BaseThreadInitThunk does: a zero saved EBP frame, EBP at it, EAX the entry and EBX the PEB.
+inline uint32_t call_entry_point(Cpu& cpu, const Image& img) {
+    cpu.push(0);
+    cpu.reg[EBP] = cpu.reg[ESP];
+    cpu.reg[EAX] = img.entry;
+    cpu.reg[EBX] = PEB_ADDR;
+    return cpu.call(img.entry, {PEB_ADDR});
+}
 // Runs the entry point like BaseProcessStart: entry(PEB) and an implicit ExitProcess(eax).
 inline uint32_t run_entry(Cpu& cpu, const Image& img) {
     init_tls(cpu.mem, cpu, img);  // implicit TLS block + callbacks before the entry point
-    uint32_t r = cpu.call(img.entry, {PEB_ADDR});
+    uint32_t r = call_entry_point(cpu, img);
     if (!cpu.exited) { cpu.exited = true; cpu.exit_code = r; }
     return cpu.exit_code;
 }
