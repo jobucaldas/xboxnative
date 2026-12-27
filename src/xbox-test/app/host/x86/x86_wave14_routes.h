@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// PE32 routes (issue #577): 96 names in 20 DLLs that Guest::register_all() does not bind, and 21 ordinals. They span avifil32,
+// PE32 routes: 96 names in 20 DLLs that Guest::register_all() does not bind, and 21 ordinals. They span avifil32,
 // cabinet, comctl32, gdi32, glu32, kernel32, mscms, msi, msimg32, msvfw32, netapi32, ole32, oleacc, oleaut32, psapi, rpcrt4,
 // shlwapi, user32, userenv and ws2_32. register_wave14_routes() skips every name and ordinal that is already bound, so a second call
 // changes nothing and a route bound earlier is kept.
@@ -20,7 +20,7 @@
 //    ERROR_INVALID_HANDLE where no handle of that kind can exist here, and ERROR_INVALID_PARAMETER for bad arguments.
 //  - Checks every guest range before use. A range that ends past 4 GiB is refused.
 //
-// Where this header differs from Wine 10.0 (checked against the Wine 10.0 source in the donor tree unless noted):
+// Where this header differs from Wine 10.0 (checked against the Wine 10.0 source unless noted):
 //  - PathGetCharTypeW: the flag values are the ones in Wine's shlwapi.h, INVALID 0, LFNCHAR 1, SHORTCHAR 2, WILD 4 and SEPARATOR 8.
 //    The classification follows Wine's kernelbase/path.c.
 //  - PathRemoveExtensionW: the scan stops at a backslash, a forward slash or a space. Wine's PathFindExtensionW stops only at a
@@ -29,28 +29,34 @@
 //    thread locale. A NULL pointer is less than any string and equal to NULL. An unreadable string is ERROR_INVALID_PARAMETER and 0.
 //  - UrlCreateFromPathA and UrlCreateFromPathW: only a drive path is converted, a letter, a colon and then a backslash or a forward
 //    slash. Any other path is E_INVALIDARG. Wine converts other forms and returns S_FALSE for a path that already has a scheme. The
-//    slash and escape rules, and the length written on success, follow the brief and were not checked against Wine's UrlEscapeW.
+//    slash and escape rules, and the length written on success, are not checked against Wine's UrlEscapeW.
 //    A nonzero reserved value and a NULL output are E_INVALIDARG, as Wine returns them.
 //  - GetNumberFormatA: the locale is ignored, so the defaults are "." for the decimal point, "," for thousands and two fraction
 //    digits. dwFlags is ignored. Wine rejects LOCALE_NOUSEROVERRIDE with a format. A format's Grouping, LeadingZero and NegativeOrder
 //    are ignored. A fraction is cut to NumDigits, not rounded. A NumDigits above 32 is ERROR_INVALID_PARAMETER. NULL separators are
-//    ERROR_INVALID_PARAMETER, as Wine returns them. A value is read up to 255 characters.
-//  - RpcStringFreeW: *String is cleared. Wine frees the string and leaves the pointer alone.
-//  - UuidToStringW: an unreadable UUID or output is RPC_S_INVALID_ARG, which Wine does not check.
+//    ERROR_INVALID_PARAMETER, as Wine returns them. A value of up to 255 characters is read here. Wine copies the value into a 128-unit buffer, so it cuts a longer value.
+//  - RpcStringFreeW: *String is cleared. Only a string that UuidToStringW returned and that is still live is released. Wine frees any
+//    pointer it is given and leaves *String alone.
+//  - UuidToStringW: an unreadable UUID or output is RPC_S_INVALID_ARG, which Wine does not check. At most 4096 strings are live at
+//    once, and the next one is RPC_S_OUT_OF_MEMORY. Wine has no such cap.
+//  - DestroyEnvironmentBlock: always FALSE with ERROR_INVALID_PARAMETER, since no environment block is created here. Wine calls
+//    RtlDestroyEnvironment and returns TRUE when that succeeds.
+//  - UrlCreateFromPathA: the path is read one byte to one UTF-16 unit (Latin-1), and the URL is written back the same way. Wine converts
+//    through the active code page.
 //  - Netbios: every command returns NRC_SYSTEM (0x40), and the NCB result fields are set to it. Wine returns NRC_INVADDRESS (0x39) for a
 //    NULL NCB and dispatches on the command.
 //  - ProcessIdToSessionId: the current process ID and 0 both give session 1. Any other ID is ERROR_INVALID_PARAMETER. Wine opens the
 //    process to ask the session.
 //  - IsProcessInJob: only the current process pseudo handle with a NULL job is answered, as FALSE. Any other handle is
 //    ERROR_INVALID_HANDLE. Wine asks NtIsProcessInJob for every handle.
-//  - UnlockFileEx: a nonzero reserved value is ERROR_INVALID_PARAMETER, as Wine checks it. A handle that is not a file in
-//    g.file_handles is ERROR_INVALID_HANDLE. An unreadable OVERLAPPED is ERROR_INVALID_PARAMETER, which Wine does not check, and the
-//    hEvent field is not modeled. Wine unlocks through NT, which is not modeled here.
+//  - UnlockFileEx: checks the OVERLAPPED for readability and ignores hEvent, then forwards to kernel32 UnlockFile, as Wine 10.0
+//    dlls/kernelbase/file.c does. A nonzero reserved value is ERROR_INVALID_PARAMETER, as Wine checks it. An unreadable OVERLAPPED is
+//    ERROR_INVALID_PARAMETER, which Wine does not check. The handle and the lock are checked by UnlockFile.
 //  - gluErrorString: the table has the standard codes 0x0500 to 0x0505. An unknown code returns "unknown error" here, where Wine returns
 //    NULL. Wine also has strings for 0x8031 (table too large) and 0x0506 (invalid framebuffer operation), which are not modeled here.
 //  - SHGetValueA: the value is read with RegQueryValueExA, not with the SHQueryValueExA helper. An empty subkey is the same key, as
 //    Wine opens it. The route sets no last error of its own, so the registry routes set it.
-//  - The image list, cabinet, colour profile, SAFEARRAY, object, address and spec-only stubs return the values in the brief. Their
+//  - The image list, cabinet, colour profile, SAFEARRAY, object, address and remaining stubs return fixed values. Their
 //    behavior beyond the calling convention and dword count was not checked against Wine 10.0.
 //
 // Known limits, each also stated at its route: no image list, cabinet, colour profile, SAFEARRAY, object, address or Netbios session
@@ -63,6 +69,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -89,7 +96,7 @@ constexpr uint32_t kMaxNumberDigits = 32u, kDefaultNumberDigits = 2u, kNumberFmt
 constexpr uint32_t kNcbBytes = 64u, kUuidBytes = 16u, kUuidChars = 36u, kPerfBytes = 12u, kNumberFmtDecimalOffset = 12u;
 constexpr uint32_t kNumberFmtThousandOffset = 16u;
 
-// ---- helpers, with the same contracts as the wave 11 to 13 helpers, so this header does not depend on them ----
+// ---- helpers: each one checks its guest ranges before use, and this header depends on no other route header ----
 
 // Guest pointers are checked before use. A range that ends past 4 GiB is refused.
 inline bool readable(const Memory& mem, uint32_t addr, uint32_t size) {
@@ -314,13 +321,14 @@ inline uint32_t get_number_format_a(Guest& g, Cpu& c) {
     return need;
 }
 
-// The reserved value must be 0, the handle must be a file this host holds, and the OVERLAPPED must be readable. Each failure is the
-// error for its argument, checked in that order.
+// The reserved value must be 0 and the OVERLAPPED must be readable, or the call is ERROR_INVALID_PARAMETER. Wine 10.0 checks the
+// reserved value first, in kernelbase/file.c. The offset is read from the OVERLAPPED, and the call forwards to kernel32 UnlockFile,
+// which checks the handle and the lock. The hEvent field is not used. Unbound, UnlockFile is ERROR_CALL_NOT_IMPLEMENTED and FALSE.
 inline uint32_t unlock_file_ex(Guest& g, Cpu& c) {
-    if (c.arg(1u) != 0u) return fail(g, kErrInvalidParameter);
-    if (g.file_handles.count(c.arg(0u)) == 0u) return bad_handle(g);
-    if (!readable(g.mem, c.arg(4u), kOverlappedBytes)) return fail(g, kErrInvalidParameter);
-    return 1u;
+    const uint32_t overlapped = c.arg(4u);
+    if (c.arg(1u) != 0u || !readable(g.mem, overlapped, kOverlappedBytes)) return fail(g, kErrInvalidParameter);
+    const uint32_t offset_low = g.mem.r32(addr_add(overlapped, 8u)), offset_high = g.mem.r32(addr_add(overlapped, 12u));
+    return forward(g, c, "kernel32.dll", "UnlockFile", {c.arg(0u), offset_low, offset_high, c.arg(2u), c.arg(3u)});
 }
 
 // The current process, or 0, is session 1. Any other process is ERROR_INVALID_PARAMETER and FALSE, since no other process exists here.
@@ -359,9 +367,15 @@ inline uint32_t read_le(const uint8_t* bytes, uint32_t off, uint32_t n) {
     return value;
 }
 
+// The guest strings that UuidToStringW has handed out and that are not yet freed, per Guest. A new string is refused past the cap.
+struct State {
+    std::set<uint32_t> uuid_strings;
+};
+constexpr uint32_t kMaxUuidStrings = 4096u;
+
 // The UUID as 8-4-4-4-12 lowercase hex: Data1 little-endian, then Data2 and Data3 little-endian, then Data4 in byte order. A NULL
 // UUID is the nil UUID. The string is copied to the guest heap and the pointer is written to the output.
-inline uint32_t uuid_to_string_w(Guest& g, Cpu& c) {
+inline uint32_t uuid_to_string_w(Guest& g, Cpu& c, State& state) {
     const uint32_t uuid = c.arg(0u), out = c.arg(1u);
     if (!writable(g.mem, out, 4u)) return kRpcInvalidArg;
     g.mem.w32(out, 0u);
@@ -381,20 +395,22 @@ inline uint32_t uuid_to_string_w(Guest& g, Cpu& c) {
         if (i == 10u) text.push_back(u'-');
         append_hex(text, bytes[i], 2u);
     }
+    if (state.uuid_strings.size() >= kMaxUuidStrings) return kRpcOutOfMemory;
     const uint32_t dst = g.heap.try_alloc(2u * (kUuidChars + 1u));
     if (dst == 0u) return kRpcOutOfMemory;
     for (size_t i = 0u; i < text.size(); ++i) g.mem.w(addr_add(dst, 2u * uint64_t(i)), static_cast<uint32_t>(text[i]), 2u);
     g.mem.w(addr_add(dst, 2u * uint64_t(kUuidChars)), 0u, 2u);
+    state.uuid_strings.insert(dst);
     g.mem.w32(out, dst);
     return kRpcOk;
 }
 
-// The string is freed from the guest heap when this host allocated it, and the pointer is cleared. A NULL pointer is only cleared.
-inline uint32_t rpc_string_free_w(Guest& g, Cpu& c) {
+// A string that UuidToStringW returned and that is still live is released from the guest heap. The pointer is cleared in every case.
+inline uint32_t rpc_string_free_w(Guest& g, Cpu& c, State& state) {
     const uint32_t string = c.arg(0u);
     if (!writable(g.mem, string, 4u)) return kRpcInvalidArg;
     const uint32_t ptr = g.mem.r32(string);
-    if (ptr != 0u && g.heap.size_of(ptr) != 0u) g.heap.release(ptr);
+    if (state.uuid_strings.erase(ptr) != 0u) g.heap.release(ptr);
     g.mem.w32(string, 0u);
     return kRpcOk;
 }
@@ -472,7 +488,7 @@ inline uint32_t path_get_char_type_w(Cpu& c) {
 }
 
 // The last dot in the leaf is cut, with the NUL written over it. The scan stops at a backslash, a forward slash or a space, where no
-// extension is found. A NULL or unreadable path does nothing.
+// extension is found. A NULL or unreadable path does nothing. A dot in a page that is not writable is ERROR_INVALID_PARAMETER.
 inline uint32_t path_remove_extension_w(Guest& g, Cpu& c) {
     const uint32_t path = c.arg(0u);
     std::u16string text;
@@ -481,6 +497,7 @@ inline uint32_t path_remove_extension_w(Guest& g, Cpu& c) {
         const char16_t ch = text[i];
         if (ch == u'.') {
             const uint32_t at = addr_add(path, 2u * uint64_t(i));
+            if (!writable(g.mem, at, 2u)) return fail(g, kErrInvalidParameter);
             g.mem.w(at, 0u, 2u);
             return 0u;
         }
@@ -561,13 +578,9 @@ inline uint32_t get_profile_type(Guest& g, Cpu& c) {
 
 // ---- user32.dll ----
 
-// The menu item is not found in any menu, since no menu exists here. The string is cleared to an empty NUL when it has room.
-inline uint32_t get_menu_string_w(Guest& g, Cpu& c) {
-    const uint32_t string = c.arg(2u);
-    const int32_t capacity = static_cast<int32_t>(c.arg(3u));
-    if (writable(g.mem, string, 2u) && capacity > 0) g.mem.w(string, 0u, 2u);
-    return fail(g, kErrInvalidMenuHandle);
-}
+// No menu exists, so the call is ERROR_INVALID_MENU_HANDLE. Nothing is written to the string, which matches Wine 10.0 user32/menu.c:
+// the wrapper writes nothing into the buffer itself.
+inline uint32_t get_menu_string_w(Guest& g) { return fail(g, kErrInvalidMenuHandle); }
 
 // ---- netapi32.dll ----
 
@@ -590,6 +603,7 @@ inline void register_wave14_routes(Guest& g) {
     using wave14::bind_route;
     auto dc_pens = std::make_shared<std::map<uint32_t, uint32_t>>();
     auto glu_strings = std::make_shared<wave14::GluStrings>();
+    auto rpc_state = std::make_shared<wave14::State>();
     // avifil32.dll (13)
     bind_route(g, Conv::Stdcall, "avifil32.dll", "AVIFileInit", 0u, [](Cpu&) -> uint32_t { return 0u; });
     bind_route(g, Conv::Stdcall, "avifil32.dll", "AVIFileOpenA", 4u, [&g](Cpu& c) -> uint32_t {
@@ -717,8 +731,8 @@ inline void register_wave14_routes(Guest& g) {
     // psapi.dll (1)
     bind_route(g, Conv::Stdcall, "psapi.dll", "QueryWorkingSet", 3u, [&g](Cpu&) -> uint32_t { return wave14::not_implemented(g); });
     // rpcrt4.dll (2)
-    bind_route(g, Conv::Stdcall, "rpcrt4.dll", "UuidToStringW", 2u, [&g](Cpu& c) -> uint32_t { return wave14::uuid_to_string_w(g, c); });
-    bind_route(g, Conv::Stdcall, "rpcrt4.dll", "RpcStringFreeW", 1u, [&g](Cpu& c) -> uint32_t { return wave14::rpc_string_free_w(g, c); });
+    bind_route(g, Conv::Stdcall, "rpcrt4.dll", "UuidToStringW", 2u, [&g, rpc_state](Cpu& c) -> uint32_t { return wave14::uuid_to_string_w(g, c, *rpc_state); });
+    bind_route(g, Conv::Stdcall, "rpcrt4.dll", "RpcStringFreeW", 1u, [&g, rpc_state](Cpu& c) -> uint32_t { return wave14::rpc_string_free_w(g, c, *rpc_state); });
     // shlwapi.dll (6)
     bind_route(g, Conv::Stdcall, "shlwapi.dll", "SHGetValueA", 6u, [&g](Cpu& c) -> uint32_t { return wave14::sh_get_value_a(g, c); });
     bind_route(g, Conv::Stdcall, "shlwapi.dll", "StrCmpW", 2u, [&g](Cpu& c) -> uint32_t { return wave14::str_cmp_w(g, c); });
@@ -731,7 +745,7 @@ inline void register_wave14_routes(Guest& g) {
         return wave14::forward(g, c, "user32.dll", "MessageBoxW", {c.arg(0u), c.arg(1u), c.arg(2u), c.arg(3u)});
     });
     bind_route(g, Conv::Stdcall, "user32.dll", "SetMenuInfo", 2u, [&g](Cpu&) -> uint32_t { return wave14::fail(g, wave14::kErrInvalidMenuHandle); });
-    bind_route(g, Conv::Stdcall, "user32.dll", "GetMenuStringW", 5u, [&g](Cpu& c) -> uint32_t { return wave14::get_menu_string_w(g, c); });
+    bind_route(g, Conv::Stdcall, "user32.dll", "GetMenuStringW", 5u, [&g](Cpu&) -> uint32_t { return wave14::get_menu_string_w(g); });
     bind_route(g, Conv::Stdcall, "user32.dll", "GetMenuDefaultItem", 3u, [&g](Cpu&) -> uint32_t {
         return wave14::fail(g, wave14::kErrInvalidMenuHandle, wave14::kFail);
     });

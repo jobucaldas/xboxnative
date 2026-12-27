@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the wave 14 routes (x86_wave14_routes.h). Guest::register_all() binds none of the 96 names or 21 ordinals,
+// Offline contract test for x86_wave14_routes.h. Guest::register_all() binds none of the 96 names or 21 ordinals,
 // register_wave14_routes() binds all of them with their slot counts and calling conventions, and a second call adds nothing. Each
 // route runs with a sentinel just past its arguments and is checked against its result, its last error and the guest memory it
 // writes. Forward targets and the registry are recording stubs, so no window, socket, registry key or file is touched.
@@ -76,7 +76,7 @@ static const Expected expected[] = {
     {"ws2_32.dll", "WSASocketW", 6, Conv::Stdcall}, {"ws2_32.dll", "GetAddrInfoW", 4, Conv::Stdcall},
     {"ws2_32.dll", "FreeAddrInfoW", 1, Conv::Stdcall},
 };
-static_assert(sizeof expected / sizeof expected[0] == 96, "96 route names: the wave 14 export set");
+static_assert(sizeof expected / sizeof expected[0] == 96, "96 route names: the export set");
 
 struct ExpectedOrdinal { const char* dll; uint16_t number; const char* name; };
 static const ExpectedOrdinal expected_ordinals[] = {
@@ -89,7 +89,7 @@ static const ExpectedOrdinal expected_ordinals[] = {
     {"oleaut32.dll", 24, "SafeArrayUnaccessData"}, {"oleaut32.dll", 35, "GetActiveObject"}, {"oleaut32.dll", 114, "VarBstrFromDate"},
     {"oleaut32.dll", 184, "SystemTimeToVariantTime"}, {"oleaut32.dll", 185, "VariantTimeToSystemTime"},
 };
-static_assert(sizeof expected_ordinals / sizeof expected_ordinals[0] == 21, "21 ordinals: the wave 14 ordinal set");
+static_assert(sizeof expected_ordinals / sizeof expected_ordinals[0] == 21, "21 ordinals: the ordinal set");
 
 // Guest addresses. The stack sits at kStack. 0x1000 to 0x31000 is mapped read, write and execute.
 constexpr uint32_t kStack = 0x2f000;
@@ -231,10 +231,11 @@ static void check_ordinals(Registry& reg, const char* label) {
 }
 
 int main() {
-    // ---- register_all binds none of the 96 names or 21 ordinals, and wave 14 adds exactly them ----
+    // ---- register_all binds none of the 96 names or 21 ordinals, and the register call adds exactly them ----
     {
         Rig r;
         r.guest.register_all();
+        CHECK(r.reg.map.count({std::string("oleaut32.dll"), Registry::key_sym("VariantCopy")}) == 1u);
         const size_t names_before = r.reg.map.size(), ordinals_before = r.reg.ordinals.size();
         for (const Expected& e : expected) CHECK(r.reg.map.count({std::string(e.dll), Registry::key_sym(e.name)}) == 0u);
         for (const ExpectedOrdinal& o : expected_ordinals) CHECK(r.reg.ordinals.count({std::string(o.dll), o.number}) == 0u);
@@ -243,6 +244,8 @@ int main() {
         CHECK(r.reg.ordinals.size() == ordinals_before + 21u);
         check_table(r.reg, "register_all");
         check_ordinals(r.reg, "register_all");
+        // ordinal 10 of oleaut32 is VariantCopy, and VariantCopy is the bound name
+        CHECK((r.reg.ordinals[{std::string("oleaut32.dll"), 10u}] == Registry::key_sym("VariantCopy")));
         register_wave14_routes(r.guest);
         CHECK(r.reg.map.size() == names_before + 96u);
         CHECK(r.reg.ordinals.size() == ordinals_before + 21u);
@@ -443,19 +446,6 @@ int main() {
         CHECK(invoke(r, "kernel32.dll", "GetNumberFormatA", {0u, 0u, value, format, out, 32u}).err == kErrInvalidParameter);
         CHECK(invoke(r, "kernel32.dll", "GetNumberFormatA", {0u, 0u, value, 0u, kUnmapped, 32u}).err == kErrInvalidParameter);
 
-        // UnlockFileEx: reserved is checked first, then the handle, then the OVERLAPPED
-        r.guest.file_handles[0x50000001u] = 1u;
-        const uint32_t overlapped = buf(r, 20);
-        CHECK(invoke(r, "kernel32.dll", "UnlockFileEx", {0x50000001u, 0u, 0u, 0u, overlapped}).ret == 1u);
-        o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x50000001u, 1u, 0u, 0u, overlapped});
-        CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
-        o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x1234u, 0u, 0u, 0u, overlapped});
-        CHECK(o.ret == 0u && o.err == kErrInvalidHandle);
-        o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x1234u, 1u, 0u, 0u, overlapped});
-        CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
-        o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x50000001u, 0u, 0u, 0u, 0u});
-        CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
-
         // ProcessIdToSessionId: the current process and 0 are session 1; another process is refused and the output is left alone
         const uint32_t session = buf(r, 4);
         CHECK(invoke(r, "kernel32.dll", "ProcessIdToSessionId", {0x1000u, session}).ret == 1u);
@@ -481,6 +471,42 @@ int main() {
         CHECK(o.ret == 0u && o.err == kErrInvalidHandle);
         o = invoke(r, "kernel32.dll", "IsProcessInJob", {kMinusOne, 0u, kUnmapped});
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
+    }
+
+    // ---- kernel32 UnlockFileEx forwards the handle, offsets and counts to UnlockFile, and reports what UnlockFile reports ----
+    {
+        Rig r;
+        register_wave14_routes(r.guest);
+        const uint32_t overlapped = buf(r, 20);
+        r.mem.w32(overlapped + 8u, 0x11111111u);
+        r.mem.w32(overlapped + 12u, 0x22222222u);
+        // with UnlockFile unbound, the call is ERROR_CALL_NOT_IMPLEMENTED and FALSE
+        Outcome o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x50000001u, 0u, 0x30u, 0x40u, overlapped});
+        CHECK(o.ret == 0u && o.err == kErrCallNotImplemented);
+        // the handle, the offsets and the counts are forwarded, and UnlockFile's result is returned
+        add_stub(r, "kernel32.dll", "UnlockFile", 5u, [](Cpu&) -> uint32_t { return 1u; });
+        CHECK(invoke(r, "kernel32.dll", "UnlockFileEx", {0x50000001u, 0u, 0x30u, 0x40u, overlapped}).ret == 1u);
+        CHECK(call_args("kernel32.dll", "UnlockFile") == (std::vector<uint32_t>{0x50000001u, 0x11111111u, 0x22222222u, 0x30u, 0x40u}));
+        // UnlockFile's failure and its last error come back unchanged
+        r.reg.add("kernel32.dll", "UnlockFile", Conv::Stdcall, 5u, [&r](Cpu&) -> uint32_t {
+            r.guest.set_last_error(158u);  // ERROR_NOT_LOCKED
+            return 0u;
+        });
+        o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x50000001u, 0u, 0x30u, 0x40u, overlapped});
+        CHECK(o.ret == 0u && o.err == 158u);
+        r.reg.add("kernel32.dll", "UnlockFile", Conv::Stdcall, 5u, [&r](Cpu&) -> uint32_t {
+            r.guest.set_last_error(kErrInvalidHandle);
+            return 0u;
+        });
+        o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x1234u, 0u, 0x30u, 0x40u, overlapped});
+        CHECK(o.ret == 0u && o.err == kErrInvalidHandle);
+        // a nonzero reserved value or an unreadable OVERLAPPED is ERROR_INVALID_PARAMETER, and UnlockFile is not called
+        add_stub(r, "kernel32.dll", "UnlockFile", 5u, [](Cpu&) -> uint32_t { return 1u; });
+        o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x50000001u, 1u, 0x30u, 0x40u, overlapped});
+        CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
+        o = invoke(r, "kernel32.dll", "UnlockFileEx", {0x50000001u, 0u, 0x30u, 0x40u, kUnmapped});
+        CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
+        CHECK(call_count("kernel32.dll", "UnlockFile") == 0u);
     }
 
     // ---- mscms, msi, msvfw32, netapi32, oleaut32, psapi: fixed results ----
@@ -611,6 +637,16 @@ int main() {
         CHECK(invoke(r, "shlwapi.dll", "PathRemoveExtensionW", {slash}).ret == 0u);
         CHECK(get_wide(r, slash) == u"a/b");
         CHECK(invoke(r, "shlwapi.dll", "PathRemoveExtensionW", {0u}).ret == 0u);
+        // a dot in a read-only page is not written: ERROR_INVALID_PARAMETER, with the page left alone and no fault
+        const uint32_t readonly = 0x50000u;
+        r.mem.map(readonly, 0x1000u, PROT_R | PROT_W);
+        r.mem.w(readonly, 0x61u, 2u);
+        r.mem.w(readonly + 2u, 0x2Eu, 2u);
+        r.mem.w(readonly + 4u, 0x62u, 2u);
+        r.mem.w(readonly + 6u, 0u, 2u);
+        r.mem.protect(readonly, 0x1000u, PROT_R);
+        o = invoke(r, "shlwapi.dll", "PathRemoveExtensionW", {readonly});
+        CHECK(o.ret == 0u && o.err == kErrInvalidParameter && r.mem.r(readonly + 2u, 2u) == 0x2Eu);
 
         // UrlCreateFromPathA: a drive path becomes file:///, with the slashes flipped and the space and percent escaped
         const uint32_t apath = buf(r, 32), url = buf(r, 64), cch = buf(r, 4);
@@ -652,7 +688,7 @@ int main() {
         const uint32_t menu = buf(r, 8);
         r.mem.w(menu, 0xAAAAu, 2u);
         o = invoke(r, "user32.dll", "GetMenuStringW", {0u, 0u, menu, 4u, 0u});
-        CHECK(o.ret == 0u && o.err == kErrInvalidMenu && r.mem.r(menu, 2u) == 0u);
+        CHECK(o.ret == 0u && o.err == kErrInvalidMenu && r.mem.r(menu, 2u) == 0xAAAAu);
         r.mem.w(menu, 0xAAAAu, 2u);
         CHECK(invoke(r, "user32.dll", "GetMenuStringW", {0u, 0u, menu, 0u, 0u}).err == kErrInvalidMenu);
         CHECK(r.mem.r(menu, 2u) == 0xAAAAu);
@@ -761,6 +797,28 @@ int main() {
         reset();
         CHECK(invoke(r, "shlwapi.dll", "SHGetValueA", {0x80000001u, kUnmapped, value, type, data, cb}).ret == kErrInvalidParameter);
         CHECK(call_count("advapi32.dll", "RegOpenKeyExA") == 0u);
+    }
+
+    // ---- rpcrt4: at most 4096 UUID strings are live, and a freed string frees its slot ----
+    {
+        Rig r;
+        register_wave14_routes(r.guest);
+        const uint32_t out = buf(r, 4);
+        std::vector<uint32_t> strings;
+        for (uint32_t i = 0; i < 4096u; ++i) {
+            CHECK(invoke(r, "rpcrt4.dll", "UuidToStringW", {0u, out}).ret == 0u);
+            strings.push_back(r.mem.r32(out));
+        }
+        Outcome o = invoke(r, "rpcrt4.dll", "UuidToStringW", {0u, out});
+        CHECK(o.ret == 14u && r.mem.r32(out) == 0u);
+        // freeing a live string releases it and reclaims its slot
+        r.mem.w32(out, strings[0]);
+        CHECK(invoke(r, "rpcrt4.dll", "RpcStringFreeW", {out}).ret == 0u && r.mem.r32(out) == 0u);
+        // freeing it again releases nothing, because it is no longer live, and the pointer is still cleared
+        r.mem.w32(out, strings[0]);
+        CHECK(invoke(r, "rpcrt4.dll", "RpcStringFreeW", {out}).ret == 0u && r.mem.r32(out) == 0u);
+        CHECK(r.guest.heap.size_of(strings[0]) == 0u);
+        CHECK(invoke(r, "rpcrt4.dll", "UuidToStringW", {0u, out}).ret == 0u);
     }
 
     std::printf("x86-wave14-routes: %d checks, %d failures\n", checks, failures);
