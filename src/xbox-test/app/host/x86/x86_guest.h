@@ -182,7 +182,13 @@ struct GuestHeap {
     uint32_t try_alloc(uint32_t n) {
         try { return alloc(n); } catch (const std::exception&) { return 0; }
     }
+    // The aligned block size: nonzero for every live block, 0 for an address that is not one. Callers use it as the liveness test.
     uint32_t size_of(uint32_t addr) const {
+        for (const Block& b : blocks) if (!b.free && b.addr == addr) return b.size;
+        return 0;
+    }
+    // The size the caller asked for (0 for a 0-byte block or an address that is not live).
+    uint32_t requested_size_of(uint32_t addr) const {
         for (const Block& b : blocks) if (!b.free && b.addr == addr) return b.req_size;
         return 0;
     }
@@ -210,7 +216,7 @@ struct GuestHeap {
     }
     // Moves the block; HEAP_ZERO_MEMORY clears [old requested size, new requested size) so slack bytes never leak.
     uint32_t realloc(uint32_t addr, uint32_t n, bool zero = false) {
-        uint32_t old = size_of(addr);
+        uint32_t old = requested_size_of(addr);
         uint32_t p = alloc(n);
         if (old) mem.write_bytes(p, mem.read_bytes(addr, old < n ? old : n).data(), old < n ? old : n);
         if (zero && n > old) zero_range(p + old, p + n);
@@ -411,10 +417,13 @@ struct Guest {
     // going (Bugbot 4559267305). ExitProcess/do_exit ends the process.
     struct ThreadExit {};
     // A worker body parked by park_unsatisfiable_worker: unwound to run_pending_threads
-    // like ExitThread, but it never finished, so no exit code is recorded for it.
+    // like ExitThread, but it never finished, so no exit code is recorded for it. A worker that suspends itself with
+    // SuspendThread is parked the same way: this runner has one host thread, so the body cannot sit suspended while the main
+    // thread continues, and it is unwound for good.
     struct ThreadPark {};
     bool in_thread_body = false;
     // The running worker body's thread handle (0 on the main thread) and the handles of workers parked by SuspendThread.
+    // ResumeThread clears the marker and reports the prior suspend count (1); the unwound body is not re-entered.
     uint32_t current_worker_handle = 0;
     std::set<uint32_t> parked_threads;
     // User-mode APCs queued for the running thread, run in order by an alertable wait. A completion routine takes
@@ -1352,6 +1361,10 @@ struct Guest {
     // the caller keeps its own wait.
     void park_unsatisfiable_worker(const char* what, bool repeated_timeout = false) {
         if (!in_thread_body) return;
+        if (!std::strcmp(what, "SuspendThread")) {
+            emit(2, "x86: worker suspended itself in single-threaded cooperative mode; parked so main thread can continue\n");
+            throw ThreadPark{};
+        }
         emit(2, std::string("x86: worker thread parked in ") + what +
                 (repeated_timeout ? ": repeated timed waits cannot be satisfied while its creator waits; the thread body is abandoned\n"
                                   : ": an INFINITE wait cannot be satisfied while its creator waits; the thread body is abandoned\n"));
@@ -3458,7 +3471,8 @@ inline void Guest::register_all() {
         // answer for a running thread, used only for a handle with no body run).
         if (c.arg(1)) mem.w32(c.arg(1), thread_exit_codes.count(c.arg(0)) ? thread_exit_codes[c.arg(0)] : 259u);
         return 1; });
-    // A worker that parked itself with SuspendThread reports previous count 1 once; any other thread was not suspended.
+    // A worker that suspended itself was unwound and parked (see ThreadPark); ResumeThread clears that marker and reports the
+    // prior suspend count, 1, once. The body is not re-entered. Any other thread was not suspended.
     reg.add("kernel32.dll", "ResumeThread", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return parked_threads.erase(c.arg(0)) ? 1u : 0u; });
     // The identifier of a thread this surface created. Any other handle (the
     // GetCurrentThread pseudo handle) answers the running thread's own id.
@@ -4182,7 +4196,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "HeapFree", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { heap.release(c.arg(2)); return 1; });
     reg.add("kernel32.dll", "HeapReAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
         uint32_t p = heap.try_realloc(c.arg(2), c.arg(3), c.arg(1)); if (!p) set_last_error(8); return p; });
-    reg.add("kernel32.dll", "HeapSize", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return heap.size_of(c.arg(2)); });
+    reg.add("kernel32.dll", "HeapSize", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return heap.requested_size_of(c.arg(2)); });
     // Guest heap keeps no walkable block list: a NULL block validates the heap, an address must be a live allocation.
     reg.add("kernel32.dll", "HeapValidate", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
         if (!c.arg(2) || heap.live(c.arg(2))) return 1;

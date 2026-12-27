@@ -294,7 +294,7 @@ static bool run(const std::wstring& root, wxl::Log logger) {
     Target targets[]={{"baselib.dll",L"baselib.dll",&baselib},{"UnityPlayer.dll",L"UnityPlayer.dll",&unity},{"Megabonk.exe",L"Megabonk.exe",&exe}};
     for(auto& target:targets) {
         summaries.clear(); emit_log((std::string("MLP IMAGE ")+target.name).c_str());
-        if(!wxl::run((root+L"\\"+target.path).c_str(),logger,target.image,resolve)) { emit_log("MLP-PROBE-FAILED"); return false; }
+        if(!wxl::run((root+L"\\"+target.path).c_str(),emit_log,target.image,resolve)) { emit_log("MLP-PROBE-FAILED"); return false; }
         std::string key=target.name; for(auto& c:key) if(c>='A'&&c<='Z') c+=32;
         assets[key]=target.image;
         for(auto& row:summaries) {

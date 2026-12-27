@@ -4,7 +4,8 @@
 //   (2) HeapReAlloc flags (HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY), HeapSize and HeapValidate;
 //   (3) ReadFileEx/WriteFileEx, QueueUserAPC and the alertable waits that run the queued APCs;
 //   (4) msvcrt.dll!_EH_prolog run through the interpreter;
-//   (5) SuspendThread from a worker body parks it and ResumeThread releases it.
+//   (5) SuspendThread on itself unwinds a worker body for good (single-threaded cooperative mode) so the main thread
+//       continues, and ResumeThread clears the parked marker and reports the prior count without re-entering the body.
 // Runs in-memory i686 code and thunks, so it needs no cross compiler. Built with ASan and UBSan by x86-wave14b-runtime.sh.
 #include <algorithm>
 #include <cctype>
@@ -94,7 +95,7 @@ struct Rig {
         return th.add(Thunk{dll, name, conv, argc, reg.map.at(key(dll, name)).fn});
     }
     // Guest routines: APC1 sums its parameter and counts calls, APC3 records (error, bytes, overlapped), APC_SELF queues itself
-    // again, WORKER_APC queues an APC for itself and sleeps alertably, the two WORKER_SUSPEND bodies suspend themselves, and
+    // again, WORKER_APC queues an APC for itself and sleeps alertably, the two WORKER_SUSPEND bodies suspend themselves (and are unwound for good), and
     // EH_MAIN runs _EH_prolog and keeps what it left in registers.
     void install_code() {
         t_queue_apc = stub("kernel32.dll", "QueueUserAPC", Conv::Stdcall, 3);
@@ -250,6 +251,20 @@ static bool all_equal(Rig& r, uint32_t p, uint32_t n, uint8_t v) { for (uint8_t 
 
 static void test_heap() {
     constexpr uint32_t IN_PLACE = 0x10, ZERO = 0x08;
+    {   // A live 0-byte block is live for every liveness test, whatever its requested size.
+        Rig r;
+        const uint32_t p = r.call("ole32.dll", "CoTaskMemAlloc", {0});
+        EXPECT(p && r.g.heap.live(p) && r.g.heap.size_of(p) != 0 && r.g.heap.requested_size_of(p) == 0, "CoTaskMemAlloc(0) is a live block");
+        const uint32_t q = r.call("ole32.dll", "CoTaskMemRealloc", {p, 16});
+        EXPECT(q && r.g.heap.requested_size_of(q) == 16, "CoTaskMemRealloc grows a 0-byte block (0x%x)", q);
+        const uint32_t z = r.call("ole32.dll", "CoTaskMemAlloc", {0});
+        r.call("ole32.dll", "CoTaskMemFree", {z});
+        EXPECT(!r.g.heap.live(z), "CoTaskMemFree releases a 0-byte block");
+        const uint32_t h = heap_alloc(r, 0, 0);
+        EXPECT(h && heap_size(r, h) == 0 && r.k("HeapValidate", {0x50000000u, 0, h}) == 1, "HeapAlloc(0): size 0, validates");
+        const uint32_t g = heap_realloc(r, 0, h, 16);
+        EXPECT(g && heap_size(r, g) == 16, "HeapReAlloc of a 0-byte block to 16 bytes");
+    }
     {   // HeapSize reports the requested size, HeapValidate accepts a 0-byte live allocation.
         Rig r;
         const uint32_t p = heap_alloc(r, 0, 13), z = heap_alloc(r, 0, 0);
@@ -306,6 +321,38 @@ static void test_heap() {
         EXPECT(p && p != a && guard, "the block moved");
         EXPECT(all_equal(r, p, 13, 0x11) && all_equal(r, p + 13, 87, 0), "moved growth keeps [0, 13) and zeroes [13, 100)");
         EXPECT(heap_size(r, p) == 100, "size after the move");
+    }
+}
+
+// GlobalReAlloc with GMEM_ZEROINIT clears from the old requested size, so the alignment slack is cleared as well.
+static void test_global_realloc() {
+    constexpr uint32_t MOVEABLE = 0x02, ZEROINIT = 0x40;
+    {   // Growth inside the same aligned block.
+        Rig r; const uint32_t a = r.k("GlobalAlloc", {0, 13});
+        fill(r, a, 16, 0xaa);
+        EXPECT(r.k("GlobalReAlloc", {a, 16, MOVEABLE | ZEROINIT}) == a, "grow inside the block");
+        EXPECT(all_equal(r, a, 13, 0xaa) && all_equal(r, a + 13, 3, 0), "slack [13, 16) is zeroed");
+    }
+    {   // Absorbing a free neighbour.
+        Rig r; const uint32_t a = r.k("GlobalAlloc", {0, 13}), b = r.k("GlobalAlloc", {0, 32}), c = r.k("GlobalAlloc", {0, 8});
+        fill(r, a, 16, 0xaa); r.k("GlobalFree", {b});
+        EXPECT(r.k("GlobalReAlloc", {a, 40, MOVEABLE | ZEROINIT}) == a && c, "absorb the free neighbour");
+        EXPECT(all_equal(r, a, 13, 0xaa) && all_equal(r, a + 13, 27, 0), "[13, 40) is zeroed after absorbing");
+    }
+    {   // Extending the arena top.
+        Rig r; const uint32_t a = r.k("GlobalAlloc", {0, 13});
+        fill(r, a, 16, 0xaa);
+        EXPECT(r.k("GlobalReAlloc", {a, 100, MOVEABLE | ZEROINIT}) == a, "extend the top");
+        EXPECT(all_equal(r, a, 13, 0xaa) && all_equal(r, a + 13, 87, 0), "[13, 100) is zeroed after extending");
+    }
+    {   // Moving onto stale bytes.
+        Rig r;
+        const uint32_t s = r.k("GlobalAlloc", {0, 128}); fill(r, s, 128, 0xcc); r.k("GlobalFree", {s});
+        const uint32_t a = r.k("GlobalAlloc", {0, 13}), guard = r.k("GlobalAlloc", {0, 8});
+        fill(r, a, 16, 0xaa);
+        const uint32_t p = r.k("GlobalReAlloc", {a, 100, MOVEABLE | ZEROINIT});
+        EXPECT(p && p != a && guard, "the block moved");
+        EXPECT(all_equal(r, p, 13, 0xaa) && all_equal(r, p + 13, 87, 0), "[13, 100) is zeroed after a move");
     }
 }
 
@@ -450,10 +497,15 @@ static void test_suspend() {
     r.mem.w32(C_OWN_HANDLE, b);
     EXPECT(r.k("SuspendThread", {a}) == 0xFFFFFFFFu && r.error() == 5, "another thread's handle from the main thread: error %u", r.error());
     r.k("SwitchToThread", {});
-    EXPECT(r.mem.r32(C_MARK_PSEUDO) == 0 && r.mem.r32(C_MARK_OWN) == 0, "a self-suspended body never runs on");
+    EXPECT(r.mem.r32(C_MARK_PSEUDO) == 0 && r.mem.r32(C_MARK_OWN) == 0, "a self-suspended body is unwound and never runs on");
+    EXPECT(r.host.err.find("worker suspended itself in single-threaded cooperative mode") != std::string::npos && r.host.err.find("INFINITE") == std::string::npos,
+           "park diagnostic names SuspendThread, not an INFINITE wait: %s", r.host.err.c_str());
     EXPECT(r.g.parked_threads.count(a) && r.g.parked_threads.count(b) && r.g.parked_threads.size() == 2, "both workers are parked");
     EXPECT(r.cpu.reg[ESP] == 0x2f000 && r.g.current_worker_handle == 0 && !r.g.in_thread_body, "the creator's state is restored");
+    // ResumeThread clears the marker and reports the prior suspend count; the unwound body does not run again.
     EXPECT(r.k("ResumeThread", {a}) == 1 && r.k("ResumeThread", {a}) == 0, "ResumeThread of a parked worker: 1, then 0");
+    r.k("SwitchToThread", {});
+    EXPECT(r.mem.r32(C_MARK_PSEUDO) == 0 && r.mem.r32(C_MARK_OWN) == 0, "ResumeThread does not re-enter the unwound body");
     EXPECT(r.k("ResumeThread", {b}) == 1 && r.k("ResumeThread", {b}) == 0, "ResumeThread by own handle: 1, then 0");
     EXPECT(r.k("ResumeThread", {0x4242}) == 0, "ResumeThread of an unknown thread");
     EXPECT(r.k("SuspendThread", {SELF}) == 0xFFFFFFFFu && r.error() == 5, "main thread still cannot suspend itself: error %u", r.error());
@@ -462,6 +514,7 @@ static void test_suspend() {
 int main() {
     test_views();
     test_heap();
+    test_global_realloc();
     test_apcs();
     test_eh_prolog();
     test_suspend();

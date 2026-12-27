@@ -522,6 +522,7 @@ inline uint32_t throw_route(Cpu& c) {
 // makes EBP the frame and returns to the caller with ESP at the new SEH record.
 inline uint32_t eh_prolog_route(Cpu& c) {
     const uint32_t e = c.reg[ESP];
+    if (e < 12u) throw Fault(FaultKind::AccessViolation, c.eip, e - 12u, "_EH_prolog stack underflow");
     c.grow_stack(e - 12u, 16u);
     if (!c.mem.range_accessible(e - 12u, 16u, PROT_W))
         throw Fault(FaultKind::AccessViolation, c.eip, e - 12u, "_EH_prolog: the stack below the return address is not writable");

@@ -137,9 +137,11 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
     if (bytes > kMaxAlloc) { g.set_last_error(kErrNotEnoughMemory); return 0; }
 
     const uint32_t old_size = g.heap.blocks[idx].size;
+    const uint32_t old_req = g.heap.blocks[idx].req_size;  // zeroing starts here so the alignment slack is cleared too
     const uint32_t need = (bytes + 7u) & ~7u;
     if (need <= old_size) {
         if (bytes < old_size) zero_guest(g.mem, h + bytes, old_size - bytes);
+        if ((flags & kZeroInit) && bytes > old_req) zero_guest(g.mem, h + old_req, bytes - old_req);
         g.heap.blocks[idx].req_size = bytes;
         g.set_last_error(0);
         return h;
@@ -160,7 +162,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
             g.heap.blocks.erase(g.heap.blocks.begin() + static_cast<long>(idx + 1));
         }
         g.heap.blocks[idx].req_size = bytes;
-        if (flags & kZeroInit) zero_guest(g.mem, h + old_size, g.heap.blocks[idx].size - old_size);
+        if (flags & kZeroInit) zero_guest(g.mem, h + old_req, g.heap.blocks[idx].size - old_req);
         g.set_last_error(0);
         return h;
     }
@@ -171,7 +173,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
         g.heap.blocks[idx].size = need;
         g.heap.top += extra;
         g.heap.blocks[idx].req_size = bytes;
-        if (flags & kZeroInit) zero_guest(g.mem, h + old_size, extra);
+        if (flags & kZeroInit) zero_guest(g.mem, h + old_req, need - old_req);
         g.set_last_error(0);
         return h;
     }
@@ -185,7 +187,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
     const uint32_t p = g.heap.try_realloc(h, bytes);
     if (!p) { g.set_last_error(kErrNotEnoughMemory); return 0; }
     const uint32_t new_size = g.heap.size_of(p);
-    if ((flags & kZeroInit) && new_size > old_size) zero_guest(g.mem, p + old_size, new_size - old_size);
+    if ((flags & kZeroInit) && new_size > old_req) zero_guest(g.mem, p + old_req, new_size - old_req);
     g.set_last_error(0);
     return p;
 }

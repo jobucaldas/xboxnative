@@ -262,7 +262,9 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
             else if(q.name=="IsWindowVisible"||q.name=="IsIconic"||q.name=="SetForegroundWindow"||q.name=="IsWindow"||q.name=="IsWindowEnabled"){using Fn=BOOL(WINAPI*)(HWND);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0]));}
             else if(q.name=="GetParent"){using Fn=HWND(WINAPI*)(HWND);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0]));}
             else if(q.name=="GetWindowLongA"||q.name=="GetWindowLongW"){using Fn=LONG(WINAPI*)(HWND,int);auto f=p?p:(records?GetProcAddress(records,"GetWindowLongW"):nullptr);if(f)result(reinterpret_cast<Fn>(f)((HWND)q.args[0],int(q.args[1])));}
-            else if(q.name=="SetWindowLongA"||q.name=="SetWindowLongW"){using Fn=LONG(WINAPI*)(HWND,int,LONG);auto f=p?p:(records?GetProcAddress(records,"SetWindowLongW"):nullptr);if(f)result(reinterpret_cast<Fn>(f)((HWND)q.args[0],int(q.args[1]),LONG(q.args[2])));}
+            else if(q.name=="SetWindowLongA"||q.name=="SetWindowLongW"){using Fn=LONG(WINAPI*)(HWND,int,LONG);auto f=p?p:(records?GetProcAddress(records,"SetWindowLongW"):nullptr);
+                // GWLP_WNDPROC (-4) and GWLP_USERDATA (-21) hold guest values the guest side keeps itself: never hand one to a host window.
+                if(f&&int(q.args[1])!=-4&&int(q.args[1])!=-21)result(reinterpret_cast<Fn>(f)((HWND)q.args[0],int(q.args[1]),LONG(q.args[2])));}
             else if(q.name=="AllowSetForegroundWindow"){using Fn=BOOL(WINAPI*)(DWORD);if(p)result(reinterpret_cast<Fn>(p)(DWORD(q.args[0])));}
             else if(q.name=="GetForegroundWindow"||q.name=="GetFocus"||q.name=="GetActiveWindow"){using Fn=HWND(WINAPI*)();if(p)result(reinterpret_cast<Fn>(p)());}
             else if(q.name=="SetFocus"){using Fn=HWND(WINAPI*)(HWND);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0]));}
