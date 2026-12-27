@@ -933,7 +933,7 @@ inline size_t runtime_nop_chain(const std::vector<uint8_t>& b, size_t start) {
 // (0F 2F), CVTPD2PS and CVTSS2SD (66 and F3 0F 5A), SUBSS/SUBSD/DIVSS/DIVSD (F3/F2 0F 5C/5E), RSQRTSS (F3 0F 52), CVTDQ2PD (F3 0F E6),
 // UNPCKHPD and PXOR (66 0F 15 and EF), SQRTSS/SQRTSD (F3/F2 0F 51), CVTSI2SS (F3 0F 2A) and CVTTSD2SI (F2 0F 2C). Any other prefix
 // on these opcodes means something else to the hardware and stays with the interpreter.
-// Wave 14 adds UCOMISS and UCOMISD (0F 2E, 66 0F 2E), CVTSI2SD (F2 0F 2A), UNPCKLPD (66 0F 14), MOVHPD xmm, m64 (66 0F 16), XORPD (66 0F 57),
+// Also covered: UCOMISS and UCOMISD (0F 2E, 66 0F 2E), CVTSI2SD (F2 0F 2A), UNPCKLPD (66 0F 14), MOVHPD xmm, m64 (66 0F 16), XORPD (66 0F 57),
 // PUNPCKLBW and PUNPCKLWD (66 0F 60 and 61), PCMPEQB and PCMPEQW (66 0F 74 and 75) and PMOVMSKB r32, xmm (66 0F D7).
 inline bool runtime_sse12(uint8_t prefix, uint8_t op2) {
     switch (op2) {
@@ -2013,8 +2013,8 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
             }
         } else if (op == 0x9C) {
-            // PUSHFD pushes EFLAGS & 0xCD7 | 2 (the arithmetic flags, DF and bit 1), which is what the interpreter's flags hold: the host's IF and
-            // system bits are not the guest's. The stack slot is checked first, so a fault leaves ESP alone. The masking changes the flags,
+            // PUSHFD pushes (EFLAGS & 0xCD7) | 2: the modeled guest flags (CF, PF, AF, ZF, SF, DF, OF) and bit 1, the same mask the interpreter
+            // applies and the block epilogue stores. The host's IF and system bits are not the guest's. The stack slot is checked first, so a fault leaves ESP alone. The masking changes the flags,
             // so R14 keeps the originals and puts them back before the store.
             runtime_emit_guest_stack_check(out, prot, true, -4, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             out.b(0x9C); out.b(0x41); out.b(0x5D);                                      // pushfq; pop r13

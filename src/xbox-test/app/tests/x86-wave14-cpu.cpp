@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline checks for the wave 14 interpreter items (issue #578):
+// Offline checks for the interpreter items below:
 //   (1) 16-bit ModR/M addressing under the 0x67 prefix: the register pairs, [disp16], disp8 and disp16 forms, the 16-bit wrap of the
 //       offset before the segment base is added, and the forms that must stay with the interpreter;
 //   (2) the x87 environment and state instructions FNSTENV (D9 /6), FLDENV (D9 /4), FNSAVE (DD /6) and FRSTOR (DD /4): the 28 and

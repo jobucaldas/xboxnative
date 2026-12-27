@@ -1970,7 +1970,7 @@ static void new_family_fallback_contract() {
         {0x66, 0x0F, 0xC8}, {0xF3, 0x0F, 0xC9},                                        // prefixed BSWAP
         {0x66, 0x69, 0xC0, 1, 0, 0, 0}, {0xF3, 0x6B, 0xC0, 1},                         // prefixed IMUL
         {0x66, 0x2A, 0xC1}, {0xF2, 0x2A, 0xC1}, {0xF3, 0x2A, 0xC1},                   // prefixed SUB r8, r/m8
-        {0xF3, 0xD1, 0x20}, {0xF2, 0xD1, 0xE0},                                        // F2/F3-prefixed shift by one (66 D1 translates since wave 14)
+        {0xF3, 0xD1, 0x20}, {0xF2, 0xD1, 0xE0},                                        // F2/F3-prefixed shift by one (66 D1 translates)
         {0x64, 0x0F, 0x40, 0xC1}, {0x65, 0x2A, 0xC1}, {0x2E, 0xD1, 0xE0},              // segment overrides
         {0xF0, 0xD1, 0x20}, {0xF0, 0x2A, 0x00},                                        // LOCK
         {0x0F, 0x90, 0xC8}, {0x0F, 0x9F, 0xD0},                                        // SETcc /1, /2
@@ -4063,7 +4063,7 @@ static void sweep12_fallback_contract() {
         {0x66, 0x0F, 0xE6, 0xC1}, {0xF2, 0x0F, 0xE6, 0xC1}, {0x0F, 0xE6, 0xC1},                                                    // CVTTPD2DQ, CVTPD2DQ, an invalid form
         {0xF2, 0x0F, 0x5A, 0xC1},                                                                                                   // CVTSD2SS
         {0x66, 0x9B}, {0xF3, 0x9B}, {0x64, 0x9B}, {0x66, 0x91}, {0xF3, 0x91}, {0x64, 0x93}, {0xF2, 0x97}, {0xF0, 0x94},          // prefixed FWAIT and XCHG
-        {0x66, 0xC3}, {0x64, 0xC3}, {0xF3, 0xC2, 0x04, 0x00},                                                                      // RETW, FS: RET, REPZ RET imm16 (REPNE RET translates since wave 14)
+        {0x66, 0xC3}, {0x64, 0xC3}, {0xF3, 0xC2, 0x04, 0x00},                                                                      // RETW, FS: RET, REPZ RET imm16 (REPNE RET translates)
         {0x66, 0xD2, 0xE0}, {0xF3, 0xD2, 0xE8}, {0x64, 0xD2, 0x20}, {0xF2, 0xD2, 0xF8},                                            // prefixed D2 shifts
         {0x66, 0x12, 0xC1}, {0xF3, 0x12, 0xC1}, {0x66, 0x22, 0xC1}, {0xF2, 0x22, 0x00}, {0x64, 0x22, 0x00}, {0xF0, 0x12, 0x00},   // prefixed ADC/AND r8
         {0xF3, 0x0F, 0xBC, 0xC1}, {0x66, 0x0F, 0xBC, 0xC1}, {0xF2, 0x0F, 0xBC, 0xC1}, {0x66, 0x0F, 0xA3, 0xC1}, {0xF3, 0x0F, 0xA3, 0xC1},  // TZCNT, 16-bit BSF/BT
@@ -4602,7 +4602,7 @@ static void sweep13_fallback_contract() {
                 falls.size(), translates.size());
 }
 
-// ---- Wave 14 (issue #578): UCOMISS, UNPCKLPD, MOVHPD, CVTSI2SD, PCMPEQB/W, PUNPCKLBW/WD, PMOVMSKB, XORPD, SHL/SHR/SAR r/m16 and r/m32 by CL, BSR, INC/DEC r/m16 and r16, JECXZ,
+// ---- UCOMISS, UNPCKLPD, MOVHPD, CVTSI2SD, PCMPEQB/W, PUNPCKLBW/WD, PMOVMSKB, XORPD, SHL/SHR/SAR r/m16 and r/m32 by CL, BSR, INC/DEC r/m16 and r16, JECXZ,
 // REPNE RET and branch hints, MOVS and STOS (single and with REP) and PUSHFD ----
 
 // One run of both machines on the same code, registers and flags: the same fault (or none), registers, flags, memory and EIP, and the XMM registers when asked.
@@ -4613,14 +4613,14 @@ static Wave14Run wave14_run(const std::string& tag, RuntimeMachine& translated, 
     Wave14Run r; const uint64_t native_before = translated.cpu.translated_blocks, interpreted_before = translated.cpu.interpreted_blocks;
     r.run = run_pair(translated, interpreted, code, regs, flags, 0);
     r.native = translated.cpu.translated_blocks != native_before; r.handed = translated.cpu.interpreted_blocks != interpreted_before;
-    if (!may_fault && (r.run.translated_faulted || r.run.interpreted_faulted)) throw std::runtime_error("wave 14: access to accessible memory faulted (" + tag + ")");
+    if (!may_fault && (r.run.translated_faulted || r.run.interpreted_faulted)) throw std::runtime_error("access to accessible memory faulted (" + tag + ")");
     if (r.run.translated_faulted != r.run.interpreted_faulted || (r.run.interpreted_faulted && r.run.translated_addr != r.run.interpreted_addr))
-        throw std::runtime_error("wave 14: the translated run did not fault like the interpreter (" + tag + ")");
+        throw std::runtime_error("the translated run did not fault like the interpreter (" + tag + ")");
     if (pair_state_differs(translated, interpreted, prot) || (!r.run.interpreted_faulted && translated.cpu.eip != interpreted.cpu.eip) ||
         (compare_xmm && std::memcmp(translated.cpu.xmm.r, interpreted.cpu.xmm.r, sizeof translated.cpu.xmm.r)))
-        throw std::runtime_error("wave 14: the state differed from the interpreter (" + tag + ")");
-    if (want == 1 && (!r.native || r.handed || !translated.cpu.dbt_fallbacks.empty())) throw std::runtime_error("wave 14: the form fell back to the interpreter instead of translating (" + tag + ")");
-    if (want == 2 && !r.handed) throw std::runtime_error("wave 14: the form was translated where the interpreter should have run it (" + tag + ")");
+        throw std::runtime_error("the state differed from the interpreter (" + tag + ")");
+    if (want == 1 && (!r.native || r.handed || !translated.cpu.dbt_fallbacks.empty())) throw std::runtime_error("the form fell back to the interpreter instead of translating (" + tag + ")");
+    if (want == 2 && !r.handed) throw std::runtime_error("the form was translated where the interpreter should have run it (" + tag + ")");
     return r;
 }
 static void wave14_set_xmm(RuntimeMachine& translated, RuntimeMachine& interpreted, const uint32_t xmm[8][4]) {
@@ -4703,12 +4703,12 @@ static void wave14_sse_fault_differential() {
         if (r.run.translated_faulted) {
             ++faults;
             if (std::memcmp(translated.cpu.reg, before, sizeof before) || std::memcmp(translated.cpu.xmm.r, xmm, sizeof xmm))
-                throw std::runtime_error("wave 14: a faulting SSE form changed a register (" + tag + ")");
+                throw std::runtime_error("a faulting SSE form changed a register (" + tag + ")");
         }
         ++cases;
     }
-    if (!faults) throw std::runtime_error("wave 14: no SSE form ever faulted");
-    std::printf("X86-DBT PASS: the wave 14 SSE memory forms faulted like the interpreter on unreadable, write-only, unmapped, straddling and page-end operands and changed nothing (%llu cases, %llu faults)\n",
+    if (!faults) throw std::runtime_error("no SSE form ever faulted");
+    std::printf("X86-DBT PASS: the SSE memory forms faulted like the interpreter on unreadable, write-only, unmapped, straddling and page-end operands and changed nothing (%llu cases, %llu faults)\n",
                 (unsigned long long)cases, (unsigned long long)faults);
 }
 
@@ -4740,7 +4740,7 @@ static void wave14_xmm_mask_contract() {
     uint64_t checked = 0;
     auto expect = [&](const std::vector<uint8_t>& code, unsigned want) {
         const unsigned got = dbt::runtime_xmm_mask(code);
-        if (got != want) throw std::runtime_error("wave 14: runtime_xmm_mask is " + std::to_string(got) + ", wanted " + std::to_string(want) + ", for the form starting " +
+        if (got != want) throw std::runtime_error("runtime_xmm_mask is " + std::to_string(got) + ", wanted " + std::to_string(want) + ", for the form starting " +
                                                   std::to_string(code[0]) + " " + std::to_string(code.size() > 1 ? code[1] : 0) + " " + std::to_string(code.size() > 2 ? code[2] : 0));
         ++checked;
     };
@@ -4800,7 +4800,7 @@ static void wave14_shift_differential() {
                         const bool word_by_cl = kind == 2, expect_handed = word_by_cl && (cl & 31) >= 16;
                         const std::string tag = std::string(names[kind]) + " /" + std::to_string(group) + ", CL " + std::to_string(cl) + ", form " + std::to_string(form);
                         const Wave14Run r = wave14_run(tag, translated, interpreted, code, regs, flags_with_af(rng, (n & 1) != 0), prot, expect_handed ? 2 : 1, false);
-                        if (expect_handed != r.handed) throw std::runtime_error("wave 14: " + tag + (r.handed ? " was handed to the interpreter" : " was translated") + " against the rule (a masked word count of 16 or more goes to it)");
+                        if (expect_handed != r.handed) throw std::runtime_error("" + tag + (r.handed ? " was handed to the interpreter" : " was translated") + " against the rule (a masked word count of 16 or more goes to it)");
                         ++(r.handed ? handed_over : native);
                     }
     std::printf("X86-DBT PASS: SHL/SHR/SAR r/m32 by CL and r/m16 by one or CL matched the interpreter for every CL on registers and memory (%llu translated, %llu handed over for a masked word count of 16 or more)\n",
@@ -4829,7 +4829,7 @@ static void wave14_shift_store_generation() {
         for (unsigned p = 0; p != WATCHED_PAGES; ++p) {
             const uint32_t moved_t = after_t.page[p] - before_t.page[p], moved_i = after_i.page[p] - before_i.page[p];
             if (p == stored_page ? (executable && (moved_t == 0 || moved_t != moved_i)) : moved_t != moved_i)
-                throw std::runtime_error("wave 14: a shift store moved the generation of page " + std::to_string(p) + " by " + std::to_string(moved_t) + " where the interpreter moved it by " + std::to_string(moved_i));
+                throw std::runtime_error("a shift store moved the generation of page " + std::to_string(p) + " by " + std::to_string(moved_t) + " where the interpreter moved it by " + std::to_string(moved_i));
         }
         code_stores += executable; ++cases;
     }
@@ -4894,7 +4894,7 @@ static void wave14_incdec16_differential() {
         for (unsigned p = 0; p != WATCHED_PAGES; ++p) {
             const uint32_t moved_t = after_t.page[p] - before_t.page[p], moved_i = after_i.page[p] - before_i.page[p];
             if (p == stored_page ? (executable && (moved_t == 0 || moved_t != moved_i)) : moved_t != moved_i)
-                throw std::runtime_error("wave 14: INC/DEC r/m16 moved the generation of page " + std::to_string(p) + " by " + std::to_string(moved_t) + " where the interpreter moved it by " + std::to_string(moved_i));
+                throw std::runtime_error("INC/DEC r/m16 moved the generation of page " + std::to_string(p) + " by " + std::to_string(moved_t) + " where the interpreter moved it by " + std::to_string(moved_i));
         }
         code_stores += executable; ++cases;
     }
@@ -4924,12 +4924,12 @@ static void wave14_incdec16_fault_differential() {
         const Wave14Run r = wave14_run("INC/DEC16 fault mode " + std::to_string(n % 5), translated, interpreted, code, regs, flags_with_af(rng, false), prot, 0, false, true);
         if (r.run.translated_faulted) {
             ++faults;
-            if (std::memcmp(translated.cpu.reg, before, sizeof before)) throw std::runtime_error("wave 14: a faulting INC/DEC r/m16 changed a register");
+            if (std::memcmp(translated.cpu.reg, before, sizeof before)) throw std::runtime_error("a faulting INC/DEC r/m16 changed a register");
             for (unsigned i = 0; i != 3; ++i)
-                if ((prot[i] & PROT_R) && std::memcmp(translated.memory.base() + DATA + i * PAGE, data + i * PAGE, PAGE)) throw std::runtime_error("wave 14: a faulting INC/DEC r/m16 changed memory");
+                if ((prot[i] & PROT_R) && std::memcmp(translated.memory.base() + DATA + i * PAGE, data + i * PAGE, PAGE)) throw std::runtime_error("a faulting INC/DEC r/m16 changed memory");
         }
     }
-    if (!faults) throw std::runtime_error("wave 14: INC/DEC r/m16 never faulted");
+    if (!faults) throw std::runtime_error("INC/DEC r/m16 never faulted");
     std::printf("X86-DBT PASS: INC/DEC r/m16 faulted like the interpreter on unreadable, read-only, write-only, unmapped and page-straddling words and changed nothing (%llu faults)\n", (unsigned long long)faults);
 }
 
@@ -4944,7 +4944,7 @@ static void wave14_branch_forms_differential() {
     auto block_length = [&](uint32_t want) {
         const auto it = translated.cpu.dbt_cache.find(CODE);
         if (it == translated.cpu.dbt_cache.end() || it->second.guest_length != want)
-            throw std::runtime_error("wave 14: the block at the branch is " + std::to_string(it == translated.cpu.dbt_cache.end() ? 0u : it->second.guest_length) + " bytes, wanted " + std::to_string(want));
+            throw std::runtime_error("the block at the branch is " + std::to_string(it == translated.cpu.dbt_cache.end() ? 0u : it->second.guest_length) + " bytes, wanted " + std::to_string(want));
     };
     for (unsigned n = 0; n != 1600; ++n) {  // JECXZ forward over a mov, taken and not taken
         static const uint32_t ecx_values[] = {0u, 1u, 0x10000u, 0x80000000u, 0xFFFFFFFFu, 0x100u};
@@ -4953,7 +4953,7 @@ static void wave14_branch_forms_differential() {
         std::vector<uint8_t> code = {0xE3, 0x07}; code.insert(code.end(), mov1.begin(), mov1.end()); code.insert(code.end(), {0xEB, 0x05}); code.insert(code.end(), mov2.begin(), mov2.end()); code.push_back(0xF4);
         prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
         const Wave14Run r = wave14_run("JECXZ", translated, interpreted, code, regs, flags_with_af(rng, (n & 1) != 0), prot, 1, false);
-        if (r.run.translated_faulted || translated.cpu.reg[EAX] != (regs[ECX] == 0 ? 2u : 1u)) throw std::runtime_error("wave 14: JECXZ took the wrong path for ECX " + std::to_string(regs[ECX]));
+        if (r.run.translated_faulted || translated.cpu.reg[EAX] != (regs[ECX] == 0 ? 2u : 1u)) throw std::runtime_error("JECXZ took the wrong path for ECX " + std::to_string(regs[ECX]));
         block_length(2); taken += regs[ECX] == 0; ++cases;
     }
     for (unsigned n = 0; n != 400; ++n) {  // a counting loop closed by JECXZ at the top: backward JMP, forward JECXZ
@@ -4962,7 +4962,7 @@ static void wave14_branch_forms_differential() {
         const std::vector<uint8_t> code = {0xE3, 0x04, 0x40, 0x49, 0xEB, 0xFA, 0xF4};  // top: jecxz done; inc eax; dec ecx; jmp top; done:
         prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
         wave14_run("JECXZ loop", translated, interpreted, code, regs, flags_with_af(rng, (n & 1) != 0), prot, 0, false);
-        if (translated.cpu.reg[EAX] != regs[ECX]) throw std::runtime_error("wave 14: the JECXZ loop counted " + std::to_string(translated.cpu.reg[EAX]));
+        if (translated.cpu.reg[EAX] != regs[ECX]) throw std::runtime_error("the JECXZ loop counted " + std::to_string(translated.cpu.reg[EAX]));
         ++cases;
     }
     for (uint8_t hint : {uint8_t(0xF2), uint8_t(0xF3)})  // F2 and F3 in front of every Jcc, rel8 and rel32, with the flags that take and skip it
@@ -5006,12 +5006,12 @@ static void wave14_repne_ret_differential() {
         for (unsigned k = 0; k != 4; ++k) data[regs[ESP] - DATA + k] = uint8_t(land >> (8 * k));
         prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
         const Wave14Run r = wave14_run("RET with prefix " + std::to_string(prefix), translated, interpreted, code, regs, flags_with_af(rng, (n & 1) != 0), prot, 0, false, true);
-        if (r.run.interpreted_faulted) { ++faults; if (!bad_stack) throw std::runtime_error("wave 14: REPNE RET faulted on a readable stack"); }
+        if (r.run.interpreted_faulted) { ++faults; if (!bad_stack) throw std::runtime_error("REPNE RET faulted on a readable stack"); }
         else if (bad_stack || translated.cpu.eip != land || translated.cpu.reg[ESP] != regs[ESP] + 4 || !translated.cpu.dbt_fallbacks.empty())
-            throw std::runtime_error("wave 14: REPNE RET did not return to the stacked address, or was not translated");
+            throw std::runtime_error("REPNE RET did not return to the stacked address, or was not translated");
         else {
             const auto it = translated.cpu.dbt_cache.find(CODE);
-            if (it == translated.cpu.dbt_cache.end() || it->second.guest_length != ret_length) throw std::runtime_error("wave 14: a prefixed RET did not end its block");
+            if (it == translated.cpu.dbt_cache.end() || it->second.guest_length != ret_length) throw std::runtime_error("a prefixed RET did not end its block");
         }
         ++cases;
     }
@@ -5061,7 +5061,7 @@ static void wave14_string_differential() {
         const bool expect_handed = two_prefixes || (rep && count > dbt::runtime_string_limit) || crosses;
         const std::string tag = std::string(rep ? "REP " : "") + (form.movs ? "MOVS" : "STOS") + std::to_string(form.size) + (down ? " DF" : "") + " count " + std::to_string(count) + " overlap " + std::to_string(overlap);
         const Wave14Run r = wave14_run(tag, translated, interpreted, code, regs, flags, prot, expect_handed ? 2 : 1, false);
-        if (r.run.translated_faulted || (translated.cpu.eflags & DF) != (flags & DF)) throw std::runtime_error("wave 14: " + tag + " changed DF");
+        if (r.run.translated_faulted || (translated.cpu.eflags & DF) != (flags & DF)) throw std::runtime_error("" + tag + " changed DF");
         ++(r.handed ? handed_over : native); backward += down;
     }
     std::printf("X86-DBT PASS: MOVSB/W/D and STOSB/W/D, single and REP, both directions and overlapping ranges matched the interpreter (%llu translated, %llu handed over for a long count, a page-end element or stacked prefixes, %llu backward)\n",
@@ -5101,11 +5101,11 @@ static void wave14_string_fault_differential() {
         if (r.run.translated_faulted) {
             ++faults; partial += form.rep && translated.cpu.reg[ECX] != regs[ECX];
             if (translated.cpu.reg[ESI] != interpreted.cpu.reg[ESI] || translated.cpu.reg[EDI] != interpreted.cpu.reg[EDI] || translated.cpu.reg[ECX] != interpreted.cpu.reg[ECX])
-                throw std::runtime_error("wave 14: a string fault left ESI, EDI or ECX differently from the interpreter");
+                throw std::runtime_error("a string fault left ESI, EDI or ECX differently from the interpreter");
         }
         ++cases;
     }
-    if (!faults || !partial) throw std::runtime_error("wave 14: the string fault test never faulted, or never after a whole element");
+    if (!faults || !partial) throw std::runtime_error("the string fault test never faulted, or never after a whole element");
     std::printf("X86-DBT PASS: MOVS and STOS faulted like the interpreter's element loop, partial ESI, EDI, ECX and stores included (%llu cases, %llu faults, %llu after whole elements)\n",
                 (unsigned long long)cases, (unsigned long long)faults, (unsigned long long)partial);
 }
@@ -5150,12 +5150,12 @@ static void wave14_string_store_into_code() {
         }
         if (std::memcmp(translated.cpu.reg, interpreted.cpu.reg, sizeof translated.cpu.reg) || translated.cpu.eip != interpreted.cpu.eip ||
             std::memcmp(translated.memory.base() + CODE, interpreted.memory.base() + CODE, PAGE) || ((translated.cpu.eflags ^ interpreted.cpu.eflags) & FLAG_MASK))
-            throw std::runtime_error(std::string("wave 14: ") + v.name + " into code differed from the interpreter");
+            throw std::runtime_error(std::string(v.name) + " into code differed from the interpreter");
         // Stale translated code would still add eight; the rewritten bytes subtract one each, so EAX ends at 0x48484848 + (8 - written) - written.
         if (translated.cpu.reg[EAX] != 0x48484848u + 8u - 2u * written)
-            throw std::runtime_error(std::string("wave 14: ") + v.name + " left EAX at " + std::to_string(translated.cpu.reg[EAX]) + ": the code after the store was not retired");
+            throw std::runtime_error(std::string(v.name) + " left EAX at " + std::to_string(translated.cpu.reg[EAX]) + ": the code after the store was not retired");
         if (generation_moves[0] == 0 || generation_moves[0] != generation_moves[1])
-            throw std::runtime_error(std::string("wave 14: ") + v.name + " into code moved the code page's generation by " + std::to_string(generation_moves[0]) + " where the interpreter moved it by " + std::to_string(generation_moves[1]));
+            throw std::runtime_error(std::string(v.name) + " into code moved the code page's generation by " + std::to_string(generation_moves[0]) + " where the interpreter moved it by " + std::to_string(generation_moves[1]));
         ++cases;
     }
     std::printf("X86-DBT PASS: MOVS and STOS into a writable PROT_X page rewrote the code after them, retired it like the interpreter and moved the page's generation as it does (%llu cases)\n", (unsigned long long)cases);
@@ -5178,20 +5178,20 @@ static void wave14_pushfd_differential() {
         else if (n % 3 == 2) { code.push_back(0x9C); code.push_back(0x5B); }  // a second pushfd and a pop ebx
         code.push_back(0xF4);
         prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
-        const uint32_t flags = 2u | (uint32_t(rng()) & FLAG_MASK);
+        const uint32_t flags = 2u | (uint32_t(rng()) & FLAG_MASK) | ((n & 2) ? 0x200u : 0u);  // IF is not a modeled flag: neither side may push it
         const Wave14Run r = wave14_run("PUSHFD", translated, interpreted, code, regs, flags, prot, bad ? 0 : 1, false, true);
-        if (r.run.translated_faulted) { ++faults; if (translated.cpu.reg[ESP] != regs[ESP]) throw std::runtime_error("wave 14: a faulting PUSHFD moved ESP"); }
+        if (r.run.translated_faulted) { ++faults; if (translated.cpu.reg[ESP] != regs[ESP]) throw std::runtime_error("a faulting PUSHFD moved ESP"); }
         else if (!bad) {
             uint32_t pushed = translated.memory.r32(regs[ESP] - 4);
-            if (pushed != ((flags & 0xCD7u) | 2u)) throw std::runtime_error("wave 14: PUSHFD pushed " + std::to_string(pushed) + " for flags " + std::to_string(flags));
+            if (pushed != ((flags & 0xCD7u) | 2u)) throw std::runtime_error("PUSHFD pushed " + std::to_string(pushed) + " for flags " + std::to_string(flags));
         }
         ++cases;
     }
-    if (!faults) throw std::runtime_error("wave 14: PUSHFD never faulted");
+    if (!faults) throw std::runtime_error("PUSHFD never faulted");
     std::printf("X86-DBT PASS: PUSHFD pushed the interpreter's EFLAGS word, kept every flag, and faulted on an unwritable slot with ESP unchanged (%llu cases, %llu faults)\n", (unsigned long long)cases, (unsigned long long)faults);
 }
 
-// What translates and what stays with the interpreter among the wave 14 encodings.
+// What translates and what stays with the interpreter among these encodings.
 static void wave14_decode_contract() {
     const std::vector<std::vector<uint8_t>> falls = {
         {0x66, 0x0F, 0x16, 0xC1}, {0xF2, 0x0F, 0x16, 0x00}, {0x0F, 0x16, 0x00}, {0x66, 0x0F, 0xD7, 0x00}, {0xF3, 0x0F, 0xD7, 0xC1}, {0x0F, 0xD7, 0xC1}, {0xF2, 0x0F, 0xD7, 0xC1},   // MOVLHPS, PMOVMSKB from memory
@@ -5211,7 +5211,7 @@ static void wave14_decode_contract() {
     for (size_t i = 0; i != falls.size(); ++i) {
         bool fell_back = false;
         try { (void)dbt::runtime_translate(falls[i], CODE); } catch (const std::runtime_error&) { fell_back = true; }
-        if (!fell_back) throw std::runtime_error("wave 14: form " + std::to_string(i) + " was translated instead of falling back");
+        if (!fell_back) throw std::runtime_error("form " + std::to_string(i) + " was translated instead of falling back");
     }
     const std::vector<std::vector<uint8_t>> translates = {
         {0x0F, 0x2E, 0xC1}, {0x0F, 0x2E, 0x00}, {0x66, 0x0F, 0x2E, 0xC1}, {0x66, 0x0F, 0x2E, 0x05, 0, 0, 2, 0}, {0x66, 0x0F, 0x14, 0xC1}, {0x66, 0x0F, 0x14, 0x00},
@@ -5227,14 +5227,14 @@ static void wave14_decode_contract() {
     };
     for (size_t i = 0; i != translates.size(); ++i)
         try { (void)dbt::runtime_translate(translates[i], CODE); }
-        catch (const std::runtime_error& e) { throw std::runtime_error("wave 14: supported form " + std::to_string(i) + " did not translate: " + e.what()); }
+        catch (const std::runtime_error& e) { throw std::runtime_error("supported form " + std::to_string(i) + " did not translate: " + e.what()); }
     // 0x67 is refused everywhere: a block must start on the interpreter for any form with it.
     for (const auto& form : std::vector<std::vector<uint8_t>>{{0x67, 0x8B, 0x07}, {0x64, 0x67, 0x8F, 0x06, 0, 0}, {0x67, 0xD3, 0xF8}, {0x67, 0xA4}, {0x67, 0x9C}, {0x67, 0xE3, 0x00}, {0x66, 0x67, 0xFF, 0x00}}) {
         bool fell_back = false;
         try { (void)dbt::runtime_translate(form, CODE); } catch (const std::runtime_error&) { fell_back = true; }
-        if (!fell_back) throw std::runtime_error("wave 14: a 0x67 form was translated");
+        if (!fell_back) throw std::runtime_error("a 0x67 form was translated");
     }
-    std::printf("X86-DBT PASS: wrong prefixes, rotates and SAL on words, other 66 FF groups, REPNE, FS: and stacked-prefix string forms, CMPS/LODS/SCAS, PUSHFW, hints on non-Jcc opcodes and 0x67 forms fell back (%zu forms) and %zu wave 14 forms translated\n",
+    std::printf("X86-DBT PASS: wrong prefixes, rotates and SAL on words, other 66 FF groups, REPNE, FS: and stacked-prefix string forms, CMPS/LODS/SCAS, PUSHFW, hints on non-Jcc opcodes and 0x67 forms fell back (%zu forms) and %zu of these forms translated\n",
                 falls.size() + 7, translates.size());
 }
 

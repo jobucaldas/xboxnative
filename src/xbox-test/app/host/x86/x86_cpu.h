@@ -1003,7 +1003,7 @@ struct Cpu {
         case 0x6C: case 0x6D: case 0x6E: case 0x6F: privileged("ins/outs");
         case 0x9B: return;  // fwait: the interpreter is synchronous
         case 0x9C: {  // pushfd/pushfw
-            uint32_t v = eflags | 2u; if (n == 2) push16(uint16_t(v)); else push(v); return; }
+            uint32_t v = (eflags & 0x0cd7u) | 2u; if (n == 2) push16(uint16_t(v)); else push(v); return; }
         case 0x9D: {  // popfd/popfw
             uint32_t v = n == 2 ? pop16() : pop();
             eflags = (eflags & ~0x0cd5u) | (v & 0x0cd5u) | 2u; return; }
