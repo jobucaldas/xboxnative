@@ -84,6 +84,32 @@ static bool audit_d3d9_device_slots() {
             return false;
         }
     }
+    // IDirect3DDevice9Ex: the IDirect3DDevice9 slots 3..118, then the Ex-only slots 119..133 from d3d9.h.
+    static constexpr unsigned device_ex_extra[]={5,9,6,2,2,2,3,2,2,2,10,8,10,3,4};
+    const auto& device_ex=host.com.by_name("IDirect3DDevice9Ex");
+    if(device_ex.slots!=134||device_ex.methods.size()!=131)return false;
+    for(unsigned slot=3;slot<device_ex.slots;++slot) {
+        const unsigned expected=slot<119?d3d9_h_arities[slot]:device_ex_extra[slot-119];
+        auto method=device_ex.methods.find(slot);
+        if(method==device_ex.methods.end()||method->second.argc!=expected) {
+            std::fprintf(stderr,"D3D9 slot audit: IDirect3DDevice9Ex slot=%u expected argc=%u actual=%u\n",slot,expected,method==device_ex.methods.end()?0:method->second.argc);
+            return false;
+        }
+    }
+    // IDirectInputDevice8A/W from dinput.h: slot 0 is QueryInterface, slots 1 and 2 are the IUnknown defaults.
+    static constexpr unsigned device8_arities[]={3,1,1,2,4,3,3,1,1,3,5,2,2,3,4,2,3,4,5,4,3,2,2,4,2,1,5,5,5,4,4,2};
+    for(const char* name:{"IDirectInputDevice8A","IDirectInputDevice8W"}) {
+        const auto& device8=host.com.by_name(name);
+        if(device8.slots!=sizeof(device8_arities)/sizeof(device8_arities[0])||device8.methods.size()!=30)return false;
+        for(unsigned slot=0;slot<device8.slots;++slot) {
+            if(slot==1||slot==2)continue;
+            auto method=device8.methods.find(slot);
+            if(method==device8.methods.end()||method->second.argc!=device8_arities[slot]) {
+                std::fprintf(stderr,"D3D9 slot audit: %s slot=%u expected argc=%u actual=%u\n",name,slot,device8_arities[slot],method==device8.methods.end()?0:method->second.argc);
+                return false;
+            }
+        }
+    }
     return true;
 }
 static std::wstring wide(const char* value) {
