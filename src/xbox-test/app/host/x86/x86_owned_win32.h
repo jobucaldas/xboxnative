@@ -597,6 +597,12 @@ inline void register_kernel32(Guest& g) {
         return 0;
     });
     add_route(g, "kernel32.dll", "SuspendThread", Conv::Stdcall, 1, [thread_handle](Guest& g, Cpu& c) -> uint32_t {
+        // A worker suspending itself can never be resumed from its own body: park it until ResumeThread names it.
+        if (g.in_thread_body && (c.arg(0) == 0xFFFFFFFEu || (g.current_worker_handle != 0 && c.arg(0) == g.current_worker_handle))) {
+            if (g.current_worker_handle != 0) g.parked_threads.insert(g.current_worker_handle);
+            g.park_unsatisfiable_worker("SuspendThread");
+            return 0;
+        }
         g.set_last_error(thread_handle(g, c.arg(0)) ? kAccessDenied : kInvalidHandle);  // THREAD_SUSPEND_RESUME is never granted
         return 0xffffffffu;
     });

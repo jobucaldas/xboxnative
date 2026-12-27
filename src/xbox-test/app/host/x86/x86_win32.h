@@ -888,6 +888,8 @@ struct Host {
     std::function<uint32_t(Cpu&, uint32_t, uint32_t, bool, uint32_t, bool)> sync_wait_multiple_fn;
     // Parks a worker body whose INFINITE wait cannot be satisfied (no-op outside a body; set by Guest::register_all).
     std::function<void(const char*)> park_worker_fn;
+    // Runs the calling thread's queued APCs for an alertable wait; true when any ran (set by Guest::register_all).
+    std::function<bool(Cpu&)> drain_apcs_fn;
     // Bounded slice a worker's INFINITE wait gets for host producers (native events, dsound completions,
     // window messages) before it may park.
     static constexpr uint32_t WORKER_PARK_SLICE_MS = 25;
@@ -2120,9 +2122,10 @@ inline void register_win32(Registry& r, Host& h) {
         count("MsgWaitForMultipleObjects");
         return msg_wait(c, c.arg(0), c.arg(1), c.arg(2) != 0, c.arg(3), c.arg(4), 0);
     });
-    r.add("user32.dll", "MsgWaitForMultipleObjectsEx", Conv::Stdcall, 5, [count, msg_wait](Cpu& c) -> uint32_t {
+    r.add("user32.dll", "MsgWaitForMultipleObjectsEx", Conv::Stdcall, 5, [&h, count, msg_wait](Cpu& c) -> uint32_t {
         count("MsgWaitForMultipleObjectsEx");
         const uint32_t flags = c.arg(4);
+        if ((flags & 2u) && h.drain_apcs_fn && h.drain_apcs_fn(c)) return 0xC0u;  // MWMO_ALERTABLE: WAIT_IO_COMPLETION
         return msg_wait(c, c.arg(0), c.arg(1), (flags & 1u) != 0, c.arg(2), c.arg(3), flags);
     });
     r.add("user32.dll", "BeginPaint", Conv::Stdcall, 2, [&h, count, native_window](Cpu& c) -> uint32_t {

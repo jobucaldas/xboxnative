@@ -140,6 +140,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
     const uint32_t need = (bytes + 7u) & ~7u;
     if (need <= old_size) {
         if (bytes < old_size) zero_guest(g.mem, h + bytes, old_size - bytes);
+        g.heap.blocks[idx].req_size = bytes;
         g.set_last_error(0);
         return h;
     }
@@ -158,6 +159,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
             g.heap.blocks[idx].size += remain;
             g.heap.blocks.erase(g.heap.blocks.begin() + static_cast<long>(idx + 1));
         }
+        g.heap.blocks[idx].req_size = bytes;
         if (flags & kZeroInit) zero_guest(g.mem, h + old_size, g.heap.blocks[idx].size - old_size);
         g.set_last_error(0);
         return h;
@@ -168,6 +170,7 @@ inline uint32_t realloc_guest_mem(Guest& g, uint32_t h, uint32_t bytes, uint32_t
         g.heap.map_upto(g.heap.top + extra);
         g.heap.blocks[idx].size = need;
         g.heap.top += extra;
+        g.heap.blocks[idx].req_size = bytes;
         if (flags & kZeroInit) zero_guest(g.mem, h + old_size, extra);
         g.set_last_error(0);
         return h;
@@ -1319,6 +1322,12 @@ inline void register_k32_tail(Guest& g) {
     reg.add("kernel32.dll", "QueueUserAPC", Conv::Stdcall, 3, [&g](Cpu& c) -> uint32_t {
         if (!c.arg(0)) { g.set_last_error(kErrInvalidParameter); return 0; }
         if (!is_valid_thread(g, c.arg(1))) { g.set_last_error(kErrInvalidHandle); return 0; }
+        // Only the running thread's queue exists: its APC runs at its next alertable wait.
+        if (c.arg(1) == kCurrentThread || (g.current_worker_handle != 0 && c.arg(1) == g.current_worker_handle)) {
+            if (!g.queue_apc(c.arg(0), {c.arg(2)})) { g.set_last_error(kErrNotEnoughMemory); return 0; }
+            g.set_last_error(0);
+            return 1;
+        }
         g.set_last_error(kErrCallNotImplemented);
         return 0;
     });
@@ -1409,22 +1418,50 @@ inline void register_k32_tail(Guest& g) {
         g.set_last_error(kErrCallNotImplemented);
         return 0;
     });
+    // ReadFileEx/WriteFileEx transfer at once at the OVERLAPPED offset and queue the completion routine as an APC
+    // (error, bytes, OVERLAPPED*) for the calling thread's next alertable wait. OVERLAPPED: Internal +0, InternalHigh +4,
+    // Offset +8, OffsetHigh +12, hEvent +16.
     reg.add("kernel32.dll", "ReadFileEx", Conv::Stdcall, 5, [&g](Cpu& c) -> uint32_t {
-        const uint32_t h = c.arg(0);
-        if (!g.file_handles.count(h) && h != Host::H_STDIN) { g.set_last_error(kErrInvalidHandle); return 0; }
-        if (!c.arg(3)) { g.set_last_error(kErrInvalidParameter); return 0; }
-        g.set_last_error(kErrCallNotImplemented);
-        return 0;
+        const uint32_t h = c.arg(0), buf = c.arg(1), n = c.arg(2), ov = c.arg(3), routine = c.arg(4);
+        auto f = g.file_handles.find(h);
+        if (f == g.file_handles.end() && h != Host::H_STDIN) { g.set_last_error(kErrInvalidHandle); return 0; }
+        if (!ov) { g.set_last_error(kErrInvalidParameter); return 0; }
+        if (f == g.file_handles.end()) { g.set_last_error(kErrCallNotImplemented); return 0; }
+        if (!g.mem.range_accessible(ov, 20, PROT_R) || !g.mem.range_accessible(ov, 20, PROT_W) ||
+            (n && !g.mem.range_accessible(buf, n, PROT_W))) { g.set_last_error(kErrNoAccess); return 0; }
+        if (routine && g.apcs.size() >= Guest::kMaxQueuedApcs) { g.set_last_error(kErrNotEnoughMemory); return 0; }
+        const uint64_t pos = uint64_t(g.mem.r32(ov + 8)) | (uint64_t(g.mem.r32(ov + 12)) << 32);
+        std::vector<uint8_t> data(n);
+        uint32_t got = 0, error = 0;
+        if (!g.file_read_at(f->second, pos, n, data.data(), got, error)) { g.set_last_error(error ? error : kErrGenFailure); return 0; }
+        if (got == 0 && n > 0) { g.set_last_error(38u); return 0; }  // ERROR_HANDLE_EOF: no completion is queued
+        if (got) g.mem.write_bytes(buf, data.data(), got);
+        g.mem.w32(ov, 0u); g.mem.w32(ov + 4, got);
+        if (routine) g.queue_apc(routine, {0u, got, ov});
+        g.set_last_error(0);
+        return 1;
     });
     reg.add("kernel32.dll", "WriteFileEx", Conv::Stdcall, 5, [&g](Cpu& c) -> uint32_t {
-        const uint32_t h = c.arg(0);
-        if (!g.file_handles.count(h) && h != Host::H_STDOUT && h != Host::H_STDERR) {
+        const uint32_t h = c.arg(0), buf = c.arg(1), n = c.arg(2), ov = c.arg(3), routine = c.arg(4);
+        auto f = g.file_handles.find(h);
+        if (f == g.file_handles.end() && h != Host::H_STDOUT && h != Host::H_STDERR) {
             g.set_last_error(kErrInvalidHandle);
             return 0;
         }
-        if (!c.arg(3)) { g.set_last_error(kErrInvalidParameter); return 0; }
-        g.set_last_error(kErrCallNotImplemented);
-        return 0;
+        if (!ov) { g.set_last_error(kErrInvalidParameter); return 0; }
+        if (f == g.file_handles.end()) { g.set_last_error(kErrCallNotImplemented); return 0; }
+        if (!g.writable_file_handles.count(h)) { g.set_last_error(kErrAccessDenied); return 0; }
+        if (!g.mem.range_accessible(ov, 20, PROT_R) || !g.mem.range_accessible(ov, 20, PROT_W) ||
+            (n && !g.mem.range_accessible(buf, n, PROT_R))) { g.set_last_error(kErrNoAccess); return 0; }
+        if (routine && g.apcs.size() >= Guest::kMaxQueuedApcs) { g.set_last_error(kErrNotEnoughMemory); return 0; }
+        const uint64_t pos = uint64_t(g.mem.r32(ov + 8)) | (uint64_t(g.mem.r32(ov + 12)) << 32);
+        const std::vector<uint8_t> data = n ? g.mem.read_bytes(buf, n) : std::vector<uint8_t>{};
+        uint32_t error = 0;
+        if (!g.file_write_at(f->second, pos, data.data(), n, error)) { g.set_last_error(error ? error : kErrGenFailure); return 0; }
+        g.mem.w32(ov, 0u); g.mem.w32(ov + 4, n);
+        if (routine) g.queue_apc(routine, {0u, n, ov});
+        g.set_last_error(0);
+        return 1;
     });
     reg.add("kernel32.dll", "RegisterWaitForSingleObject", Conv::Stdcall, 6, [&g](Cpu& c) -> uint32_t {
         const uint32_t out = c.arg(0), cb = c.arg(2);
