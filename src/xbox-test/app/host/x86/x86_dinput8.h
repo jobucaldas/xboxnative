@@ -151,9 +151,9 @@ inline uint32_t dinput8_create_device(Proxy& proxy, Cpu& cpu) {
     if (!dinput8_store32(cpu, out, 0)) return kDiPointer;
     DInput8Guid guid{};
     if (!dinput8_guid(cpu, cpu.arg(1), guid)) return kDiPointer;
-    if (cpu.arg(3)) return kDiNoAggregation;
     const bool keyboard = dinput8_guid_equal(guid, dinput8_iid::sys_keyboard);
     if (!keyboard && !dinput8_guid_equal(guid, dinput8_iid::sys_mouse)) return kDiDeviceNotReg;
+    if (cpu.arg(3)) return kDiNoAggregation;
     DInput8Shared& shared = dinput8_shared();
     if (shared.live_devices >= kMaxDInput8Devices) return kDiOutOfMemory;
     auto* device = new DInput8Device();
@@ -261,11 +261,17 @@ inline uint32_t dinput8_device_info(Proxy& p, Cpu& c) {
 inline uint32_t dinput8_device_state(Proxy& p, Cpu& c) {
     if (!dinput8_is_device(p)) return kDiInvalidArg;
     if (!static_cast<const DInput8Device*>(p.host)->acquired) return kDiNotAcquired;
+    // Wine 10.0 device.c: the size must equal the data format's dwDataSize, and a zero or oversized request is rejected.
     const uint32_t size = c.arg(1), data = c.arg(2);
-    if (!size) return kDiInvalidArg;
+    if (size == 0 || size > 65536u || size != static_cast<const DInput8Device*>(p.host)->data_size) return kDiInvalidArg;
     if (!dinput8_guest(c, data, size, PROT_W)) return kDiPointer;
-    const std::vector<uint8_t> zeros(size, uint8_t{0});
-    c.mem.write_bytes(data, zeros.data(), size);
+    // Zero the guest buffer in fixed 256-byte chunks, so no allocation follows the guest-chosen size.
+    const uint8_t zeros[256]{};
+    for (uint32_t done = 0; done < size;) {
+        const uint32_t chunk = size - done < 256u ? size - done : 256u;
+        c.mem.write_bytes(data + done, zeros, chunk);
+        done += chunk;
+    }
     return kDiOk;
 }
 inline uint32_t dinput8_device_acquire(Proxy& p) {
@@ -304,7 +310,12 @@ inline void register_dinput8_com(ComSpace& space) {
         method(7, 3, [](Proxy& p, Cpu&) -> uint32_t { return dinput8_is_factory(p) ? kDiOk : kDiInvalidArg; });
         method(8, 4, [](Proxy& p, Cpu& c) -> uint32_t {
             if (!dinput8_is_factory(p)) return kDiInvalidArg;
-            if (c.arg(3) && !dinput8_store32(c, c.arg(3), 0)) return kDiPointer;
+            // pguidInstance, when given, is zeroed in full even though no device matches.
+            if (c.arg(3)) {
+                if (!dinput8_guest(c, c.arg(3), 16, PROT_W)) return kDiPointer;
+                const uint8_t zeros[16]{};
+                c.mem.write_bytes(c.arg(3), zeros, 16);
+            }
             return kDiDeviceNotReg;
         });
         method(9, 6, [](Proxy& p, Cpu&) -> uint32_t { return dinput8_is_factory(p) ? kDiNotImpl : kDiInvalidArg; });

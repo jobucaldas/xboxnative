@@ -24,7 +24,7 @@ static constexpr unsigned kWineDInput8[11] = {3,1,1,4,5,2,3,3,4,6,5};
 namespace dl {
 constexpr uint32_t IID_A = 0x000, IID_W = 0x010, IID_DEV_A = 0x020, IID_DEV_W = 0x030, IID_UNK = 0x040, CLSID = 0x050;
 constexpr uint32_t SYS_KBD = 0x060, SYS_MOUSE = 0x070, JOYSTICK = 0x080, OUT = 0x100, OUT2 = 0x104, CAPS = 0x200;
-constexpr uint32_t STATE = 0x300, PROP = 0x400, INFO = 0x500, FORMAT = 0x960, FORMAT_BAD = 0x990, COUNT = 0x9C0;
+constexpr uint32_t STATE = 0x300, PROP = 0x400, INFO = 0x500, FORMAT = 0x960, FORMAT_BAD = 0x990, COUNT = 0x9C0, FIND = 0x9E0;
 }
 
 // A flat guest machine: code, data and stack pages plus the thunk page. The COM regions are mapped by the space itself.
@@ -93,9 +93,13 @@ static uint32_t create_device(Machine& m, uint32_t factory, uint32_t guid_at, ui
     put32(m, m.at(dl::OUT2), 0);
     return m.cpu.call(stub(m, factory, 3), {factory, guid_at, m.at(dl::OUT2), punk});
 }
-static void put_format(Machine& m, uint32_t at, uint32_t size) {
-    const uint32_t words[6] = {size, 16, 0, 256, 0, 0};  // dwSize, dwObjSize, dwFlags, dwDataSize, dwNumObjs, rgodf
+static void put_format(Machine& m, uint32_t at, uint32_t size, uint32_t data_size = 256) {
+    const uint32_t words[6] = {size, 16, 0, data_size, 0, 0};  // dwSize, dwObjSize, dwFlags, dwDataSize, dwNumObjs, rgodf
     m.mem.write_bytes(at, words, 24);
+}
+static void fill(Machine& m, uint32_t at, uint8_t value, uint32_t n) {
+    const std::vector<uint8_t> bytes(n, value);
+    m.mem.write_bytes(at, bytes.data(), n);
 }
 
 static void test_factory_paths() {
@@ -150,10 +154,23 @@ static void test_create_device() {
     EXPECT(create_device(m, factory, m.at(dl::JOYSTICK)) == kDiDeviceNotReg, "joystick GUID is DEVICENOTREG");
     EXPECT(get32(m, m.at(dl::OUT2)) == 0, "joystick leaves the out pointer zero");
     EXPECT(create_device(m, factory, m.at(dl::SYS_KBD), m.at(dl::IID_W)) == kDiNoAggregation, "CreateDevice refuses an outer");
+    EXPECT(create_device(m, factory, m.at(dl::JOYSTICK), m.at(dl::IID_W)) == kDiDeviceNotReg, "unknown GUID with an outer is DEVICENOTREG");
     EXPECT(m.cpu.call(stub(m, factory, 3), {factory, m.at(dl::SYS_KBD), 0, 0}) == kDiPointer, "CreateDevice NULL out is E_POINTER");
     EXPECT(m.cpu.call(stub(m, factory, 3), {factory, 0, m.at(dl::OUT2), 0}) == kDiPointer, "CreateDevice NULL guid is E_POINTER");
     EXPECT(m.cpu.call(stub(m, factory, 3), {factory, 0xFFFFFFF8u, m.at(dl::OUT2), 0}) == kDiPointer, "CreateDevice guid wrapping past 4 GiB is E_POINTER");
     EXPECT(dinput8_shared().live_devices == 2, "two devices alive");
+    // FindDevice: pguidInstance is zeroed in full on the not-found path, and an unwritable pointer is E_POINTER.
+    fill(m, m.at(dl::FIND), 0xAA, 16);
+    EXPECT(m.cpu.call(stub(m, factory, 8), {factory, 0, 0, m.at(dl::FIND)}) == kDiDeviceNotReg, "FindDevice is DEVICENOTREG");
+    EXPECT(all_zero(m, m.at(dl::FIND), 16), "FindDevice zeroes all 16 bytes of pguidInstance");
+    const uint32_t read_only = 0x42000;
+    m.mem.map(read_only, 4096, PROT_R | PROT_W);
+    fill(m, read_only, 0xAA, 16);
+    m.mem.protect(read_only, 4096, PROT_R);
+    EXPECT(m.cpu.call(stub(m, factory, 8), {factory, 0, 0, read_only}) == kDiPointer, "FindDevice on a read-only pguidInstance is E_POINTER");
+    EXPECT(!all_zero(m, read_only, 16), "a read-only pguidInstance is untouched");
+    m.mem.protect(read_only, 4096, PROT_R | PROT_W);
+    EXPECT(m.cpu.call(stub(m, factory, 8), {factory, 0, 0, 0}) == kDiDeviceNotReg, "FindDevice with a NULL pguidInstance is DEVICENOTREG");
 }
 
 static void test_device_methods() {
@@ -162,14 +179,14 @@ static void test_device_methods() {
     put_guid(m, m.at(dl::SYS_KBD), dinput8_iid::sys_keyboard);
     EXPECT(create_device(m, factory, m.at(dl::SYS_KBD)) == kDiOk, "keyboard created");
     const uint32_t dev = get32(m, m.at(dl::OUT2));
-    put_format(m, m.at(dl::FORMAT), 24);
+    put_format(m, m.at(dl::FORMAT), 24, 40);  // dwDataSize 40
     put_format(m, m.at(dl::FORMAT_BAD), 20);
 
     EXPECT(m.cpu.call(stub(m, dev, 7), {dev}) == kDiInvalidArg, "Acquire before SetDataFormat is E_INVALIDARG");
-    std::vector<uint8_t> aa(32, 0xAA);
-    m.mem.write_bytes(m.at(dl::STATE), aa.data(), 32);
-    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 32, m.at(dl::STATE)}) == kDiNotAcquired, "GetDeviceState before Acquire is NOTACQUIRED");
-    EXPECT(!all_zero(m, m.at(dl::STATE), 32) , "NOTACQUIRED leaves the buffer alone");
+    std::vector<uint8_t> aa(64, 0xAA);
+    m.mem.write_bytes(m.at(dl::STATE), aa.data(), 64);
+    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 40, m.at(dl::STATE)}) == kDiNotAcquired, "GetDeviceState before Acquire is NOTACQUIRED");
+    EXPECT(!all_zero(m, m.at(dl::STATE), 40), "NOTACQUIRED leaves the buffer alone");
     EXPECT(m.cpu.call(stub(m, dev, 11), {dev, m.at(dl::FORMAT_BAD)}) == kDiInvalidArg, "SetDataFormat with dwSize 20 is E_INVALIDARG");
     EXPECT(m.cpu.call(stub(m, dev, 11), {dev, m.at(dl::FORMAT)}) == kDiOk, "SetDataFormat succeeds");
     EXPECT(m.cpu.call(stub(m, dev, 12), {dev, 0}) == kDiOk, "SetEventNotification succeeds");
@@ -177,11 +194,21 @@ static void test_device_methods() {
     EXPECT(m.cpu.call(stub(m, dev, 7), {dev}) == kDiOk, "Acquire succeeds");
     EXPECT(m.cpu.call(stub(m, dev, 7), {dev}) == kDiNoEffect, "second Acquire is S_FALSE");
     EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 0, m.at(dl::STATE)}) == kDiInvalidArg, "GetDeviceState with cbData 0 is E_INVALIDARG");
-    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 32, m.at(dl::STATE)}) == kDiOk, "GetDeviceState after Acquire succeeds");
-    EXPECT(all_zero(m, m.at(dl::STATE), 32), "GetDeviceState zero-fills the buffer");
-    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 32, 0xFFFFFFF0u}) == kDiPointer, "GetDeviceState wrapping past 4 GiB is E_POINTER");
-    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 32, 0}) == kDiPointer, "GetDeviceState NULL buffer is E_POINTER");
-    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 16, 0x40000}) == kDiPointer, "GetDeviceState unmapped buffer is E_POINTER");
+    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 32, m.at(dl::STATE)}) == kDiInvalidArg, "GetDeviceState with cbData other than dwDataSize is E_INVALIDARG");
+    EXPECT(!all_zero(m, m.at(dl::STATE), 40), "a rejected size leaves the buffer alone");
+    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 40, m.at(dl::STATE)}) == kDiOk, "GetDeviceState with cbData equal to dwDataSize succeeds");
+    EXPECT(all_zero(m, m.at(dl::STATE), 40), "GetDeviceState zero-fills exactly dwDataSize bytes");
+    EXPECT(m.mem.read_bytes(m.at(dl::STATE) + 40, 1)[0] == 0xAA, "the byte past dwDataSize is untouched");
+    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 40, 0xFFFFFFF0u}) == kDiPointer, "GetDeviceState wrapping past 4 GiB is E_POINTER");
+    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 40, 0}) == kDiPointer, "GetDeviceState NULL buffer is E_POINTER");
+    EXPECT(m.cpu.call(stub(m, dev, 9), {dev, 40, 0x40000}) == kDiPointer, "GetDeviceState unmapped buffer is E_POINTER");
+    // A data format above 64 KiB is refused even when cbData matches it.
+    EXPECT(create_device(m, factory, m.at(dl::SYS_KBD)) == kDiOk, "second keyboard created");
+    const uint32_t big = get32(m, m.at(dl::OUT2));
+    put_format(m, m.at(dl::FORMAT_BAD), 24, 70000);
+    EXPECT(m.cpu.call(stub(m, big, 11), {big, m.at(dl::FORMAT_BAD)}) == kDiOk, "SetDataFormat with 70000 bytes succeeds");
+    EXPECT(m.cpu.call(stub(m, big, 7), {big}) == kDiOk, "the 70000-byte keyboard acquires");
+    EXPECT(m.cpu.call(stub(m, big, 9), {big, 70000, m.at(dl::STATE)}) == kDiInvalidArg, "GetDeviceState above 64 KiB is E_INVALIDARG");
     put32(m, m.at(dl::COUNT), 0xFFu);
     EXPECT(m.cpu.call(stub(m, dev, 10), {dev, 16, 0, m.at(dl::COUNT), 0}) == kDiOk, "GetDeviceData succeeds");
     EXPECT(get32(m, m.at(dl::COUNT)) == 0, "GetDeviceData returns zero items");
