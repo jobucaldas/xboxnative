@@ -2472,7 +2472,7 @@ static HRESULT STDMETHODCALLTYPE d3d12DeviceFactoryCreateDevice(IUnknown* self,I
             play_graphics::adopt_factory_of(d3d);
             d3d->Release();
         }
-        state->milestone=2;
+        if(state)state->milestone=2;
     }
     return hr;
 }
@@ -2483,7 +2483,7 @@ static HRESULT WINAPI d3d12GetInterfaceHook(REFCLSID clsid,REFIID id,void** out)
     // a missing import: Mesa then calls the hooked D3D12CreateDevice directly,
     // which reaches the same diagnostics. Never reject the guest for it.
     if(!fn) {
-        if(state->log&&mlp::first_report("d3d12 get interface absent"))
+        if(state&&state->log&&mlp::first_report("d3d12 get interface absent"))
             state->log("PRUN EVENT guest D3D12GetInterface absent on this d3d12.dll; guest falls back to D3D12CreateDevice");
         return E_NOINTERFACE;
     }
@@ -2493,7 +2493,7 @@ static HRESULT WINAPI d3d12GetInterfaceHook(REFCLSID clsid,REFIID id,void** out)
         clsid.Data4[0],clsid.Data4[1],clsid.Data4[2],clsid.Data4[3],clsid.Data4[4],clsid.Data4[5],clsid.Data4[6],clsid.Data4[7],
         unsigned(id.Data1),unsigned(id.Data2),unsigned(id.Data3),
         id.Data4[0],id.Data4[1],id.Data4[2],id.Data4[3],id.Data4[4],id.Data4[5],id.Data4[6],id.Data4[7],
-        (unsigned long)hr,out&&SUCCEEDED(hr)?*out:nullptr);state->event(b);}
+        (unsigned long)hr,out&&SUCCEEDED(hr)?*out:nullptr);note(b);}
     // Only the device factory is patched: its CreateDevice is the call that
     // makes Mesa's device. The SDK configuration object's CreateDeviceFactory
     // needs a DLL-parallel D3D12Core.dll the console lacks, so Mesa always
@@ -2507,7 +2507,7 @@ static HRESULT WINAPI d3d12GetInterfaceHook(REFCLSID clsid,REFIID id,void** out)
                 d3d12DeviceFactoryOriginalCreateDevice=vtable[9];
                 vtable[9]=(void*)&d3d12DeviceFactoryCreateDevice;
                 VirtualProtect(vtable+9,sizeof(void*),old,&old);
-                if(state->log)state->log("PRUN EVENT guest D3D12GetInterface device factory CreateDevice patched for diagnostics");
+                if(state&&state->log)state->log("PRUN EVENT guest D3D12GetInterface device factory CreateDevice patched for diagnostics");
             }
         }
     }
@@ -2523,14 +2523,14 @@ static HRESULT WINAPI d3d12GetDebugInterface(REFIID id,void** debug) {
     using Fn=HRESULT(WINAPI*)(REFIID,void**);
     if(!d3d12_diag::debugLayerOptIn.load(std::memory_order_acquire)) {
         if(debug)*debug=nullptr;
-        if(state->log&&mlp::first_report("d3d12 debug interface"))
+        if(state&&state->log&&mlp::first_report("d3d12 debug interface"))
             state->log("PRUN D3D12 debuglayer=off getdebug=0x887a002d (LocalState\\d3d12debug.txt absent)");
         return (HRESULT)0x887a002d;   // DXGI_ERROR_SDK_COMPONENT_MISSING
     }
     auto fn=(Fn)mlp::resolve("d3d12.dll","D3D12GetDebugInterface",0);
     if(!fn)return E_NOINTERFACE;
     HRESULT hr=fn(id,debug);
-    if(state->log&&mlp::first_report("d3d12 debug interface"))
+    if(state&&state->log&&mlp::first_report("d3d12 debug interface"))
         state->log(("PRUN EVENT guest D3D12GetDebugInterface hr=0x"+hex32(hr)+" (debug layer absent when DXGI_ERROR_SDK_COMPONENT_MISSING)").c_str());
     return hr;
 }
@@ -2539,7 +2539,7 @@ static HRESULT WINAPI d3d12SerializeRootSignature(const D3D12_ROOT_SIGNATURE_DES
     auto fn=(Fn)mlp::resolve("d3d12.dll","D3D12SerializeRootSignature",0);
     if(!fn)return E_NOINTERFACE;
     HRESULT hr=fn(desc,version,blob,error);
-    if(FAILED(hr)&&state->log&&mlp::first_report("d3d12 serialize root signature"))
+    if(FAILED(hr)&&state&&state->log&&mlp::first_report("d3d12 serialize root signature"))
         state->log(("PRUN D3D12 D3D12SerializeRootSignature hr=0x"+hex32(hr)+" version="+std::to_string(int(version))+" params="+std::to_string(desc?desc->NumParameters:0)).c_str());
     return hr;
 }
@@ -2548,7 +2548,7 @@ static HRESULT WINAPI d3d12CreateRootSignatureDeserializer(const void* data,SIZE
     auto fn=(Fn)mlp::resolve("d3d12.dll","D3D12CreateRootSignatureDeserializer",0);
     if(!fn)return E_NOINTERFACE;
     HRESULT hr=fn(data,length,id,deserializer);
-    if(FAILED(hr)&&state->log&&mlp::first_report("d3d12 deserialize root signature"))
+    if(FAILED(hr)&&state&&state->log&&mlp::first_report("d3d12 deserialize root signature"))
         state->log(("PRUN D3D12 D3D12CreateRootSignatureDeserializer hr=0x"+hex32(hr)+" bytes="+std::to_string(length)).c_str());
     return hr;
 }
@@ -2557,7 +2557,7 @@ static HRESULT WINAPI d3d12EnableExperimentalFeatures(UINT count,const IID* feat
     auto fn=(Fn)mlp::resolve("d3d12.dll","D3D12EnableExperimentalFeatures",0);
     if(!fn)return E_NOINTERFACE;
     HRESULT hr=fn(count,features,configurations,sizes);
-    if(state->log&&mlp::first_report("d3d12 experimental features"))
+    if(state&&state->log&&mlp::first_report("d3d12 experimental features"))
         state->log(("PRUN EVENT guest D3D12EnableExperimentalFeatures count="+std::to_string(count)+" hr=0x"+hex32(hr)).c_str());
     return hr;
 }
