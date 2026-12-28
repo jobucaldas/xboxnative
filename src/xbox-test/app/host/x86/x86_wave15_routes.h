@@ -50,13 +50,17 @@
 //    checked. Wine also accepts MWT_SET (4), which applies a checked SetWorldTransform. Here MWT_SET is ERROR_INVALID_PARAMETER. A NULL
 //    transform, an unknown mode and a missing transform are FALSE with ERROR_INVALID_PARAMETER here, where Wine returns FALSE without
 //    an error.
-//  - Per-DC state: at most 4096 DCs have a graphics mode or transform. A new DC past that is ERROR_NOT_ENOUGH_MEMORY (8). Wine has no
-//    such cap. DeleteDC is not hooked, so the state of a deleted DC stays with its handle, where Wine drops it with the DC.
+//  - Per-DC state: at most 4096 entries hold a graphics mode or transform. DeleteDC in x86_guest.h erases the DC from gdi_dcs, and this
+//    table keeps the entry of a deleted DC until the cap is reached. Then the entries of DCs the Guest no longer holds are dropped, so
+//    the cap counts live DCs with custom state, not lifetime churn. A new DC past 4096 live entries is ERROR_NOT_ENOUGH_MEMORY (8).
+//    Wine has no such cap, and it drops the state with the DC. Guest DC handles come from a serial that only increases, so a
+//    deleted DC's handle is not reissued to a new DC.
 //  - MIDI: MMSYSERR_BADDEVICEID (2) for every device ID, because no device exists here. Wine answers from the drivers it finds.
 //  - Process routes: VirtualAllocEx, VirtualFreeEx, VirtualProtectEx, WriteProcessMemory and CreateRemoteThread fail closed for every
 //    process handle, the current one included. Wine runs the current process through the same memory calls.
-//  - Output pointers: on a fail-closed route the output pointers are zeroed where they are writable, so the guest never reads a stale
-//    handle. Wine leaves some of these outputs alone on its failure paths.
+//  - Output pointers: on a fail-closed route, an output that the route would fill with a handle, a pointer, a count or a flag is
+//    zeroed where it is writable, so the guest never reads a stale value. Name buffers and the length outputs such as pcbNeeded and
+//    pcReturned are not touched. Wine leaves some of these outputs alone on its failure paths.
 //  - Every other route fails closed. Wine 10.0 has code for most of them: the token, tracing and registry calls in advapi32, the
 //    certificate and crypto calls in crypt32, the printer, DHCP, Winsock lookup, setup, SSPI, Uniscribe, IME, metafile and console
 //    routes. Each of those is a divergence.
@@ -333,11 +337,21 @@ inline DcState current_state(const GdiState& s, uint32_t hdc) {
     return found == s.dcs.end() ? DcState{} : found->second;
 }
 
-// The state of a DC, with an entry added at the default when there is room. Null when the table is full.
-inline DcState* state_for(GdiState& s, uint32_t hdc) {
+// The state of a DC, with an entry added at the default when there is room. At the cap, the entries of DCs the Guest no longer holds
+// are dropped first, so only live DCs count against it. Null when the table is still full.
+inline DcState* state_for(const Guest& g, GdiState& s, uint32_t hdc) {
     const auto found = s.dcs.find(hdc);
     if (found != s.dcs.end()) return &found->second;
-    if (s.dcs.size() >= kMaxDcStates) return nullptr;
+    if (s.dcs.size() >= kMaxDcStates) {
+        for (auto it = s.dcs.begin(); it != s.dcs.end();) {
+            if (dc_known(g, it->first)) {
+                ++it;
+            } else {
+                it = s.dcs.erase(it);
+            }
+        }
+        if (s.dcs.size() >= kMaxDcStates) return nullptr;
+    }
     return &s.dcs[hdc];
 }
 
@@ -346,7 +360,7 @@ inline uint32_t set_graphics_mode(Guest& g, Cpu& c, GdiState& s) {
     const uint32_t hdc = c.arg(0u), mode = c.arg(1u);
     if (!dc_known(g, hdc)) return fail(g, kErrInvalidHandle, 0u);
     if (mode != kGmCompatible && mode != kGmAdvanced) return fail(g, kErrInvalidParameter, 0u);
-    DcState* state = state_for(s, hdc);
+    DcState* state = state_for(g, s, hdc);
     if (state == nullptr) return fail(g, kErrNotEnoughMemory, 0u);
     const uint32_t previous = state->mode;
     state->mode = mode;
@@ -369,7 +383,7 @@ inline uint32_t set_world_transform(Guest& g, Cpu& c, GdiState& s) {
     if (!readable(g.mem, in, kXformBytes)) return fail(g, kErrInvalidParameter, kFalse);
     const Xform x = read_xform(g.mem, in);
     if (current_state(s, hdc).mode != kGmAdvanced || x.eM11 * x.eM22 == x.eM12 * x.eM21) return fail(g, kErrInvalidParameter, kFalse);
-    DcState* state = state_for(s, hdc);
+    DcState* state = state_for(g, s, hdc);
     if (state == nullptr) return fail(g, kErrNotEnoughMemory, kFalse);
     state->xform = x;
     return kTrue;
@@ -388,7 +402,7 @@ inline uint32_t modify_world_transform(Guest& g, Cpu& c, GdiState& s) {
         const Xform cur = current_state(s, hdc).xform;
         next = mode == kMwtLeftMultiply ? combine(x, cur) : combine(cur, x);
     }
-    DcState* state = state_for(s, hdc);
+    DcState* state = state_for(g, s, hdc);
     if (state == nullptr) return fail(g, kErrNotEnoughMemory, kFalse);
     state->xform = next;
     return kTrue;

@@ -805,6 +805,40 @@ int main() {
         });
     }
 
+    // ---- DCs made and deleted through the Guest's own routes do not use up the cap; live DCs with state do ----
+    {
+        Rig r;
+        r.guest.register_all();
+        register_wave15_routes(r.guest);
+        const uint32_t xf = buf(r, 24u);
+        const float scale[6] = {2.0f, 0.0f, 0.0f, 2.0f, 10.0f, 20.0f};
+        put_xform(r, xf, scale);
+        // 4200 create, set and delete cycles: once the cap is reached the entries of deleted DCs are dropped, so none is refused
+        for (uint32_t i = 0; i < 4200u; ++i) {
+            const uint32_t hdc = invoke(r, "gdi32.dll", "CreateCompatibleDC", {0u}).ret;
+            CHECK(hdc != 0u);
+            Outcome o = invoke(r, "gdi32.dll", "SetGraphicsMode", {hdc, 2u});
+            CHECK(o.ret == 1u && o.err == 0u);
+            o = invoke(r, "gdi32.dll", "SetWorldTransform", {hdc, xf});
+            CHECK(o.ret == 1u && o.err == 0u);
+            CHECK(invoke(r, "gdi32.dll", "DeleteDC", {hdc}).ret == 1u);
+        }
+        // 4096 live DCs with a graphics mode fill the cap: the 4097th live DC is refused, and it succeeds once a live DC is deleted
+        std::vector<uint32_t> live;
+        for (uint32_t i = 0; i < 4096u; ++i) {
+            const uint32_t hdc = invoke(r, "gdi32.dll", "CreateCompatibleDC", {0u}).ret;
+            live.push_back(hdc);
+            const Outcome o = invoke(r, "gdi32.dll", "SetGraphicsMode", {hdc, 2u});
+            CHECK(o.ret == 1u && o.err == 0u);
+        }
+        const uint32_t extra = invoke(r, "gdi32.dll", "CreateCompatibleDC", {0u}).ret;
+        Outcome o = invoke(r, "gdi32.dll", "SetGraphicsMode", {extra, 2u});
+        CHECK(o.ret == 0u && o.err == kErrNotEnoughMemory);
+        CHECK(invoke(r, "gdi32.dll", "DeleteDC", {live[0]}).ret == 1u);
+        o = invoke(r, "gdi32.dll", "SetGraphicsMode", {extra, 2u});
+        CHECK(o.ret == 1u && o.err == 0u);
+    }
+
     // ---- unmapped and wrap-around pointers are refused, not dereferenced ----
     {
         Rig r;
