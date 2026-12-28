@@ -487,7 +487,9 @@ int main(){
   uint32_t m3=call("openfilemappingw",{kMapRead,0,nameW});CHECK(m3!=0&&m3!=m1&&m3!=m2);
   uint32_t v=call("mapviewoffile",{m1,kWrite,0,0,0});CHECK(v!=0&&(v&0xffff)==0);CHECK(mem.r32(v)==0&&mem.r32(v+0x1fffc)==0);
   mem.w32(v,0xdeadbeefu);mem.w32(v+0x1fffc,0xcafef00du);
-  CHECK(faults("mapviewoffile",{m3,kMapRead,0,0,0}));
+  uint32_t alias=call("mapviewoffile",{m3,kMapRead,0,0,0});CHECK(alias==v&&mem.r32(alias)==0xdeadbeefu&&mem.r32(alias+0x1fffc)==0xcafef00du);
+  CHECK(call("unmapviewoffile",{alias})==1);CHECK(mem.mapped(v));
+  CHECK(faults("mapviewoffile",{m1,kCopy,0,0,0}));
   CHECK(call("unmapviewoffile",{v})==1);CHECK(!mem.mapped(v));
   uint32_t r=call("mapviewoffile",{m3,kMapRead,0,0,0});CHECK(r!=0&&mem.r32(r)==0xdeadbeefu&&mem.r32(r+0x1fffc)==0xcafef00du);
   bool read_only=false;try{mem.w32(r,1);}catch(const Fault&){read_only=true;}CHECK(read_only);
@@ -503,7 +505,7 @@ int main(){
   CHECK(call("mapviewoffile",{ro,kWrite,0,0,0})==0);CHECK(call("getlasterror",{})==5);
   CHECK(call("mapviewoffile",{ro,kCopy,0,0,0})==0);CHECK(call("getlasterror",{})==5);
   uint32_t at=call("mapviewoffileex",{m1,kMapRead,0,0,0x1000,0x50000000u});CHECK(at==0x50000000u);
-  CHECK(faults("mapviewoffileex",{m2,kMapRead,0,0,0x1000,0x50010000u}));  // a second live view of one mapping
+  CHECK(faults("mapviewoffileex",{m2,kMapRead,0,0,0x1000,0x50010000u}));  // a second live view at a fixed base
   CHECK(call("unmapviewoffile",{at})==1);
   CHECK(call("mapviewoffileex",{m1,kMapRead,0,0,0x1000,0x50000800u})==0);CHECK(call("getlasterror",{})==487);
   CHECK(call("closehandle",{m1})==1);CHECK(call("closehandle",{m2})==1);
