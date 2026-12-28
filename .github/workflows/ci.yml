@@ -749,6 +749,12 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wave14b-runtime.sh
       - name: "x86 DirectInput8 keyboard and mouse proxies and D3D9Ex syntax gate"
         run: bash src/xbox-test/app/tests/x86-dinput8-com.sh
+      - name: "x86 Win32 wave 15 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave15-routes.sh
+      - name: "x86 ProcessDEPPolicy and NT process/object query route contracts"
+        run: bash src/xbox-test/app/tests/x86-dep-nt-routes.sh
+      - name: "x86 VirtualQuery image metadata, DF host guard, processor features and companion DLL lookup"
+        run: bash src/xbox-test/app/tests/x86-runtime-image-df.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

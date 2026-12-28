@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for x86_dep_nt_routes.h. Guest::register_all() binds none of the 20 names, register_dep_nt_routes() binds all
-// of them with their slot counts and calling conventions, and a second call adds nothing. Each DEP route is run through its
+// Offline contract test for x86_dep_nt_routes.h. Guest::register_all() binds all 20 names with their slot counts and calling
+// conventions, and calling register_dep_nt_routes() again adds nothing. Each DEP route is run through its
 // validation and state paths. Each ntdll stub is run with a writable, a NULL and an unmapped argument.
 #include <cstdint>
 #include <cstdio>
@@ -92,9 +92,6 @@ static void check_bound(Registry& reg, const char* dll, const char* name, unsign
     CHECK(it->second.argc == argc);
     CHECK(it->second.conv == Conv::Stdcall);
 }
-static void check_unbound(Registry& reg, const char* dll, const char* name) {
-    CHECK(reg.map.find({std::string(dll), Registry::key_sym(name)}) == reg.map.end());
-}
 
 // The DEP policy as GetProcessDEPPolicy reports it.
 struct DepState { uint32_t ret, err, flags, permanent; };
@@ -119,16 +116,13 @@ static std::vector<uint32_t> stub_args(const Stub& s, uint32_t pointer) {
 }
 
 int main() {
-    // ---- every name is unbound after register_all(), then bound once, and a second call adds nothing ----
+    // ---- register_all already binds all 20 names with exact arities, and a second call adds nothing ----
     {
         Rig r;
         r.guest.register_all();
-        for (const Expected& e : kernel_and_ntdll) check_unbound(r.reg, e.dll, e.name);
-        for (const Stub& s : stubs) check_unbound(r.reg, "ntdll.dll", s.name);
-        register_dep_nt_routes(r.guest);
+        const size_t before = r.reg.map.size();
         for (const Expected& e : kernel_and_ntdll) check_bound(r.reg, e.dll, e.name, e.argc);
         for (const Stub& s : stubs) check_bound(r.reg, "ntdll.dll", s.name, s.argc);
-        const size_t before = r.reg.map.size();
         register_dep_nt_routes(r.guest);
         CHECK(r.reg.map.size() == before);
     }

@@ -1774,6 +1774,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             else { out.modrm(2, 11, 4); out.b(0x24); out.d(state_slot); }
             for (unsigned i = 0; i != 8; ++i) runtime_store_reg_mem(out, 11, i * 4, runtime_reg(i));
             out.b(0x9C); out.b(0x58); out.b(0x25); out.d(0x00000CD7); runtime_store_reg_mem(out, 11, 36, 0);
+            out.b(0xFC);  // cld: C++ runtime_x87 expects DF clear; guest flags reload right after call RAX
             out.rex(11, 0, 7, true); out.b(0x89); out.modrm(3, 11, 7);
             uint64_t encoded = 0; for (size_t i = 0; i != len; ++i) encoded |= uint64_t(guest[begin + i]) << (i * 8);
             runtime_mov_imm64(out, 0, reinterpret_cast<uintptr_t>(&runtime_x87));

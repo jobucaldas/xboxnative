@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for x86_wave15_routes.h. Guest::register_all() binds none of the 134 names, register_wave15_routes() binds all
-// of them with their slot counts and calling convention, and a second call adds nothing. Each route runs with a sentinel just past its
+// Offline contract test for x86_wave15_routes.h. Guest::register_all() binds all 134 names with their slot counts and calling
+// convention, and calling register_wave15_routes() again adds nothing. Each route runs with a sentinel just past its
 // arguments and is checked against its result, its last error, the stack pointer and the guest memory it writes. Window, DC and menu
 // state is the Guest's own, so no host window, device context, file or registry key is touched.
 #include <cstdint>
@@ -247,21 +247,14 @@ static uint32_t make_sid(Rig& r, uint8_t revision, uint8_t count, uint32_t first
 }
 
 int main() {
-    // ---- register_all binds none of the 134 names, and register_wave15_routes adds each of them once ----
+    // ---- register_all already binds all 134 names, and a second register_wave15_routes call adds nothing ----
     {
         Rig r;
         r.guest.register_all();
-        size_t prebound = 0;
-        for (const Expected& e : expected) {
-            if (r.reg.map.count({std::string(e.dll), Registry::key_sym(e.name)}) != 0) ++prebound;
-        }
-        CHECK(prebound == 0u);
         const size_t before = r.reg.map.size();
-        register_wave15_routes(r.guest);
-        CHECK(r.reg.map.size() == before + 134u);
         check_table(r.reg, "register_all");
         register_wave15_routes(r.guest);
-        CHECK(r.reg.map.size() == before + 134u);
+        CHECK(r.reg.map.size() == before);
     }
 
     // ---- a blank registry gets all 134 names, and a second call adds nothing ----
