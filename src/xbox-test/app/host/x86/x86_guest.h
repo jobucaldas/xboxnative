@@ -1383,22 +1383,24 @@ struct Guest {
             ThreadScope scope(*this, c, th.base, kThreadBudget, std::get<0>(t));
             uint32_t saved_regs[8]; std::memcpy(saved_regs, c.reg, sizeof saved_regs);
             uint32_t saved_eip = c.eip, code = 0;
+            const uint32_t saved_eflags = c.eflags;  // a worker never leaks DF or other flags into the caller
             bool parked = false;
             try {
                 tls_callbacks_call(c, 2);  // DLL_THREAD_ATTACH
                 dll_thread_mains(c, 2);
                 code = c.call(std::get<1>(t), {std::get<2>(t)});
+                c.eflags = saved_eflags;
             }
             catch (const ThreadExit&) {
                 // Drop the body's frames: restore the scheduler's registers so
                 // the wait that started the body returns to its caller. The
                 // body's exit code is what ExitThread was given (MSDN ExitThread).
-                std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip;
+                std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip; c.eflags = saved_eflags;
                 code = thread_exit_code;
             }
             catch (const ThreadPark&) {
                 // Parked: restore the scheduler's registers so the creator's wait continues.
-                std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip;
+                std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip; c.eflags = saved_eflags;
                 parked = true;
             }
             catch (...) {
@@ -1422,6 +1424,7 @@ struct Guest {
                 tls_callbacks_call(c, 3);
             }
             catch (const ThreadExit&) { std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip; }
+            c.eflags = saved_eflags;
             abandon_mutexes(id != thread_ids.end() ? id->second : 0);
             mapping.release();
         }
@@ -1915,7 +1918,7 @@ struct Guest {
                      [this, &table](const std::string& dll, const std::string& sym) {
                          return os_export_addr(table, dll, sym);
                      },
-                     lower);
+                     lower, nullptr, [this](const std::string& p) { return read_external_dll(p); });
         } catch (const std::exception&) {
             // A malformed image (garbage file, PE64) is a failed load, not a
             // crash: LoadLibrary answers 0 with ERROR_BAD_EXE_FORMAT (193),
@@ -3900,7 +3903,8 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "GetTimeFormatW", Conv::Stdcall, 6, [format_locale](Cpu& c) -> uint32_t { return format_locale(false,c); });
     reg.add("kernel32.dll", "GetDateFormatW", Conv::Stdcall, 6, [format_locale](Cpu& c) -> uint32_t { return format_locale(true,c); });
     reg.add("kernel32.dll", "IsProcessorFeaturePresent", Conv::Stdcall, 1, [](Cpu& c) -> uint32_t {
-        return c.arg(0) == 10 ? 1u : 0u; });  // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
+        // CMPXCHG8B, MMX, SSE, RDTSC, SSE2 and NX: what the interpreter implements.
+        switch (c.arg(0)) { case 2: case 3: case 6: case 8: case 10: case 12: return 1u; default: return 0u; } });
     auto nls_input = [this](uint32_t src, int32_t length, uint32_t unit_size, Host::NlsRequest& request) {
         request.input_null = src == 0;
         request.input_length = length;
@@ -4367,11 +4371,36 @@ inline void Guest::register_all() {
             while (end < region_end && mem.mapped(uint32_t(end)) == mem.mapped(a) && (!mem.mapped(a) || mem.protect_of(uint32_t(end)) == pr)) end += 0x1000u;
             size = uint32_t(end - base);
         }
+        // A mapped page of the running executable, a loaded guest DLL or an OS module image reports MEM_IMAGE with
+        // the image base as AllocationBase; the region runs over the following pages of the same image and protection.
+        uint32_t type = 0x20000u;  // MEM_PRIVATE
+        if (region == virtual_alloc.end() && mem.mapped(a)) {
+            uint32_t img_base = 0; uint64_t img_end = 0;
+            if (image_base != 0 && a >= image_base && a - image_base < (image_size ? image_size : 0x1000000u)) {
+                img_base = image_base; img_end = uint64_t(image_base) + (image_size ? image_size : 0x1000000u);
+            }
+            for (const auto& kv : dlls) {
+                if (img_end) break;
+                const Image& im = kv.second.image;
+                if (im.size != 0 && a >= im.base && a - im.base < im.size) { img_base = im.base; img_end = uint64_t(im.base) + im.size; }
+            }
+            for (const auto& kv : os_modules) {
+                if (img_end) break;
+                if (a >= kv.second && a - kv.second < kOsModuleStride) { img_base = kv.second; img_end = uint64_t(kv.second) + kOsModuleStride; }
+            }
+            if (img_end) {
+                type = 0x1000000u;  // MEM_IMAGE
+                allocation_base = img_base; alloc_protect = 0x80u;  // PAGE_EXECUTE_WRITECOPY
+                uint64_t end = uint64_t(base) + 0x1000u;
+                while (end < img_end && mem.mapped(uint32_t(end)) && mem.protect_of(uint32_t(end)) == pr) end += 0x1000u;
+                size = uint32_t(end - base);
+            }
+        }
         mem.w32(p + 0, base); mem.w32(p + 4, allocation_base); mem.w32(p + 8, alloc_protect);
         mem.w32(p + 12, size);
         mem.w32(p + 16, state);
         mem.w32(p + 20, win);                                  // Protect: the real protection
-        mem.w32(p + 24, 0x20000);                              // Type: MEM_PRIVATE
+        mem.w32(p + 24, type);                                 // Type: MEM_PRIVATE or MEM_IMAGE
         return 28; });
     // Critical sections have no contention in the single-thread interpreter, but CRTs inspect their initialized fields.
     auto initialize_critical_section = [this](Cpu& c, uint32_t spin_count, uint32_t flags) -> uint32_t {

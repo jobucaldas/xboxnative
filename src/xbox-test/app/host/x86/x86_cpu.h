@@ -71,6 +71,9 @@ struct Cpu {
     uint32_t reg[8] = {}, eip = 0, eflags = 2, fs_base = 0, gs_base = 0;
     uint16_t seg_reg[6] = {0x23u, 0x1bu, 0x23u, 0x23u, 0x3bu, 0x00u};  // ES, CS, SS, DS, FS, GS selectors (flat model: bases stay in fs_base and gs_base)
     bool host_transfer_requested = false;
+    // Called once, the first time a guest enters a host call with DF set (an ABI violation); the flag is then cleared.
+    std::function<void(uint32_t stub_eip, uint32_t ret_eip, const std::string& label)> on_df_at_host_call;
+    bool df_at_host_call_logged = false;
     void resume_at(uint32_t target_eip, uint32_t target_esp) { eip=target_eip;reg[ESP]=target_esp;host_transfer_requested=true; }
     uint64_t executed = 0, limit = 500ull * 1000 * 1000, tsc = 0;
     bool exited = false; uint32_t exit_code = 0;
@@ -2348,6 +2351,14 @@ struct Cpu {
             watch.import_eip = eip; watch.eip = eip; watch.executed = executed; watch.phase = phase;
         }
         uint32_t ret = mem.r32(reg[ESP]);
+        // The x86 ABI requires DF clear at a call: a host handler runs with it clear, and the first violation is reported.
+        if (eflags & DF) {
+            if (!df_at_host_call_logged) {
+                df_at_host_call_logged = true;
+                if (on_df_at_host_call) on_df_at_host_call(eip, ret, t.dll + "!" + t.name);
+            }
+            eflags &= ~uint32_t(DF);
+        }
         // Copy the callable out before invoking: the handler may add thunks to
         // the table (a COM proxy created inside a guest callback builds its
         // vtable right here). deque keeps the Thunk's address stable, but a
