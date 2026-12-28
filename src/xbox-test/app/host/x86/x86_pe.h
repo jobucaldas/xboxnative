@@ -636,22 +636,25 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
         }
         bool nested_hit = known != loaded.end();  // nested branch resolved (and counted) the module
         if (!nested_hit) known = loaded.find(module);
-        if (!nested_hit && known == loaded.end() && module.find('/') == std::string::npos) {
-            // A bare name answers to the earliest loaded nested module of that file name, as Guest::nested_with_basename does.
-            const std::string tail = "/" + module;
-            for (auto it = loaded.begin(); it != loaded.end(); ++it) {
-                if (it->first.size() <= tail.size() || it->first.compare(it->first.size() - tail.size(), tail.size(), tail) != 0) continue;
-                if (known == loaded.end() || it->second.map_index < known->second.map_index) known = it;
-            }
-            if (known != loaded.end()) { known->second.refs++; nested_hit = true; }
-        }
         if (known == loaded.end()) {
             std::vector<uint8_t> bytes = source ? source(module) : std::vector<uint8_t>{};
-            if (bytes.empty()) continue;  // stays unresolved; the stub faults by name
-            Dll dep = load_dll(mem, table, reg, bytes, source, loaded, depth + 1, order, os_resolve, module, observe, external_source);
-            known = loaded.find(module);  // load_dll reserved the slot (cycles reuse it)
-            known->second.host_name = module;
-            if (order) order->push_back(module);  // load order: DllMain runs in reverse at detach
+            if (bytes.empty() && module.find('/') == std::string::npos) {
+                // Nothing at the app root: a bare name answers to the earliest loaded nested module of that file
+                // name, as Guest::nested_with_basename does. The app root always wins over such a module.
+                const std::string tail = "/" + module;
+                for (auto it = loaded.begin(); it != loaded.end(); ++it) {
+                    if (it->first.size() <= tail.size() || it->first.compare(it->first.size() - tail.size(), tail.size(), tail) != 0) continue;
+                    if (known == loaded.end() || it->second.map_index < known->second.map_index) known = it;
+                }
+                if (known != loaded.end()) { known->second.refs++; nested_hit = true; }
+            }
+            if (known == loaded.end()) {
+                if (bytes.empty()) continue;  // stays unresolved; the stub faults by name
+                Dll dep = load_dll(mem, table, reg, bytes, source, loaded, depth + 1, order, os_resolve, module, observe, external_source);
+                known = loaded.find(module);  // load_dll reserved the slot (cycles reuse it)
+                known->second.host_name = module;
+                if (order) order->push_back(module);  // load order: DllMain runs in reverse at detach
+            }
         } else if (!nested_hit) known->second.refs++;
         // Rebind this dependency's IAT: ordinal or name -> export guest address.
         // load_pe32 already applied section protections, so the IAT pages are

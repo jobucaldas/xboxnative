@@ -373,9 +373,12 @@ static void basename_fallback_checks() {
         {"root.dll", make_dll(0x30040000u, "root.dll", {}, {{"b.dll", "bdata"}})},
         {"other.dll", make_dll(0x30050000u, "other.dll", {}, {{"b.dll", "bdata"}})},
     };
-    Loader l;
-    DllSource source = l.reader(files, l.asked);
+    // The app root has no b.dll: the bare name answers to a loaded nested module of that file name.
     // zz/b.dll maps first, aa/b.dll second: the lowest map_index wins even though "aa/" sorts first in the table.
+    Files no_root = files;
+    no_root.erase("b.dll");
+    Loader l;
+    DllSource source = l.reader(no_root, l.asked);
     load_dll(l.mem, l.table, l.reg, files["zz/b.dll"], source, l.loaded, 0, &l.order, nullptr, "zz/b.dll");
     load_dll(l.mem, l.table, l.reg, files["aa/b.dll"], source, l.loaded, 0, &l.order, nullptr, "aa/b.dll");
     load_dll(l.mem, l.table, l.reg, files["bin/xb.dll"], source, l.loaded, 0, &l.order, nullptr, "bin/xb.dll");  // "xb.dll" is not "b.dll"
@@ -383,7 +386,7 @@ static void basename_fallback_checks() {
     CHECK(l.asked.empty());
 
     load_dll(l.mem, l.table, l.reg, files["root.dll"], source, l.loaded, 0, &l.order, nullptr, "root.dll");
-    CHECK(l.asked.empty());  // answered by the loaded module, no read from the source
+    CHECK(l.asked == (std::vector<std::string>{"b.dll"}));  // the app root is asked first and has nothing
     CHECK(!l.loaded.count("b.dll"));
     CHECK(l.slot("root.dll", 0) == 0x30000000u + 0x1100);
     CHECK(l.loaded.at("zz/b.dll").refs == 2 && l.loaded.at("aa/b.dll").refs == 1 && l.loaded.at("bin/xb.dll").refs == 1);
@@ -392,13 +395,21 @@ static void basename_fallback_checks() {
     CHECK(l.loaded.at("zz/b.dll").refs == 3 && l.slot("other.dll", 0) == 0x30000000u + 0x1100);
     CHECK(l.order.empty());  // a reuse is not a new load
 
-    // With nothing loaded under that name, the app root still answers.
+    // The app root has a b.dll: it wins over an unrelated loaded subdirectory module and leaves its refcount alone.
     Loader n;
     DllSource nsource = n.reader(files, n.asked);
+    load_dll(n.mem, n.table, n.reg, files["zz/b.dll"], nsource, n.loaded, 0, &n.order, nullptr, "zz/b.dll");
     load_dll(n.mem, n.table, n.reg, files["root.dll"], nsource, n.loaded, 0, &n.order, nullptr, "root.dll");
     CHECK(n.asked == (std::vector<std::string>{"b.dll"}) && n.loaded.count("b.dll"));
     CHECK(n.slot("root.dll", 0) == 0x30030000u + 0x1130 && n.loaded.at("b.dll").refs == 1);
+    CHECK(n.loaded.at("zz/b.dll").refs == 1);
     CHECK(n.order == (std::vector<std::string>{"b.dll"}));
+
+    // Nothing anywhere: the import stays unresolved and the load still succeeds.
+    Loader m;
+    DllSource msource = m.reader(no_root, m.asked);
+    load_dll(m.mem, m.table, m.reg, files["root.dll"], msource, m.loaded, 0, &m.order, nullptr, "root.dll");
+    CHECK(m.asked == (std::vector<std::string>{"b.dll"}) && !m.loaded.count("b.dll") && m.loaded.size() == 1);
 
     // A loaded bare "b.dll" beats a nested module of the same file name, and takes the one reference.
     Loader b;
