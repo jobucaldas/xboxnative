@@ -8,18 +8,18 @@
 // Every change also sets g.mem.dep_optin_off, so the memory model enforces the policy the routes report.
 //
 // SetProcessDEPPolicy(dwFlags): PROCESS_DEP_ENABLE (0x1) and PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION (0x2) are the only bits. Any
-//  other bit, or 0x2 without 0x1, is ERROR_INVALID_PARAMETER (87). Once the policy is permanent or locked by an earlier successful
-//  call, a change to it is ERROR_ACCESS_DENIED (5) and nothing changes. While DEP is on and unlocked, turning DEP off is also
-//  ERROR_ACCESS_DENIED, but the thunk bit may be set or cleared. Turning DEP on from off is allowed. A successful call locks the
-//  policy, sets LastError to 0 and returns 1.
+//  other bit, or 0x2 without 0x1, is ERROR_INVALID_PARAMETER (87). Once the policy is permanent, a change to it is
+//  ERROR_ACCESS_DENIED (5) and nothing changes. While DEP is on and the policy is not yet permanent, turning DEP off is also
+//  ERROR_ACCESS_DENIED, but the thunk bit may be set or cleared. Turning DEP on from off is allowed. A successful call makes the
+//  policy permanent, so GetProcessDEPPolicy reports permanent = 1. It also sets LastError to 0 and returns 1.
 // GetProcessDEPPolicy(hProcess, lpFlags, lpPermanent): hProcess must be the current process pseudo handle (0xFFFFFFFF), else
 //  ERROR_INVALID_HANDLE (6). lpFlags and lpPermanent must both be writable 4-byte outputs, else ERROR_INVALID_PARAMETER (87).
 //  Both are checked before either is written. lpFlags is 0 (DEP off), 1 (DEP on) or 3 (DEP on with the thunk bit). lpPermanent is 0 or 1.
 // NtSetInformationProcess(ProcessHandle, ProcessInformationClass, ProcessInformation, ProcessInformationLength): ProcessHandle must
 //  be 0xFFFFFFFF, else STATUS_INVALID_HANDLE. Class 0x22 needs a length of 4 (STATUS_INFO_LENGTH_MISMATCH) and a readable pointer
-//  (STATUS_ACCESS_VIOLATION). The value must not set both 0x1 and 0x2, nor any bit above 0x3F (STATUS_INVALID_PARAMETER).
+//  (STATUS_ACCESS_VIOLATION). The value must not set both 0x1 and 0x2, nor any bit above 0x7F (STATUS_INVALID_PARAMETER).
 //  Bit 0x1 turns DEP on and bit 0x2 turns it off. Bit 0x4 sets the thunk bit while DEP is on. Bit 0x8 makes the policy permanent.
-//  Bits 0x10 and 0x20 are accepted and do nothing. Each call sets the thunk bit from its own 0x4, so a call without 0x4 clears it
+//  Bits 0x10, 0x20 and 0x40 are accepted and do nothing. Each call sets the thunk bit from its own 0x4, so a call without 0x4 clears it
 //  while DEP is on. While the policy is permanent, a change is STATUS_ACCESS_DENIED (0xC0000022) and nothing changes. Any other
 //  class is STATUS_NOT_IMPLEMENTED.
 // The 17 ntdll stubs answer STATUS_NOT_IMPLEMENTED. Each zeroes its PHANDLE output when that pointer is writable. Nothing else is
@@ -32,7 +32,7 @@
 //  - The DEP rules are the ones described here. They were not compared against Wine 10.0 source, because the source pages could not
 //    be read for this check.
 //  - An unwritable or NULL output in GetProcessDEPPolicy is ERROR_INVALID_PARAMETER, not a fault in the guest.
-//  - Bit 0x40 and above are refused. Newer Windows SDKs define bit 0x40 (exception chain validation), which this header does not model.
+//  - Bits 0x10, 0x20 and 0x40 are accepted and ignored, because this header does not model them.
 //  - The thunk bit is stored only while DEP is on. A call that turns DEP off clears it.
 #pragma once
 #include <cstdint>
@@ -55,7 +55,7 @@ constexpr uint32_t kCurrentProcess = 0xFFFFFFFFu, kProcessExecuteFlags = 0x22u;
 
 // SetProcessDEPPolicy bits, and the ProcessExecuteFlags bits.
 constexpr uint32_t kDepEnable = 0x1u, kDepDisableAtl = 0x2u, kDepFlagsMask = 0x3u;
-constexpr uint32_t kExecDisable = 0x1u, kExecEnable = 0x2u, kExecDisableThunk = 0x4u, kExecPermanent = 0x8u, kExecValidMask = 0x3Fu;
+constexpr uint32_t kExecDisable = 0x1u, kExecEnable = 0x2u, kExecDisableThunk = 0x4u, kExecPermanent = 0x8u, kExecValidMask = 0x7Fu;
 
 // Guest pointers are checked before use. A range that ends past 4 GiB is refused.
 inline bool readable(const Memory& mem, uint32_t addr, uint32_t size) {
@@ -83,13 +83,12 @@ inline void bind_route(Guest& g, Conv conv, const char* dll, const char* name, u
 }
 
 // The DEP policy of one Guest. `enabled` is DEP on. `atl_disabled` is the thunk bit and is only set while DEP is on. `permanent`
-// is set by MEM_EXECUTE_OPTION_PERMANENT. `locked` is set by a successful SetProcessDEPPolicy.
+// is set by MEM_EXECUTE_OPTION_PERMANENT and by a successful SetProcessDEPPolicy.
 struct DepPolicy {
     bool initialized = false;
     bool enabled = true;
     bool atl_disabled = false;
     bool permanent = false;
-    bool locked = false;
 };
 
 // The first use takes DEP from the image: on unless the image opted out of DEP.
@@ -111,7 +110,7 @@ inline void set_policy(Memory& mem, DepPolicy& p, bool enabled, bool atl_disable
     mem.dep_optin_off = !enabled;
 }
 
-// SetProcessDEPPolicy. A change that is refused leaves the state as it was. A valid call locks the policy.
+// SetProcessDEPPolicy. A change that is refused leaves the state as it was. A valid call makes the policy permanent.
 inline uint32_t set_process_dep_policy(Guest& g, Cpu& c, DepPolicy& p) {
     const uint32_t flags = c.arg(0u);
     if ((flags & ~kDepFlagsMask) != 0u || ((flags & kDepDisableAtl) != 0u && (flags & kDepEnable) == 0u)) {
@@ -119,13 +118,13 @@ inline uint32_t set_process_dep_policy(Guest& g, Cpu& c, DepPolicy& p) {
     }
     init_policy(g.mem, p);
     const bool enable = (flags & kDepEnable) != 0u, atl = (flags & kDepDisableAtl) != 0u;
-    if (p.permanent || p.locked) {
+    if (p.permanent) {
         if (enable != p.enabled || atl != p.atl_disabled) return fail(g, kErrAccessDenied);
     } else if (p.enabled && !enable) {
         return fail(g, kErrAccessDenied);
     }
     set_policy(g.mem, p, enable, atl);
-    p.locked = true;
+    p.permanent = true;
     return fail(g, 0u, 1u);
 }
 

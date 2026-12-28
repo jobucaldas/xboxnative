@@ -155,7 +155,7 @@ int main() {
         CHECK(ok.ret == 1u && ok.err == 0u);
     }
 
-    // ---- SetProcessDEPPolicy on a DEP-on process: the thunk bit can change, turning DEP off is refused, and the policy locks ----
+    // ---- SetProcessDEPPolicy on a DEP-on process: the thunk bit can change, turning DEP off is refused, and the policy becomes permanent ----
     {
         Rig r;
         register_dep_nt_routes(r.guest);
@@ -163,8 +163,8 @@ int main() {
         CHECK(get_dep(r).flags == 1u);
         const Outcome thunk = set_dep(r, 3u);
         CHECK(thunk.ret == 1u && thunk.err == 0u);
-        CHECK(get_dep(r).flags == 3u);
-        // locked: any change to the policy is refused, and the same policy is accepted
+        CHECK(get_dep(r).flags == 3u && get_dep(r).permanent == 1u);
+        // permanent: any change to the policy is refused, and the same policy is accepted
         const Outcome weaker = set_dep(r, 1u);
         CHECK(weaker.ret == 0u && weaker.err == kErrAccessDenied);
         CHECK(get_dep(r).flags == 3u);
@@ -267,7 +267,8 @@ int main() {
         register_dep_nt_routes(r.guest);
         CHECK(set_exec(r, 0x3u).ret == kStatusInvalidParameter);
         CHECK(set_exec(r, 0x7u | 0x2u).ret == kStatusInvalidParameter);
-        CHECK(set_exec(r, 0x40u).ret == kStatusInvalidParameter);
+        CHECK(set_exec(r, 0x80u).ret == kStatusInvalidParameter);
+        CHECK(set_exec(r, 0x41u | 0x80u).ret == kStatusInvalidParameter);
         CHECK(set_exec(r, 0x80000000u).ret == kStatusInvalidParameter);
         CHECK(get_dep(r).flags == 1u);
         CHECK(!r.mem.dep_optin_off);
@@ -288,17 +289,21 @@ int main() {
         CHECK(set_exec(r, 0x10u).ret == 0u && get_dep(r).flags == 1u);
         CHECK(set_exec(r, 0x5u).ret == 0u && get_dep(r).flags == 3u);
         CHECK(set_exec(r, 0x20u).ret == 0u && get_dep(r).flags == 1u);
+        CHECK(set_exec(r, 0x5u).ret == 0u && get_dep(r).flags == 3u);
+        CHECK(set_exec(r, 0x40u).ret == 0u && get_dep(r).flags == 1u);
+        CHECK(set_exec(r, 0x45u).ret == 0u && get_dep(r).flags == 3u);
     }
 
-    // ---- NtSetInformationProcess: a process that opted out of DEP enables it, and a lock from SetProcessDEPPolicy does not block it ----
+    // ---- SetProcessDEPPolicy makes the policy permanent, so NtSetInformationProcess cannot turn DEP off afterwards ----
     {
         Rig r;
         r.mem.dep_optin_off = true;
         register_dep_nt_routes(r.guest);
-        CHECK(set_exec(r, 0x1u).ret == 0u);
-        CHECK(!r.mem.dep_optin_off && get_dep(r).flags == 1u);
         CHECK(set_dep(r, 1u).ret == 1u);
-        CHECK(set_exec(r, 0x2u).ret == 0u && get_dep(r).flags == 0u);
+        CHECK(get_dep(r).flags == 1u && get_dep(r).permanent == 1u);
+        CHECK(!r.mem.dep_optin_off);
+        CHECK(set_exec(r, 0x2u).ret == kStatusAccessDenied);
+        CHECK(get_dep(r).flags == 1u && !r.mem.dep_optin_off);
     }
 
     // ---- permanence: once set, the policy cannot change through either route, and a repeat of it is accepted ----
