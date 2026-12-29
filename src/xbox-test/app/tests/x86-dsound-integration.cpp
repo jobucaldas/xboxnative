@@ -171,6 +171,31 @@ int main() {
     memset(c1, 0, cn1);
     if (FAILED(com_buf->Unlock(c1, cn1, c2, cn2))) return 78;
     com_buf->Release();
+
+    DSBUFFERDESC1 legacy_primary{};
+    legacy_primary.dwSize = 20;
+    legacy_primary.dwFlags = DSBCAPS_PRIMARYBUFFER;
+    IDirectSoundBuffer *legacy_primary_buf = nullptr;
+    if (FAILED(com_ds8->CreateSoundBuffer(reinterpret_cast<LPCDSBUFFERDESC>(&legacy_primary), &legacy_primary_buf, nullptr)) || !legacy_primary_buf) return 80;
+    legacy_primary_buf->Release();
+
+    DSBUFFERDESC1 legacy_desc{};
+    legacy_desc.dwSize = 20;
+    legacy_desc.dwBufferBytes = 4096;
+    legacy_desc.lpwfxFormat = &format;
+    IDirectSoundBuffer *legacy_buf = nullptr;
+    if (FAILED(com_ds8->CreateSoundBuffer(reinterpret_cast<LPCDSBUFFERDESC>(&legacy_desc), &legacy_buf, nullptr)) || !legacy_buf) return 81;
+    legacy_buf->Release();
+
+    DSBUFFERDESC1 bad_desc{};
+    bad_desc.dwFlags = DSBCAPS_PRIMARYBUFFER;
+    IDirectSoundBuffer *bad_buf = reinterpret_cast<IDirectSoundBuffer *>(1);
+    bad_desc.dwSize = 24;
+    if (com_ds8->CreateSoundBuffer(reinterpret_cast<LPCDSBUFFERDESC>(&bad_desc), &bad_buf, nullptr) != DSERR_INVALIDPARAM || bad_buf != nullptr) return 82;
+    bad_desc.dwSize = 16;
+    bad_buf = reinterpret_cast<IDirectSoundBuffer *>(1);
+    if (com_ds8->CreateSoundBuffer(reinterpret_cast<LPCDSBUFFERDESC>(&bad_desc), &bad_buf, nullptr) != DSERR_INVALIDPARAM || bad_buf != nullptr) return 83;
+
     com_unk2->Release();
     com_ds->Release();
     com_ds8->Release();
