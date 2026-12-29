@@ -298,8 +298,9 @@ struct Cpu {
         }
         return s;
     }
-    // Up to 16 readable bytes at each of the last two distinct non-thunk PCs, newest first. Only readable bytes are
-    // read, so it never throws, maps memory or crosses 4 GiB.
+    // Up to 16 readable bytes at each of the last two distinct non-thunk PCs, newest first, then up to 64 readable bytes
+    // before the newest one and up to 8 readable stack dwords. Only readable bytes are read, so it never throws, maps
+    // memory or crosses 4 GiB.
     std::string code_dump_context() const {
         std::string s;
         unsigned picked = 0;
@@ -318,6 +319,26 @@ struct Cpu {
             s += "; code@" + label + ": " + bytes;
             seen[picked++] = at;
         }
+        if (picked) {
+            uint32_t lo = seen[0];
+            for (unsigned k = 0; k < 64 && lo > 0 && mem.range_accessible(lo - 1u, 1u, PROT_R); ++k) --lo;
+            if (lo < seen[0]) {
+                std::string bytes;
+                for (uint32_t a = lo; a < seen[0]; ++a) { char b[8]; snprintf(b, sizeof b, "%s%02x", a != lo ? " " : "", unsigned(mem.r8(a))); bytes += b; }
+                std::string label = label_eip(lo);
+                if (label.empty()) { char h[16]; snprintf(h, sizeof h, "0x%08x", lo); label = h; }
+                s += "; pre@" + label + ": " + bytes;
+            }
+        }
+        std::string stack;
+        uint64_t sp = reg[ESP];
+        for (unsigned n = 0; n < 8 && sp + 4 <= Memory::ADDRESS_SPACE_SIZE && mem.range_accessible(uint32_t(sp), 4, PROT_R); ++n, sp += 4) {
+            const uint32_t value = mem.r32(uint32_t(sp));
+            std::string label = label_eip(value);
+            if (label.empty()) { char h[16]; snprintf(h, sizeof h, "0x%08x", value); label = h; }
+            stack += (n ? " " : "") + label;
+        }
+        if (!stack.empty()) s += "; stack: " + stack;
         return s;
     }
     std::string fault_text(const Fault& fault) const {
@@ -1086,6 +1107,13 @@ struct Cpu {
             if (n == 2) push16(uint16_t(reg[op & 7])); else push(reg[op & 7]); return;
         case 0x58: case 0x59: case 0x5A: case 0x5B: case 0x5C: case 0x5D: case 0x5E: case 0x5F:
             if (n == 2) setreg(op & 7, 2, pop16()); else { uint32_t v = pop(); reg[op & 7] = v; } return;
+        case 0x06: if (n == 2) push16(seg_reg[0]); else push(seg_reg[0]); return;  // PUSH ES
+        case 0x0E: if (n == 2) push16(seg_reg[1]); else push(seg_reg[1]); return;  // PUSH CS
+        case 0x16: if (n == 2) push16(seg_reg[2]); else push(seg_reg[2]); return;  // PUSH SS
+        case 0x1E: if (n == 2) push16(seg_reg[3]); else push(seg_reg[3]); return;  // PUSH DS
+        case 0x07: seg_reg[0] = n == 2 ? pop16() : uint16_t(pop()); return;  // POP ES: the value is read before ESP moves
+        case 0x17: seg_reg[2] = n == 2 ? pop16() : uint16_t(pop()); return;  // POP SS
+        case 0x1F: seg_reg[3] = n == 2 ? pop16() : uint16_t(pop()); return;  // POP DS
         case 0x68: { uint32_t v = fetchn(n == 2 ? 2 : 4); if (n == 2) push16(uint16_t(v)); else push(v); return; }
         case 0x6A: { uint32_t v = sx(fetch(), 1); if (n == 2) push16(uint16_t(v)); else push(v); return; }
         case 0x69: case 0x6B: {
@@ -1248,6 +1276,10 @@ struct Cpu {
         switch (op) {
         case 0x0B: throw Fault(FaultKind::InvalidOpcode, start, 0, "ud2");
         case 0x1F: { modrm(); return; }
+        case 0xA0: if (n == 2) push16(seg_reg[4]); else push(seg_reg[4]); return;  // PUSH FS
+        case 0xA8: if (n == 2) push16(seg_reg[5]); else push(seg_reg[5]); return;  // PUSH GS
+        case 0xA1: seg_reg[4] = n == 2 ? pop16() : uint16_t(pop()); return;  // POP FS
+        case 0xA9: seg_reg[5] = n == 2 ? pop16() : uint16_t(pop()); return;  // POP GS
         case 0xAF: { Rm r = modrm(); setreg(modrm_reg, n, imul2(getreg(modrm_reg, n), rd(r, n), n)); return; }
         case 0xB6: case 0xB7: { unsigned s = op == 0xB6 ? 1 : 2; Rm r = modrm(); setreg(modrm_reg, n, rd(r, s)); return; }
         case 0xBE: case 0xBF: { unsigned s = op == 0xBE ? 1 : 2; Rm r = modrm(); setreg(modrm_reg, n, sx(rd(r, s), s) & mask(n)); return; }

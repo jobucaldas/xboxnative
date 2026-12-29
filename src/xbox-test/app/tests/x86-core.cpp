@@ -310,6 +310,65 @@ static void test_programs() {
     { Machine m; m.load({0x0F, 0x0B}); EXPECT(fault_of([&] { m.cpu.run(0); }) == FaultKind::InvalidOpcode, "ud2"); }
 }
 
+// ---------- PUSH/POP Sreg: 06/0E/16/1E/07/17/1F and 0F A0/A1/A8/A9, 32-bit and 0x66 forms ----------
+// seg_reg order is ES, CS, SS, DS, FS, GS. There is no POP CS, so CS has no pop encoding.
+static std::vector<uint8_t> seg_encode(bool p66, const std::vector<uint8_t>& op) {
+    std::vector<uint8_t> e; if (p66) e.push_back(0x66);
+    e.insert(e.end(), op.begin(), op.end()); return e;
+}
+// Runs one PUSH or POP Sreg whose stack access must fault. ESP, the segment register and EFLAGS must be unchanged.
+static void expect_seg_fault(Machine& m, std::vector<uint8_t> enc, uint32_t esp, unsigned idx, const char* what) {
+    setup(m, enc, 0, 0, 0, false);
+    m.cpu.reg[ESP] = esp; m.cpu.seg_reg[idx] = 0x0456; m.cpu.eflags = 2u | CF | ZF | SF;
+    EXPECT(fault_of([&] { m.cpu.run(0); }) == FaultKind::AccessViolation, "%s: expected AccessViolation", what);
+    EXPECT(m.cpu.reg[ESP] == esp && m.cpu.seg_reg[idx] == 0x0456 && m.cpu.eflags == (2u | CF | ZF | SF),
+           "%s: esp=%x seg=%x eflags=%x", what, m.cpu.reg[ESP], m.cpu.seg_reg[idx], m.cpu.eflags);
+}
+static void test_segment_stack() {
+    struct SegCase { unsigned idx; std::vector<uint8_t> push, pop; };
+    const SegCase cases[] = {
+        {0, {0x06}, {0x07}}, {1, {0x0E}, {}}, {2, {0x16}, {0x17}},
+        {3, {0x1E}, {0x1F}}, {4, {0x0F, 0xA0}, {0x0F, 0xA1}}, {5, {0x0F, 0xA8}, {0x0F, 0xA9}}};
+    const uint32_t top = Machine::STACK + 0x800;
+    for (const SegCase& c : cases) for (bool p66 : {false, true}) {
+        const uint16_t v = uint16_t(0x9a10u + c.idx);
+        { Machine m; size_t len = setup(m, seg_encode(p66, c.push), 0, 0, 0, false);
+          m.cpu.reg[ESP] = top; m.cpu.seg_reg[c.idx] = v; m.cpu.eflags = 2u | CF | ZF | SF;
+          m.mem.w32(top - 4, 0xcafebabeu); m.mem.w32(top, 0x55aa55aau);
+          EXPECT(m.run_to_end(len), "push seg%u p66=%d: program did not reach end", c.idx, p66);
+          EXPECT(m.cpu.reg[ESP] == top - (p66 ? 2u : 4u), "push seg%u p66=%d: esp=%x", c.idx, p66, m.cpu.reg[ESP]);
+          if (p66) EXPECT(m.mem.r(top - 2, 2) == v && m.mem.r(top - 4, 2) == 0xbabeu, "push seg%u p66: slot %x, word below it %x", c.idx, m.mem.r(top - 2, 2), m.mem.r(top - 4, 2));
+          else EXPECT(m.mem.r32(top - 4) == v, "push seg%u: dword %x is not zero-extended", c.idx, m.mem.r32(top - 4));
+          EXPECT(m.mem.r32(top) == 0x55aa55aau, "push seg%u p66=%d: stack above the slot changed", c.idx, p66);
+          EXPECT(m.cpu.seg_reg[c.idx] == v && m.cpu.eflags == (2u | CF | ZF | SF), "push seg%u p66=%d: segment or eflags changed", c.idx, p66); }
+        if (!c.pop.empty()) { Machine m; size_t len = setup(m, seg_encode(p66, c.pop), 0, 0, 0, false);
+            m.cpu.reg[ESP] = top; m.cpu.seg_reg[c.idx] = 0; m.cpu.eflags = 2u | CF | ZF | SF;
+            m.mem.w32(top, (0x3333u << 16) | v);  // the 32-bit pop keeps the low 16 bits; the 0x66 pop takes only the low word
+            EXPECT(m.run_to_end(len), "pop seg%u p66=%d: program did not reach end", c.idx, p66);
+            EXPECT(m.cpu.reg[ESP] == top + (p66 ? 2u : 4u), "pop seg%u p66=%d: esp=%x", c.idx, p66, m.cpu.reg[ESP]);
+            EXPECT(m.cpu.seg_reg[c.idx] == v, "pop seg%u p66=%d: segment=%x", c.idx, p66, m.cpu.seg_reg[c.idx]);
+            EXPECT(m.mem.r32(top) == ((0x3333u << 16) | v) && m.cpu.eflags == (2u | CF | ZF | SF), "pop seg%u p66=%d: stack or eflags changed", c.idx, p66); }
+    }
+    // push ds; push es; push ds; pop es; pop es; pop ds restores both segments and leaves ESP and EFLAGS alone.
+    for (bool p66 : {false, true}) {
+        Machine m; std::vector<uint8_t> enc;
+        for (const std::vector<uint8_t>& op : std::vector<std::vector<uint8_t>>{{0x1E}, {0x06}, {0x1E}, {0x07}, {0x07}, {0x1F}}) {
+            const std::vector<uint8_t> e = seg_encode(p66, op); enc.insert(enc.end(), e.begin(), e.end()); }
+        size_t len = setup(m, enc, 0, 0, 0, false);
+        m.cpu.reg[ESP] = top; m.cpu.seg_reg[0] = 0x0123; m.cpu.seg_reg[3] = 0x0456; m.cpu.eflags = 2u | CF | ZF | SF | OF;
+        uint16_t before[6]; std::memcpy(before, m.cpu.seg_reg, sizeof before);
+        EXPECT(m.run_to_end(len), "round trip p66=%d: program did not reach end", p66);
+        EXPECT(std::memcmp(before, m.cpu.seg_reg, sizeof before) == 0, "round trip p66=%d: segment registers changed", p66);
+        EXPECT(m.cpu.reg[ESP] == top && m.cpu.eflags == (2u | CF | ZF | SF | OF), "round trip p66=%d: esp=%x eflags=%x", p66, m.cpu.reg[ESP], m.cpu.eflags);
+    }
+    // Fault atomicity: a faulting push or pop leaves ESP, the segment register and EFLAGS unchanged.
+    for (bool p66 : {false, true}) {
+        { Machine m; expect_seg_fault(m, seg_encode(p66, {0x1E}), 0x40000u, 3, "push ds onto unmapped stack"); }
+        { Machine m; m.mem.protect(Machine::STACK, Memory::PAGE, PROT_R); expect_seg_fault(m, seg_encode(p66, {0x1E}), Machine::STACK + 0x800, 3, "push ds onto read-only stack"); }
+        { Machine m; expect_seg_fault(m, seg_encode(p66, {0x07}), 0x40000u, 0, "pop es from unmapped stack"); }
+    }
+}
+
 
 // ---------- (2b) x87 and SSE/SSE2, compared with this machine's CPU ----------
 // Each case runs the same instruction natively (inline asm) and in the
@@ -2282,6 +2341,7 @@ int main(int argc, char** argv) {
         {"rotate-carry", test_rotate_carry, "X86-CORE PASS: rcl/rcr via C0/C1/D0/D1/D2/D3, 8/16/32-bit, register and memory, count 0..33, both input CF match this machine's CPU; SF/ZF/PF/AF untouched, count 0 leaves all flags"},
         {"unary", test_unary_muldiv, "X86-CORE PASS: inc/dec/neg/not, imul, mul/imul/div/idiv (incl. #DE) match this machine's CPU"},
         {"programs", test_programs, "X86-CORE PASS: control flow, addressing, string ops, FS base, W^X and explicit faults"},
+        {"segment-stack", test_segment_stack, "X86-CORE PASS: PUSH/POP Sreg (ES, CS, SS, DS, FS, GS) in 32-bit and 0x66 forms, DS/ES round trip, and fault atomicity on unmapped and read-only stacks"},
         {"fpu", test_fpu, "X86-CORE PASS: x87 f64 arithmetic and fcomip, SSE scalar double/single arithmetic, int<->float conversion and SSE2 packed integer match this machine's CPU bit for bit"},
         {"sse2-conversions-pd", test_sse2_conversions_pd, "X86-CORE PASS: SSE2 float/double/integer conversions, packed-double arithmetic, logic and compare match this machine's CPU bit for bit across MXCSR rounding modes"},
         {"x87forms", test_x87_forms, "X86-CORE PASS: x87 memory forms, stack discipline, control/status words and 80-bit round trip"},

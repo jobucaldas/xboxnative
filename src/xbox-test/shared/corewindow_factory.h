@@ -124,14 +124,15 @@ inline UINT outputWidth=1920, outputHeight=1080;
 // D3D11CreateDeviceAndSwapChain route, so no rule can differ between the two
 // ways a guest hands over a legacy chain. The rules are the CoreWindow
 // adapter's: windowed only (a CoreWindow chain has no exclusive-fullscreen
-// mode), no legacy flag beyond ALLOW_MODE_SWITCH (mode switching concerns
-// desktop fullscreen display modes, which a CoreWindow chain never has), and
+// mode), no legacy flag beyond ALLOW_MODE_SWITCH and ALLOW_TEARING (mode
+// switching concerns desktop fullscreen display modes, which a CoreWindow chain
+// never has, so that bit is stripped and tearing is kept), and
 // no multisampling (a resolve pass is outside this route). Legacy
 // discard/sequential maps to FLIP_SEQUENTIAL, the buffer count is at least 2,
 // scaling is STRETCH and alpha is ignored.
 inline HRESULT legacy_swap_chain_desc1(const DXGI_SWAP_CHAIN_DESC* s,DXGI_SWAP_CHAIN_DESC1* v) {
     if(!s || !v)return DXGI_ERROR_INVALID_CALL;
-    if(!s->Windowed || (s->Flags&~UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH)))return DXGI_ERROR_INVALID_CALL;
+    if(!s->Windowed || (s->Flags&~UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)))return DXGI_ERROR_INVALID_CALL;
     *v={};
     v->Width=s->BufferDesc.Width;v->Height=s->BufferDesc.Height;
     v->Format=s->BufferDesc.Format;v->SampleDesc=s->SampleDesc;v->BufferUsage=s->BufferUsage;
@@ -141,6 +142,7 @@ inline HRESULT legacy_swap_chain_desc1(const DXGI_SWAP_CHAIN_DESC* s,DXGI_SWAP_C
         ? DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL : s->SwapEffect;
     v->Scaling=DXGI_SCALING_STRETCH;
     v->AlphaMode=DXGI_ALPHA_MODE_IGNORE;
+    v->Flags=s->Flags&UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
     return S_OK;
 }
 using PresentSurface = HRESULT (*)(IDXGIFactory2*, IUnknown*, IUnknown*,
@@ -205,7 +207,7 @@ struct Factory final : IDXGIFactory7 {
         if(!out)return E_POINTER; *out=nullptr;
         DXGI_SWAP_CHAIN_DESC1 v{};
         HRESULT hr=legacy_swap_chain_desc1(s,&v);
-        if(FAILED(hr))return hr;
+        if(FAILED(hr)){if(report)report(hr);return hr;}
         IDXGISwapChain1* chain=nullptr;
         hr=CreateSwapChainForHwnd(d,s->OutputWindow,&v,nullptr,nullptr,&chain);
         if(SUCCEEDED(hr))*out=chain;

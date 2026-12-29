@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// PE32 routes: 134 names in 16 DLLs that Guest::register_all() does not bind. They span advapi32, comdlg32, crypt32, dhcpcsvc, gdi32,
+// PE32 routes: 142 names in 16 DLLs that Guest::register_all() does not bind. They span advapi32, comdlg32, crypt32, dhcpcsvc, gdi32,
 // imm32, iphlpapi, kernel32, secur32, setupapi, urlmon, user32, usp10, winmm, winspool.drv and ws2_32. register_wave15_routes() skips
 // every name that is already bound, so a second call changes nothing and a route bound earlier is kept.
 //
 // Calling conventions and dword counts come from the Wine 10.0 spec files. Every name is stdcall. An int64 or TRACEHANDLE argument is
-// two dwords, so CloseTrace takes 2 and ControlTraceW takes 5. A float is one dword. The 134 routes take 533 dwords in all.
+// two dwords, so CloseTrace takes 2 and ControlTraceW takes 5. A float is one dword. The 142 routes take 569 dwords in all.
 //
 // Each route does one of these:
 //  - Does the work: SubtractRect, IsCharLowerA, IsMenu and EqualSid answer from their arguments and the Guest's menu table.
@@ -84,7 +84,7 @@ namespace wave15 {
 // Win32, HRESULT, SSPI, MMRESULT and Winsock codes (winerror.h, winuser.h, wingdi.h, mmsystem.h, winsock2.h, sspi.h).
 constexpr uint32_t kErrSuccess = 0u, kErrInvalidHandle = 6u, kErrNotEnoughMemory = 8u, kErrNoMoreFiles = 18u;
 constexpr uint32_t kErrInvalidParameter = 87u, kErrCallNotImplemented = 120u, kErrInvalidWindowHandle = 1400u, kErrInvalidMenuHandle = 1401u;
-constexpr uint32_t kHrNotImplemented = 0x80004001u, kSecUnsupportedFunction = 0x80090302u;
+constexpr uint32_t kHrNotImplemented = 0x80004001u, kHrInvalidArg = 0x80070057u, kSecUnsupportedFunction = 0x80090302u;
 constexpr uint32_t kMmsysBadDeviceId = 2u, kWsaInvalidHandle = 6u, kWsaOpNotSupported = 10045u;
 
 // Fixed values: the -1 failure results, INVALID_HANDLE_VALUE, the flags and the structure sizes.
@@ -438,9 +438,27 @@ inline uint32_t rtl_capture_context(Guest& g, Cpu& c) {
     return 0u;
 }
 
+// ---- usp10: ScriptGetFontProperties ----
+
+// Writes the fixed values of a 16-byte SCRIPT_FONTPROPERTIES: wgBlank 0x20 at 4, wgDefault 0x3f at 6, wgInvalid 0x3f at 8,
+// wgKashida 0xffff at 10 and iKashidaWidth 0 at 12. cBytes must be 16 and the structure must be readable and writable in full. A NULL
+// argument, another cBytes or a read-only structure is E_INVALIDARG, and nothing is written.
+inline uint32_t script_get_font_properties(Guest& g, Cpu& c) {
+    const uint32_t sfp = c.arg(2u);
+    if (c.arg(0u) == 0u || c.arg(1u) == 0u || !writable(g.mem, sfp, 16u) || !readable(g.mem, sfp, 16u) || g.mem.r32(sfp) != 16u) {
+        return kHrInvalidArg;
+    }
+    g.mem.w(addr_add(sfp, 4u), 0x0020u, 2u);
+    g.mem.w(addr_add(sfp, 6u), 0x003fu, 2u);
+    g.mem.w(addr_add(sfp, 8u), 0x003fu, 2u);
+    g.mem.w(addr_add(sfp, 10u), 0xffffu, 2u);
+    g.mem.w32(addr_add(sfp, 12u), 0u);
+    return 0u;
+}
+
 }  // namespace wave15
 
-// Registers the 134 route names with their slot counts and calling conventions. Names that are already bound are skipped.
+// Registers the 142 route names with their slot counts and calling conventions. Names that are already bound are skipped.
 inline void register_wave15_routes(Guest& g) {
     using wave15::bind_route;
     auto gdi = std::make_shared<wave15::GdiState>();
@@ -679,20 +697,43 @@ inline void register_wave15_routes(Guest& g) {
         return wave15::menu_not_implemented(g, c.arg(0u));
     });
     bind_route(g, Conv::Stdcall, "user32.dll", "NotifyWinEvent", 4u, constant(0u));
-    // usp10.dll (11): every Uniscribe call is E_NOTIMPL, and ScriptStringAnalyse also clears its analysis output
+    // usp10.dll (19): every Uniscribe call is E_NOTIMPL, except ScriptGetFontProperties, which returns S_OK with fixed values or
+    // E_INVALIDARG, and ScriptString_pSize, which returns 0 (NULL). ScriptGetProperties, ScriptRecordDigitSubstitution,
+    // ScriptStringAnalyse and ScriptStringCPtoX also zero their output pointers. The other E_NOTIMPL stubs leave outputs untouched.
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptApplyDigitSubstitution", 3u, constant(wave15::kHrNotImplemented));
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptBreak", 4u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptCPtoX", 9u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptFreeCache", 1u, constant(wave15::kHrNotImplemented));
-    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptGetFontProperties", 3u, constant(wave15::kHrNotImplemented));
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptGetFontProperties", 3u, [&g](Cpu& c) -> uint32_t {
+        return wave15::script_get_font_properties(g, c);
+    });
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptGetProperties", 2u, [&g](Cpu& c) -> uint32_t {
+        wave15::zero_bytes(g.mem, c.arg(0u), wave15::kPointerBytes);
+        wave15::zero_bytes(g.mem, c.arg(1u), wave15::kPointerBytes);
+        return wave15::kHrNotImplemented;
+    });
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptItemize", 7u, constant(wave15::kHrNotImplemented));
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptJustify", 6u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptLayout", 4u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptPlace", 9u, constant(wave15::kHrNotImplemented));
+    // SCRIPT_DIGITSUBSTITUTE is 12 bytes, all of which are zeroed.
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptRecordDigitSubstitution", 2u, [&g](Cpu& c) -> uint32_t {
+        wave15::zero_bytes(g.mem, c.arg(1u), 12u);
+        return wave15::kHrNotImplemented;
+    });
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptShape", 10u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptStringAnalyse", 13u, [&g](Cpu& c) -> uint32_t {
         wave15::zero_bytes(g.mem, c.arg(12u), wave15::kPointerBytes);
         return wave15::kHrNotImplemented;
     });
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptStringCPtoX", 4u, [&g](Cpu& c) -> uint32_t {
+        wave15::zero_bytes(g.mem, c.arg(3u), wave15::kPointerBytes);
+        return wave15::kHrNotImplemented;
+    });
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptStringFree", 1u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptStringOut", 8u, constant(wave15::kHrNotImplemented));
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptString_pSize", 1u, constant(0u));
+    bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptTextOut", 14u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptXtoCP", 9u, constant(wave15::kHrNotImplemented));
     // winmm.dll (2)
     bind_route(g, Conv::Stdcall, "winmm.dll", "midiInGetDevCapsW", 3u, constant(wave15::kMmsysBadDeviceId));

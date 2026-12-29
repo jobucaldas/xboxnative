@@ -127,6 +127,29 @@ int main() {
         auto rep=x86_route::report(r,"game.exe");
         CHECK(rep.gap.empty());
     }
+    // A fault text longer than 600 characters with two code dumps, a pre dump and a stack dump: the fault line keeps the text
+    // before the first section, each section gets its own line in order, nothing is truncated, and rep.result keeps the whole text.
+    {
+        const std::string head = "unsupported x86 instruction (fild) at 0x00401000: 66 db 40 08; recent x86: 0x00401000 0x00400ff8 " +
+                                 std::string(480, 'z');
+        const std::string code_new = "; code@0x00401000: 66 db 40 08 c3 90 90 90 90 90 90 90 90 90 90 90";
+        const std::string code_old = "; code@0x00400ff0: 55 8b ec 83 ec 10 53 56 57 8b 45 08 89 45 f8 8b";
+        std::string pre = "; pre@0x00400fb0:";
+        for (int i = 0; i < 64; ++i) pre += " 0f";
+        const std::string stack = "; stack: 0x00401000 0x00400ff0 0x00000001";
+        const std::string fault = head + code_new + code_old + pre + stack;
+        x86::PlayResult r; r.loaded=true; r.fault_kind="Unsupported"; r.fault_eip=0x00401000; r.fault=fault;
+        auto rep=x86_route::report(r,"guest32");
+        CHECK(!rep.ok);
+        CHECK(fault.size() > 600);
+        CHECK(rep.result=="32-bit guest guest32: "+fault);
+        CHECK(rep.lines.size()==5 && rep.lines[0]=="PRUN EVENT x86 route: guest32 fault kind=Unsupported eip=0x00401000: "+head);
+        CHECK(rep.lines.size()==5 && rep.lines[0].size() > 512);
+        CHECK(rep.lines.size()==5 && rep.lines[1]=="PRUN EVENT x86 route: "+code_new.substr(2));
+        CHECK(rep.lines.size()==5 && rep.lines[2]=="PRUN EVENT x86 route: "+code_old.substr(2));
+        CHECK(rep.lines.size()==5 && rep.lines[3]=="PRUN EVENT x86 route: "+pre.substr(2));
+        CHECK(rep.lines.size()==5 && rep.lines[4]=="PRUN EVENT x86 route: "+stack.substr(2));
+    }
     printf("x86-route: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
