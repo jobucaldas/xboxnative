@@ -2442,6 +2442,7 @@ inline void register_owned_win32(Guest& g);  // x86_owned_win32.h
 inline void register_qt_and_misc_routes(Guest& g);  // x86_qt_and_misc_routes.h
 inline void register_k32_tail(Guest& g);  // x86_k32_tail.h
 inline void register_u32_tail(Guest& g);  // x86_u32_tail.h
+inline void register_dialog_headless(Guest& g);  // x86_dialog_headless.h
 inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
 inline void register_atl_registrar(Guest& g);  // x86_atl_registrar.h
 inline void register_sweep3_routes(Guest& g);  // x86_sweep3_routes.h
@@ -6897,6 +6898,7 @@ inline void Guest::register_all() {
     register_qt_and_misc_routes(*this);
     register_k32_tail(*this);
     register_u32_tail(*this);
+    register_dialog_headless(*this);
     register_d3dx_gaps(*this);
     // Keep all route registration inside register_all() so preseed_os_modules
     // snapshots the complete kernel32 export table.
@@ -6933,6 +6935,7 @@ inline void Guest::register_all() {
 #include "x86_qt_and_misc_routes.h"
 #include "x86_k32_tail.h"
 #include "x86_u32_tail.h"
+#include "x86_dialog_headless.h"
 #include "x86_d3dx_gaps.h"
 #include "x86_atl_registrar.h"
 #include "x86_sweep3_routes.h"

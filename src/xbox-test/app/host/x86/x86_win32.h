@@ -360,6 +360,15 @@ struct Host {
     std::map<uint32_t, uint32_t> window_threads;  // guest window token -> guest thread id that created it
     struct WindowMeta { std::u16string class_name, title; bool child = false; uint32_t owner = 0, menu = 0; };
     std::map<uint32_t, WindowMeta> window_meta;
+    // Headless modal dialogs (x86_dialog_headless.h): a dialog and its controls are tokens from 0xDB000000, never native windows.
+    struct HeadlessCtl {
+        uint32_t dlg = 0; int32_t id = 0; std::u16string cls, text; uint32_t style = 0, check = 0; int32_t pos = 0;
+        std::vector<std::pair<std::u16string, uint32_t>> items; int32_t cursel = -1;  // list and combo strings with their item data
+    };
+    struct HeadlessDlg { uint32_t proc = 0, param = 0; bool ended = false; int32_t result = 0; std::u16string title; std::vector<uint32_t> ctls; };
+    std::map<uint32_t, HeadlessDlg> headless_dlgs;
+    std::map<uint32_t, HeadlessCtl> headless_ctls;
+    uint32_t next_headless_token = 0xDB000000u;
     struct ThreadMessage { uint32_t thread = 0, message = 0, wp = 0, lp = 0, time = 0; bool seen = false; };  // seen: reported by PeekMessage(PM_NOREMOVE)
     std::map<uint32_t, std::deque<ThreadMessage>> thread_messages;
     static constexpr size_t thread_message_quota = 10000;  // posted messages per thread queue (Windows: 10000)
