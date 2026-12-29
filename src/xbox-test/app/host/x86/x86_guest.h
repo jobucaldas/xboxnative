@@ -42,6 +42,7 @@
 #include "x86_dsound.h"
 #include "x86_x3daudio.h"
 #include "x86_xact.h"
+#include "x86_dxdiag.h"
 #include "x86_xaudio2.h"
 #include "x86_gdi_advapi_ws2.h"
 namespace x86 {
@@ -2499,6 +2500,7 @@ inline void Guest::register_all() {
     register_dsound(reg, host);
     register_x3daudio(reg);
     xact::register_engine_com(host.com);
+    dxdiag::register_com(host.com, [this](uint32_t bytes) { return heap.try_alloc(bytes); });  // DxDiag stand-in, see x86_dxdiag.h
     xaudio2::register_com(host.com);
     register_ws2(reg, host);
     register_castle_and_sys(*this);
@@ -5299,6 +5301,8 @@ inline void Guest::register_all() {
             if (engine != 0x80040154u) return engine;
             const uint32_t xa2 = xaudio2::cocreate(host.com, c);  // XAudio2 2.0-2.7 stand-in, see x86_xaudio2.h
             if (xa2 != 0x80040154u) return xa2;
+            const uint32_t dx = dxdiag::cocreate(host.com, c);  // DxDiag provider stand-in, see x86_dxdiag.h
+            if (dx != 0x80040154u) return dx;
         }
         static const uint8_t clsid_sound8[]={0x3f,0xcc,0x01,0x39,0xb5,0x84,0xa4,0x4f,0xba,0x35,0xaa,0x81,0x72,0xb8,0xa0,0x9b};
         static const uint8_t clsid_sound[]={0x46,0xd9,0xd4,0x47,0xe8,0x62,0xcf,0x11,0x93,0xbc,0x44,0x45,0x53,0x54,0x00,0x00};
@@ -5373,6 +5377,9 @@ inline void Guest::register_all() {
         const uint32_t address=c.arg(0);if(!address)return 0x80070057u;const uint16_t vt=uint16_t(mem.r(address,2));
         if(vt==0){for(unsigned i=0;i<16;++i)mem.w8(address+i,0);return 0;}
         if(vt==8){const uint32_t bstr=mem.r32(address+8);if(bstr&&bstr>=4&&heap.size_of(bstr-4))heap.release(bstr-4);for(unsigned i=0;i<16;++i)mem.w8(address+i,0);return 0;}
+        // POD scalars own no memory: VT_NULL, I2, I4, R4, R8, CY, DATE, ERROR, BOOL, DECIMAL, I1, UI1, UI2, UI4, I8, UI8, INT, UINT.
+        const uint16_t pod[]={1,2,3,4,5,6,7,10,11,14,16,17,18,19,20,21,22,23};
+        for(uint16_t value:pod)if(vt==value){for(unsigned i=0;i<16;++i)mem.w8(address+i,0);return 0;}
         return 0x80004001u;
     });
     reg.add_ordinal("oleaut32.dll",9,"VariantClear");

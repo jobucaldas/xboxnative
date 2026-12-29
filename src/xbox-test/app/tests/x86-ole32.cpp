@@ -302,5 +302,130 @@ int main() {
     CHECK(destroyed == 5);
 #endif
 
+    // DxDiag provider stand-in (x86_dxdiag.h) on its own guest, so the thunk page and proxy space are not shared.
+    {
+        Memory dmem; dmem.map(0x1000, 0x30000, PROT_R | PROT_W); dmem.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
+        ThunkTable dtable; map_thunk_page(dmem, dtable);
+        Host dhost; Registry dreg; Guest dguest(dmem, dhost, dreg); dguest.cur_teb = 0x1000; dguest.register_all();
+        Cpu dcpu(dmem, dtable); dcpu.reg[ESP] = 0x2f000;
+        auto dcall = [&](const char* dll, const char* name, std::initializer_list<uint32_t> args) -> uint32_t {
+            unsigned index = 0; for (uint32_t value : args) dmem.w32(dcpu.reg[ESP] + 4 + 4 * index++, value);
+            return dreg.map.at({dll, Registry::key_sym(name)}).fn(dcpu);
+        };
+        auto dcom = [&](uint32_t proxy, unsigned slot, std::initializer_list<uint32_t> rest = {}) -> uint32_t {
+            std::vector<uint32_t> args{proxy};
+            args.insert(args.end(), rest.begin(), rest.end());
+            return dcpu.call_args(dmem.r32(dmem.r32(proxy) + slot * 4), args.data(), args.size());
+        };
+        const uint8_t dx_clsid[16] = {0x71,0x80,0x5b,0xa6,0xfe,0x3b,0x13,0x42,0x9a,0x5b,0x49,0x1d,0xa4,0x46,0x1c,0xa7};
+        const uint8_t dx_iid_provider[16] = {0xb0,0x4c,0x6b,0x9c,0xf8,0x23,0xcc,0x49,0xa3,0xed,0x45,0xa5,0x50,0x00,0xa6,0xd2};
+        const uint8_t dx_iid_container[16] = {0x2f,0x46,0x0f,0x7d,0x64,0x40,0x62,0x48,0xbc,0x7f,0x93,0x3e,0x50,0x58,0xc1,0x0f};
+        const uint8_t dx_iid_unknown[16] = {0,0,0,0,0,0,0,0,0xc0,0,0,0,0,0,0,0x46};
+        const uint8_t dx_iid_bogus[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+        dmem.write_bytes(0x4300, dx_clsid, 16); dmem.write_bytes(0x4400, dx_iid_provider, 16);
+        dmem.write_bytes(0x4420, dx_iid_unknown, 16); dmem.write_bytes(0x4440, dx_iid_container, 16);
+        dmem.write_bytes(0x4460, dx_iid_bogus, 16);
+
+        // CoCreateInstance: IUnknown and IDxDiagProvider are served; other IIDs, aggregation and null outs are refused.
+        dmem.w32(0x4500, 0xdeadbeefu);
+        CHECK(dcall("ole32.dll", "CoCreateInstance", {0x4300, 0, 0x17, 0x4460, 0x4500}) == 0x80004002u && dmem.r32(0x4500) == 0);
+        CHECK(dcall("ole32.dll", "CoCreateInstance", {0x4300, 1, 0x17, 0x4400, 0x4500}) == 0x80040110u && dmem.r32(0x4500) == 0);
+        CHECK(dcall("ole32.dll", "CoCreateInstance", {0x4300, 0, 0x17, 0x4400, 0}) == 0x80004003u);
+        CHECK(dcall("ole32.dll", "CoCreateInstance", {0x4300, 0, 0x17, 0x4400, 0x4500}) == 0);
+        const uint32_t prov = dmem.r32(0x4500);
+        CHECK(prov != 0 && dxdiag::alive() == 1 && dhost.com.live() == 1);
+
+        // QueryInterface and refcounts: IUnknown and IDxDiagProvider answer with the same proxy, IDxDiagContainer is refused.
+        const uint32_t qout = 0x4520;
+        CHECK(dcom(prov, 0, {0x4420, qout}) == 0 && dmem.r32(qout) == prov);
+        CHECK(dcom(prov, 0, {0x4400, qout}) == 0 && dmem.r32(qout) == prov);
+        dmem.w32(qout, 0);
+        CHECK(dcom(prov, 0, {0x4440, qout}) == 0x80004002u && dmem.r32(qout) == 0);
+        CHECK(dcom(prov, 2) == 2 && dcom(prov, 2) == 1);
+        CHECK(dcom(prov, 1) == 2 && dcom(prov, 2) == 1);
+
+        // GetRootContainer before Initialize: the out pointer is cleared and the provider reports CO_E_NOTINITIALIZED.
+        CHECK(dcom(prov, 4, {0}) == 0x80070057u);
+        dmem.w32(0x4510, 0xdeadbeefu);
+        CHECK(dcom(prov, 4, {0x4510}) == 0x800401f0u && dmem.r32(0x4510) == 0);
+
+        // Initialize rejects a null block, a dwSize under 16 and a foreign header version. A rejected call leaves it uninitialized.
+        dmem.w32(0x4600, 16); dmem.w32(0x4604, 111);
+        dmem.w32(0x4620, 8); dmem.w32(0x4624, 111);
+        dmem.w32(0x4640, 16); dmem.w32(0x4644, 110);
+        CHECK(dcom(prov, 3, {0}) == 0x80070057u);
+        CHECK(dcom(prov, 3, {0x4620}) == 0x80070057u);
+        CHECK(dcom(prov, 3, {0x4640}) == 0x80070057u);
+        CHECK(dcom(prov, 4, {0x4510}) == 0x800401f0u);
+        CHECK(dcom(prov, 3, {0x4600}) == 0);
+
+        // GetRootContainer after Initialize returns the root, which is a distinct proxy.
+        dmem.w32(0x4510, 0xdeadbeefu);
+        CHECK(dcom(prov, 4, {0x4510}) == 0 && dmem.r32(0x4510) != 0);
+        const uint32_t root = dmem.r32(0x4510);
+        CHECK(root != prov && dxdiag::alive() == 2 && dhost.com.live() == 2);
+        CHECK(dcom(root, 0, {0x4440, qout}) == 0 && dmem.r32(qout) == root && dcom(root, 2) == 1);
+        CHECK(dcom(root, 0, {0x4400, qout}) == 0x80004002u && dmem.r32(qout) == 0);
+
+        // Root container: one child, DxDiag_SystemInfo, and no properties.
+        const uint32_t count = 0x4530, name_out = 0x4800;
+        dmem.w32(count, 0xdeadbeefu);
+        CHECK(dcom(root, 3, {count}) == 0 && dmem.r32(count) == 1);
+        CHECK(dcom(root, 3, {0}) == 0x80070057u);
+        CHECK(dcom(root, 6, {count}) == 0 && dmem.r32(count) == 0);
+        CHECK(dcom(root, 4, {0, name_out, 64}) == 0 && dguest.wstr(name_out) == u"DxDiag_SystemInfo");
+        CHECK(dcom(root, 4, {1, name_out, 64}) == 0x80070057u);
+        CHECK(dcom(root, 4, {0, name_out, 0}) == 0x80070057u);
+        // The name is 17 characters: a buffer of 5 keeps "DxDi", 17 keeps 16 characters, and 18 holds all of it.
+        CHECK(dcom(root, 4, {0, name_out, 5}) == 0x8007007au && dguest.wstr(name_out) == u"DxDi");
+        CHECK(dcom(root, 4, {0, name_out, 17}) == 0x8007007au && dguest.wstr(name_out) == u"DxDiag_SystemInf");
+        CHECK(dcom(root, 4, {0, name_out, 18}) == 0 && dguest.wstr(name_out) == u"DxDiag_SystemInfo");
+
+        // GetChildContainer matches the name case-insensitively; unknown, null and missing names are refused.
+        const uint32_t child_out = 0x4538;
+        dmem.w32(child_out, 0xdeadbeefu);
+        CHECK(dcom(root, 5, {dguest.put_wstr(u"dxdiag_systeminfo"), child_out}) == 0 && dmem.r32(child_out) != 0);
+        const uint32_t child = dmem.r32(child_out);
+        dmem.w32(child_out, 0xdeadbeefu);
+        CHECK(dcom(root, 5, {dguest.put_wstr(u"Missing"), child_out}) == 0x80070057u && dmem.r32(child_out) == 0);
+        CHECK(dcom(root, 5, {0, child_out}) == 0x80070057u);
+        CHECK(dcom(child, 5, {dguest.put_wstr(u"DxDiag_SystemInfo"), child_out}) == 0x80070057u && dmem.r32(child_out) == 0);
+
+        // DxDiag_SystemInfo: no children, three properties; the enumerated names are the DirectX version fields.
+        CHECK(dcom(child, 3, {count}) == 0 && dmem.r32(count) == 0);
+        CHECK(dcom(child, 6, {count}) == 0 && dmem.r32(count) == 3);
+        CHECK(dcom(child, 7, {0, name_out, 64}) == 0 && dguest.wstr(name_out) == u"dwDirectXVersionMajor");
+        CHECK(dcom(child, 7, {1, name_out, 64}) == 0 && dguest.wstr(name_out) == u"dwDirectXVersionMinor");
+        CHECK(dcom(child, 7, {2, name_out, 64}) == 0 && dguest.wstr(name_out) == u"szDirectXVersionLetter");
+        CHECK(dcom(child, 7, {2, name_out, 4}) == 0x8007007au && dguest.wstr(name_out) == u"szD");
+        CHECK(dcom(child, 7, {3, name_out, 64}) == 0x80070057u);
+        CHECK(dcom(root, 7, {0, name_out, 64}) == 0x80070057u);
+
+        // GetProp: the two DWORD fields are VT_UI4 (19); the letter is a VT_BSTR (8) with a 2-byte length prefix.
+        const uint32_t major_var = 0x4580, letter_var = 0x45a0;
+        const uint32_t major_name = dguest.put_wstr(u"dwDirectXVersionMajor");
+        const uint32_t minor_name = dguest.put_wstr(u"dwDirectXVersionMinor");
+        const uint32_t letter_name = dguest.put_wstr(u"szDirectXVersionLetter");
+        for (uint32_t i = 0; i < 16; i += 4) { dmem.w32(major_var + i, 0xdeadbeefu); dmem.w32(letter_var + i, 0xdeadbeefu); }
+        CHECK(dcom(child, 8, {major_name, major_var}) == 0 && dmem.r(major_var, 2) == 19 && dmem.r32(major_var + 8) == 9);
+        CHECK(dcom(child, 8, {minor_name, major_var}) == 0 && dmem.r(major_var, 2) == 19 && dmem.r32(major_var + 8) == 0);
+        CHECK(dcom(child, 8, {letter_name, letter_var}) == 0 && dmem.r(letter_var, 2) == 8);
+        const uint32_t letter = dmem.r32(letter_var + 8);
+        CHECK(letter != 0 && dmem.r32(letter - 4) == 2 && dguest.wstr(letter) == u"c");
+        CHECK(dcom(child, 8, {dguest.put_wstr(u"dwMissing"), major_var}) == 0x80070057u && dmem.r(major_var, 2) == 0);
+        CHECK(dcom(child, 8, {major_name, 0}) == 0x80070057u);
+        CHECK(dcom(root, 8, {major_name, major_var}) == 0x80070057u && dmem.r(major_var, 2) == 0);
+
+        // VariantClear: VT_UI4 is a POD scalar, VT_BSTR frees its guest string.
+        CHECK(dcall("oleaut32.dll", "VariantClear", {major_var}) == 0 && dmem.r(major_var, 2) == 0 && dmem.r32(major_var + 8) == 0);
+        CHECK(dcall("oleaut32.dll", "VariantClear", {letter_var}) == 0 && dmem.r(letter_var, 2) == 0);
+        CHECK(dguest.heap.size_of(letter - 4) == 0);
+
+        // Release every proxy: the last reference destroys each host object, and the alive count returns to zero.
+        CHECK(dcom(child, 2) == 0 && dxdiag::alive() == 2 && dhost.com.live() == 2);
+        CHECK(dcom(root, 2) == 0 && dxdiag::alive() == 1 && dhost.com.live() == 1);
+        CHECK(dcom(prov, 2) == 0 && dxdiag::alive() == 0 && dhost.com.live() == 0);
+    }
+
     std::printf("x86-ole32: %d checks, %d failures\n", checks, failures); return failures ? 1 : 0;
 }
