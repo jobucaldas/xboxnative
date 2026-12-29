@@ -966,7 +966,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
             auto lock = std::make_shared<std::mutex>();
             auto sink = host.diag;
             cpu.diag = [lock, sink](const std::string& s) { std::lock_guard<std::mutex> g(*lock); sink(s); };
-            watchdog.emplace(cpu.watch_box, cpu.diag);
+            watchdog.emplace(cpu.watch_box, cpu.diag, std::chrono::seconds(5), std::chrono::milliseconds(250), host.host_exiting);
         }
         cpu.on_df_at_host_call = [&cpu](uint32_t stub_eip, uint32_t ret_eip, const std::string& label) {
             if (!cpu.diag) return;

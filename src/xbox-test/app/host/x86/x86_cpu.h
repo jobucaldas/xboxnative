@@ -245,6 +245,8 @@ struct Cpu {
     // Shared so a Pe32Watchdog worker can co-own the snapshot past this Cpu; `watch` keeps existing callers unchanged.
     std::shared_ptr<WatchSnapshot> watch_box = std::make_shared<WatchSnapshot>();
     WatchSnapshot& watch = *watch_box;
+    Cpu(const Cpu&) = delete;
+    Cpu& operator=(const Cpu&) = delete;
     static int64_t steady_ns(std::chrono::steady_clock::time_point t) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
     }

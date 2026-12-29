@@ -138,6 +138,7 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
             }
             return false;
         };
+        if(bindings.is_exiting) host.host_exiting=bindings.is_exiting;
         host.random_bytes=[](uint8_t* data,uint32_t size) { return BCryptGenRandom(nullptr,data,size,BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0; };
         static HMODULE records=bindings.load_packaged(L"uwph-u32c.dll",0);
         static HMODULE d3d9=bindings.load_packaged(L"runtime\\d3d9.dll",0);

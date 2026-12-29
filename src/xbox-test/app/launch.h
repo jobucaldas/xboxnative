@@ -1262,6 +1262,10 @@ static bool x86_mesa_map() {
     }();
     return ok;
 }
+static bool x86_host_exiting() {
+    auto s=play_runtime::state;
+    return s&&s->finished.load(std::memory_order_acquire);
+}
 // A 32-bit (PE32) guest: the in-process x86 interpreter (host/x86) runs the
 // executable with the guest OS surface serving its imports. This is a separate
 // path from the 64-bit loader on purpose: the guest never shares the launcher's
@@ -1346,7 +1350,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
          regb::RegDeleteValueW, regb::RegDeleteKeyW, regb::RegEnumKeyExW, regb::RegEnumValueW},
         regb::RegCloseKey, play_runtime::createDevice, play_runtime::createDeviceAndSwapChain,
         play_graphics::factory, LoadPackagedLibrary, x86_mesa_map, play_runtime::openglExport,
-        regb::begin_batch, regb::end_batch,
+        regb::begin_batch, regb::end_batch, x86_host_exiting,
     };
     auto r=x86_host::run_game(path,c.cwd,cmdline,exeDir,packageDir,providerDir,
                              steamProvider,steamstub,traceFaultContext,dbtRequested,bindings,lp_sink,tee,loaded,

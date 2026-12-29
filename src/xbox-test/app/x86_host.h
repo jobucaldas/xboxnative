@@ -46,6 +46,7 @@ struct Bindings {
     uintptr_t (*gl_export)(const char*);
     bool (*begin_registry_batch)();
     bool (*end_registry_batch)(bool commit);
+    bool (*is_exiting)() = nullptr;
 };
 
 using Output = std::function<void(const std::string&)>;

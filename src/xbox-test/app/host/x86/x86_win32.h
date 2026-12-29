@@ -332,6 +332,7 @@ struct Host {
     // even when it returned false. Unset: writes are applied one at a time.
     enum class RegistryBatch { Begin, Commit, Rollback };
     std::function<bool(RegistryBatch)> registry_batch;
+    std::function<bool()> host_exiting;
     std::function<bool(uint8_t*, uint32_t)> random_bytes;
     std::function<bool(const char*, const std::u16string&)> destructive_file_guard;
     std::function<void(SocketCall&)> socket_call;
