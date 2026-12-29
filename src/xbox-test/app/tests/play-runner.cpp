@@ -8,6 +8,9 @@
 #include <new>
 #include <optional>
 #include <thread>
+#include <mutex>
+#include <condition_variable>
+#include <chrono>
 // Wine 10 lacks VirtualProtectFromApp; this host-only alias preserves W^X.
 static BOOL WINAPI hostProtect(void* p,SIZE_T n,DWORD flags,DWORD* old) {
     using Fn=BOOL(WINAPI*)(void*,SIZE_T,DWORD,DWORD*);
@@ -701,21 +704,39 @@ int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
     std::wstring gameExe=L"Megabonk.exe", gameCwd;
     {wchar_t value[260];DWORD n=GetEnvironmentVariableW(L"PRUN_GAME_EXE",value,260);if(n&&n<260)gameExe.assign(value,n);}
     {wchar_t value[32768];DWORD n=GetEnvironmentVariableW(L"PRUN_GAME_CWD",value,32768);if(n&&n<32768)gameCwd.assign(value,n);}
-    // Managed games take the Mono-x64 route (launch.h lp_run_managed). The donor
-    // gate and host surface above already ran for this launch.
+    // Managed games take the Mono-x64 route (launch.h lp_run_managed). Game mode's
+    // registry, Steam seed, donor gate, donor bridge and host surface above already ran.
     if(game&&mono_host::managed_pe_file(play_runtime::narrow(root+L"\\"+gameExe))) {
         fna_driver::Scope fnaDriver;
         char line[512];
+        wchar_t seconds[16];DWORD sn=GetEnvironmentVariableW(L"PRUN_GAME_SECONDS",seconds,16);
+        const DWORD limit=sn&&sn<16?DWORD(_wtoi(seconds)):10;
+        const std::wstring gameArgs=play_runtime::wide(launch_target::arguments(nullptr,GetFileAttributesW((root+L"\\UnityPlayer.dll").c_str())!=INVALID_FILE_ATTRIBUTES).c_str());
+        std::vector<std::string> managedArgs;
+        for(const auto& token:play_runtime::command_line_tokens(gameArgs))managedArgs.push_back(play_runtime::narrow(token));
         snprintf(line,sizeof line,"PRUN CLR engine=Mono-x64 exe=%s fna3d=%s",play_runtime::narrow(gameExe).c_str(),fna_driver::current().c_str());logline(line);
         const std::wstring monoPath=packageRoot+L"\\runtime\\mono\\mono-2.0-sgen.dll";
-        auto mono=play_runtime::map_managed_runtime(packageRoot,monoPath,root+L"\\"+gameExe,L"",gameCwd,logline);
-        if(!mono){logline("MONO PLAY-LOADER FAIL: Mono image mapping failed");return 1;}
-        auto result=mono_host::run(play_runtime::narrow(packageRoot+L"\\runtime\\mono"),play_runtime::narrow(root+L"\\"+gameExe),{},{},
+        auto mono=play_runtime::map_managed_runtime(packageRoot,monoPath,root+L"\\"+gameExe,gameArgs,gameCwd,logline);
+        if(!mono){logline("MONO PLAY-LOADER FAIL: Mono image mapping failed");ExitProcess(1);}
+        std::atomic<bool> managedStarted{false},managedDone{false};
+        std::mutex managedMutex;
+        std::condition_variable managedCv;
+        std::thread timer([&]{
+            std::unique_lock<std::mutex> lock(managedMutex);
+            if(managedCv.wait_for(lock,std::chrono::seconds(limit),[&]{return managedDone.load();}))return;
+            if(managedStarted.load()) {logline("PLAY-TEST-ALIVE managed guest still running at PRUN_GAME_SECONDS; not a completion");ExitProcess(124);}
+            logline("MONO PLAY-LOADER FAIL: managed startup timed out at PRUN_GAME_SECONDS");ExitProcess(1);
+        });
+        auto result=mono_host::run(play_runtime::narrow(packageRoot+L"\\runtime\\mono"),play_runtime::narrow(root+L"\\"+gameExe),managedArgs,
+            [&]{managedStarted=true;},
             [mono](const char* name){return (void*)play_runtime::managed_export(mono,name);},
             [](const char* library,const char* symbol){return play_runtime::managed_pinvoke(library,symbol);});
+        {std::lock_guard<std::mutex> lock(managedMutex);managedDone=true;}
+        managedCv.notify_all();
+        timer.join();
         snprintf(line,sizeof line,"PRUN CLR loaded=%d executed=%d exit=%d",result.loaded?1:0,result.executed?1:0,result.exit_code);logline(line);
         if(!result.error.empty())logline(("MONO PLAY-LOADER FAIL: "+result.error).c_str());
-        return result.loaded&&result.executed&&result.exit_code==0?0:1;
+        ExitProcess(result.loaded&&result.executed&&result.exit_code==0?0:1);
     }
     const bool crashContextOptIn=std::string(args)=="crashctx-on";
     if(!play_runtime::start(root,game?gameExe.c_str():std::string(args)=="missing"?L"play-missing.exe":std::string(args)=="gap"?L"play-gap.exe":std::string(args)=="crt-exit"?L"play-crt-exit.exe":std::string(args)=="crt-abort"?L"play-crt-abort.exe":std::string(args)=="failed-dependency"?L"play-failed-dependency.exe":std::string(args)=="static-steam"?L"play-steam.exe":std::string(args)=="loader-reentrant"?L"play-init-order.exe":std::string(args)=="slot0"?L"play-slot0.exe":std::string(args)=="d3d11-diag"?L"play-d3d11.exe":std::string(args)=="d3d12-diag"?L"play-d3d12.exe":std::string(args)=="d3d10-diag"?L"play-d3d10.exe":std::string(args)=="d3d10-triangle"?L"play-d3d10-triangle.exe":std::string(args)=="d3d10-compile"?L"play-d3d10-compile.exe":std::string(args)=="d3d9-diag"?L"play-d3d9.exe":std::string(args)=="d3d9-triangle"?L"play-d3d9-triangle.exe":std::string(args)=="d3d9-triangle-variants"?L"play-d3d9-triangle-variants.exe":std::string(args)=="d3d9-textured"?L"play-d3d9-textured.exe":std::string(args)=="fault-in-dll"?L"play-fault-guest.exe":std::string(args)=="discord-sdk"?L"play-discord.exe":std::string(args)=="leaderboards"?L"play-leaderboard.exe":std::string(args)=="lobbies"?L"play-lobby.exe":std::string(args)=="vulkan"?L"play-vulkan.exe":std::string(args)=="vulkan-dzn"?L"play-vulkan-dzn.exe":std::string(args)=="vulkan-draw"?L"play-vulkan-draw.exe":std::string(args)=="opengl"?L"play-opengl.exe":L"play-guest.exe",game?play_runtime::wide(launch_target::arguments(nullptr,GetFileAttributesW((root+L"\\UnityPlayer.dll").c_str())!=INVALID_FILE_ATTRIBUTES).c_str()):play_runtime::wide(args),logline,game?gameCwd:std::wstring(),crashContextOptIn))return 1;
