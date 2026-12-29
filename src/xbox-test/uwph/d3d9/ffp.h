@@ -15,8 +15,12 @@
 //            c4      material diffuse
 //            c5      viewport fixup (2/W, -2/H, 1, 1), for POSITIONT
 //            c6      viewport offset (-1, 1, 0, 0), for POSITIONT
+//            c7      (0,0,0,1), what a TEXCOORD the paired guest pixel shader
+//                    reads but the vertex data lacks is filled with
 //   pixel    c0      (1,1,1,1), for the complement modifier
 //            c1      D3DRS_TEXTUREFACTOR
+// These live in their own constant buffers, bound only while a generated shader
+// is, so a guest shader's c0.. arrays are never written by them.
 //
 // Lighting is not synthesised: the shim reports D3DRS_LIGHTING once and renders
 // unlit, which is what the milestone's decision record scopes out.
@@ -36,8 +40,9 @@ struct VertexOptions {
     unsigned inputCount;        // inputs[0] is the POSITION/POSITIONT input
     bool positionTransformed;   // D3DDECLUSAGE_POSITIONT: already in screen space
     int colourReg;              // the COLOR input's register, or -1
-    int texcoordReg[8];         // the TEXCOORD input registers, or -1
-    unsigned texcoordCount;
+    int texcoordReg[8];         // the input register of TEXCOORDi, or -1 when absent
+    unsigned texcoordCount;     // one past the highest declared TEXCOORD index
+    unsigned extraTexcoordMask; // bit i: also output TEXCOORDi as (0,0,0,1)
 };
 
 struct Stage {
@@ -85,6 +90,8 @@ enum {
 enum { Vs30=0xFFFE0300u,Ps30=0xFFFF0300u };
 // D3DSTT_2D and D3DSTT_CUBE, the texture type a sampler declaration carries.
 enum { Texture2D=2u<<27,TextureCube=3u<<27 };
+// The vertex constant holding (0,0,0,1).
+enum { VcUnit=7 };
 
 inline void dcl(Bytecode& b,D3DDECLUSAGE use,unsigned index,unsigned reg,DWORD type) {
     b.op(OpDcl,2);
@@ -102,8 +109,11 @@ inline unsigned writeVertexShader(const VertexOptions& options,DWORD* out,unsign
         dcl(b,options.inputs[i].usage,options.inputs[i].index,options.inputs[i].reg,RegInput);
     dcl(b,D3DDECLUSAGE_POSITION,0,0,RegOutput);
     dcl(b,D3DDECLUSAGE_COLOR,0,1,RegOutput);
-    for(unsigned i=0;i<options.texcoordCount;++i)
-        dcl(b,D3DDECLUSAGE_TEXCOORD,i,2+i,RegOutput);
+    // TEXCOORDi is the vertex input of that declared index, or (0,0,0,1) when
+    // only a paired guest pixel shader asks for it.
+    for(unsigned i=0;i<8;++i)
+        if(options.texcoordReg[i]>=0||(options.extraTexcoordMask&(1u<<i)))
+            dcl(b,D3DDECLUSAGE_TEXCOORD,i,2+i,RegOutput);
     // inputs[0] is the position the caller put first.
     const unsigned positionReg=options.inputCount?options.inputs[0].reg:0;
     if(options.positionTransformed) {
@@ -138,9 +148,12 @@ inline unsigned writeVertexShader(const VertexOptions& options,DWORD* out,unsign
     // which is what D3D9's own fixed-function shader does.
     b.push(options.colourReg>=0?Bytecode::src(unsigned(options.colourReg),RegInput)
                                :Bytecode::src(4,RegConst));
-    for(unsigned i=0;i<options.texcoordCount;++i) {
+    for(unsigned i=0;i<8;++i) {
+        const bool fromInput=options.texcoordReg[i]>=0;
+        if(!fromInput&&!(options.extraTexcoordMask&(1u<<i)))continue;
         b.op(OpMov,2);b.push(Bytecode::dst(2+i,RegOutput));
-        b.push(Bytecode::src(unsigned(options.texcoordReg[i]),RegInput));
+        b.push(fromInput?Bytecode::src(unsigned(options.texcoordReg[i]),RegInput)
+                        :Bytecode::src(VcUnit,RegConst));
     }
     b.push(OpEnd);
     return b.overflow?0:b.count;
@@ -266,8 +279,11 @@ inline bool stageUsesTexture(const Stage& stage) {
 inline unsigned writePixelShader(const PixelOptions& options,DWORD* out,unsigned capacity) {
     Bytecode b(out,capacity);
     b.push(Ps30);
+    // A negative register is a stage that reads no texture coordinate (the guest
+    // vertex shader need not write one for it), so it declares no input.
     for(unsigned i=0;i<options.texcoordCount;++i)
-        dcl(b,D3DDECLUSAGE_TEXCOORD,i,unsigned(options.texcoordReg[i]),RegInput);
+        if(options.texcoordReg[i]>=0)
+            dcl(b,D3DDECLUSAGE_TEXCOORD,i,unsigned(options.texcoordReg[i]),RegInput);
     dcl(b,D3DDECLUSAGE_COLOR,0,PsColourReg,RegInput);
     dcl(b,D3DDECLUSAGE_COLOR,0,0,RegOutput);
     // Per-stage emission: a stage that never names its texture gets no sampler
@@ -288,7 +304,8 @@ inline unsigned writePixelShader(const PixelOptions& options,DWORD* out,unsigned
         if(stageUsesTexture(stage)) {
             b.op(OpTex,3);
             b.push(Bytecode::dst(PsTexture,RegTemp));
-            b.push(i<options.texcoordCount?Bytecode::src(unsigned(options.texcoordReg[i]),RegInput)
+            b.push(i<options.texcoordCount&&options.texcoordReg[i]>=0
+                       ?Bytecode::src(unsigned(options.texcoordReg[i]),RegInput)
                                           :Bytecode::src(PsTexture,RegTemp));
             b.push(Bytecode::src(i,RegSampler));
         }
