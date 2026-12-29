@@ -235,9 +235,10 @@ static void source_order(const std::string& launch_h) {
         CHECK(total == count_of(bodies, effect));
         CHECK(total >= 1);
     }
-    // Both entry points run the gate on the lines that call them, and nothing else does.
+    // Only the gated entry points call these helpers: native once, and x86 twice
+    // (PE32 launches and managed launches that carry an app-local PE32 DLL).
     CHECK(count_of(src, "stage_steam_provider(c.appid,") == 1);
-    CHECK(count_of(src, "stage_steam_provider_x86(c.appid,") == 1);
+    CHECK(count_of(src, "stage_steam_provider_x86(c.appid,") == 2);
 
     // owner_ticket() keeps every check that makes a ticket valid and only
     // publishes the bytes on success.
