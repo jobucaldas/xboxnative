@@ -141,6 +141,9 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         if(bindings.is_exiting) host.host_exiting=bindings.is_exiting;
         host.random_bytes=[](uint8_t* data,uint32_t size) { return BCryptGenRandom(nullptr,data,size,BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0; };
         static HMODULE records=bindings.load_packaged(L"uwph-u32c.dll",0);
+        // The D3D9 shim loads its translator by bare name, and the system search path never includes the package
+        // runtime folder, so the translator is loaded from the package first.
+        static HMODULE d3d9translator=bindings.load_packaged(L"runtime\\d3d9translator.dll",0); (void)d3d9translator;
         static HMODULE d3d9=bindings.load_packaged(L"runtime\\d3d9.dll",0);
         using GetMetrics=int(WINAPI*)(int);
         auto get_metrics=records?reinterpret_cast<GetMetrics>(GetProcAddress(records,"GetSystemMetrics")):nullptr;
