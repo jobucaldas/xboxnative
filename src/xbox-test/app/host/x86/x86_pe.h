@@ -302,10 +302,10 @@ inline bool is_vc2015_dll(const std::string& name) {
     std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
     return lower=="vcruntime140.dll"||lower=="msvcp140.dll"||lower=="concrt140.dll";
 }
-// Modules served from the runtime/x86 donor directory: VC++ 80/90/100/110/120/2015+ and Wine's version.dll.
+// Modules served from the runtime/x86 donor directory: VC++ 80/90/100/110/120/2015+, Wine's version.dll and cabinet.dll.
 inline bool is_x86_runtime_dll(const std::string& name) {
     std::string lower=name; for(auto& c:lower)if(c>='A'&&c<='Z')c+=32;
-    return is_vc80_dll(lower)||is_vc90_dll(lower)||is_vc100_dll(lower)||is_vc110_vc120_dll(lower)||is_vc2015_dll(lower)||lower=="version.dll"||lower=="msvcp60.dll";
+    return is_vc80_dll(lower)||is_vc90_dll(lower)||is_vc100_dll(lower)||is_vc110_vc120_dll(lower)||is_vc2015_dll(lower)||lower=="version.dll"||lower=="cabinet.dll"||lower=="msvcp60.dll";
 }
 inline DllSource make_vc110_vc120_source(const DllReader& game, const DllReader& runtime,
                                          const DllOriginLogger& log = nullptr) {

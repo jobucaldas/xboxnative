@@ -1,0 +1,208 @@
+From: xboxnative contributors
+Subject: [PATCH] vkd3d-shader/hlsl: flatten "if" branches for vs_1_1, vs_2_0 and ps_1_2 to ps_2_0
+SPDX-License-Identifier: LGPL-2.1-or-later
+
+These shader models have no dynamic branching, so a non-constant "if"
+aborted compilation with "Flatten "if" conditionals branches.". Run both
+branches unconditionally for vertex shaders below 2.1 and pixel shaders
+from 1.2 below 2.1. Stores keep the previous value of the written
+components when their branch is not taken, and discards receive a value
+that never kills. A branch holding a loop or any other jump is left alone
+and still reports the original message, as does ps_1_1, which has no cmp.
+
+Vertex shaders have no cmp either, so their selects are lowered by
+lower_cmp to slt, mul and add, as for the "?:" operator. D3D9 defines
+0 * x as 0, but under IEEE-754 multiplication an untaken branch that
+produces inf or NaN can leak NaN into the result.
+
+--- a/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
++++ b/libs/vkd3d/libs/vkd3d-shader/hlsl_codegen.c
+@@ -3326,6 +3326,176 @@
+     return true;
+ }
+ 
++/* Whether every instruction of a branch can run unconditionally, once its stores and discards are gated on the
++ * branch condition. Loops, switches and other jumps cannot. */
++static bool branch_can_be_flattened(struct hlsl_ctx *ctx, struct hlsl_block *block)
++{
++    struct hlsl_ir_node *instr;
++
++    LIST_FOR_EACH_ENTRY(instr, &block->instrs, struct hlsl_ir_node, entry)
++    {
++        switch (instr->type)
++        {
++            case HLSL_IR_CONSTANT:
++            case HLSL_IR_EXPR:
++            case HLSL_IR_LOAD:
++            case HLSL_IR_RESOURCE_LOAD:
++            case HLSL_IR_SWIZZLE:
++                break;
++
++            case HLSL_IR_STORE:
++            {
++                struct hlsl_ir_store *store = hlsl_ir_store(instr);
++                struct hlsl_type *rhs_type = store->rhs.node->data_type;
++
++                if (rhs_type->class > HLSL_CLASS_VECTOR
++                        || hlsl_deref_get_type(ctx, &store->lhs)->class > HLSL_CLASS_VECTOR
++                        || vkd3d_popcount(store->writemask) != rhs_type->dimx)
++                    return false;
++                break;
++            }
++
++            case HLSL_IR_JUMP:
++                if (hlsl_ir_jump(instr)->type != HLSL_IR_JUMP_DISCARD_NEG)
++                    return false;
++                break;
++
++            default:
++                return false;
++        }
++    }
++
++    return true;
++}
++
++/* Returns a node equal to "value" when the branch is taken, and to "fallback" otherwise. The scalar condition is
++ * broadcast to the width of the operands. */
++static struct hlsl_ir_node *add_branch_select(struct hlsl_ctx *ctx, struct hlsl_block *block,
++        struct hlsl_ir_node *condition, bool negate, struct hlsl_ir_node *value, struct hlsl_ir_node *fallback)
++{
++    unsigned int count = value->data_type->dimx;
++    struct hlsl_ir_node *swizzle;
++
++    if (count > 1)
++    {
++        if (!(swizzle = hlsl_new_swizzle(ctx, HLSL_SWIZZLE(X, X, X, X), count, condition, &value->loc)))
++            return NULL;
++        hlsl_block_add_instr(block, swizzle);
++        condition = swizzle;
++    }
++
++    if (negate)
++        return hlsl_add_conditional(ctx, block, condition, fallback, value);
++    return hlsl_add_conditional(ctx, block, condition, value, fallback);
++}
++
++/* Make the stores and discards of a branch take effect only when the branch is taken. A store keeps the previous
++ * value of the destination components when it is not, and a discard receives a non-negative value, which never
++ * kills. */
++static bool gate_branch(struct hlsl_ctx *ctx, struct hlsl_block *branch, struct hlsl_ir_node *condition, bool negate)
++{
++    static const struct hlsl_constant_value zero_value;
++    struct hlsl_ir_node *instr, *old, *fallback, *gated;
++    struct hlsl_block block;
++
++    LIST_FOR_EACH_ENTRY(instr, &branch->instrs, struct hlsl_ir_node, entry)
++    {
++        hlsl_block_init(&block);
++
++        if (instr->type == HLSL_IR_STORE)
++        {
++            struct hlsl_ir_store *store = hlsl_ir_store(instr);
++            struct hlsl_ir_node *rhs = store->rhs.node;
++            struct hlsl_ir_load *load;
++
++            if (!(load = hlsl_new_load_index(ctx, &store->lhs, NULL, &instr->loc)))
++                goto fail;
++            hlsl_block_add_instr(&block, &load->node);
++            old = &load->node;
++
++            /* Select the components the store writes. */
++            if (old->data_type->dimx != rhs->data_type->dimx)
++            {
++                if (!(old = hlsl_new_swizzle(ctx, hlsl_swizzle_from_writemask(store->writemask),
++                        rhs->data_type->dimx, old, &instr->loc)))
++                    goto fail;
++                hlsl_block_add_instr(&block, old);
++            }
++
++            if (!hlsl_types_are_equal(old->data_type, rhs->data_type))
++            {
++                if (!(old = hlsl_new_cast(ctx, old, rhs->data_type, &instr->loc)))
++                    goto fail;
++                hlsl_block_add_instr(&block, old);
++            }
++
++            if (!(gated = add_branch_select(ctx, &block, condition, negate, rhs, old)))
++                goto fail;
++            hlsl_src_remove(&store->rhs);
++            hlsl_src_from_node(&store->rhs, gated);
++        }
++        else if (instr->type == HLSL_IR_JUMP)
++        {
++            struct hlsl_ir_jump *jump = hlsl_ir_jump(instr);
++            struct hlsl_ir_node *kill = jump->condition.node;
++
++            if (!(fallback = hlsl_new_constant(ctx, kill->data_type, &zero_value, &instr->loc)))
++                goto fail;
++            hlsl_block_add_instr(&block, fallback);
++
++            if (!(gated = add_branch_select(ctx, &block, condition, negate, kill, fallback)))
++                goto fail;
++            hlsl_src_remove(&jump->condition);
++            hlsl_src_from_node(&jump->condition, gated);
++        }
++
++        list_move_tail(&instr->entry, &block.instrs);
++    }
++
++    return true;
++
++fail:
++    hlsl_block_cleanup(&block);
++    return false;
++}
++
++/* Flatten "if" statements for vs_1_1, vs_2_0 and ps_1_2 to ps_2_0, which have no dynamic branching: both branches
++ * are always executed, and their stores and discards are gated on the condition. Nested statements are flattened
++ * first. A statement is left in place, to be reported at code generation, when a branch holds something that cannot
++ * be flattened.
++ *
++ * The gating selects are lowered like the "?:" operator. Pixel shaders use cmp. Vertex shaders have no cmp, so
++ * lower_cmp turns the select into slt, mul and add. D3D9 defines 0 * x as 0, but under IEEE-754 multiplication an
++ * untaken branch that produces inf or NaN, for example a division or a normalization of a value only valid when the
++ * branch is taken, leaks NaN into the result. */
++static void flatten_conditional_branches(struct hlsl_ctx *ctx, struct hlsl_block *block)
++{
++    struct hlsl_ir_node *instr, *next;
++    struct hlsl_ir_if *iff;
++
++    LIST_FOR_EACH_ENTRY_SAFE(instr, next, &block->instrs, struct hlsl_ir_node, entry)
++    {
++        if (instr->type != HLSL_IR_IF)
++            continue;
++        iff = hlsl_ir_if(instr);
++
++        flatten_conditional_branches(ctx, &iff->then_block);
++        flatten_conditional_branches(ctx, &iff->else_block);
++
++        if (!branch_can_be_flattened(ctx, &iff->then_block) || !branch_can_be_flattened(ctx, &iff->else_block))
++            continue;
++
++        if (!gate_branch(ctx, &iff->then_block, iff->condition.node, false)
++                || !gate_branch(ctx, &iff->else_block, iff->condition.node, true))
++            return;
++
++        list_move_tail(&instr->entry, &iff->then_block.instrs);
++        list_move_tail(&instr->entry, &iff->else_block.instrs);
++        list_remove(&instr->entry);
++        hlsl_free_instr(instr);
++    }
++}
++
+ /* Lower TERNARY to CMP for SM1. */
+ static bool lower_ternary(struct hlsl_ctx *ctx, struct hlsl_ir_node *instr, struct hlsl_block *block)
+ {
+@@ -9120,6 +9290,11 @@
+     hlsl_run_const_passes(ctx, body);
+ 
+     remove_unreachable_code(ctx, body);
++    /* ps_1_1 has no cmp, which the gating selects need: leave its "if" statements to be reported. */
++    if (profile->major_version < 4 && hlsl_version_lt(ctx, 2, 1)
++            && (profile->type == VKD3D_SHADER_TYPE_VERTEX
++                    || (profile->type == VKD3D_SHADER_TYPE_PIXEL && hlsl_version_ge(ctx, 1, 2))))
++        flatten_conditional_branches(ctx, body);
+     hlsl_transform_ir(ctx, normalize_switch_cases, body, NULL);
+ 
+     lower_ir(ctx, lower_nonconstant_vector_derefs, body);

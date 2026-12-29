@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for x86_qt_and_misc_routes.h: all 64 exports are bound once by
+// Offline contract test for x86_qt_and_misc_routes.h: all 65 exports are bound once by
 // Guest::register_all, each has its calling convention, argument count and ordinal, and each is called.
 // The routes that change guest control flow or the FPU run as real guest code.
 #include <cstdio>
@@ -41,7 +41,7 @@ constexpr Export kExports[] = {
     {"msvcrt.dll", "_close", C, 1, 0}, {"msvcrt.dll", "_endthreadex", C, 1, 0},
     {"msvcrt.dll", "_setjmp3", C, 2, 0}, {"msvcrt.dll", "longjmp", C, 2, 0},
     {"oleaut32.dll", "OleCreatePropertyFrame", S, 11, 417}, {"oleaut32.dll", "VarBstrCmp", S, 4, 314},
-    {"oleaut32.dll", "VariantChangeType", S, 4, 12},
+    {"oleaut32.dll", "VariantChangeType", S, 4, 12}, {"oleaut32.dll", "VariantChangeTypeEx", S, 5, 147},
     {"shlwapi.dll", "PathIsUNCW", S, 1, 0}, {"shlwapi.dll", "PathStripToRootW", S, 1, 0},
     {"shlwapi.dll", "UrlUnescapeW", S, 4, 0},
     {"vcomp140.dll", "_vcomp_for_static_simple_init", C, 6, 0}, {"vcomp140.dll", "_vcomp_for_static_end", C, 0, 0},
@@ -92,7 +92,7 @@ struct Asm {
 };
 
 void test_table(Fixture& f) {
-    static_assert(sizeof kExports / sizeof kExports[0] == 64, "64 exports");
+    static_assert(sizeof kExports / sizeof kExports[0] == 65, "65 exports");
     std::map<std::string, unsigned> per_dll;
     std::set<std::pair<std::string, std::string>> keys;
     for (const Export& e : kExports) {
@@ -110,7 +110,7 @@ void test_table(Fixture& f) {
             CHECK(o != f.reg.ordinals.end() && o->second == Registry::key_sym(e.name));
         }
     }
-    CHECK(keys.size() == 64);
+    CHECK(keys.size() == 65);
     for (const auto& d : per_dll) std::printf("%s %u\n", d.first.c_str(), d.second);
 }
 
@@ -393,6 +393,69 @@ void test_oleaut(Fixture& f) {
     CHECK(f.call(dll, "VariantChangeType", {0, src, 0, 3}) == kInvalidArg);
 }
 
+// VariantChangeTypeEx: the VariantChangeType conversions with lcid at argument 2, flags at 3 and vt at 4.
+void test_variant_change_type_ex(Fixture& f) {
+    const char* dll = "oleaut32.dll";
+    const uint32_t src = kData + 0x80, dst = kData + 0xc0, lcid = 0x0409, other_lcid = 0x0c09;
+    auto bstr = [&](const char16_t* s) { return qtmisc::new_bstr(f.guest, s); };
+    auto set = [&](uint32_t vt, uint64_t value) {
+        for (uint32_t i = 0; i < 32; i += 4) { f.mem.w32(src + i, 0); f.mem.w32(dst + i, 0); }
+        f.mem.w(src, vt, 2); f.mem.w64(src + 8, value);
+    };
+    auto ex = [&](uint32_t d, uint32_t s, uint32_t locale, uint32_t flags, uint32_t to) {
+        return f.call(dll, "VariantChangeTypeEx", {d, s, locale, flags, to});
+    };
+    // Ordinal 147 reaches the same routine as the name.
+    auto by_ordinal = [&](std::initializer_list<uint32_t> args) {
+        f.cpu.reg[ESP] = kStack;
+        unsigned i = 0; for (uint32_t v : args) f.mem.w32(kStack + 4 + 4 * i++, v);
+        return f.reg.map.at({dll, f.reg.ordinals.at({dll, 147})}).fn(f.cpu);
+    };
+
+    set(3, uint32_t(-42));
+    CHECK(ex(dst, src, lcid, 0, 8) == 0 && f.mem.r(dst, 2) == 8 && f.read(f.mem.r32(dst + 8)) == u"-42");
+    set(3, uint32_t(-42));
+    CHECK(by_ordinal({dst, src, lcid, 0, 8}) == 0 && f.read(f.mem.r32(dst + 8)) == u"-42");
+    CHECK(ex(dst, src, other_lcid, 0, 8) == 0 && f.read(f.mem.r32(dst + 8)) == u"-42");
+
+    // A non-zero lcid does not change the parse: an I4 read from a BSTR with a different locale is the same value.
+    set(8, bstr(u" 2.5 "));
+    CHECK(ex(dst, src, other_lcid, 0, 3) == 0 && f.mem.r32(dst + 8) == 2);
+    set(8, bstr(u" 2.5 "));
+    CHECK(ex(dst, src, lcid, 0, 3) == 0 && f.mem.r32(dst + 8) == 2);
+
+    // flags reach the BSTR conversion (VARIANT_ALPHABOOL) and to reaches the target type.
+    set(11, 0xffff);
+    CHECK(ex(dst, src, lcid, 2, 8) == 0 && f.read(f.mem.r32(dst + 8)) == u"True");
+    set(11, 0xffff);
+    CHECK(ex(dst, src, lcid, 0, 8) == 0 && f.read(f.mem.r32(dst + 8)) == u"-1");
+    set(3, 70000);
+    CHECK(ex(dst, src, lcid, 0, 2) == 0x8002000Au && ex(dst, src, lcid, 0, 19) == 0 && f.mem.r32(dst + 8) == 70000);
+
+    // VT_EMPTY converts to zero; an unlisted target is a type mismatch.
+    set(0, 0);
+    CHECK(ex(dst, src, lcid, 0, 3) == 0 && f.mem.r32(dst + 8) == 0);
+    set(3, 1);
+    CHECK(ex(dst, src, lcid, 0, 14) == 0x80020005u);
+
+    // Null arguments are rejected before any conversion.
+    CHECK(ex(0, src, lcid, 0, 3) == kInvalidArg && ex(dst, 0, lcid, 0, 3) == kInvalidArg);
+
+    // stdcall: five dwords are popped on return, so ESP after the call equals ESP before the pushes.
+    set(3, uint32_t(-42));
+    const uint32_t stub = f.stub(dll, "VariantChangeTypeEx"), esp_before = kData + 0x300, esp_after = kData + 0x304;
+    Asm b;
+    b.op({0x89, 0x25}).imm(esp_before);                                 // mov [esp_before], esp
+    for (uint32_t v : {8u, 0u, lcid, src, dst}) b.op({0x68}).imm(v);   // push vt, flags, lcid, src, dst
+    b.op({0xB8}).imm(stub).op({0xFF, 0xD0})                             // mov eax, stub; call eax
+     .op({0x89, 0x25}).imm(esp_after).op({0xC3});                       // mov [esp_after], esp; ret
+    f.mem.write_bytes(kCode + 0x200, b.b.data(), uint32_t(b.b.size()));
+    f.mem.w32(esp_before, 0); f.mem.w32(esp_after, 0xdeadbeefu);
+    f.cpu.reg[ESP] = kStack;
+    CHECK(f.cpu.call(kCode + 0x200, {}) == 0 && f.mem.r32(esp_before) != 0 && f.mem.r32(esp_after) == f.mem.r32(esp_before));
+    CHECK(f.read(f.mem.r32(dst + 8)) == u"-42");
+}
+
 void test_shell(Fixture& f) {
     const char* dll = "shlwapi.dll";
     const uint32_t in = kData, out = kData + 0x400, len = kData + 0x3f0;
@@ -472,6 +535,8 @@ int main() {
     test_oleaut(f);
     test_shell(f);
     test_openmp_pmr(f);
+    // Last: its heap allocations and frees would otherwise shift the first-fit placement test_openmp_pmr relies on.
+    test_variant_change_type_ex(f);
     for (const Export& e : kExports) {
         const bool used = f.called.count(std::string(e.dll) + "!" + e.name) != 0;
         if (!used) std::printf("not exercised: %s!%s\n", e.dll, e.name);

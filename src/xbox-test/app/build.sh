@@ -46,7 +46,7 @@ job_donors() {
   bash "$here/../../tools/build-wine-donors.sh" "$donors"
   python3 -I "$here/donors/inspect.py" --donor-dir "$donors" --output "$out/obj/donor_imports.generated.h"
   cp "$donors"/{avrt,dinput8,hid,psapi,setupapi,shcore,version}.dll "$out/layout/donors/"
-  cp "$donors"/{SHA256SUMS,SOURCE.txt,0001-pe-rodata.patch,0002-d3dcompiler-static-vkd3d.patch,0003-donor-critical-section-flags.patch} "$here/donors/COPYING.LIB" "$here/donors/LICENSE" "$out/layout/donors/"
+  cp "$donors"/{SHA256SUMS,SOURCE.txt,0001-pe-rodata.patch,0002-d3dcompiler-static-vkd3d.patch,0003-donor-critical-section-flags.patch,0004-vkd3d-hlsl-flatten-sm1-if.patch} "$here/donors/COPYING.LIB" "$here/donors/LICENSE" "$out/layout/donors/"
   # Wine's HLSL shader compiler (d3dcompiler_47, static vkd3d): xgameFinal.exe
   # imports D3DCompile/D3DDisassemble/D3DGetBlobPart/D3DReflect and the d3d10
   # shim's Compiler::get() loads the DLL by name. It is a probed Wine donor, so

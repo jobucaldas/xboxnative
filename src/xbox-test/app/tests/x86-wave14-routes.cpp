@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for x86_wave14_routes.h. Guest::register_all() binds none of the 96 names or 21 ordinals,
+// Offline contract test for x86_wave14_routes.h. Guest::register_all() binds none of the 92 names or 17 ordinals,
 // register_wave14_routes() binds all of them with their slot counts and calling conventions, and a second call adds nothing. Each
 // route runs with a sentinel just past its arguments and is checked against its result, its last error and the guest memory it
 // writes. Forward targets and the registry are recording stubs, so no window, socket, registry key or file is touched.
@@ -27,8 +27,6 @@ static const Expected expected[] = {
     {"avifil32.dll", "AVIStreamSetFormat", 4, Conv::Stdcall}, {"avifil32.dll", "AVIStreamWrite", 8, Conv::Stdcall},
     {"avifil32.dll", "AVIStreamGetFrameOpen", 2, Conv::Stdcall}, {"avifil32.dll", "AVIStreamGetFrame", 2, Conv::Stdcall},
     {"avifil32.dll", "AVIStreamGetFrameClose", 1, Conv::Stdcall},
-    {"cabinet.dll", "FDICreate", 9, Conv::Cdecl}, {"cabinet.dll", "FDIIsCabinet", 3, Conv::Cdecl},
-    {"cabinet.dll", "FDICopy", 7, Conv::Cdecl}, {"cabinet.dll", "FDIDestroy", 1, Conv::Cdecl},
     {"comctl32.dll", "CreateUpDownControl", 12, Conv::Stdcall}, {"comctl32.dll", "CreateStatusWindowW", 4, Conv::Stdcall},
     {"comctl32.dll", "ImageList_Add", 3, Conv::Stdcall}, {"comctl32.dll", "ImageList_AddMasked", 3, Conv::Stdcall},
     {"comctl32.dll", "ImageList_BeginDrag", 4, Conv::Stdcall}, {"comctl32.dll", "ImageList_DragEnter", 3, Conv::Stdcall},
@@ -76,12 +74,11 @@ static const Expected expected[] = {
     {"ws2_32.dll", "WSASocketW", 6, Conv::Stdcall}, {"ws2_32.dll", "GetAddrInfoW", 4, Conv::Stdcall},
     {"ws2_32.dll", "FreeAddrInfoW", 1, Conv::Stdcall},
 };
-static_assert(sizeof expected / sizeof expected[0] == 96, "96 route names: the export set");
+static_assert(sizeof expected / sizeof expected[0] == 92, "92 route names: the export set");
 
 struct ExpectedOrdinal { const char* dll; uint16_t number; const char* name; };
 static const ExpectedOrdinal expected_ordinals[] = {
-    {"cabinet.dll", 20, "FDICreate"}, {"cabinet.dll", 21, "FDIIsCabinet"}, {"cabinet.dll", 22, "FDICopy"},
-    {"cabinet.dll", 23, "FDIDestroy"}, {"comctl32.dll", 16, "CreateUpDownControl"}, {"msi.dll", 90, "MsiLocateComponentW"},
+    {"comctl32.dll", 16, "CreateUpDownControl"}, {"msi.dll", 90, "MsiLocateComponentW"},
     {"msvfw32.dll", 2, "VideoForWindowsVersion"}, {"oleaut32.dll", 10, "VariantCopy"},
     {"oleaut32.dll", 13, "VariantTimeToDosDateTime"}, {"oleaut32.dll", 14, "DosDateTimeToVariantTime"},
     {"oleaut32.dll", 15, "SafeArrayCreate"}, {"oleaut32.dll", 19, "SafeArrayGetUBound"}, {"oleaut32.dll", 20, "SafeArrayGetLBound"},
@@ -89,7 +86,7 @@ static const ExpectedOrdinal expected_ordinals[] = {
     {"oleaut32.dll", 24, "SafeArrayUnaccessData"}, {"oleaut32.dll", 35, "GetActiveObject"}, {"oleaut32.dll", 114, "VarBstrFromDate"},
     {"oleaut32.dll", 184, "SystemTimeToVariantTime"}, {"oleaut32.dll", 185, "VariantTimeToSystemTime"},
 };
-static_assert(sizeof expected_ordinals / sizeof expected_ordinals[0] == 21, "21 ordinals: the ordinal set");
+static_assert(sizeof expected_ordinals / sizeof expected_ordinals[0] == 17, "17 ordinals: the ordinal set");
 
 // Guest addresses. The stack sits at kStack. 0x1000 to 0x31000 is mapped read, write and execute.
 constexpr uint32_t kStack = 0x2f000;
@@ -239,6 +236,10 @@ int main() {
         const size_t names_before = r.reg.map.size(), ordinals_before = r.reg.ordinals.size();
         check_table(r.reg, "register_all");
         check_ordinals(r.reg, "register_all");
+        // the cabinet routes are not bound here: FDI is served by the runtime/x86 cabinet.dll donor, so no stub exists
+        for (const char* name : {"FDICreate", "FDIIsCabinet", "FDICopy", "FDIDestroy"})
+            CHECK(r.reg.map.count({std::string("cabinet.dll"), Registry::key_sym(name)}) == 0u);
+        for (uint16_t number = 20u; number <= 23u; ++number) CHECK(r.reg.ordinals.count({std::string("cabinet.dll"), number}) == 0u);
         // ordinal 10 of oleaut32 is VariantCopy, and VariantCopy is the bound name
         CHECK((r.reg.ordinals[{std::string("oleaut32.dll"), 10u}] == Registry::key_sym("VariantCopy")));
         register_wave14_routes(r.guest);
@@ -250,13 +251,13 @@ int main() {
     {
         Rig r;
         register_wave14_routes(r.guest);
-        CHECK(r.reg.map.size() == 96u);
-        CHECK(r.reg.ordinals.size() == 21u);
+        CHECK(r.reg.map.size() == 92u);
+        CHECK(r.reg.ordinals.size() == 17u);
         check_table(r.reg, "blank");
         check_ordinals(r.reg, "blank");
         register_wave14_routes(r.guest);
-        CHECK(r.reg.map.size() == 96u);
-        CHECK(r.reg.ordinals.size() == 21u);
+        CHECK(r.reg.map.size() == 92u);
+        CHECK(r.reg.ordinals.size() == 17u);
     }
 
     // ---- a route and an ordinal bound before the call are kept, and the rest are added ----
@@ -265,13 +266,13 @@ int main() {
         r.reg.add("user32.dll", "SetMenuInfo", Conv::Stdcall, 2u, [](Cpu&) -> uint32_t { return 77u; });
         r.reg.add_ordinal("oleaut32.dll", 15u, "PreboundSafeArrayCreate");
         register_wave14_routes(r.guest);
-        CHECK(r.reg.map.size() == 96u);
-        CHECK(r.reg.ordinals.size() == 21u);
+        CHECK(r.reg.map.size() == 92u);
+        CHECK(r.reg.ordinals.size() == 17u);
         CHECK(invoke(r, "user32.dll", "SetMenuInfo", {0u, 0u}).ret == 77u);
         CHECK((r.reg.ordinals[{std::string("oleaut32.dll"), 15u}] == Registry::key_sym("PreboundSafeArrayCreate")));
     }
 
-    // ---- avifil32, cabinet, comctl32, ole32 and oleacc: fixed results, outputs zeroed where they are writable ----
+    // ---- avifil32, comctl32, ole32 and oleacc: fixed results, outputs zeroed where they are writable ----
     {
         Rig r;
         register_wave14_routes(r.guest);
@@ -303,17 +304,6 @@ int main() {
         CHECK(invoke(r, "avifil32.dll", "AVIStreamGetFrame", {0u, 0u}).ret == 0u);
         o = invoke(r, "avifil32.dll", "AVIStreamGetFrameClose", {0u});
         CHECK(o.ret == 0x80044068u && o.err == 0u);
-
-        // cabinet, cdecl: FDICreate zeroes the 12-byte ERF when it is writable and returns NULL
-        const uint32_t perf = buf(r, 12);
-        r.mem.w32(perf, 0xAAAAAAAAu);
-        r.mem.w32(perf + 8u, 0xAAAAAAAAu);
-        CHECK(invoke(r, "cabinet.dll", "FDICreate", {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, perf}).ret == 0u);
-        CHECK(r.mem.r32(perf) == 0u && r.mem.r32(perf + 8u) == 0u);
-        CHECK(invoke(r, "cabinet.dll", "FDICreate", {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, kUnmapped}).ret == 0u);
-        CHECK(invoke(r, "cabinet.dll", "FDIIsCabinet", {0u, 0u, 0u}).ret == 0u);
-        CHECK(invoke(r, "cabinet.dll", "FDICopy", {0u, 0u, 0u, 0u, 0u, 0u, 0u}).ret == 0u);
-        CHECK(invoke(r, "cabinet.dll", "FDIDestroy", {0u}).ret == 0u);
 
         // comctl32: the two window functions fail with ERROR_CALL_NOT_IMPLEMENTED, and the image list stubs return fixed values
         o = invoke(r, "comctl32.dll", "CreateUpDownControl", zeros(12));

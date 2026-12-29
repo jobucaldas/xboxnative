@@ -271,6 +271,27 @@ static bool valid_format(const WAVEFORMATEX *f) {
            f->nSamplesPerSec && f->nAvgBytesPerSec == f->nSamplesPerSec * f->nBlockAlign;
 }
 
+static DS3DLISTENER default_listener() {
+    DS3DLISTENER l{};
+    l.dwSize=sizeof(DS3DLISTENER);
+    l.vOrientFront.z=1.0f;l.vOrientTop.y=1.0f;
+    l.flDistanceFactor=DS3D_DEFAULTDISTANCEFACTOR;l.flRolloffFactor=DS3D_DEFAULTROLLOFFFACTOR;l.flDopplerFactor=DS3D_DEFAULTDOPPLERFACTOR;
+    return l;
+}
+// IEEE-754 finite check by bit pattern, so no CRT isnan/isfinite is needed.
+static bool finite_float(float v) {uint32_t bits;memcpy(&bits,&v,sizeof(bits));return (bits&0x7F800000u)!=0x7F800000u;}
+static bool finite_vector(const D3DVECTOR &v) {return finite_float(v.x)&&finite_float(v.y)&&finite_float(v.z);}
+static bool valid_distance(float v) {return finite_float(v)&&v>=DS3D_MINDISTANCEFACTOR&&v<=DS3D_MAXDISTANCEFACTOR;}
+static bool valid_rolloff(float v) {return finite_float(v)&&v>=DS3D_MINROLLOFFFACTOR&&v<=DS3D_MAXROLLOFFFACTOR;}
+static bool valid_doppler(float v) {return finite_float(v)&&v>=DS3D_MINDOPPLERFACTOR&&v<=DS3D_MAXDOPPLERFACTOR;}
+// Front and top must be finite and not parallel; a zero cross product also rejects a zero vector.
+static bool valid_orientation(const D3DVECTOR &f,const D3DVECTOR &t) {
+    if(!finite_vector(f)||!finite_vector(t))return false;
+    double cx=double(f.y)*t.z-double(f.z)*t.y,cy=double(f.z)*t.x-double(f.x)*t.z,cz=double(f.x)*t.y-double(f.y)*t.x;
+    return cx!=0.0||cy!=0.0||cz!=0.0;
+}
+static bool valid_apply(DWORD apply) {return apply==DS3D_IMMEDIATE||apply==DS3D_DEFERRED;}
+
 class Buffer;
 class VoiceEvents final : public IXAudio2VoiceCallback {
 public:
@@ -286,7 +307,7 @@ private:
     Buffer *owner_;
 };
 
-class Buffer final : public IDirectSoundBuffer8, public IDirectSoundNotify {
+class Buffer final : public IDirectSoundBuffer8, public IDirectSoundNotify, public IDirectSound3DListener {
 public:
     Buffer(bool primary, DWORD flags, DWORD bytes, const WAVEFORMATEX *format)
         : primary_(primary), flags_(flags), byte_count_(bytes), refs_(1), play_cursor_(0), frequency_(format->nSamplesPerSec),
@@ -305,6 +326,7 @@ public:
         if (!out) return E_POINTER; *out=nullptr;
         if (IsEqualIID(iid,IID_IUnknown)||IsEqualIID(iid,IID_IDirectSoundBuffer)||IsEqualIID(iid,IID_IDirectSoundBuffer8)) *out=static_cast<IDirectSoundBuffer8*>(this);
         else if (IsEqualIID(iid,IID_IDirectSoundNotify)&&(flags_&DSBCAPS_CTRLPOSITIONNOTIFY)) *out=static_cast<IDirectSoundNotify*>(this);
+        else if (IsEqualIID(iid,IID_IDirectSound3DListener)&&primary_&&(flags_&DSBCAPS_CTRL3D)) *out=static_cast<IDirectSound3DListener*>(this);
         else return E_NOINTERFACE;
         AddRef(); return S_OK;
     }
@@ -392,6 +414,54 @@ public:
         for(DWORD i=0;i<count;++i)if(positions[i].hEventNotify)notifications_[notification_count_++]={positions[i].dwOffset,positions[i].hEventNotify};
         return S_OK;
     }
+    // IDirectSound3DListener: state only; the console engine has no spatial mixer, so values round-trip without changing output.
+    HRESULT STDMETHODCALLTYPE GetAllParameters(LPDS3DLISTENER out) override {
+        if(!out||out->dwSize<sizeof(DS3DLISTENER))return DSERR_INVALIDPARAM;
+        DWORD size=out->dwSize;*out=listener_;out->dwSize=size;return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetDistanceFactor(D3DVALUE *out) override {if(!out)return DSERR_INVALIDPARAM;*out=listener_.flDistanceFactor;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetDopplerFactor(D3DVALUE *out) override {if(!out)return DSERR_INVALIDPARAM;*out=listener_.flDopplerFactor;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetOrientation(D3DVECTOR *front,D3DVECTOR *top) override {
+        if(!front&&!top)return DSERR_INVALIDPARAM;
+        if(front)*front=listener_.vOrientFront;if(top)*top=listener_.vOrientTop;return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPosition(D3DVECTOR *out) override {if(!out)return DSERR_INVALIDPARAM;*out=listener_.vPosition;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetRolloffFactor(D3DVALUE *out) override {if(!out)return DSERR_INVALIDPARAM;*out=listener_.flRolloffFactor;return S_OK;}
+    HRESULT STDMETHODCALLTYPE GetVelocity(D3DVECTOR *out) override {if(!out)return DSERR_INVALIDPARAM;*out=listener_.vVelocity;return S_OK;}
+    HRESULT STDMETHODCALLTYPE SetAllParameters(LPCDS3DLISTENER in,DWORD apply) override {
+        if(!in||in->dwSize<sizeof(DS3DLISTENER)||!valid_apply(apply))return DSERR_INVALIDPARAM;
+        if(!finite_vector(in->vPosition)||!finite_vector(in->vVelocity)||!valid_orientation(in->vOrientFront,in->vOrientTop))return DSERR_INVALIDPARAM;
+        if(!valid_distance(in->flDistanceFactor)||!valid_rolloff(in->flRolloffFactor)||!valid_doppler(in->flDopplerFactor))return DSERR_INVALIDPARAM;
+        DS3DLISTENER value=*in;value.dwSize=sizeof(DS3DLISTENER);
+        deferred_=value;if(apply==DS3D_IMMEDIATE)listener_=value;return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetDistanceFactor(D3DVALUE value,DWORD apply) override {
+        if(!valid_distance(value)||!valid_apply(apply))return DSERR_INVALIDPARAM;
+        deferred_.flDistanceFactor=value;if(apply==DS3D_IMMEDIATE)listener_.flDistanceFactor=value;return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetDopplerFactor(D3DVALUE value,DWORD apply) override {
+        if(!valid_doppler(value)||!valid_apply(apply))return DSERR_INVALIDPARAM;
+        deferred_.flDopplerFactor=value;if(apply==DS3D_IMMEDIATE)listener_.flDopplerFactor=value;return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetOrientation(D3DVALUE xf,D3DVALUE yf,D3DVALUE zf,D3DVALUE xt,D3DVALUE yt,D3DVALUE zt,DWORD apply) override {
+        D3DVECTOR front{xf,yf,zf},top{xt,yt,zt};
+        if(!valid_orientation(front,top)||!valid_apply(apply))return DSERR_INVALIDPARAM;
+        deferred_.vOrientFront=front;deferred_.vOrientTop=top;
+        if(apply==DS3D_IMMEDIATE){listener_.vOrientFront=front;listener_.vOrientTop=top;}return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetPosition(D3DVALUE x,D3DVALUE y,D3DVALUE z,DWORD apply) override {
+        D3DVECTOR value{x,y,z};if(!finite_vector(value)||!valid_apply(apply))return DSERR_INVALIDPARAM;
+        deferred_.vPosition=value;if(apply==DS3D_IMMEDIATE)listener_.vPosition=value;return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetRolloffFactor(D3DVALUE value,DWORD apply) override {
+        if(!valid_rolloff(value)||!valid_apply(apply))return DSERR_INVALIDPARAM;
+        deferred_.flRolloffFactor=value;if(apply==DS3D_IMMEDIATE)listener_.flRolloffFactor=value;return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE SetVelocity(D3DVALUE x,D3DVALUE y,D3DVALUE z,DWORD apply) override {
+        D3DVECTOR value{x,y,z};if(!finite_vector(value)||!valid_apply(apply))return DSERR_INVALIDPARAM;
+        deferred_.vVelocity=value;if(apply==DS3D_IMMEDIATE)listener_.vVelocity=value;return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE CommitDeferredSettings() override {listener_=deferred_;return S_OK;}
     uint32_t current_cursor() {
         if(!voice_||!playing_||FAILED(voice_status()))return play_cursor_;
         XAUDIO2_VOICE_STATE state{};voice_->GetState(&state,0);
@@ -429,6 +499,7 @@ private:
     DWORD play_cursor_,frequency_;LONG volume_,pan_;bool looping_,playing_,locked_;DWORD lock_offset_,lock_bytes_;
     IXAudio2SourceVoice *voice_;VoiceEvents voice_callback_;DWORD start_cursor_;uint64_t start_samples_,last_notify_samples_;
     struct Note{DWORD offset;HANDLE event;};Note notifications_[64]{};DWORD notification_count_;
+    DS3DLISTENER listener_=default_listener(),deferred_=default_listener();
 };
 
 void VoiceEvents::OnVoiceProcessingPassStart(UINT32){owner_->callback_pass();}
@@ -448,7 +519,7 @@ public:
         bool primary=(desc->dwFlags&DSBCAPS_PRIMARYBUFFER)!=0;const WAVEFORMATEX *format=primary?&primary_format:desc->lpwfxFormat;
         if(!format)format=&primary_format;if(!valid_format(format))return DSERR_BADFORMAT;
         DWORD bytes=primary?0:desc->dwBufferBytes;if(!primary&&(!bytes||bytes>16u*1024u*1024u||bytes%format->nBlockAlign))return DSERR_INVALIDPARAM;
-        if(desc->dwFlags&DSBCAPS_CTRL3D)return E_NOINTERFACE;
+        if((desc->dwFlags&DSBCAPS_CTRL3D)&&!primary)return E_NOINTERFACE;
         void *mem=HeapAlloc(GetProcessHeap(),HEAP_ZERO_MEMORY,sizeof(Buffer));if(!mem)return E_OUTOFMEMORY;
         auto *buffer=new(mem) Buffer(primary,desc->dwFlags,bytes,format);if(!buffer->valid()){buffer->~Buffer();HeapFree(GetProcessHeap(),0,mem);return E_OUTOFMEMORY;}
         *out=reinterpret_cast<IDirectSoundBuffer*>(static_cast<IDirectSoundBuffer8*>(buffer));return S_OK;

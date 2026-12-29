@@ -367,8 +367,9 @@ inline uint32_t bstr_compare(Guest& g, Cpu& c) {
 }
 
 // VT_EMPTY, NULL, I2, I4, R4, R8, BSTR, BOOL, UI2, UI4. Anything else is a type mismatch.
-inline uint32_t change_type(Guest& g, Cpu& c) {
-    const uint32_t dst = c.arg(0), src = c.arg(1), flags = c.arg(2), to = c.arg(3) & 0xffffu;
+// `shift` is 1 for VariantChangeTypeEx, whose lcid sits at argument 2 and moves flags and vt up one slot.
+inline uint32_t change_type(Guest& g, Cpu& c, uint32_t shift = 0) {
+    const uint32_t dst = c.arg(0), src = c.arg(1), flags = c.arg(2 + shift), to = c.arg(3 + shift) & 0xffffu;
     if (!dst || !src) return kInvalidArg;
     const uint32_t from = g.mem.r(src, 2);
     auto known = [](uint32_t vt) { return vt <= 5 || vt == 8 || vt == 11 || vt == 18 || vt == 19; };
@@ -667,6 +668,8 @@ inline void register_qt_and_misc_routes(Guest& g) {
     r.add_ordinal("oleaut32.dll", 314, "VarBstrCmp");
     std_call("oleaut32.dll", "VariantChangeType", 4, [gp](Cpu& c) { return change_type(*gp, c); });
     r.add_ordinal("oleaut32.dll", 12, "VariantChangeType");
+    std_call("oleaut32.dll", "VariantChangeTypeEx", 5, [gp](Cpu& c) { return change_type(*gp, c, 1); });
+    r.add_ordinal("oleaut32.dll", 147, "VariantChangeTypeEx");
 
     // ---- shlwapi ----
     std_call("shlwapi.dll", "PathIsUNCW", 1, [gp](Cpu& c) -> uint32_t {

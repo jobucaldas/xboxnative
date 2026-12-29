@@ -34,7 +34,17 @@ int main() {
     bool zero = call("oleaut32.dll", "VariantInit", {variant}) == 0; for (unsigned i = 0; i < 16; ++i) zero = zero && mem.r8(variant + i) == 0; CHECK(zero);
     mem.w(variant, 8, 2); uint32_t owned = call("oleaut32.dll", "SysAllocString", {input}); mem.w32(variant + 8, owned);
     uint32_t owned_base = owned - 4; bool cleared = call("oleaut32.dll", "VariantClear", {variant}) == 0; for (unsigned i = 0; i < 16; ++i) cleared = cleared && mem.r8(variant + i) == 0; uint32_t recycled_variant = guest.heap.alloc(16); CHECK(cleared && recycled_variant == owned_base); guest.heap.release(recycled_variant);
-    mem.w(variant, 3, 2); CHECK(call("oleaut32.dll", "VariantClear", {variant}) == 0x80004001u && mem.r(variant, 2) == 3);
+    // POD scalars clear to VT_EMPTY with all 16 bytes zeroed, payload included.
+    for (uint32_t vt : {3u, 19u}) {
+        mem.w(variant, vt, 2); mem.w32(variant + 8, 0xdeadbeefu); mem.w32(variant + 12, 0x1234u);
+        bool scalar_cleared = call("oleaut32.dll", "VariantClear", {variant}) == 0;
+        for (unsigned i = 0; i < 16; ++i) scalar_cleared = scalar_cleared && mem.r8(variant + i) == 0;
+        CHECK(scalar_cleared);
+    }
+    // Types outside the cleared set are refused and keep their type.
+    for (uint32_t vt : {9u, 0x4003u}) {
+        mem.w(variant, vt, 2); CHECK(call("oleaut32.dll", "VariantClear", {variant}) == 0x80004001u && mem.r(variant, 2) == vt);
+    }
     CHECK(call("oleaut32.dll", "VariantClear", {0}) == 0x80070057u);
     CHECK(call("ole32.dll", "CoSetProxyBlanket", {0, 0, 0, 0, 0, 0, 0, 0}) == 0x80004001u);
     std::printf("x86-oleaut: %d checks, %d failures\n", checks, failures); return failures ? 1 : 0;

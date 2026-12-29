@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// PE32 routes: 96 names in 20 DLLs that Guest::register_all() does not bind, and 21 ordinals. They span avifil32,
-// cabinet, comctl32, gdi32, glu32, kernel32, mscms, msi, msimg32, msvfw32, netapi32, ole32, oleacc, oleaut32, psapi, rpcrt4,
+// PE32 routes: 92 names in 19 DLLs that Guest::register_all() does not bind, and 17 ordinals. They span avifil32,
+// comctl32, gdi32, glu32, kernel32, mscms, msi, msimg32, msvfw32, netapi32, ole32, oleacc, oleaut32, psapi, rpcrt4,
 // shlwapi, user32, userenv and ws2_32. register_wave14_routes() skips every name and ordinal that is already bound, so a second call
 // changes nothing and a route bound earlier is kept.
 //
-// Calling conventions and dword counts come from the Wine 10.0 spec files. Every name is stdcall, except the cabinet names, which are
-// cdecl. A double argument is two dwords, so gluLookAt takes 18 dwords and VarBstrFromDate takes 5. The ordinals follow the same
-// tables: cabinet 20 to 23, comctl32 16, msi 90, msvfw32 2, and oleaut32 10, 13 to 15, 19 to 24, 35, 114, 184 and 185.
+// Calling conventions and dword counts come from the Wine 10.0 spec files. Every name is stdcall. A double argument is two dwords, so
+// gluLookAt takes 18 dwords and VarBstrFromDate takes 5. The ordinals follow the same tables: comctl32 16, msi 90, msvfw32 2, and
+// oleaut32 10, 13 to 15, 19 to 24, 35, 114, 184 and 185.
 //
 // Each route does one of these:
 //  - Does the work: GetNumberFormatA formats a plain decimal value. UuidToStringW and RpcStringFreeW keep a guest string on the
@@ -14,7 +14,7 @@
 //    UnlockFileEx and ProcessIdToSessionId check their arguments. gluErrorString caches one guest string per message.
 //  - Forwards to a route that is bound: AlphaBlend to GdiAlphaBlend, MessageBoxExW to MessageBoxW, WSASocketW to socket, and
 //    SHGetValueA to RegOpenKeyExA, RegQueryValueExA and RegCloseKey.
-//  - Answers from fixed host state: no cabinet, image list, colour profile, SAFEARRAY, object, address or Netbios session exists here,
+//  - Answers from fixed host state: no image list, colour profile, SAFEARRAY, object, address or Netbios session exists here,
 //    so each call answers with the failure code for that surface.
 //  - Fails closed with the Win32, HRESULT, RPC or WSA code for the surface: ERROR_CALL_NOT_IMPLEMENTED where no backend exists,
 //    ERROR_INVALID_HANDLE where no handle of that kind can exist here, and ERROR_INVALID_PARAMETER for bad arguments.
@@ -56,10 +56,10 @@
 //    NULL. Wine also has strings for 0x8031 (table too large) and 0x0506 (invalid framebuffer operation), which are not modeled here.
 //  - SHGetValueA: the value is read with RegQueryValueExA, not with the SHQueryValueExA helper. An empty subkey is the same key, as
 //    Wine opens it. The route sets no last error of its own, so the registry routes set it.
-//  - The image list, cabinet, colour profile, SAFEARRAY, object, address and remaining stubs return fixed values. Their
+//  - The image list, colour profile, SAFEARRAY, object, address and remaining stubs return fixed values. Their
 //    behavior beyond the calling convention and dword count was not checked against Wine 10.0.
 //
-// Known limits, each also stated at its route: no image list, cabinet, colour profile, SAFEARRAY, object, address or Netbios session
+// Known limits, each also stated at its route: no image list, colour profile, SAFEARRAY, object, address or Netbios session
 // exists here. The GDI device contexts are the ones the guest and the host already hold.
 #pragma once
 #include <cstdint>
@@ -93,7 +93,7 @@ constexpr uint32_t kGctInvalid = 0x0u, kGctLfnChar = 0x1u, kGctShortChar = 0x2u,
 constexpr uint32_t kVideoForWindowsVersion = 0x0001000Au, kKeyQueryValue = 0x1u;
 constexpr uint32_t kMaxPathChars = 260u, kMaxWideChars = 0x8000u, kMaxKeyChars = 255u, kMaxSeparatorChars = 8u, kMaxNumberChars = 255u;
 constexpr uint32_t kMaxNumberDigits = 32u, kDefaultNumberDigits = 2u, kNumberFmtBytes = 24u, kOverlappedBytes = 20u;
-constexpr uint32_t kNcbBytes = 64u, kUuidBytes = 16u, kUuidChars = 36u, kPerfBytes = 12u, kNumberFmtDecimalOffset = 12u;
+constexpr uint32_t kNcbBytes = 64u, kUuidBytes = 16u, kUuidChars = 36u, kNumberFmtDecimalOffset = 12u;
 constexpr uint32_t kNumberFmtThousandOffset = 16u;
 
 // ---- helpers: each one checks its guest ranges before use, and this header depends on no other route header ----
@@ -597,7 +597,7 @@ inline uint32_t netbios(Guest& g, Cpu& c) {
 
 }  // namespace wave14
 
-// Registers the 96 route names with their slot counts and calling conventions, and the 21 ordinals. Names that are already bound are
+// Registers the 92 route names with their slot counts and calling conventions, and the 17 ordinals. Names that are already bound are
 // skipped, and so is an ordinal that is mapped already.
 inline void register_wave14_routes(Guest& g) {
     using wave14::bind_route;
@@ -630,18 +630,6 @@ inline void register_wave14_routes(Guest& g) {
     bind_route(g, Conv::Stdcall, "avifil32.dll", "AVIStreamGetFrameOpen", 2u, [](Cpu&) -> uint32_t { return 0u; });
     bind_route(g, Conv::Stdcall, "avifil32.dll", "AVIStreamGetFrame", 2u, [](Cpu&) -> uint32_t { return 0u; });
     bind_route(g, Conv::Stdcall, "avifil32.dll", "AVIStreamGetFrameClose", 1u, [](Cpu&) -> uint32_t { return 0x80044068u; });
-    // cabinet.dll (4, cdecl)
-    bind_route(g, Conv::Cdecl, "cabinet.dll", "FDICreate", 9u, [&g](Cpu& c) -> uint32_t {
-        const uint32_t perf = c.arg(8u);
-        if (wave14::writable(g.mem, perf, wave14::kPerfBytes)) {
-            const uint8_t zeros[wave14::kPerfBytes] = {};
-            g.mem.write_bytes(perf, zeros, wave14::kPerfBytes);
-        }
-        return 0u;
-    });
-    bind_route(g, Conv::Cdecl, "cabinet.dll", "FDIIsCabinet", 3u, [](Cpu&) -> uint32_t { return 0u; });
-    bind_route(g, Conv::Cdecl, "cabinet.dll", "FDICopy", 7u, [](Cpu&) -> uint32_t { return 0u; });
-    bind_route(g, Conv::Cdecl, "cabinet.dll", "FDIDestroy", 1u, [](Cpu&) -> uint32_t { return 0u; });
     // comctl32.dll (16)
     bind_route(g, Conv::Stdcall, "comctl32.dll", "CreateUpDownControl", 12u, [&g](Cpu&) -> uint32_t { return wave14::not_implemented(g); });
     bind_route(g, Conv::Stdcall, "comctl32.dll", "CreateStatusWindowW", 4u, [&g](Cpu&) -> uint32_t { return wave14::not_implemented(g); });
@@ -767,14 +755,10 @@ inline void register_wave14_routes(Guest& g) {
         return wave14::kWsaHostNotFound;
     });
     bind_route(g, Conv::Stdcall, "ws2_32.dll", "FreeAddrInfoW", 1u, [](Cpu&) -> uint32_t { return 0u; });
-    // The ordinals of the 20 DLLs, as the Wine spec files number them. A mapping that exists is kept.
+    // The ordinals of the 19 DLLs, as the Wine spec files number them. A mapping that exists is kept.
     const auto ordinal = [&g](const char* dll, uint16_t number, const char* name) {
         if (g.reg.ordinals.count({std::string(dll), number}) == 0u) g.reg.add_ordinal(dll, number, name);
     };
-    ordinal("cabinet.dll", 20u, "FDICreate");
-    ordinal("cabinet.dll", 21u, "FDIIsCabinet");
-    ordinal("cabinet.dll", 22u, "FDICopy");
-    ordinal("cabinet.dll", 23u, "FDIDestroy");
     ordinal("comctl32.dll", 16u, "CreateUpDownControl");
     ordinal("msi.dll", 90u, "MsiLocateComponentW");
     ordinal("msvfw32.dll", 2u, "VideoForWindowsVersion");

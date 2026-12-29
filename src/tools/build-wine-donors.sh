@@ -21,16 +21,18 @@ out=${out:-$root/out/wine-donors}
 DLLS=(avrt dinput8 hid psapi setupapi shcore version)
 GRAPHICS=(d3dcompiler_47)
 RUNTIME=(vcruntime140 msvcp140 msvcp140_1 msvcp140_2 msvcp140_atomic_wait msvcp140_codecvt_ids concrt140)
-RUNTIME_X86=(msvcr100 msvcp100 msvcr90 msvcp90 msvcr80 msvcp80 msvcp60 msvcr110 msvcp110 msvcr120 msvcp120 vcruntime140 msvcp140 concrt140 version)
+RUNTIME_X86=(msvcr100 msvcp100 msvcr90 msvcp90 msvcr80 msvcp80 msvcp60 msvcr110 msvcp110 msvcr120 msvcp120 vcruntime140 msvcp140 concrt140 version cabinet)
 D3DX9_X86=(d3dx9_24 d3dx9_25 d3dx9_26 d3dx9_27 d3dx9_28 d3dx9_29 d3dx9_30 d3dx9_31 d3dx9_32 d3dx9_33 d3dx9_34 d3dx9_35 d3dx9_36 d3dx9_37 d3dx9_38 d3dx9_39 d3dx9_40 d3dx9_41 d3dx9_42 d3dx9_43)
 D3DX9_DEPS_X86=(d3dcompiler_47 d3dxof ucrtbase windowscodecs)
 read -r _ url sha < <(grep -E '^wine-src[[:space:]]' "$root/deps.pin") || { echo "wine-src missing from deps.pin" >&2; exit 2; }
 patchfile=$root/patches/wine-src/0001-pe-rodata.patch
 patch3file=$root/patches/wine-src/0003-donor-critical-section-flags.patch
+patch4file=$root/patches/wine-src/0004-vkd3d-hlsl-flatten-sm1-if.patch
 read -r patchsha _ < <(sha256sum "$patchfile")
 read -r patch2sha _ < <(sha256sum "$root/patches/wine-src/0002-d3dcompiler-static-vkd3d.patch")
 read -r patch3sha _ < <(sha256sum "$patch3file")
-read -r recipe _ < <(sha256sum "$patchfile" "$root/patches/wine-src/0002-d3dcompiler-static-vkd3d.patch" "$patch3file" "${BASH_SOURCE[0]}" | sha256sum)
+read -r patch4sha _ < <(sha256sum "$patch4file")
+read -r recipe _ < <(sha256sum "$patchfile" "$root/patches/wine-src/0002-d3dcompiler-static-vkd3d.patch" "$patch3file" "$patch4file" "${BASH_SOURCE[0]}" | sha256sum)
 base=$root/third_party/wine-donors-build; work=$base/${sha:0:16}-${recipe:0:16}   # source and recipe changes invalidate the tree
 tar=$work/$(basename "$url")
 echo "wine-src url=$url sha256=$sha out=$out dlls=${DLLS[*]} runtime=${RUNTIME[*]} runtime-x86=${RUNTIME_X86[*]} d3dx9-x86=${D3DX9_X86[*]} d3dx9-deps-x86=${D3DX9_DEPS_X86[*]}"
@@ -43,7 +45,7 @@ donors_cached() {
   [[ "${FORCE_REBUILD:-0}" != 1 && -f "$out/.stamp" ]] || return 1
   [[ "$(cat "$out/.stamp")" == "$stamp_key" ]] || return 1
   local d f
-  for f in "$out/SOURCE.txt" "$out/0001-pe-rodata.patch" "$out/0002-d3dcompiler-static-vkd3d.patch" "$out/0003-donor-critical-section-flags.patch"; do
+  for f in "$out/SOURCE.txt" "$out/0001-pe-rodata.patch" "$out/0002-d3dcompiler-static-vkd3d.patch" "$out/0003-donor-critical-section-flags.patch" "$out/0004-vkd3d-hlsl-flatten-sm1-if.patch"; do
     [[ -s "$f" ]] || return 1
   done
   for d in "${DLLS[@]}"; do [[ -s "$out/$d.dll" ]] || return 1; done
@@ -70,6 +72,7 @@ if [[ ! -f $work/.extracted ]]; then   # marker written only after a complete ex
   patch --batch --fuzz=0 -d "$src" -p1 < "$patchfile"
   patch --batch --fuzz=0 -d "$src" -p1 < "$root/patches/wine-src/0002-d3dcompiler-static-vkd3d.patch"
   patch --batch --fuzz=0 -d "$src" -p1 < "$patch3file"
+  patch --batch --fuzz=0 -d "$src" -p1 < "$patch4file"
   touch "$work/.extracted"
 fi
 bld=$work/build; mkdir -p "$bld"; cd "$bld"
@@ -100,15 +103,17 @@ for d in "${RUNTIME_X86[@]}" "${D3DX9_X86[@]}" "${D3DX9_DEPS_X86[@]}"; do cp "$b
 ( cd "$out/runtime/x86" && sha256sum -- *.dll >SHA256SUMS )
 cat >"$out/SOURCE.txt" <<S
 Built from Wine source $(basename "$url") (sha256 $sha), LGPL-2.1-or-later, source: $url
-Build: $(x86_64-w64-mingw32-gcc --version | head -1); i686: $(i686-w64-mingw32-gcc --version | head -1); configure flags in $bld/configure.log and $bld32/configure.log. Modified: yes, PE constant-data section flags and donor critical-section initialization.
+Build: $(x86_64-w64-mingw32-gcc --version | head -1); i686: $(i686-w64-mingw32-gcc --version | head -1); configure flags in $bld/configure.log and $bld32/configure.log. Modified: yes, PE constant-data section flags, donor critical-section initialization and vkd3d HLSL "if" flattening for SM1 and SM2.0.
 Patch: 0001-pe-rodata.patch sha256 $patchsha
 Patch: 0002-d3dcompiler-static-vkd3d.patch sha256 $patch2sha
 Patch: 0003-donor-critical-section-flags.patch sha256 $patch3sha
+Patch: 0004-vkd3d-hlsl-flatten-sm1-if.patch sha256 $patch4sha
 Recipe sha256 $recipe
 These DLLs are not part of the xboxnative repository; rebuild them with src/tools/build-wine-donors.sh.
 S
 cp "$patchfile" "$out/0001-pe-rodata.patch"
 cp "$root/patches/wine-src/0002-d3dcompiler-static-vkd3d.patch" "$out/0002-d3dcompiler-static-vkd3d.patch"
 cp "$patch3file" "$out/0003-donor-critical-section-flags.patch"
+cp "$patch4file" "$out/0004-vkd3d-hlsl-flatten-sm1-if.patch"
 printf '%s\n' "$stamp_key" > "$out/.stamp"
 echo "ok: $out"; cat "$out/SHA256SUMS" "$out/graphics/SHA256SUMS" "$out/runtime/SHA256SUMS" "$out/runtime/x86/SHA256SUMS"
