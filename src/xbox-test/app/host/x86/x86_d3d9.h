@@ -3,6 +3,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -57,6 +58,13 @@ inline constexpr uint32_t D3D9_GUEST_BASE = 0x7D000000u;
 inline constexpr uint32_t D3D9_GUEST_SIZE = 0x01000000u;
 inline constexpr GUID D3D9_IID_TEXTURE = {0x85c31227,0x3de5,0x4f00,{0x9b,0x3a,0xf1,0x1a,0xc3,0x8c,0x18,0xb5}};
 inline constexpr GUID D3D9_IID_CUBETEXTURE = {0xfff32f81,0xd953,0x473a,{0x92,0x23,0x93,0xd6,0x52,0xab,0xa9,0x3f}};
+// Windows SDK d3d9types.h applies pack(4) only on x86/IA64, so x64 hosts
+// pad D3DADAPTER_IDENTIFIER9 to 1104 bytes; the 32-bit guest layout is 1100.
+constexpr uint32_t kD3dAdapterIdentifier9Bytes32 = 1100u;
+static_assert(offsetof(D3DADAPTER_IDENTIFIER9, DriverVersion) == 1056u &&
+              offsetof(D3DADAPTER_IDENTIFIER9, WHQLLevel) + sizeof(DWORD) == kD3dAdapterIdentifier9Bytes32 &&
+              sizeof(D3DADAPTER_IDENTIFIER9) >= kD3dAdapterIdentifier9Bytes32,
+              "D3DADAPTER_IDENTIFIER9 32-bit layout");
 
 inline void d3d9_gap(Host& h, Proxy& p, Cpu&, const char* method) {
     char line[192]; snprintf(line, sizeof line, "x86 D3D9 gap: %s::%s", p.iface, method);
@@ -219,8 +227,8 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     // structures are copied through guest Memory; no PE32 address escapes.
     method("IDirect3D9",4,1,[d3d9](Proxy& p,Cpu&){return d3d9(p)->GetAdapterCount();});
     method("IDirect3D9Ex",4,1,[d3d9](Proxy& p,Cpu&){return d3d9(p)->GetAdapterCount();});
-    method("IDirect3D9",5,4,[d3d9](Proxy& p,Cpu& c)->uint32_t { D3DADAPTER_IDENTIFIER9 x{}; HRESULT hr=d3d9(p)->GetAdapterIdentifier(c.arg(1),c.arg(2),&x); if(SUCCEEDED(hr)){uint32_t a=c.arg(3);c.mem.write_bytes(a,&x,sizeof(x));}return uint32_t(hr);});
-    method("IDirect3D9Ex",5,4,[d3d9](Proxy& p,Cpu& c)->uint32_t { D3DADAPTER_IDENTIFIER9 x{};HRESULT hr=d3d9(p)->GetAdapterIdentifier(c.arg(1),c.arg(2),&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(3),&x,sizeof(x));return uint32_t(hr);});
+    method("IDirect3D9",5,4,[d3d9](Proxy& p,Cpu& c)->uint32_t { uint32_t a=c.arg(3); if(!a) return uint32_t(D3DERR_INVALIDCALL); D3DADAPTER_IDENTIFIER9 x{}; HRESULT hr=d3d9(p)->GetAdapterIdentifier(c.arg(1),c.arg(2),&x); if(SUCCEEDED(hr)){c.mem.write_bytes(a,&x,kD3dAdapterIdentifier9Bytes32);}return uint32_t(hr);});
+    method("IDirect3D9Ex",5,4,[d3d9](Proxy& p,Cpu& c)->uint32_t { uint32_t a=c.arg(3); if(!a) return uint32_t(D3DERR_INVALIDCALL); D3DADAPTER_IDENTIFIER9 x{};HRESULT hr=d3d9(p)->GetAdapterIdentifier(c.arg(1),c.arg(2),&x);if(SUCCEEDED(hr))c.mem.write_bytes(a,&x,kD3dAdapterIdentifier9Bytes32);return uint32_t(hr);});
     auto mode_traces=std::make_shared<uint32_t>(0u),check_traces=std::make_shared<uint32_t>(0u);
     method("IDirect3D9",6,3,[d3d9,&h,mode_traces](Proxy& p,Cpu& c)->uint32_t{UINT n=d3d9(p)->GetAdapterModeCount(c.arg(1),D3DFORMAT(c.arg(2)));d3d9_trace(c,h.route_trace,*mode_traces,[&]{return d3d9_mode_count_trace(c.arg(1),c.arg(2),n);});return n;});
     method("IDirect3D9Ex",6,3,[d3d9,&h,mode_traces](Proxy& p,Cpu& c)->uint32_t{UINT n=d3d9(p)->GetAdapterModeCount(c.arg(1),D3DFORMAT(c.arg(2)));d3d9_trace(c,h.route_trace,*mode_traces,[&]{return d3d9_mode_count_trace(c.arg(1),c.arg(2),n);});return n;});
