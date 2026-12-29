@@ -21,10 +21,10 @@
 //
 // Known limits. SetMapMode, SetStretchBltMode, SetViewportOrgEx, SetWindowExtEx and the other mapping setters keep their state
 // in x86_gdi_advapi_ws2.h, which this header cannot read. So GetMapMode, GetStretchBltMode, LPtoDP, DPtoLP and the window and
-// viewport origin and extent routes fail closed rather than return a default that a setter may have changed. GlobalGetAtomNameA needs GlobalGetAtomNameW, which is
-// not bound, so it fails with ERROR_CALL_NOT_IMPLEMENTED. GlobalFindAtomA searches the wide atom table. GlobalAddAtomA (Sweep
-// #6) keeps a separate table, so an atom it adds is not found here. GetTextAlign reports the default because SetTextAlign
-// (Sweep #4) always fails. SetRectRgn, OffsetRgn, GetRgnBox and CreateEllipticRgn have no region model and fail closed.
+// viewport origin and extent routes fail closed rather than return a default that a setter may have changed. GlobalGetAtomNameA
+// forwards to GlobalGetAtomNameW, and GlobalFindAtomA searches the shared global atom table on Guest. GetTextAlign
+// reports the default because SetTextAlign always fails. SetRectRgn, OffsetRgn, GetRgnBox and CreateEllipticRgn
+// have no region model and fail closed.
 #pragma once
 #include <algorithm>
 #include <cstdint>
@@ -305,7 +305,7 @@ inline uint32_t global_find_atom_a(Guest& g, Cpu& c) {
     return atom;
 }
 
-// The name is read through GlobalGetAtomNameW. That route is not bound, so this fails until it is.
+// The name is read through GlobalGetAtomNameW. Fails with ERROR_CALL_NOT_IMPLEMENTED when that route is unbound.
 inline uint32_t global_get_atom_name_a(Guest& g, Cpu& c) {
     const uint32_t out = c.arg(1), count = c.arg(2);
     if (!bound(g, "kernel32.dll", "GlobalGetAtomNameW")) return not_implemented(g);

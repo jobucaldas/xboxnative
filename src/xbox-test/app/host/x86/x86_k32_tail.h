@@ -36,10 +36,6 @@ struct K32TailState {
     uint32_t job_serial = 0;
     uint32_t assigned_job = 0;
 
-    struct AtomEntry { std::u16string key; uint32_t refs = 0; uint16_t id = 0; };
-    std::map<std::u16string, uint16_t> atoms;
-    std::map<uint16_t, AtomEntry> atom_by_id;
-
     std::map<uint32_t, uint32_t> heap_locks;
     std::map<uint32_t, bool> thread_priority_boost_disabled;
 
@@ -197,43 +193,7 @@ inline char16_t ascii_upper16(char16_t ch) {
 }
 
 inline char16_t fold_upper16(char16_t ch) {
-    // ASCII
-    if (ch >= 0x0061u && ch <= 0x007Au) return char16_t(ch - 0x0020u);
-    // Latin-1 Supplement (skip division sign 0x00F7)
-    if (ch >= 0x00E0u && ch <= 0x00F6u) return char16_t(ch - 0x0020u);
-    if (ch >= 0x00F8u && ch <= 0x00FEu) return char16_t(ch - 0x0020u);
-    if (ch == 0x00FFu) return 0x0178u;
-    // Latin Extended-A
-    if (ch >= 0x0101u && ch <= 0x012Fu && (ch & 1u)) return char16_t(ch - 1u);
-    if (ch >= 0x0133u && ch <= 0x0137u && (ch & 1u)) return char16_t(ch - 1u);
-    if (ch >= 0x013Au && ch <= 0x0148u && !(ch & 1u)) return char16_t(ch - 1u);
-    if (ch >= 0x014Bu && ch <= 0x0177u && (ch & 1u)) return char16_t(ch - 1u);
-    if (ch >= 0x017Au && ch <= 0x017Eu && !(ch & 1u)) return char16_t(ch - 1u);
-    if (ch == 0x017Fu) return 0x0053u;
-    // Greek and Coptic
-    if (ch == 0x03ACu) return 0x0386u;
-    if (ch >= 0x03ADu && ch <= 0x03AFu) return char16_t(ch - 0x0025u);
-    if (ch >= 0x03B1u && ch <= 0x03C1u) return char16_t(ch - 0x0020u);
-    if (ch == 0x03C2u) return 0x03A3u;
-    if (ch >= 0x03C3u && ch <= 0x03CBu) return char16_t(ch - 0x0020u);
-    if (ch == 0x03CCu) return 0x038Cu;
-    if (ch == 0x03CDu) return 0x038Eu;
-    if (ch == 0x03CEu) return 0x038Fu;
-    // Cyrillic
-    if (ch >= 0x0430u && ch <= 0x044Fu) return char16_t(ch - 0x0020u);
-    if (ch >= 0x0450u && ch <= 0x045Fu) return char16_t(ch - 0x0050u);
-    if (ch >= 0x0461u && ch <= 0x0481u && (ch & 1u)) return char16_t(ch - 1u);
-    if (ch >= 0x048Bu && ch <= 0x04BFu && (ch & 1u)) return char16_t(ch - 1u);
-    if (ch >= 0x04C2u && ch <= 0x04CEu && !(ch & 1u)) return char16_t(ch - 1u);
-    if (ch >= 0x04D1u && ch <= 0x04FFu && (ch & 1u)) return char16_t(ch - 1u);
-    return ch;
-}
-
-inline std::u16string fold_atom_key(const std::u16string& s) {
-    std::u16string out;
-    out.reserve(s.size());
-    for (char16_t ch : s) out.push_back(fold_upper16(ch));
-    return out;
+    return Guest::fold_upper16(ch);
 }
 
 inline bool read_wstr_bounded(Memory& mem, uint32_t p, size_t max_chars, std::u16string& out) {
@@ -651,8 +611,8 @@ inline void register_k32_tail(Guest& g) {
         return 1;
     });
 
-    // --- Global atom table ---
-    reg.add("kernel32.dll", "GlobalAddAtomW", Conv::Stdcall, 1, [&g, state](Cpu& c) -> uint32_t {
+    // --- Global atom table (shared with GlobalAddAtomA and GlobalGetAtomNameW on Guest) ---
+    reg.add("kernel32.dll", "GlobalAddAtomW", Conv::Stdcall, 1, [&g](Cpu& c) -> uint32_t {
         const uint32_t p = c.arg(0);
         if (!p) { g.set_last_error(kErrInvalidParameter); return 0; }
         if ((p & 0xFFFF0000u) == 0u) {
@@ -664,25 +624,12 @@ inline void register_k32_tail(Guest& g) {
         if (s.empty() || s.size() > 255u) { g.set_last_error(kErrInvalidParameter); return 0; }
         uint16_t int_atom = 0;
         if (parse_int_atom_string(s, int_atom)) { g.set_last_error(0); return int_atom; }
-        const std::u16string key = fold_atom_key(s);
-        auto it = state->atoms.find(key);
-        if (it != state->atoms.end()) {
-            ++state->atom_by_id[it->second].refs;
-            g.set_last_error(0);
-            return it->second;
-        }
-        for (uint32_t id = 0xC000u; id <= 0xFFFFu; ++id) {
-            if (!state->atom_by_id.count(uint16_t(id))) {
-                state->atoms[key] = uint16_t(id);
-                state->atom_by_id[uint16_t(id)] = K32TailState::AtomEntry{key, 1u, uint16_t(id)};
-                g.set_last_error(0);
-                return id;
-            }
-        }
-        g.set_last_error(kErrNotEnoughMemory);
-        return 0;
+        const uint16_t id = g.add_global_atom(s);
+        if (!id) { g.set_last_error(kErrNotEnoughMemory); return 0; }
+        g.set_last_error(0);
+        return id;
     });
-    reg.add("kernel32.dll", "GlobalFindAtomW", Conv::Stdcall, 1, [&g, state](Cpu& c) -> uint32_t {
+    reg.add("kernel32.dll", "GlobalFindAtomW", Conv::Stdcall, 1, [&g](Cpu& c) -> uint32_t {
         const uint32_t p = c.arg(0);
         if (!p) { g.set_last_error(kErrFileNotFound); return 0; }
         if ((p & 0xFFFF0000u) == 0u) {
@@ -694,19 +641,19 @@ inline void register_k32_tail(Guest& g) {
         if (s.empty() || s.size() > 255u) { g.set_last_error(kErrInvalidParameter); return 0; }
         uint16_t int_atom = 0;
         if (parse_int_atom_string(s, int_atom)) { g.set_last_error(0); return int_atom; }
-        auto it = state->atoms.find(fold_atom_key(s));
-        if (it == state->atoms.end()) { g.set_last_error(kErrFileNotFound); return 0; }
+        auto it = g.global_atoms_by_key.find(Guest::fold_global_atom_key(s));
+        if (it == g.global_atoms_by_key.end()) { g.set_last_error(kErrFileNotFound); return 0; }
         g.set_last_error(0);
         return it->second;
     });
-    reg.add("kernel32.dll", "GlobalDeleteAtom", Conv::Stdcall, 1, [&g, state](Cpu& c) -> uint32_t {
+    reg.add("kernel32.dll", "GlobalDeleteAtom", Conv::Stdcall, 1, [&g](Cpu& c) -> uint32_t {
         const uint16_t atom = uint16_t(c.arg(0) & 0xFFFFu);
         if (atom < 0xC000u) { g.set_last_error(0); return 0; }
-        auto it = state->atom_by_id.find(atom);
-        if (it == state->atom_by_id.end()) { g.set_last_error(kErrFileNotFound); return atom; }
+        auto it = g.global_atoms_by_id.find(atom);
+        if (it == g.global_atoms_by_id.end()) { g.set_last_error(kErrFileNotFound); return atom; }
         if (--it->second.refs == 0) {
-            state->atoms.erase(it->second.key);
-            state->atom_by_id.erase(it);
+            g.global_atoms_by_key.erase(it->second.key);
+            g.global_atoms_by_id.erase(it);
         }
         g.set_last_error(0);
         return 0;

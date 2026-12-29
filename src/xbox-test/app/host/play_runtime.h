@@ -135,8 +135,9 @@ static std::wstring wide(const char* s) {
     std::wstring r(n,0); MultiByteToWideChar(CP_UTF8,0,s,-1,r.data(),n); r.pop_back(); return r;
 }
 static std::string basename(const std::wstring& s) { auto p=s.find_last_of(L"\\/"); return lower(narrow(p==std::wstring::npos?s:s.substr(p+1))); }
-static Module* find(HMODULE h) { for(auto& m:state->modules) if(m->image.base==(BYTE*)h) return m.get(); return nullptr; }
+static Module* find(HMODULE h) { if(!state) return nullptr; for(auto& m:state->modules) if(m->image.base==(BYTE*)h) return m.get(); return nullptr; }
 static Module* named(const std::wstring& name) {
+    if(!state) return nullptr;
     std::string key=basename(name); if(key.find('.')==std::string::npos) key+=".dll";
     for(auto& m:state->modules) if(m->key==key) return m.get(); return nullptr;
 }
@@ -2330,7 +2331,7 @@ static void note(const std::string& text) { if(state) state->event(text); }
 static HWND WINAPI createWindow(DWORD ex,LPCWSTR cls,LPCWSTR title,DWORD style,int x,int y,int width,int height,HWND parent,HMENU menu,HINSTANCE instance,LPVOID param) {
     using Fn=HWND(WINAPI*)(DWORD,LPCWSTR,LPCWSTR,DWORD,int,int,int,int,HWND,HMENU,HINSTANCE,LPVOID);
     auto fn=(Fn)user32_core::resolve("user32.dll","CreateWindowExW");
-    note("guest CreateWindowExW caller="+describe((uintptr_t)_ReturnAddress()));
+    if(state)note("guest CreateWindowExW caller="+describe((uintptr_t)_ReturnAddress()));
     if(!fn){stopMissing("user32.dll!CreateWindowExW");return nullptr;}
     HWND window=fn(ex,cls,title,style,x,y,width,height,parent,menu,instance,param);
     char b[160];snprintf(b,sizeof b,"guest CreateWindowExW returned hwnd=%p error=%lu (guest window record; native window bridge pending)",window,window?0:GetLastError());note(b);
@@ -2340,7 +2341,7 @@ static std::string hex32(unsigned long long v){char b[20];snprintf(b,sizeof b,"%
 static HRESULT WINAPI createDevice(IDXGIAdapter* adapter,D3D_DRIVER_TYPE type,HMODULE software,UINT flags,const D3D_FEATURE_LEVEL* levels,UINT count,UINT version,ID3D11Device** device,D3D_FEATURE_LEVEL* level,ID3D11DeviceContext** context) {
     using Fn=decltype(&createDevice);
     auto fn=(Fn)mlp::resolve("d3d11.dll","D3D11CreateDevice",0);
-    note("guest D3D11CreateDevice caller="+describe((uintptr_t)_ReturnAddress()));
+    if(state)note("guest D3D11CreateDevice caller="+describe((uintptr_t)_ReturnAddress()));
     if(!fn) {stopMissing("d3d11.dll!D3D11CreateDevice");return E_NOINTERFACE;}
     // Adapters from the guest factory are wrappers (virtual console output);
     // the native device needs the real adapter.
@@ -2404,7 +2405,7 @@ static HRESULT WINAPI createDeviceAndSwapChain(IDXGIAdapter* adapter,D3D_DRIVER_
 static HRESULT WINAPI createD3D12Device(IUnknown* adapter,D3D_FEATURE_LEVEL minimum,REFIID id,void** device) {
     using Fn=HRESULT(WINAPI*)(IUnknown*,D3D_FEATURE_LEVEL,REFIID,void**);
     auto fn=(Fn)mlp::resolve("d3d12.dll","D3D12CreateDevice",0);
-    note("guest D3D12CreateDevice caller="+describe((uintptr_t)_ReturnAddress()));
+    if(state)note("guest D3D12CreateDevice caller="+describe((uintptr_t)_ReturnAddress()));
     if(!fn) {stopMissing("d3d12.dll!D3D12CreateDevice");return E_NOINTERFACE;}
     // Adapters from the guest factory are wrappers (virtual console output);
     // the native device needs the real adapter. D3D12CreateDevice takes an
@@ -2595,7 +2596,7 @@ static std::string dialogText(LPCSTR text,size_t limit=2048) {
 }
 static int WINAPI messageBoxA(HWND,LPCSTR text,LPCSTR caption,UINT type) {
     auto title=dialogText(caption), message=dialogText(text);
-    note("guest user32.dll!MessageBoxA caption=\""+title+"\" text=\""+message+"\" type="+std::to_string(type)+" caller="+describe((uintptr_t)_ReturnAddress()));
+    if(state)note("guest user32.dll!MessageBoxA caption=\""+title+"\" text=\""+message+"\" type="+std::to_string(type)+" caller="+describe((uintptr_t)_ReturnAddress()));
     if(state&&(type&MB_ICONMASK)==MB_ICONERROR&&state->milestone.load(std::memory_order_acquire)>0)
         state->setFailureReason(title+": "+message);
     return IDOK;

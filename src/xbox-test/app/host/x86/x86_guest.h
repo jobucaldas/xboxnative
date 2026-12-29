@@ -16,6 +16,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <optional>
@@ -458,6 +459,73 @@ struct Guest {
     // however large its own timeout is, so it cannot hold the single-threaded creator forever.
     uint32_t worker_idle_waits = 0;
     static constexpr uint32_t kMaxWorkerIdleWaits = 4u;
+    // A worker body may sleep on the host clock for up to kWorkerSleepBudgetMs in total, so short timed delays honor
+    // elapsed time while longer sleeps skip the host clock. A worker that polls Sleep() parks after kMaxWorkerSleepPolls
+    // consecutive polls with fewer than kSleepProgressInsns guest instructions between them; progress resets the count.
+    static constexpr uint32_t kMaxWorkerSleepPolls = 64;
+    static constexpr uint64_t kSleepProgressInsns = 10000;
+    static constexpr uint32_t kWorkerSleepBudgetMs = 100;
+    uint32_t worker_sleep_polls = 0;
+    uint64_t worker_last_sleep_insn = 0;
+    uint32_t worker_slept_ms = 0;
+    struct GlobalAtomEntry { std::u16string name; std::u16string key; uint32_t refs = 0; };
+    static char16_t fold_upper16(char16_t ch) {
+        // ASCII
+        if (ch >= 0x0061u && ch <= 0x007Au) return char16_t(ch - 0x0020u);
+        // Latin-1 Supplement (skip division sign 0x00F7)
+        if (ch >= 0x00E0u && ch <= 0x00F6u) return char16_t(ch - 0x0020u);
+        if (ch >= 0x00F8u && ch <= 0x00FEu) return char16_t(ch - 0x0020u);
+        if (ch == 0x00FFu) return 0x0178u;
+        // Latin Extended-A
+        if (ch >= 0x0101u && ch <= 0x012Fu && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x0133u && ch <= 0x0137u && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x013Au && ch <= 0x0148u && !(ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x014Bu && ch <= 0x0177u && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x017Au && ch <= 0x017Eu && !(ch & 1u)) return char16_t(ch - 1u);
+        if (ch == 0x017Fu) return 0x0053u;
+        // Greek and Coptic
+        if (ch == 0x03ACu) return 0x0386u;
+        if (ch >= 0x03ADu && ch <= 0x03AFu) return char16_t(ch - 0x0025u);
+        if (ch >= 0x03B1u && ch <= 0x03C1u) return char16_t(ch - 0x0020u);
+        if (ch == 0x03C2u) return 0x03A3u;
+        if (ch >= 0x03C3u && ch <= 0x03CBu) return char16_t(ch - 0x0020u);
+        if (ch == 0x03CCu) return 0x038Cu;
+        if (ch == 0x03CDu) return 0x038Eu;
+        if (ch == 0x03CEu) return 0x038Fu;
+        // Cyrillic
+        if (ch >= 0x0430u && ch <= 0x044Fu) return char16_t(ch - 0x0020u);
+        if (ch >= 0x0450u && ch <= 0x045Fu) return char16_t(ch - 0x0050u);
+        if (ch >= 0x0461u && ch <= 0x0481u && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x048Bu && ch <= 0x04BFu && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x04C2u && ch <= 0x04CEu && !(ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x04D1u && ch <= 0x04FFu && (ch & 1u)) return char16_t(ch - 1u);
+        return ch;
+    }
+    static std::u16string fold_global_atom_key(const std::u16string& s) {
+        std::u16string out;
+        out.reserve(s.size());
+        for (char16_t ch : s) out.push_back(fold_upper16(ch));
+        return out;
+    }
+    std::map<std::u16string, uint16_t> global_atoms_by_key;
+    std::map<uint16_t, GlobalAtomEntry> global_atoms_by_id;
+    uint16_t add_global_atom(const std::u16string& name) {
+        const std::u16string key = fold_global_atom_key(name);
+        auto it = global_atoms_by_key.find(key);
+        if (it != global_atoms_by_key.end()) {
+            ++global_atoms_by_id[it->second].refs;
+            return it->second;
+        }
+        for (uint32_t id = 0xC000u; id <= 0xFFFFu; ++id) {
+            const uint16_t atom = static_cast<uint16_t>(id);
+            if (!global_atoms_by_id.count(atom) && !host.window_class_atoms.count(atom)) {
+                global_atoms_by_key[key] = atom;
+                global_atoms_by_id[atom] = GlobalAtomEntry{name, key, 1u};
+                return atom;
+            }
+        }
+        return 0u;
+    }
     uint32_t thread_exit_code = 0;
     std::map<uint32_t, uint32_t> thread_exit_codes;  // handle -> exit code
     std::map<uint32_t, uint32_t> thread_ids;         // handle -> thread identifier
@@ -485,6 +553,11 @@ struct Guest {
     std::map<uint32_t, uint32_t> process_snapshots;     // CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) handle -> next entry cursor
     uint32_t process_snapshot_serial = 0;
     std::set<uint32_t> writable_file_handles;        // guest file handles opened with write access (file mappings need one)
+    // I/O completion ports (x86_iocp_desktop.h). A port queues packets FIFO; file_keys holds the key of each associated file.
+    struct IocpPacket { uint32_t bytes, key, overlapped; };
+    struct IocpPort { std::deque<IocpPacket> queue; std::map<uint32_t, uint32_t> file_keys; };
+    std::map<uint32_t, IocpPort> iocp_ports;
+    uint32_t iocp_serial = 0;
     uint32_t error_mode = 0;                           // SetErrorMode: the process error mode, returned as the previous mode
     std::map<uint32_t, uint32_t> version_text;         // VerQueryValueA text block address -> narrow copy in the guest heap
     std::map<int32_t, uint32_t> std_handles{{-10, Host::H_STDIN}, {-11, Host::H_STDOUT}, {-12, Host::H_STDERR}};
@@ -946,7 +1019,7 @@ struct Guest {
         return wait_timed_out(timeout,"WaitForSingleObject");
     }
     // A satisfied wait ends the running worker body's idle streak (see worker_idle_waits).
-    uint32_t wait_acquired(uint32_t r) { if(in_thread_body)worker_idle_waits=0; return r; }
+    uint32_t wait_acquired(uint32_t r) { if(in_thread_body){worker_idle_waits=0;worker_sleep_polls=0;} return r; }
     // A wait that timed out: returns WAIT_TIMEOUT. In a worker body a non-zero finite timeout counts
     // toward the idle streak and parks the body once it reaches kMaxWorkerIdleWaits; a zero-timeout
     // poll and an INFINITE wait (parked by its caller) are not counted. A capped native-event slice counts
@@ -1220,7 +1293,7 @@ struct Guest {
     // with DLL_THREAD_ATTACH before the body and DLL_THREAD_DETACH after it, on
     // the thread's own TEB; the TEB and block are freed when the thread ends.
     // The main thread's TEB is restored afterwards.
-    static constexpr uint64_t kThreadBudget = 100ull * 1000 * 1000;  // instructions per thread body run
+    static constexpr uint64_t kThreadBudget = 300ull * 1000 * 1000;  // instructions per thread body run
     static constexpr uint32_t kThreadRegionBase = 0x7E000000u;      // thread TEBs: above the DLL and section arenas
     struct ThreadTeb { uint32_t base, size; };
     struct ThreadTebMapping {
@@ -1319,18 +1392,22 @@ struct Guest {
     struct ThreadScope {
         Guest& g; Cpu& c;
         uint32_t main_teb, main_fs, main_stack_teb_limit; uint64_t main_limit; bool main_in_body; uint32_t main_idle_waits;
+        uint32_t main_sleep_polls; uint64_t main_last_sleep_insn; uint32_t main_slept_ms;
         uint32_t main_worker_handle; std::vector<Apc> main_apcs;
         ThreadScope(Guest& gg, Cpu& cc, uint32_t teb, uint64_t budget, uint32_t handle = 0)
             : g(gg), c(cc), main_teb(gg.cur_teb), main_fs(cc.fs_base), main_stack_teb_limit(cc.mem.stack_teb_limit), main_limit(cc.limit), main_in_body(gg.in_thread_body), main_idle_waits(gg.worker_idle_waits),
+              main_sleep_polls(gg.worker_sleep_polls), main_last_sleep_insn(gg.worker_last_sleep_insn),
+              main_slept_ms(gg.worker_slept_ms),
               main_worker_handle(gg.current_worker_handle), main_apcs(std::move(gg.apcs)) {
             g.apcs.clear(); g.current_worker_handle = handle;
             g.cur_teb = teb; c.fs_base = teb; c.mem.stack_teb_limit = teb + 0x08; g.in_thread_body = true; g.worker_idle_waits = 0;
+            g.worker_sleep_polls = 0; g.worker_last_sleep_insn = 0; g.worker_slept_ms = 0;
             // Each body gets `budget` instructions per run. The interpreter is
             // single-threaded, so a body that never returns (a worker that waits on
             // the main thread) must fail the run by name instead of hanging the host.
             if (c.executed + budget < c.limit) c.limit = c.executed + budget;
         }
-        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
+        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.worker_sleep_polls = main_sleep_polls; g.worker_last_sleep_insn = main_last_sleep_insn; g.worker_slept_ms = main_slept_ms; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
     };
     // Thread-library notifications exclude the executable, which has no DllMain
     // entry in dll_order. DisableThreadLibraryCalls suppresses only DllMain
@@ -2373,9 +2450,11 @@ inline void register_msvcrt_ext2_routes(Guest& g);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_read(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu& c, int32_t fd);  // x86_msvcrt_ext2.h
+inline void register_iocp_desktop_routes(Guest& g);  // x86_iocp_desktop.h
 inline void register_wave6_routes(Guest& g);  // x86_wave6_routes.h
 inline void register_wave6_media_routes(Guest& g);  // x86_wave6_media_routes.h
 inline void register_msvcrt_ext3_routes(Guest& g);  // x86_msvcrt_ext3.h
+inline void register_msvcrt_ext4_routes(Guest& g);  // x86_msvcrt_ext4.h
 inline void register_wave8_routes(Guest& g);  // x86_wave8_routes.h
 inline void register_wave9_routes(Guest& g);  // x86_wave9_routes.h
 inline void register_ddraw_routes(Guest& g);  // x86_ddraw.h
@@ -2387,6 +2466,7 @@ inline void register_wave13_routes(Guest& g);  // x86_wave13_routes.h
 inline void register_donor_deps_routes(Guest& g);  // x86_donor_deps_routes.h
 inline void register_wave14_routes(Guest& g);  // x86_wave14_routes.h
 inline void register_wave15_routes(Guest& g);  // x86_wave15_routes.h
+inline void register_wave16_routes(Guest& g);  // x86_wave16_routes.h
 inline void register_dep_nt_routes(Guest& g);  // x86_dep_nt_routes.h
 
 inline void Guest::register_all() {
@@ -3389,7 +3469,25 @@ inline void Guest::register_all() {
     // part of the caller's interval while it runs (Bugbot 4561794148).
     auto guest_sleep = [this](Cpu& c) -> uint32_t {
         uint32_t timeout=c.arg(0); auto deadline=Clock::now()+std::chrono::milliseconds(timeout);
-        run_pending_threads(c); c.wait_heartbeat(timeout); if(timeout) sleep_until(deadline); run_pending_threads(c); return 0;  // the second run fires timers due during the sleep
+        run_pending_threads(c); c.wait_heartbeat(timeout);
+        // Cap real-time host sleeping inside a worker body to kWorkerSleepBudgetMs per body: short timed delays honor
+        // elapsed time, while sleeps above the remaining budget skip the host clock. Idle pollers park via
+        // worker_sleep_polls below.
+        if(timeout){
+            if(!in_thread_body){
+                sleep_until(deadline);
+            }else if(timeout<=kWorkerSleepBudgetMs-worker_slept_ms){
+                worker_slept_ms+=timeout;
+                sleep_until(deadline);
+            }
+        }
+        run_pending_threads(c);  // the second run fires timers due during the sleep
+        if(in_thread_body&&timeout){
+            if(worker_sleep_polls>0&&c.executed-worker_last_sleep_insn>=kSleepProgressInsns) worker_sleep_polls=0;
+            worker_last_sleep_insn=c.executed;
+            if(++worker_sleep_polls>=kMaxWorkerSleepPolls) park_unsatisfiable_worker("Sleep",true);
+        }
+        return 0;
     };
     reg.add("kernel32.dll", "Sleep", Conv::Stdcall, 1, guest_sleep);
     // An alertable wait runs the queued APCs and ends with WAIT_IO_COMPLETION (0xC0); 0 is a plain wakeup.
@@ -4373,10 +4471,28 @@ inline void Guest::register_all() {
             while (end < region_end && mem.mapped(uint32_t(end)) == mem.mapped(a) && (!mem.mapped(a) || mem.protect_of(uint32_t(end)) == pr)) end += 0x1000u;
             size = uint32_t(end - base);
         }
+        // The process stack is one MEM_PRIVATE reservation [stack_reserve_base, stack_top): committed pages, the guard page
+        // and the still-reserved pages below it. Callers derive the stack floor from AllocationBase.
+        const uint32_t stack_stop = mem.stack_top ? mem.stack_top : (mem.stack_reserve_base ? STACK_TOP : 0u);
+        const bool in_stack = region == virtual_alloc.end() && mem.stack_reserve_base != 0 && a >= mem.stack_reserve_base && a < stack_stop;
+        if (in_stack) {
+            allocation_base = mem.stack_reserve_base; alloc_protect = 0x04u;  // PAGE_READWRITE
+            uint64_t end = uint64_t(base) + 0x1000u;
+            if (mem.mapped(a)) {
+                state = 0x1000u;  // MEM_COMMIT
+                while (end < stack_stop && mem.mapped(uint32_t(end)) && mem.protect_of(uint32_t(end)) == pr) end += 0x1000u;
+            } else if (mem.stack_guard != 0 && base == mem.stack_guard) {
+                state = 0x1000u; win = 0x104u;  // MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD
+            } else {
+                state = 0x2000u; win = 0;  // MEM_RESERVE
+                while (end < stack_stop && !mem.mapped(uint32_t(end)) && !(mem.stack_guard != 0 && end == mem.stack_guard)) end += 0x1000u;
+            }
+            size = uint32_t(end - base);
+        }
         // A mapped page of the running executable, a loaded guest DLL or an OS module image reports MEM_IMAGE with
         // the image base as AllocationBase; the region runs over the following pages of the same image and protection.
         uint32_t type = 0x20000u;  // MEM_PRIVATE
-        if (region == virtual_alloc.end() && mem.mapped(a)) {
+        if (region == virtual_alloc.end() && !in_stack && mem.mapped(a)) {
             uint32_t img_base = 0; uint64_t img_end = 0;
             if (image_base != 0 && a >= image_base && a - image_base < (image_size ? image_size : 0x1000000u)) {
                 img_base = image_base; img_end = uint64_t(image_base) + (image_size ? image_size : 0x1000000u);
@@ -5644,6 +5760,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "FlushFileBuffers", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 1; });
     reg.add("kernel32.dll", "CloseHandle", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         auto it=file_handles.find(c.arg(0));if(it!=file_handles.end()){Host::FileCall q{Host::FileCall::Kind::Close};q.handle=it->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}file_handles.erase(it);writable_file_handles.erase(c.arg(0));return 1;}
+        if(iocp_ports.erase(c.arg(0))){set_last_error(0);return 1;}
         if(process_snapshots.erase(c.arg(0)))return 1;
         auto find=find_handles.find(c.arg(0));if(find!=find_handles.end()){Host::FileCall q{Host::FileCall::Kind::FindClose};q.handle=find->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}find_handles.erase(find);return 1;}
         if(process_handles.erase(c.arg(0)))return 1;
@@ -6696,9 +6813,11 @@ inline void Guest::register_all() {
     register_msvcrt_ext_routes(*this);
     register_wave5_routes(*this);
     register_msvcrt_ext2_routes(*this);
+    register_iocp_desktop_routes(*this);
     register_wave6_routes(*this);
     register_wave6_media_routes(*this);
     register_msvcrt_ext3_routes(*this);
+    register_msvcrt_ext4_routes(*this);
     register_wave8_routes(*this);
     register_wave9_routes(*this);
     register_wave10_routes(*this);
@@ -6709,6 +6828,7 @@ inline void Guest::register_all() {
     register_donor_deps_routes(*this);
     register_wave14_routes(*this);
     register_wave15_routes(*this);
+    register_wave16_routes(*this);
     register_dep_nt_routes(*this);
     register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
 }
@@ -6725,6 +6845,7 @@ inline void Guest::register_all() {
 #include "x86_msvcrt_ext.h"
 #include "x86_wave5_routes.h"
 #include "x86_msvcrt_ext2.h"
+#include "x86_iocp_desktop.h"
 #include "x86_wave6_routes.h"
 #include "x86_wave6_media_routes.h"
 #include "x86_wave8_routes.h"
@@ -6739,8 +6860,12 @@ inline void Guest::register_all() {
 #include "x86_donor_deps_routes.h"
 #include "x86_wave14_routes.h"
 #include "x86_wave15_routes.h"
+#include "x86_wave16_routes.h"
 #include "x86_dep_nt_routes.h"
 #include "x86_ddraw.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"
+#endif
+#if !defined(X86_DELAY_EXT3_INCLUDE) && !defined(X86_DELAY_EXT4_INCLUDE)
+#include "x86_msvcrt_ext4.h"
 #endif

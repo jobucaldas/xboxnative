@@ -15,7 +15,7 @@ if [[ ${1:-} == --wine ]]; then
     [[ -d $d/include ]] && extra64+=("-I$d/include")
     [[ -d $d/lib ]] && extra64+=("-L$d/lib")
   done
-  "$cc64" -std=c++17 -O1 -mno-red-zone -Wall -Wextra -Werror \
+  "$cc64" -std=c++17 -O1 -mno-red-zone -Wa,-mbig-obj -Wall -Wextra -Werror \
     -Wno-error=cast-function-type -Wno-error=misleading-indentation -Wno-error=unused-parameter -Wno-error=sign-compare \
     "${extra64[@]}" -static -static-libgcc -static-libstdc++ \
     "$here/x86-ole32.cpp" -o "$tmp/x86-ole32.exe" -lws2_32 -luuid
