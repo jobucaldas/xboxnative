@@ -63,9 +63,19 @@ int main() {
     CHECK(legacy_swap_chain_desc1(&legacy, &out) == DXGI_ERROR_INVALID_CALL);
     legacy.Windowed = TRUE;
 
-    // Any legacy flag beyond ALLOW_MODE_SWITCH is refused (mode switching is
-    // the only one with a meaning on a CoreWindow chain).
+    // Mode switch alone carries no flip-model flag; tearing alone is kept;
+    // both together keep only tearing.
+    legacy.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
+    CHECK(legacy_swap_chain_desc1(&legacy, &out) == S_OK && out.Flags == 0);
     legacy.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+    CHECK(legacy_swap_chain_desc1(&legacy, &out) == S_OK &&
+          out.Flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    legacy.Flags = UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH | DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+    CHECK(legacy_swap_chain_desc1(&legacy, &out) == S_OK &&
+          out.Flags == DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING);
+
+    // Any other legacy flag is refused.
+    legacy.Flags = DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE;
     CHECK(legacy_swap_chain_desc1(&legacy, &out) == DXGI_ERROR_INVALID_CALL);
     legacy.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
 
