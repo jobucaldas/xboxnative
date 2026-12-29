@@ -955,6 +955,11 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
             cpu.diag = [lock, sink](const std::string& s) { std::lock_guard<std::mutex> g(*lock); sink(s); };
             watchdog.emplace(cpu.watch, cpu.diag);
         }
+        cpu.on_df_at_host_call = [&cpu](uint32_t stub_eip, uint32_t ret_eip, const std::string& label) {
+            if (!cpu.diag) return;
+            char hex[40]; std::snprintf(hex, sizeof hex, "stub=0x%08x ret=0x%08x", stub_eip, ret_eip);
+            cpu.diag("PE32 warning: direction flag set at host call " + label + " (" + hex + "); cleared per the x86 ABI");
+        };
         if (img.zero_exec_pages > 0 && cpu.diag) cpu.diag("PE32 warning: " + std::to_string(img.zero_exec_pages) + " all-zero 4 KiB pages in executable sections");
         cpu.format_eip = [&guest, &img](uint32_t eip) {
             for (const auto& module : guest.modules) {

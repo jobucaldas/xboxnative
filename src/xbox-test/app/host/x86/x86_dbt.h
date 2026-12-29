@@ -476,10 +476,12 @@ inline uint8_t runtime_reg(unsigned guest) {
     return map[guest];
 }
 inline bool runtime_is_shift1(unsigned group) { return group == 4 || group == 5 || group == 7; }  // SHL, SHR, SAR by one
-// SHL, SHR and SAR of r/m16 by one or by CL (66 D1, 66 D3) and of r/m32 by CL (D3), register or memory: they take the shift branch of
-// runtime_translate with the interpreter's flags. m is the ModRM byte.
+// SHL, SHR and SAR of r/m16 by one or by CL (66 D1, 66 D3) and of r/m32 by CL (D3), and ROL of r/m32 by CL (D3 /0), register or memory: they
+// take the shift branch of runtime_translate with the interpreter's flags. m is the ModRM byte.
 inline bool runtime_wide_shift(uint8_t prefix, uint8_t op, uint8_t m) {
-    return (prefix == 0 || prefix == 0x66) && (op == 0xD3 || (op == 0xD1 && prefix == 0x66)) && runtime_is_shift1((m >> 3) & 7);
+    const unsigned group = (m >> 3) & 7;
+    return ((prefix == 0 || prefix == 0x66) && (op == 0xD3 || (op == 0xD1 && prefix == 0x66)) && runtime_is_shift1(group)) ||
+           (prefix == 0 && op == 0xD3 && group == 0);
 }
 // MOVS and STOS with F3 loop in the block for up to this many elements; a longer count is left to the interpreter's bulk copy and fill.
 constexpr uint32_t runtime_string_limit = 64;
@@ -1004,6 +1006,10 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         memory_operand = true; memory_write = true; memory_size = (op & 1) ? (prefix == 0x66 ? uint8_t(2) : uint8_t(4)) : uint8_t(1);
         return p - start;
     }
+    if (!fs && !prefix && (op == 0xAC || op == 0xAD)) {  // LODSB and LODSD, once: [ESI] is only known at run time, so PROT_R is checked when the block runs
+        memory_operand = true; memory_size = (op & 1) ? uint8_t(4) : uint8_t(1);
+        return p - start;
+    }
     if (prefix == 0x66 && op >= 0x40 && op <= 0x4F) return p - start;  // INC and DEC r16
     if (prefix == 0x66 && op == 0xFF) {  // INC and DEC r/m16; PUSH, CALL and JMP of a word stay with the interpreter
         uint8_t m = runtime_u8(b, p);
@@ -1108,6 +1114,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
     if (op >= 0x40 && op <= 0x4F) return p - start;
     if (op >= 0x50 && op <= 0x5F) return p - start;
     if (op == 0x90 || op == 0x98 || op == 0x99) return p - start;  // NOP, CWDE, CDQ (the 66-prefixed CBW and CWD never get here)
+    if (op == 0xFC || op == 0x9E || op == 0x9F) return p - start;  // CLD, SAHF and LAHF (a prefix in front of any of them never gets here)
     if (op == 0x9C) return p - start;  // PUSHFD (the 66-prefixed PUSHFW never gets here); the stack slot is checked at run time
     if (op == 0xD7) { memory_operand = true; memory_size = 1; return p - start; }  // XLATB reads [EBX + AL], computed at run time
     if ((op >= 0x91 && op <= 0x97) || op == 0x9B) return p - start;  // XCHG eAX, r32 (the 66-prefixed XCHG AX never gets here) and FWAIT
@@ -1123,7 +1130,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
     if (op == 0xC3 || op == 0xC9) return p - start;
     if (op >= 0xD8 && op <= 0xDF) {
         uint8_t m = runtime_u8(b, p); unsigned group = (m >> 3) & 7;
-        bool valid = op == 0xD8 || op == 0xDC || op == 0xDE ||
+        bool valid = op == 0xD8 || op == 0xDA || op == 0xDC || op == 0xDE ||  // DA is FIADD..FIDIVR m32int here, every group; its register forms are not translated
             (op == 0xD9 && (group == 0 || group == 2 || group == 3 || group == 5 || group == 7)) ||
             (op == 0xDB && (group == 0 || group == 3)) ||
             (op == 0xDD && (group == 0 || group == 2 || group == 3 || group == 7)) ||
@@ -1135,7 +1142,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
             memory_write = (op == 0xd9 && (group == 2 || group == 3 || group == 7)) ||
                 (op == 0xdb && group == 3) || (op == 0xdd && (group == 2 || group == 3 || group == 7)) ||
                 (op == 0xdf && (group == 2 || group == 3 || group == 7));
-            memory_size = op == 0xd8 || op == 0xd9 || op == 0xdb ? 4 : op == 0xdc || op == 0xdd || (op == 0xdf && (group == 5 || group == 7)) ? 8 : 2;
+            memory_size = op == 0xd8 || op == 0xd9 || op == 0xda || op == 0xdb ? 4 : op == 0xdc || op == 0xdd || (op == 0xdf && (group == 5 || group == 7)) ? 8 : 2;
         } else {
             unsigned form = m & 0x3f;
             valid = op == 0xD8 || op == 0xDC || op == 0xDE ||
@@ -1160,8 +1167,8 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
     if (op >= 0xB0 && op <= 0xB7) { runtime_u8(b, p); return p - start; }  // MOV r8, imm8, AH..BH included
     if (op == 0x0F) {
         uint8_t op2 = runtime_u8(b, p);
-        if (op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
-            op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5A || op2 == 0x5B || op2 == 0xc6) {
+        if (op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 || op2 == 0x54 ||
+            op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5A || op2 == 0x5B || op2 == 0x5C || op2 == 0xc6) {
             uint8_t m = runtime_u8(b, p);
             if ((m >> 6) != 3) {
                 RuntimeAddress a = runtime_address(b, p, m); memory_operand = true;
@@ -1170,6 +1177,10 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
                 memory_size = op2 == 0x5A ? 8 : 16;  // CVTPS2PD reads the low two floats only
             }
             if (op2 == 0xc6) runtime_u8(b, p);
+            return p - start;
+        }
+        if (op2 == 0x50) {  // MOVMSKPS r32, xmm: a register source only, the interpreter has no memory form
+            if ((runtime_u8(b, p) >> 6) != 3) throw std::runtime_error("unsupported DBT movmskps memory form");
             return p - start;
         }
         if (op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF) {
@@ -1252,10 +1263,10 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
             }
             return p - start;
         }
-        if (op2 == 0xA3) {  // BT r/m32, r32
+        if (op2 == 0xA3 || op2 == 0xAB) {  // BT and BTS r/m32, r32
             uint8_t m = runtime_u8(b, p);
-            // A memory operand is displaced by the bit index, a register known only at run time: never a fixed absolute, so PROT_R is checked at run time.
-            if ((m >> 6) != 3) { runtime_address(b, p, m); memory_operand = true; memory_size = 4; }
+            // A memory operand is displaced by the bit index, a register known only at run time: never a fixed absolute, so PROT_R (and PROT_W for BTS) is checked at run time.
+            if ((m >> 6) != 3) { runtime_address(b, p, m); memory_operand = true; memory_write = op2 == 0xAB; memory_size = 4; }
             return p - start;
         }
         if (op2 >= 0xC8 && op2 <= 0xCF) return p - start;  // BSWAP r32
@@ -1269,7 +1280,7 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         op == 0x13 || op == 0x1B || op == 0x23 || op == 0x2B || op == 0x33 || op == 0x3B ||
         op == 0x84 || op == 0x85 || op == 0x80 || op == 0x81 || op == 0x83 || op == 0xF6 || op == 0xF7 ||
         op == 0x88 || op == 0x8A || op == 0xC7 || op == 0xC6 || op == 0x3A ||
-        op == 0x32 || op == 0x1A || op == 0x86 || op == 0x2A || op == 0x0A || op == 0x02 || op == 0x12 || op == 0x22 ||
+        op == 0x32 || op == 0x1A || op == 0x86 || op == 0x87 || op == 0x2A || op == 0x0A || op == 0x02 || op == 0x12 || op == 0x22 ||
         op == 0xFE || op == 0xFF;
     if (modrm_op) {
         uint8_t m = runtime_u8(b, p); unsigned group = (m >> 3) & 7;
@@ -1278,10 +1289,10 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
         if ((m >> 6) != 3) {
             RuntimeAddress a = runtime_address(b, p, m); memory_operand = op != 0x8d;
             // PUSH m32 is checked at run time even at a fixed address, so the stack store can see translated code.
-            // ADD..XOR r/m8, r8 read and write: never a fixed absolute either, so PROT_R and PROT_W are checked at run time.
-            if (runtime_fixed_absolute(a) && !(op == 0xFF && group == 6) && !(op <= 0x30 && !(op & 7))) { memory_ea = a.displacement; absolute_memory = true; }
+            // ADD..XOR r/m8, r8 and XCHG r/m32, r32 read and write: never a fixed absolute either, so PROT_R and PROT_W are checked at run time.
+            if (runtime_fixed_absolute(a) && !(op == 0xFF && group == 6) && !(op <= 0x30 && !(op & 7)) && op != 0x87) { memory_ea = a.displacement; absolute_memory = true; }
             memory_size = ((op <= 0x3b && !(op & 1)) || op == 0x84 || op == 0x86 || op == 0x88 || op == 0x8A || op == 0x80 || op == 0xf6 || op == 0xfe || op == 0xC6) ? 1 : 4;
-            memory_write = op == 0x86 || op == 0x88 || op == 0x89 || op == 0xC7 || op == 0xC6 ||
+            memory_write = op == 0x86 || op == 0x87 || op == 0x88 || op == 0x89 || op == 0xC7 || op == 0xC6 ||
                 ((op <= 0x3b) && ((op & 7) == 1) && op != 0x39) ||
                 (op <= 0x30 && !(op & 7)) ||  // ADD..XOR r/m8, r8 (CMP r/m8, r8 is 38)
                 ((op == 0x80 || op == 0x81 || op == 0x83) && group != 7) ||
@@ -1335,8 +1346,8 @@ inline uint8_t runtime_xmm_mask(const std::vector<uint8_t>& guest) {
             op2 = guest[p + 1];
             // 66 0F B6, BE and AF are general-register forms: their ModRM names no XMM register. Neither does a conditional branch behind a hint prefix.
             const bool general = (prefix == 0x66 && (op2 == 0xB6 || op2 == 0xBE || op2 == 0xAF)) || (op2 >= 0x80 && op2 <= 0x8F);
-            if (!general && (prefixed || op2 == 0x10 || op2 == 0x11 || op2 == 0x13 || op2 == 0x28 || op2 == 0x29 || op2 == 0x2E || op2 == 0x2F ||
-                             op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5A || op2 == 0x5B || op2 == 0xc6))
+            if (!general && (prefixed || op2 == 0x10 || op2 == 0x11 || op2 == 0x13 || op2 == 0x28 || op2 == 0x29 || op2 == 0x2E || op2 == 0x2F || op2 == 0x50 || op2 == 0x54 ||
+                             op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5A || op2 == 0x5B || op2 == 0x5C || op2 == 0xc6))
                 modrm_at = p + 2;
         }
         uint32_t memory_ea = 0; bool memory_operand = false, absolute_memory = false, memory_write = false; uint8_t memory_size = 0;
@@ -1346,6 +1357,7 @@ inline uint8_t runtime_xmm_mask(const std::vector<uint8_t>& guest) {
             if ((prefix == 0xf3 || prefix == 0xf2) && op2 == 0x2A) mask |= uint8_t(1u << ((modrm >> 3) & 7));  // CVTSI2SS and CVTSI2SD: the r/m operand is a GPR or memory
             else if (prefix == 0xf2 && op2 == 0x2C) { if ((modrm >> 6) == 3) mask |= uint8_t(1u << (modrm & 7)); }  // CVTTSD2SI: reg is the GPR
             else if (prefix == 0x66 && op2 == 0xD7) mask |= uint8_t(1u << (modrm & 7));  // PMOVMSKB: reg is the GPR, r/m the XMM register
+            else if (!prefixed && op2 == 0x50) mask |= uint8_t(1u << (modrm & 7));  // MOVMSKPS: reg is the GPR, r/m the XMM register
             else {
                 mask |= uint8_t(1u << ((modrm >> 3) & 7));
                 if ((modrm >> 6) == 3) mask |= uint8_t(1u << (modrm & 7));
@@ -1561,6 +1573,14 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 const size_t back = runtime_jmp(out); out.patch32(back, int32_t(int64_t(loop) - int64_t(back + 4)));
                 out.patch32(nothing_left, int32_t(out.bytes.size() - (nothing_left + 4)));
             }
+        } else if (!prefix && (op == 0xAC || op == 0xAD)) {
+            // LODSB and LODSD, once: AL or EAX = [ESI], then ESI moves by one or four, down when DF is set, wrapping at 2^32. PROT_R is checked on
+            // [ESI] before AL, EAX or ESI change, so a failed check, or an element across a page end (the top of the address space included),
+            // leaves them as they were for the interpreter. LODSB writes AL alone, so the upper 24 bits of EAX stay. EFLAGS is untouched; DF is read.
+            const uint8_t size = (op & 1) ? uint8_t(4) : uint8_t(1), esi = runtime_reg(6);
+            runtime_emit_register_address(out, esi); check_memory(true, false, size); mark_memory(false, size);
+            out.rex(0, 0, 11); out.b(size == 4 ? 0x8B : 0x8A); out.modrm(0, 0, 3);  // mov eax, [r11] or mov al, [r11]
+            runtime_emit_direction(out); runtime_emit_advance(out, esi, size);
         } else if (prefix == 0x66 && ((op >= 0x40 && op <= 0x4F) || op == 0xFF)) {
             // INC and DEC r16 (66 40..4F) and r/m16 (66 FF /0, /1) on the host's 16-bit forms: the upper half of a register stays and the flags are the
             // interpreter's (CF kept, the rest from the result). A memory operand is read and written, so PROT_R and PROT_W are both checked before
@@ -1577,7 +1597,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         } else if (((!prefix || (prefix == 0x66 && op == 0xC1)) && (op == 0xC0 || op == 0xC1 || op == 0xD0 || op == 0xD2)) ||
                    (p < guest.size() && runtime_wide_shift(prefix, op, guest[p]))) {
             // Shifts and rotates of r/m8 (C0 imm8, D0 by one, D2 by CL), r/m16 (66 C1, and SHL, SHR and SAR by one or CL in 66 D1 and 66 D3)
-            // and r/m32 (C1, and SHL, SHR and SAR by CL in D3) with the interpreter's flags.
+            // and r/m32 (C1, and SHL, SHR, SAR and ROL by CL in D3) with the interpreter's flags.
             // The host instruction runs between a pushfq and runtime_emit_flags_merge, so AF and, outside a count of one, OF stay
             // as they were. A memory operand is read and written, so PROT_R and PROT_W are both checked before anything moves,
             // and a store into code leaves the block. runtime_instruction has already sent to the interpreter the groups and
@@ -1754,6 +1774,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             else { out.modrm(2, 11, 4); out.b(0x24); out.d(state_slot); }
             for (unsigned i = 0; i != 8; ++i) runtime_store_reg_mem(out, 11, i * 4, runtime_reg(i));
             out.b(0x9C); out.b(0x58); out.b(0x25); out.d(0x00000CD7); runtime_store_reg_mem(out, 11, 36, 0);
+            out.b(0xFC);  // cld: C++ runtime_x87 expects DF clear; guest flags reload right after call RAX
             out.rex(11, 0, 7, true); out.b(0x89); out.modrm(3, 11, 7);
             uint64_t encoded = 0; for (size_t i = 0; i != len; ++i) encoded |= uint64_t(guest[begin + i]) << (i * 8);
             runtime_mov_imm64(out, 0, reinterpret_cast<uintptr_t>(&runtime_x87));
@@ -1876,8 +1897,8 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         }
         else if (op == 0x0F) {
             uint8_t op2 = runtime_u8(guest, p), m = runtime_u8(guest, p);
-            if (op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 ||
-                op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5A || op2 == 0x5B || op2 == 0xc6) {
+            if (op2 == 0x10 || op2 == 0x11 || op2 == 0x28 || op2 == 0x29 || op2 == 0x54 ||
+                op2 == 0x57 || op2 == 0x58 || op2 == 0x59 || op2 == 0x5A || op2 == 0x5B || op2 == 0x5C || op2 == 0xc6) {
                 RuntimeAddress a; bool memory = (m >> 6) != 3;
                 const bool memory_write = op2 == 0x11 || op2 == 0x29;
                 const uint8_t size = op2 == 0x5A ? 8 : 16;  // CVTPS2PD reads two floats and takes any alignment; CVTDQ2PS needs 16
@@ -1892,6 +1913,11 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                     if (runtime_fixed_absolute(a)) touch_static(a, 16);
                     exit_dynamic_store(!runtime_fixed_absolute(a), true);
                 }
+            } else if (op2 == 0x50) {
+                // MOVMSKPS r32, xmm (a register source only, which runtime_instruction enforces): the sign bits of the four lanes in bits 0..3 of the general
+                // register named by the ModRM reg field, the rest zero, and no flag moves. The r/m field is the only XMM operand (runtime_xmm_mask).
+                const uint8_t gpr = runtime_reg((m >> 3) & 7);
+                out.rex(gpr, 0, 0); out.b(0x0F); out.b(0x50); out.modrm(3, gpr, uint8_t(m & 7));
             } else if (op2 == 0xAF) {
                 // IMUL r32, r/m32. Host IMUL sets CF/OF like the interpreter but leaves SF/ZF/PF/AF undefined:
                 // keep its CF/OF, take SF/ZF/PF from the result (TEST), and clear AF as imul2 does.
@@ -1966,13 +1992,15 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 out.rex(dst, 0, src); out.b(0x0F); out.b(op2); out.modrm(memory ? 0 : 3, dst, memory ? 3 : src);  // bsf or bsr dst, src
                 out.rex(dst, 0, 13); out.b(0x0F); out.b(0x44); out.modrm(3, dst, 13);                     // cmovz dst, r13d
                 runtime_emit_flags_merge(out, runtime_ZF);
-            } else if (op2 == 0xA3) {
-                // BT r/m32, r32: CF alone changes. A register operand takes the bit index modulo 32. A memory operand is first moved by the
+            } else if (op2 == 0xA3 || op2 == 0xAB) {
+                // BT and BTS r/m32, r32: CF alone changes. A register operand takes the bit index modulo 32. A memory operand is first moved by the
                 // signed index in whole dwords (floor(index / 32) * 4 bytes, as bt() in x86_cpu.h computes it, wrapping at 2^32), and the
                 // dword at that address is read (PROT_R checked there) and tested by the register form, because the host's own memory form
-                // would move the address by the index a second time.
+                // would move the address by the index a second time. BTS also checks PROT_W before anything changes, sets the bit in a copy of
+                // the dword (R14: the flag merge needs R13), stores it back and leaves the block when it lands on a PROT_X page.
+                const bool set = op2 == 0xAB;
                 bool memory = (m >> 6) != 3; RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
-                const uint8_t index = runtime_reg((m >> 3) & 7);
+                const uint8_t index = runtime_reg((m >> 3) & 7), value = set ? uint8_t(14) : uint8_t(13);
                 if (memory) {
                     runtime_emit_ea(out, a, false);                                                       // r11 = the guest address
                     out.b(0x9C); out.rex(13, 0, index); out.b(0x8B); out.modrm(3, 13, index);            // pushfq; mov r13d, index
@@ -1980,13 +2008,17 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                     out.rex(11, 13, 11); out.b(0x8D); out.modrm(0, 11, 4); out.b(0xAB);                   // lea r11d, [r11 + r13*4]
                     out.b(0x9D);                                                                          // popfq
                     out.rex(11, 11, 12, true); out.b(0x8D); out.modrm(0, 11, 4); out.b(0x1C);             // r11 = r12 + r11
-                    check_memory(true, false, 4); mark_memory(false, 4);
-                    out.rex(13, 0, 11); out.b(0x8B); out.modrm(0, 13, 3);                                 // mov r13d, [r11]
+                    check_memory(true, false, 4); if (set) check_memory(true, true, 4); mark_memory(set, 4);
+                    out.rex(value, 0, 11); out.b(0x8B); out.modrm(0, value, 3);                           // mov r13d (r14d for BTS), [r11]
                 }
-                const uint8_t target = memory ? uint8_t(13) : runtime_reg(m & 7);
+                const uint8_t target = memory ? value : runtime_reg(m & 7);
                 out.b(0x9C);
-                out.rex(index, 0, target); out.b(0x0F); out.b(0xA3); out.modrm(3, index, target);        // bt target, index
+                out.rex(index, 0, target); out.b(0x0F); out.b(op2); out.modrm(3, index, target);          // bt or bts target, index
                 runtime_emit_flags_merge(out, runtime_CF);
+                if (memory && set) {
+                    out.rex(value, 0, 11); out.b(0x89); out.modrm(0, value, 3);                           // mov [r11], r14d: no flag moves
+                    runtime_emit_page_protection(out, prot); exit_dynamic_store(true, true);              // the merge reused R13, the page the store tail needs
+                }
             } else {
                 RuntimeAddress a; bool memory = (m >> 6) != 3;
                 uint8_t dst = runtime_reg((m >> 3) & 7), src = memory ? 11 : runtime_reg(m & 7);
@@ -2032,6 +2064,12 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             const uint8_t reg = runtime_reg(op & 7); out.rex(0, 0, reg); out.b(uint8_t(0x90 + (reg & 7)));
         } else if (op == 0x98 || op == 0x99) {
             out.b(op);  // CWDE (sign-extends AX into EAX) and CDQ (EAX into EDX) leave the flags alone, as the interpreter does
+        } else if (op == 0xFC || op == 0x9E || op == 0x9F) {
+            // CLD clears DF and nothing else. SAHF takes SF, ZF, AF, PF and CF from AH and keeps every other flag, which is the interpreter's (EFLAGS & ~0xD5) | (AH & 0xD5) | 2
+            // on the host's own flags. LAHF puts SF, ZF, AF, PF and CF in AH, as the interpreter's (EFLAGS & 0xD5) does, but the host also sets AH bit 1 (the reserved
+            // bit that always reads as one), which the interpreter leaves clear: it is cleared again behind a pushfq and popfq, as AND changes flags.
+            out.b(op);
+            if (op == 0x9F) { out.b(0x9C); out.b(0x80); out.b(0xE4); out.b(0xFD); out.b(0x9D); }  // pushfq; and ah, 0xFD; popfq
         } else if (op == 0xD7) {
             // XLATB: AL = [EBX + AL], with the upper 24 bits of EAX kept. The address wraps at 2^32 (a 32-bit LEA) and is always
             // checked for PROT_R at run time. Guest EBX is host RSI and guest AL host AL; MOVZX and LEA move no flag.
@@ -2119,6 +2157,18 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 else if (((m >> 3) & 7) >= 4) runtime_emit_page_protection(out, prot);  // staging a high byte reused R13, the page the store tail needs
                 exit_dynamic_store(!runtime_fixed_absolute(a), true);
             }
+        } else if (op == 0x87) {
+            // XCHG r/m32, r32 leaves every flag alone. A memory operand is read and written, so PROT_R and PROT_W are both checked before either
+            // operand changes, even at a fixed address, and a store into a PROT_X page moves its generation and leaves the block.
+            uint8_t m = runtime_u8(guest, p); bool memory = (m >> 6) != 3;
+            RuntimeAddress a; if (memory) a = runtime_address(guest, p, m);
+            const uint8_t reg = runtime_reg((m >> 3) & 7), rm = memory ? uint8_t(11) : runtime_reg(m & 7);
+            if (memory) {
+                runtime_emit_ea(out, a);
+                check_memory(true, false, 4); check_memory(true, true, 4); mark_memory(true, 4);
+            }
+            out.rex(reg, 0, rm); out.b(0x87); out.modrm(memory ? 0 : 3, reg, rm);
+            if (memory) exit_dynamic_store(true, true);
         } else if (op <= 0x30 && !(op & 7)) {
             // ADD/OR/ADC/SBB/AND/SUB/XOR r/m8, r8: a read-modify-write of the destination, so a memory operand is checked for
             // PROT_R and PROT_W at run time, even at a fixed address (nothing has moved if either fails). AH..BH are staged by

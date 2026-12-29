@@ -518,7 +518,8 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
                     const DllSource& source, std::map<std::string, Dll>& loaded, unsigned depth = 0,
                     std::vector<std::string>* order = nullptr,
                     const std::function<uint32_t(const std::string&, const std::string&)>& os_resolve = nullptr,
-                    const std::string& module_name = {}, const DllLoadObserver& observe = nullptr) {
+                    const std::string& module_name = {}, const DllLoadObserver& observe = nullptr,
+                    const std::function<std::vector<uint8_t>(const std::string&)>& external_source = {}) {
     if (depth > 16) throw std::runtime_error("DLL dependencies nested too deep");
     // A failed load leaves nothing behind (Windows unloads what a failed
     // LoadLibrary mapped). The top-level call remembers the modules and the
@@ -612,32 +613,48 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
         if (aliased && !crt_donor) continue;  // the registry serves every CRT import of this image
         // An app-local importer under a subdirectory ("bin/a.dll") finds its
         // dependency beside itself first, as the Windows loader searches the
-        // importing DLL's directory, then falls back to the bare name.
+        // importing DLL's directory, then falls back to the bare name. A
+        // drive-qualified importer reads its companion through external_source,
+        // which keeps the allowed-folder policy of the host.
         auto known = loaded.end();
         const size_t slash = module_name.rfind('/');
-        if (!aliased && module_name.find(':') == std::string::npos && slash != std::string::npos) {
+        if (!aliased && slash != std::string::npos) {
             const std::string nested = module_name.substr(0, slash + 1) + module;
+            const bool drive = module_name.find(':') != std::string::npos;
             known = loaded.find(nested);
             if (known != loaded.end()) known->second.refs++;
             else {
-                std::vector<uint8_t> nbytes = source ? source(nested) : std::vector<uint8_t>{};
+                const auto& reader = drive ? external_source : source;
+                std::vector<uint8_t> nbytes = reader ? reader(nested) : std::vector<uint8_t>{};
                 if (!nbytes.empty()) {
-                    Dll dep = load_dll(mem, table, reg, nbytes, source, loaded, depth + 1, order, os_resolve, nested, observe);
+                    Dll dep = load_dll(mem, table, reg, nbytes, source, loaded, depth + 1, order, os_resolve, nested, observe, external_source);
                     known = loaded.find(nested);  // load_dll reserved the slot (cycles reuse it)
                     known->second.host_name = nested;
                     if (order) order->push_back(nested);
                 }
             }
         }
-        const bool nested_hit = known != loaded.end();  // nested branch resolved (and counted) the module
+        bool nested_hit = known != loaded.end();  // nested branch resolved (and counted) the module
         if (!nested_hit) known = loaded.find(module);
         if (known == loaded.end()) {
             std::vector<uint8_t> bytes = source ? source(module) : std::vector<uint8_t>{};
-            if (bytes.empty()) continue;  // stays unresolved; the stub faults by name
-            Dll dep = load_dll(mem, table, reg, bytes, source, loaded, depth + 1, order, os_resolve, module, observe);
-            known = loaded.find(module);  // load_dll reserved the slot (cycles reuse it)
-            known->second.host_name = module;
-            if (order) order->push_back(module);  // load order: DllMain runs in reverse at detach
+            if (bytes.empty() && module.find('/') == std::string::npos) {
+                // Nothing at the app root: a bare name answers to the earliest loaded nested module of that file
+                // name, as Guest::nested_with_basename does. The app root always wins over such a module.
+                const std::string tail = "/" + module;
+                for (auto it = loaded.begin(); it != loaded.end(); ++it) {
+                    if (it->first.size() <= tail.size() || it->first.compare(it->first.size() - tail.size(), tail.size(), tail) != 0) continue;
+                    if (known == loaded.end() || it->second.map_index < known->second.map_index) known = it;
+                }
+                if (known != loaded.end()) { known->second.refs++; nested_hit = true; }
+            }
+            if (known == loaded.end()) {
+                if (bytes.empty()) continue;  // stays unresolved; the stub faults by name
+                Dll dep = load_dll(mem, table, reg, bytes, source, loaded, depth + 1, order, os_resolve, module, observe, external_source);
+                known = loaded.find(module);  // load_dll reserved the slot (cycles reuse it)
+                known->second.host_name = module;
+                if (order) order->push_back(module);  // load order: DllMain runs in reverse at detach
+            }
         } else if (!nested_hit) known->second.refs++;
         // Rebind this dependency's IAT: ordinal or name -> export guest address.
         // load_pe32 already applied section protections, so the IAT pages are
