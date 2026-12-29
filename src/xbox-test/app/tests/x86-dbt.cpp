@@ -6367,6 +6367,7 @@ static void low_fault_dumps_recent_code_bytes() {
     std::copy(first, first + sizeof first, code.begin());
     std::copy(second, second + sizeof second, code.begin() + 0x10);
     m.load(code); m.cpu.recent_count = m.cpu.recent_next = 0;
+    m.cpu.reg[ESP] = DATA + 0x800;  // mapped and zero, so the stack dump has dwords
     FaultKind kind = FaultKind::Breakpoint; std::string text;
     try { m.cpu.run(CODE + 0x40); }
     catch (const Fault& f) { kind = f.kind; text = m.cpu.fault_text(f); }
@@ -6376,6 +6377,11 @@ static void low_fault_dumps_recent_code_bytes() {
     const size_t at_newest = text.find(newest), at_oldest = text.find(oldest);
     if (kind != FaultKind::ExecuteViolation || at_newest == std::string::npos || at_oldest == std::string::npos || at_newest > at_oldest)
         throw std::runtime_error("a low-address execute fault did not dump the newest-first code bytes: '" + text + "'");
+    // Sixteen bytes before the newest PC are dumped, then the walk stops at the unmapped page below CODE.
+    if (text.find("; pre@0x00010000: b8 00 00 00 00 e9 06 00 00 00 cc cc cc cc cc cc") == std::string::npos)
+        throw std::runtime_error("a low-address execute fault did not dump the bytes before the newest PC: '" + text + "'");
+    if (text.find("; stack: 0x00000000") == std::string::npos)
+        throw std::runtime_error("a low-address execute fault did not dump the stack dwords: '" + text + "'");
     std::printf("X86-DBT PASS: a low-address execute fault dumps the bytes of the last two translated PCs, newest first\n");
 }
 
@@ -6390,10 +6396,10 @@ static void low_fault_code_dump_skips_thunks_and_stops_at_unmapped() {
     cpu.recent_eip[0] = edge; cpu.recent_eip[1] = CODE + 0x10; cpu.recent_eip[2] = thunk; cpu.recent_eip[3] = CODE + 0x10;
     cpu.recent_next = 4; cpu.recent_count = 4;
     const std::string text = cpu.fault_text(Fault(FaultKind::ExecuteViolation, 0, 0, "execute violation"));
-    std::string suffix = "; code@0x00010010: ";
-    for (int i = 0; i < 16; ++i) suffix += i ? " cc" : "cc";
-    suffix += "; code@0x00010ffc: 00 00 00 00";
-    if (text.size() < suffix.size() || text.compare(text.size() - suffix.size(), suffix.size(), suffix) != 0)
+    std::string dumps = "; code@0x00010010: ";
+    for (int i = 0; i < 16; ++i) dumps += i ? " cc" : "cc";
+    dumps += "; code@0x00010ffc: 00 00 00 00";
+    if (text.find(dumps) == std::string::npos)
         throw std::runtime_error("the low-address code dump skipped a thunk, repeated a PC or read past the mapping: '" + text + "'");
     if (cpu.fault_text(Fault(FaultKind::AccessViolation, 0, 0, "access violation")).find("; code@") != std::string::npos)
         throw std::runtime_error("a non-execute fault carried a code dump");

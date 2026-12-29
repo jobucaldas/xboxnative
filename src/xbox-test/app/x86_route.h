@@ -87,8 +87,19 @@ inline Report report(const x86::PlayResult& r, const std::string& exe) {
         why=at==std::string::npos?"called unresolved import "+(first_unresolved(r).empty()?r.fault:r.fault)
                                  :"called "+r.fault.substr(at);
     } else why=r.fault.empty()?"the 32-bit guest did not exit":r.fault;
-    snprintf(line,sizeof line,"PRUN EVENT x86 route: %s fault kind=%s eip=0x%08x: %s",exe.c_str(),r.fault_kind.c_str(),r.fault_eip,why.c_str());
-    rep.lines.push_back(line);
+    // The diagnostic sections the interpreter appends start with "; ". The fault line keeps the text before the first one, and
+    // each section gets its own log line in the order it appears. rep.result keeps the whole text.
+    std::vector<size_t> starts;
+    for(const char* marker : {"; code@", "; pre@", "; stack: "})
+        for(size_t at=why.find(marker); at!=std::string::npos; at=why.find(marker,at+1)) starts.push_back(at);
+    std::sort(starts.begin(),starts.end());
+    char head[96];
+    snprintf(head,sizeof head," fault kind=%s eip=0x%08x: ",r.fault_kind.c_str(),r.fault_eip);
+    rep.lines.push_back("PRUN EVENT x86 route: "+exe+head+why.substr(0,starts.empty()?why.size():starts.front()));
+    for(size_t i=0;i<starts.size();++i) {
+        const size_t end=i+1<starts.size()?starts[i+1]:why.size();
+        rep.lines.push_back("PRUN EVENT x86 route: "+why.substr(starts[i]+2,end-starts[i]-2));
+    }
     rep.result="32-bit guest "+exe+": "+why;
     return rep;
 }

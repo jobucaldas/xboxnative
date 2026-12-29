@@ -298,8 +298,9 @@ struct Cpu {
         }
         return s;
     }
-    // Up to 16 readable bytes at each of the last two distinct non-thunk PCs, newest first. Only readable bytes are
-    // read, so it never throws, maps memory or crosses 4 GiB.
+    // Up to 16 readable bytes at each of the last two distinct non-thunk PCs, newest first, then up to 64 readable bytes
+    // before the newest one and up to 8 readable stack dwords. Only readable bytes are read, so it never throws, maps
+    // memory or crosses 4 GiB.
     std::string code_dump_context() const {
         std::string s;
         unsigned picked = 0;
@@ -318,6 +319,26 @@ struct Cpu {
             s += "; code@" + label + ": " + bytes;
             seen[picked++] = at;
         }
+        if (picked) {
+            uint32_t lo = seen[0];
+            for (unsigned k = 0; k < 64 && lo > 0 && mem.range_accessible(lo - 1u, 1u, PROT_R); ++k) --lo;
+            if (lo < seen[0]) {
+                std::string bytes;
+                for (uint32_t a = lo; a < seen[0]; ++a) { char b[8]; snprintf(b, sizeof b, "%s%02x", a != lo ? " " : "", unsigned(mem.r8(a))); bytes += b; }
+                std::string label = label_eip(lo);
+                if (label.empty()) { char h[16]; snprintf(h, sizeof h, "0x%08x", lo); label = h; }
+                s += "; pre@" + label + ": " + bytes;
+            }
+        }
+        std::string stack;
+        uint64_t sp = reg[ESP];
+        for (unsigned n = 0; n < 8 && sp + 4 <= Memory::ADDRESS_SPACE_SIZE && mem.range_accessible(uint32_t(sp), 4, PROT_R); ++n, sp += 4) {
+            const uint32_t value = mem.r32(uint32_t(sp));
+            std::string label = label_eip(value);
+            if (label.empty()) { char h[16]; snprintf(h, sizeof h, "0x%08x", value); label = h; }
+            stack += (n ? " " : "") + label;
+        }
+        if (!stack.empty()) s += "; stack: " + stack;
         return s;
     }
     std::string fault_text(const Fault& fault) const {

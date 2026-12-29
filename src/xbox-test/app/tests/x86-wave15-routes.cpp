@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for x86_wave15_routes.h. Guest::register_all() binds all 134 names with their slot counts and calling
+// Offline contract test for x86_wave15_routes.h. Guest::register_all() binds all 142 names with their slot counts and calling
 // convention, and calling register_wave15_routes() again adds nothing. Each route runs with a sentinel just past its
 // arguments and is checked against its result, its last error, the stack pointer and the guest memory it writes. Window, DC and menu
 // state is the Guest's own, so no host window, device context, file or registry key is touched.
@@ -69,12 +69,15 @@ static const Expected expected[] = {
     {"usp10.dll", "ScriptItemize", 7}, {"usp10.dll", "ScriptLayout", 4}, {"usp10.dll", "ScriptPlace", 9},
     {"usp10.dll", "ScriptShape", 10}, {"usp10.dll", "ScriptStringAnalyse", 13}, {"usp10.dll", "ScriptStringFree", 1},
     {"usp10.dll", "ScriptStringOut", 8}, {"usp10.dll", "ScriptXtoCP", 9},
+    {"usp10.dll", "ScriptApplyDigitSubstitution", 3}, {"usp10.dll", "ScriptBreak", 4}, {"usp10.dll", "ScriptGetProperties", 2},
+    {"usp10.dll", "ScriptJustify", 6}, {"usp10.dll", "ScriptRecordDigitSubstitution", 2}, {"usp10.dll", "ScriptStringCPtoX", 4},
+    {"usp10.dll", "ScriptString_pSize", 1}, {"usp10.dll", "ScriptTextOut", 14},
     {"winmm.dll", "midiInGetDevCapsW", 3}, {"winmm.dll", "midiOutGetDevCapsW", 3},
     {"winspool.drv", "EnumPrintersW", 7}, {"winspool.drv", "GetPrinterDriverW", 6},
     {"ws2_32.dll", "WSADuplicateSocketW", 3}, {"ws2_32.dll", "WSALookupServiceBeginW", 3}, {"ws2_32.dll", "WSALookupServiceEnd", 1},
     {"ws2_32.dll", "WSALookupServiceNextW", 4}, {"ws2_32.dll", "WSCEnumProtocols", 4},
 };
-static_assert(sizeof expected / sizeof expected[0] == 134, "134 route names: the export set");
+static_assert(sizeof expected / sizeof expected[0] == 142, "142 route names: the export set");
 
 // Guest addresses. The stack sits at kStack. 0x1000 to 0x31000 is mapped read, write and execute.
 constexpr uint32_t kStack = 0x2f000u;
@@ -86,7 +89,7 @@ constexpr uint32_t kHdcKnown = 0x1234u, kHdcOther = 0x1235u, kHdcMissing = 0x999
 constexpr uint32_t kWindowKnown = 0x2222u, kWindowMissing = 0x9999u, kMenuKnown = 0x12340000u;
 constexpr uint32_t kErrInvalidHandle = 6u, kErrNoMoreFiles = 18u, kErrInvalidParameter = 87u, kErrNotEnoughMemory = 8u;
 constexpr uint32_t kErrCallNotImplemented = 120u, kErrInvalidWindow = 1400u, kErrInvalidMenu = 1401u, kWsaOpNotSupported = 10045u;
-constexpr uint32_t kHrNotImplemented = 0x80004001u, kSecUnsupported = 0x80090302u;
+constexpr uint32_t kHrNotImplemented = 0x80004001u, kHrInvalidArg = 0x80070057u, kSecUnsupported = 0x80090302u;
 constexpr uint32_t kMinusOne = 0xFFFFFFFFu;
 
 // One guest: memory, a registry and a CPU whose stack and TEB are set up as the other offline tests do.
@@ -110,7 +113,8 @@ struct Outcome { uint32_t ret; uint32_t err; };
 
 // Calls dll!name with the dwords `args`, which must be the route's slot count. The dword just past the arguments must survive, and
 // the stack pointer must be where it was.
-static Outcome invoke(Rig& r, const char* dll, const char* name, const std::vector<uint32_t>& args) {
+// `last_error` is the Win32 last error the call starts with, so a route that leaves it alone keeps that value.
+static Outcome invoke(Rig& r, const char* dll, const char* name, const std::vector<uint32_t>& args, uint32_t last_error = 0u) {
     auto it = r.reg.map.find({std::string(dll), Registry::key_sym(name)});
     CHECK(it != r.reg.map.end());
     if (it == r.reg.map.end()) return Outcome{0u, 0u};
@@ -118,7 +122,7 @@ static Outcome invoke(Rig& r, const char* dll, const char* name, const std::vect
     const uint32_t esp = r.cpu.reg[ESP];
     for (uint32_t i = 0; i < args.size(); ++i) r.mem.w32(esp + 4u + 4u * i, args[i]);
     r.mem.w32(esp + 4u + 4u * static_cast<uint32_t>(args.size()), kSentinel);
-    r.mem.w32(r.cpu.fs_base + 0x34u, 0u);
+    r.mem.w32(r.cpu.fs_base + 0x34u, last_error);
     const uint32_t ret = it->second.fn(r.cpu);
     CHECK(r.mem.r32(esp + 4u + 4u * static_cast<uint32_t>(args.size())) == kSentinel);
     CHECK(r.cpu.reg[ESP] == esp);
@@ -247,7 +251,7 @@ static uint32_t make_sid(Rig& r, uint8_t revision, uint8_t count, uint32_t first
 }
 
 int main() {
-    // ---- register_all already binds all 134 names, and a second register_wave15_routes call adds nothing ----
+    // ---- register_all already binds all 142 names, and a second register_wave15_routes call adds nothing ----
     {
         Rig r;
         r.guest.register_all();
@@ -257,22 +261,22 @@ int main() {
         CHECK(r.reg.map.size() == before);
     }
 
-    // ---- a blank registry gets all 134 names, and a second call adds nothing ----
+    // ---- a blank registry gets all 142 names, and a second call adds nothing ----
     {
         Rig r;
         register_wave15_routes(r.guest);
-        CHECK(r.reg.map.size() == 134u);
+        CHECK(r.reg.map.size() == 142u);
         check_table(r.reg, "blank");
         register_wave15_routes(r.guest);
-        CHECK(r.reg.map.size() == 134u);
+        CHECK(r.reg.map.size() == 142u);
     }
 
-    // ---- a route bound before the call is kept, and the other 133 are added ----
+    // ---- a route bound before the call is kept, and the other 141 are added ----
     {
         Rig r;
         r.reg.add("user32.dll", "SubtractRect", Conv::Stdcall, 3u, [](Cpu&) -> uint32_t { return 77u; });
         register_wave15_routes(r.guest);
-        CHECK(r.reg.map.size() == 134u);
+        CHECK(r.reg.map.size() == 142u);
         check_table(r.reg, "pre-bound");
         CHECK(invoke(r, "user32.dll", "SubtractRect", zeros(3)).ret == 77u);
     }
@@ -294,7 +298,6 @@ int main() {
             {"urlmon.dll", "CoInternetCreateSecurityManager", zeros(3), kHrNotImplemented, 0u},
             {"secur32.dll", "CompleteAuthToken", zeros(2), kSecUnsupported, 0u},
             {"usp10.dll", "ScriptFreeCache", zeros(1), kHrNotImplemented, 0u},
-            {"usp10.dll", "ScriptGetFontProperties", zeros(3), kHrNotImplemented, 0u},
             {"usp10.dll", "ScriptItemize", zeros(7), kHrNotImplemented, 0u},
             {"usp10.dll", "ScriptLayout", zeros(4), kHrNotImplemented, 0u},
             {"usp10.dll", "ScriptPlace", zeros(9), kHrNotImplemented, 0u},
@@ -844,6 +847,84 @@ int main() {
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
         o = invoke(r, "gdi32.dll", "ModifyWorldTransform", {kHdcKnown, kWrap, 2u});
         CHECK(o.ret == 0u && o.err == kErrInvalidParameter);
+    }
+
+    // ---- usp10: the eight new routes. None sets the last error, so a seeded value survives. Writable outputs are zeroed,
+    // NULL and unmapped outputs are left alone, and the stack is cleaned up by invoke ----
+    {
+        Rig r;
+        register_wave15_routes(r.guest);
+        constexpr uint32_t kSeeded = 0x5Au;
+        const std::vector<Case> cases = {
+            {"usp10.dll", "ScriptApplyDigitSubstitution", zeros(3), kHrNotImplemented, 0u},
+            {"usp10.dll", "ScriptBreak", zeros(4), kHrNotImplemented, 0u},
+            {"usp10.dll", "ScriptGetProperties", zeros(2), kHrNotImplemented, 0u},
+            {"usp10.dll", "ScriptJustify", zeros(6), kHrNotImplemented, 0u},
+            {"usp10.dll", "ScriptRecordDigitSubstitution", zeros(2), kHrNotImplemented, 0u},
+            {"usp10.dll", "ScriptStringCPtoX", zeros(4), kHrNotImplemented, 0u},
+            {"usp10.dll", "ScriptString_pSize", zeros(1), 0u, 0u},
+            {"usp10.dll", "ScriptTextOut", zeros(14), kHrNotImplemented, 0u},
+        };
+        run_cases(r, cases);
+        for (const Case& k : cases) {
+            const Outcome o = invoke(r, k.dll, k.name, k.args, kSeeded);
+            ++checks;
+            if (o.ret != k.ret || o.err != kSeeded) {
+                ++failures;
+                std::printf("FAIL %s!%s: ret %u err %u, want ret %u err %u\n", k.dll, k.name, o.ret, o.err, k.ret, kSeeded);
+            }
+        }
+        run_out_cases(r, {
+            {"usp10.dll", "ScriptRecordDigitSubstitution", 2, 1, 8, kHrNotImplemented, 0u},
+            {"usp10.dll", "ScriptStringCPtoX", 4, 3, 4, kHrNotImplemented, 0u},
+        });
+        const uint32_t pp = buf(r, 4u), num = buf(r, 4u);
+        fill(r, pp, 4u, 0xAAu);
+        fill(r, num, 4u, 0xAAu);
+        CHECK(invoke(r, "usp10.dll", "ScriptGetProperties", {pp, num}).ret == kHrNotImplemented);
+        CHECK(r.mem.r32(pp) == 0u && r.mem.r32(num) == 0u);
+        CHECK(invoke(r, "usp10.dll", "ScriptGetProperties", {0u, kUnmapped}).ret == kHrNotImplemented);
+        CHECK(invoke(r, "usp10.dll", "ScriptGetProperties", {kUnmapped, 0u}).ret == kHrNotImplemented);
+        map_read_only(r);
+        CHECK(invoke(r, "usp10.dll", "ScriptGetProperties", {kReadOnly, kWrap}).ret == kHrNotImplemented);
+        CHECK(r.mem.r32(kReadOnly) == 0xAAAAAAAAu);
+    }
+
+    // ---- ScriptGetFontProperties: E_INVALIDARG for a NULL argument, a bad cBytes or a structure that is not writable in full;
+    // S_OK with exactly the 16-byte structure otherwise, and the last error is kept ----
+    {
+        Rig r;
+        register_wave15_routes(r.guest);
+        constexpr uint32_t kSeeded = 0x5Au;
+        const uint32_t sfp = buf(r, 24u), psc = buf(r, 4u);
+        r.mem.w32(sfp, 16u);
+        run_cases(r, {
+            {"usp10.dll", "ScriptGetFontProperties", {0u, psc, sfp}, kHrInvalidArg, 0u},
+            {"usp10.dll", "ScriptGetFontProperties", {kHdcKnown, 0u, sfp}, kHrInvalidArg, 0u},
+            {"usp10.dll", "ScriptGetFontProperties", {kHdcKnown, psc, 0u}, kHrInvalidArg, 0u},
+            {"usp10.dll", "ScriptGetFontProperties", {kHdcKnown, psc, kUnmapped}, kHrInvalidArg, 0u},
+            {"usp10.dll", "ScriptGetFontProperties", {kHdcKnown, psc, kWrap}, kHrInvalidArg, 0u},
+        });
+        for (const uint32_t bad : {0u, 12u, 20u}) {
+            fill(r, sfp, 24u, 0xAAu);
+            r.mem.w32(sfp, bad);
+            const Outcome o = invoke(r, "usp10.dll", "ScriptGetFontProperties", {kHdcKnown, psc, sfp});
+            CHECK(o.ret == kHrInvalidArg && o.err == 0u && r.mem.r32(sfp) == bad && r.mem.r32(sfp + 4u) == 0xAAAAAAAAu);
+        }
+        // a read-only structure is refused, and its cBytes is left as it was
+        r.mem.map(kReadOnly, 0x1000u, PROT_R | PROT_W);
+        r.mem.w32(kReadOnly, 16u);
+        r.mem.protect(kReadOnly, 0x1000u, PROT_R);
+        CHECK(invoke(r, "usp10.dll", "ScriptGetFontProperties", {kHdcKnown, psc, kReadOnly}).ret == kHrInvalidArg);
+        CHECK(r.mem.r32(kReadOnly) == 16u);
+        // the valid call writes exactly the 16-byte structure, keeps the bytes after it and the last error
+        fill(r, sfp, 24u, 0xAAu);
+        r.mem.w32(sfp, 16u);
+        const Outcome ok = invoke(r, "usp10.dll", "ScriptGetFontProperties", {kHdcKnown, psc, sfp}, kSeeded);
+        CHECK(ok.ret == 0u && ok.err == kSeeded);
+        const uint32_t want[24] = {16, 0, 0, 0, 0x20, 0, 0x3f, 0, 0x3f, 0, 0xff, 0xff, 0, 0, 0, 0,
+                                   0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA};
+        for (uint32_t i = 0; i < 24u; ++i) CHECK(r.mem.r8(sfp + i) == want[i]);
     }
 
     std::printf("x86-wave15-routes: %d checks, %d failures\n", checks, failures);
