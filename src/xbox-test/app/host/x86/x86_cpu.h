@@ -298,8 +298,32 @@ struct Cpu {
         }
         return s;
     }
+    // Up to 16 readable bytes at each of the last two distinct non-thunk PCs, newest first. Only readable bytes are
+    // read, so it never throws, maps memory or crosses 4 GiB.
+    std::string code_dump_context() const {
+        std::string s;
+        unsigned picked = 0;
+        uint32_t seen[2] = {};
+        for (unsigned i = recent_count; i-- > 0 && picked < 2;) {
+            const uint32_t at = recent_eip[(recent_next + recent_eip.size() - recent_count + i) % recent_eip.size()];
+            if (at >= thunks.base && at < thunks.base + thunks.span()) continue;
+            if (at < 0x10000u || !mem.mapped(at) || (picked && seen[0] == at)) continue;
+            std::string bytes;
+            for (uint64_t a = at, n = 0; n < 16 && a < Memory::ADDRESS_SPACE_SIZE && mem.range_accessible(uint32_t(a), 1, PROT_R); ++a, ++n) {
+                char b[8]; snprintf(b, sizeof b, "%s%02x", n ? " " : "", unsigned(mem.r8(uint32_t(a)))); bytes += b;
+            }
+            if (bytes.empty()) continue;
+            std::string label = label_eip(at);
+            if (label.empty()) { char h[16]; snprintf(h, sizeof h, "0x%08x", at); label = h; }
+            s += "; code@" + label + ": " + bytes;
+            seen[picked++] = at;
+        }
+        return s;
+    }
     std::string fault_text(const Fault& fault) const {
-        return trace_fault_context && recent_count ? std::string(fault.what()) + "; " + fault_context() : fault.what();
+        if (!trace_fault_context || !recent_count) return fault.what();
+        const std::string s = std::string(fault.what()) + "; " + fault_context();
+        return fault.kind == FaultKind::ExecuteViolation && fault.addr < 0x10000u ? s + code_dump_context() : s;
     }
     // Up to 8 dwords at ESP, labelled by format_eip where it knows them. Stops at the first
     // dword that is unmapped or unreadable and never reads past the 4 GiB address space.
@@ -611,6 +635,7 @@ struct Cpu {
         while (!exited && eip != stop) {
             if (trace_fault_context && executed >= next_heartbeat_insns) { next_heartbeat_insns = executed + (1ull << 20); heartbeat_due(); }
             if (dbt_enabled && eip != thunks.sentinel() && !thunks.at(eip)) {
+                mem.fault_eip = eip;  // validation, translation and dispatch fault at this block's PC, not a stale thunk address
                 auto unsupported_it = dbt_unsupported.find(eip);
                 if (unsupported_it != dbt_unsupported.end()) {
                     bool stale = false;

@@ -3028,6 +3028,38 @@ inline void register_gl(Registry& r, Host& h) {
         h.gl_strings[text] = addr;
         return addr;
     };
+    // Extension strings and swap control are registered under opengl32.dll, so wglGetProcAddress resolves them too.
+    auto extension_string = [call, intern_gl_string](Cpu& c, Host::GlCall& q) -> uint32_t {
+        if (!call(c, q) || q.gap) return 0;
+        if (q.output.empty()) {
+            if (q.result) { q.gap = true; call(c, q); }
+            return 0;
+        }
+        size_t len = 0;
+        while (len < q.output.size() && q.output[len] != 0) ++len;
+        if (len >= (1u << 20)) { q.gap = true; call(c, q); return 0; }
+        const uint32_t guest_str = intern_gl_string(c, std::string(reinterpret_cast<const char*>(q.output.data()), len));
+        if (!guest_str) { q.gap = true; call(c, q); return 0; }
+        return guest_str;
+    };
+    r.add("opengl32.dll", "wglSwapIntervalEXT", Conv::Stdcall, 1, [call, count](Cpu& c) -> uint32_t {
+        count("wglSwapIntervalEXT"); Host::GlCall q{}; q.name = "wglSwapIntervalEXT"; q.args = {c.arg(0)};
+        return call(c, q) ? uint32_t(q.result) : 0;
+    });
+    r.add("opengl32.dll", "wglGetSwapIntervalEXT", Conv::Stdcall, 0, [call, count](Cpu& c) -> uint32_t {
+        count("wglGetSwapIntervalEXT"); Host::GlCall q{}; q.name = "wglGetSwapIntervalEXT";
+        return call(c, q) ? uint32_t(q.result) : 0;
+    });
+    r.add("opengl32.dll", "wglGetExtensionsStringARB", Conv::Stdcall, 1, [dc, count, extension_string](Cpu& c) -> uint32_t {
+        count("wglGetExtensionsStringARB"); Host::GlCall q{}; q.name = "wglGetExtensionsStringARB"; q.args = {c.arg(0)};
+        if (!dc(q.args[0])) { c.mem.w32(c.fs_base + 0x34, 6); return 0; }
+        q.args[0] = dc(uint32_t(q.args[0]));
+        return extension_string(c, q);
+    });
+    r.add("opengl32.dll", "wglGetExtensionsStringEXT", Conv::Stdcall, 0, [count, extension_string](Cpu& c) -> uint32_t {
+        count("wglGetExtensionsStringEXT"); Host::GlCall q{}; q.name = "wglGetExtensionsStringEXT";
+        return extension_string(c, q);
+    });
     for (unsigned export_index = 0; export_index < sizeof(kGlExports) / sizeof(kGlExports[0]); ++export_index) {
         const auto& exported = kGlExports[export_index];
         const unsigned short signature = kGlSignatureIds[export_index];
