@@ -264,24 +264,14 @@ static bool is_all_zero(Rig& r, uint32_t p, uint32_t n) {
 }
 
 int main() {
-    // ---- register_all() collision test: none of the 105 exports exist beforehand ----
+    // ---- register_all() already binds all 105 exports; repeat registration is a no-op ----
     {
         Rig r;
         r.guest.register_all();
         const size_t before = r.reg.map.size();
-        for (const Expected& e : expected) {
-            const bool exists = r.reg.map.count({std::string(e.dll), Registry::key_sym(e.name)}) != 0;
-            if (exists) {
-                ++failures;
-                std::printf("FAIL collision: %s!%s already bound by register_all()\n", e.dll, e.name);
-            }
-            ++checks;
-        }
+        check_table(r.reg, "register_all");
         register_wave16_routes(r.guest);
-        CHECK(r.reg.map.size() == before + 105u);
-        check_table(r.reg, "register_all+wave16");
-        register_wave16_routes(r.guest);
-        CHECK(r.reg.map.size() == before + 105u);
+        CHECK(r.reg.map.size() == before);
     }
 
     // ---- blank registry gets 105 routes and repeated calls are idempotent ----
@@ -373,27 +363,49 @@ int main() {
         CHECK(invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {0xC123u, out_w, 16u}).err == kErrInvalidHandle);
     }
 
-    // ---- GlobalAddAtomA / GlobalAddAtomW colliding ID fails closed without returning the wrong string ----
+    // ---- GlobalAddAtomA and GlobalAddAtomW share one atom table on Guest ----
     {
         Rig r;
-        r.guest.register_all();
-        register_wave16_routes(r.guest);
-        register_wave16_routes(r.guest);  // repeat registration must not double-wrap GlobalAddAtomA
+        register_wave6_routes(r.guest);
         const uint32_t out_w = buf(r, 64u), out_a = buf(r, 64u);
-        const Outcome id_a = invoke(r, "kernel32.dll", "GlobalAddAtomA", {put_ansi(r, "AnsiOnly")});
-        const Outcome id_w1 = invoke(r, "kernel32.dll", "GlobalAddAtomW", {put_wide(r, u"WideOnly")});
-        const Outcome id_w2 = invoke(r, "kernel32.dll", "GlobalAddAtomW", {put_wide(r, u"WideSecond")});
-        CHECK(id_a.ret == 0xC000u && id_w1.ret == id_a.ret);
-        CHECK(id_w2.ret >= 0xC000u && id_w2.ret != id_a.ret);
-        const Outcome gw_bad = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_a.ret, out_w, 32u});
-        const Outcome ga_bad = invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {id_a.ret, out_a, 32u});
-        CHECK(gw_bad.ret == 0u && gw_bad.err == kErrFileNotFound);
-        CHECK(ga_bad.ret == 0u && ga_bad.err == kErrFileNotFound);
-        const Outcome gw_ok = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_w2.ret, out_w, 32u});
-        CHECK(gw_ok.ret == 10u && gw_ok.err == 0u && read_wide_n(r, out_w, 10u) == u"WideSecond");
-        const Outcome ga_ok = invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {id_w2.ret, out_a, 32u});
-        CHECK(ga_ok.ret == 10u && ga_ok.err == 0u && r.mem.read_cstr(out_a) == "WideSecond");
-        // GlobalAddAtomA integer rejection is preserved by the observer wrapper.
+        const Outcome id_a = invoke(r, "kernel32.dll", "GlobalAddAtomA", {put_ansi(r, "PreAnsi")});
+        r.guest.register_all();
+        const Outcome id_w = invoke(r, "kernel32.dll", "GlobalAddAtomW", {put_wide(r, u"PostWide")});
+        CHECK(id_a.ret == 0xC000u && id_w.ret == 0xC001u);
+        const Outcome gw_a = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_a.ret, out_w, 32u});
+        const Outcome ga_a = invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {id_a.ret, out_a, 32u});
+        CHECK(gw_a.ret == 7u && gw_a.err == 0u && read_wide_n(r, out_w, 7u) == u"PreAnsi");
+        CHECK(ga_a.ret == 7u && ga_a.err == 0u && r.mem.read_cstr(out_a) == "PreAnsi");
+        const Outcome gw_w = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_w.ret, out_w, 32u});
+        const Outcome ga_w = invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {id_w.ret, out_a, 32u});
+        CHECK(gw_w.ret == 8u && gw_w.err == 0u && read_wide_n(r, out_w, 8u) == u"PostWide");
+        CHECK(ga_w.ret == 8u && ga_w.err == 0u && r.mem.read_cstr(out_a) == "PostWide");
+        // Deleting the ANSI-added atom removes it from the shared table.
+        CHECK(invoke(r, "kernel32.dll", "GlobalDeleteAtom", {id_a.ret}).ret == 0u);
+        const Outcome gw_gone = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_a.ret, out_w, 32u});
+        CHECK(gw_gone.ret == 0u && gw_gone.err == kErrInvalidHandle);
+        // Case-insensitive lookup finds the wide atom via ANSI.
+        CHECK(invoke(r, "kernel32.dll", "GlobalAddAtomA", {put_ansi(r, "postwide")}).ret == id_w.ret);
+        CHECK(invoke(r, "kernel32.dll", "GlobalDeleteAtom", {id_w.ret}).ret == 0u);
+        CHECK(invoke(r, "kernel32.dll", "GlobalDeleteAtom", {id_w.ret}).ret == 0u);
+        const Outcome gw_w_gone = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_w.ret, out_w, 32u});
+        CHECK(gw_w_gone.ret == 0u && gw_w_gone.err == kErrInvalidHandle);
+        // Latin-1 case folding matches across ANSI and wide atom routes.
+        const Outcome id_l1 = invoke(r, "kernel32.dll", "GlobalAddAtomA", {put_ansi(r, "\xE9")});
+        CHECK(id_l1.ret >= 0xC000u && id_l1.err == 0u);
+        CHECK(invoke(r, "kernel32.dll", "GlobalFindAtomA", {put_ansi(r, "\xE9")}).ret == id_l1.ret);
+        CHECK(invoke(r, "kernel32.dll", "GlobalFindAtomA", {put_ansi(r, "\xC9")}).ret == id_l1.ret);
+        CHECK(invoke(r, "kernel32.dll", "GlobalFindAtomW", {put_wide(r, u"\u00E9")}).ret == id_l1.ret);
+        CHECK(invoke(r, "kernel32.dll", "GlobalFindAtomW", {put_wide(r, u"\u00C9")}).ret == id_l1.ret);
+        CHECK(invoke(r, "kernel32.dll", "GlobalAddAtomW", {put_wide(r, u"\u00C9")}).ret == id_l1.ret);
+        fill(r, out_w, 64u, 0xAAu);
+        const Outcome gw_l1 = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_l1.ret, out_w, 32u});
+        CHECK(gw_l1.ret == 1u && gw_l1.err == 0u && read_wide_n(r, out_w, 1u) == u"\u00E9");
+        CHECK(invoke(r, "kernel32.dll", "GlobalDeleteAtom", {id_l1.ret}).ret == 0u);
+        CHECK(invoke(r, "kernel32.dll", "GlobalDeleteAtom", {id_l1.ret}).ret == 0u);
+        const Outcome gw_l1_gone = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_l1.ret, out_w, 32u});
+        CHECK(gw_l1_gone.ret == 0u && gw_l1_gone.err == kErrInvalidHandle);
+        // GlobalAddAtomA integer rejection is preserved.
         const Outcome int_a = invoke(r, "kernel32.dll", "GlobalAddAtomA", {42u});
         CHECK(int_a.ret == 0u && int_a.err == kErrInvalidParameter);
     }

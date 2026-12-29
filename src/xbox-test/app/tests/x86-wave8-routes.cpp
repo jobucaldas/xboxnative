@@ -332,8 +332,7 @@ static void check_clipboard_and_atoms() {
     CHECK(invoke(r, "user32.dll", "RegisterClipboardFormatA", {name}).ret == 0xC001u);
     CHECK(invoke(r, "user32.dll", "RegisterClipboardFormatA", {0u}).err == kErrInvalidParameter);
 
-    // Atoms: GlobalFindAtomA finds the atom that GlobalAddAtomW made, because both use the wide table. GlobalAddAtomA keeps
-    // its own table in the Sweep #6 header, so its atoms are not visible here.
+    // Atoms: GlobalFindAtomA and GlobalGetAtomNameA use the shared Guest global atom table.
     const uint32_t wide = buf(r, 16u);
     const uint8_t foo[8] = {'F', 0, 'o', 0, 'o', 0, 0, 0};
     r.mem.write_bytes(wide, foo, 8u);
@@ -342,7 +341,8 @@ static void check_clipboard_and_atoms() {
     put_ansi(r, name, "foo");
     CHECK(invoke(r, "kernel32.dll", "GlobalFindAtomA", {name}).ret == atom);
     CHECK(invoke(r, "kernel32.dll", "GlobalFindAtomA", {kWrapped}).err == kErrInvalidParameter);
-    CHECK(invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {atom, name, 16u}).err == kErrNotImplemented);
+    CHECK(invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {atom, name, 16u}).ret == 3u);
+    CHECK(r.mem.read_cstr(name) == "Foo");
 }
 
 static void check_clipboard_cap() {

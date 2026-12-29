@@ -70,7 +70,15 @@ static const std::set<std::string> kMsvcrtOnly = {
     // x86_wave9_routes.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
     "_chdir", "_chdrive", "_fcvt", "_gcvt", "_heapmin", "_ltoa", "_makepath", "_msize",
     // x86_wave11_routes.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
-    "_citan", "_getdrives", "_snwprintf", "log10", "wcstoul", "wctomb"};
+    "_citan", "_getdrives", "_snwprintf", "log10", "wcstoul", "wctomb",
+    // x86_msvcrt_ext4.h routes (literal msvcrt.dll-only; UCRT images stay on ucrtbase.dll).
+    "??_u@yapaxi@z", "??_v@yaxpax@z", "__undname", "_chmod", "_dup", "_ftol2", "_ftol2_sse",
+    "_gmtime64", "_ismbblead", "_localtime64", "_mbscmp", "_mbstrlen", "_memicmp", "_mktime64",
+    "_putws", "_snwprintf_s", "_stat64", "_time64", "_wcsdup", "_wcsicmp", "_wcsnicmp", "_wgetcwd",
+    "_wgetenv", "_wmakepath_s", "_wrename", "_wsopen", "_wsplitpath_s", "_wstat64", "clearerr",
+    "fputws", "fscanf", "fwprintf", "getwchar", "memcpy_s", "sprintf_s", "strcat_s", "strcpy_s",
+    "strncpy_s", "swprintf_s", "system", "tanh", "tmpfile", "tmpnam", "vsprintf_s", "wcscat_s",
+    "wcscpy_s", "wcsncat_s", "wcsncmp", "wcsncpy_s", "wcstol"};
 
 // Served names that must stay unresolved for ABI/layout reasons, including lconv.
 static const std::set<std::string> kServedAbiSensitive = {"time", "_filelengthi64", "_lseeki64", "localeconv"};

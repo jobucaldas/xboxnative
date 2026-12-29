@@ -368,7 +368,7 @@ static std::string last_guard(Env& e) { return e.fs.guard_log.empty() ? std::str
 static void test_registration() {
     CHECK(sizeof expected_routes / sizeof expected_routes[0] == 50u);
 
-    // Collision check against Guest::register_all()
+    // register_all() already binds all 50 exports; repeat calls are no-ops
     {
         Memory mem;
         Host host;
@@ -382,19 +382,6 @@ static void test_registration() {
         std::set<std::string> seen;
         for (const Expected& x : expected_routes) {
             CHECK(seen.insert(x.name).second);
-            const std::pair<std::string, std::string> key("msvcrt.dll", Registry::key_sym(x.name));
-            CHECK(reg.map.count(key) == 0u);
-            CHECK(reg.data.count(key) == 0u);
-        }
-        CHECK(seen.size() == 50u);
-
-        const size_t base_routes = reg.map.size();
-        const size_t base_data = reg.data.size();
-        const ext4::Report first = ext4::register_routes(*guest);
-        CHECK(first.added == 50u && first.skipped == 0u);
-        CHECK(reg.map.size() == base_routes + 50u && reg.data.size() == base_data);
-
-        for (const Expected& x : expected_routes) {
             auto it = reg.map.find({"msvcrt.dll", Registry::key_sym(x.name)});
             CHECK(it != reg.map.end());
             if (it == reg.map.end()) continue;
@@ -402,15 +389,18 @@ static void test_registration() {
             CHECK(it->second.argc == x.argc);
             CHECK(it->second.dll == "msvcrt.dll" && it->second.name == x.name);
         }
+        CHECK(seen.size() == 50u);
 
+        const size_t base_routes = reg.map.size();
+        const size_t base_data = reg.data.size();
         const ext4::Report second = ext4::register_routes(*guest);
         CHECK(second.added == 0u && second.skipped == 50u);
-        CHECK(reg.map.size() == base_routes + 50u && reg.data.size() == base_data);
+        CHECK(reg.map.size() == base_routes && reg.data.size() == base_data);
         register_msvcrt_ext4_routes(*guest);
-        CHECK(reg.map.size() == base_routes + 50u && reg.data.size() == base_data);
+        CHECK(reg.map.size() == base_routes && reg.data.size() == base_data);
     }
 
-    // Pre-bound name is preserved and counted as skipped
+    // Blank registry adds all 50 routes; pre-bound name is preserved and counted as skipped
     {
         Memory mem;
         ThunkTable table;
@@ -422,7 +412,10 @@ static void test_registration() {
         guest->cur_teb = 0x1000u;
         Cpu cpu(mem, table);
         cpu.reg[ESP] = kStack;
-        guest->register_all();
+        const ext4::Report all = ext4::register_routes(*guest);
+        CHECK(all.added == 50u && all.skipped == 0u);
+        reg.map.clear();
+        reg.data.clear();
         reg.add("msvcrt.dll", "tanh", Conv::Cdecl, 2u, [](Cpu&) -> uint32_t { return 0x12345678u; });
         const ext4::Report r = ext4::register_routes(*guest);
         CHECK(r.added == 49u && r.skipped == 1u);

@@ -459,13 +459,71 @@ struct Guest {
     // however large its own timeout is, so it cannot hold the single-threaded creator forever.
     uint32_t worker_idle_waits = 0;
     static constexpr uint32_t kMaxWorkerIdleWaits = 4u;
-    // A worker body that polls Sleep() is parked only when it keeps sleeping without doing work: a poll that follows
-    // at least kSleepProgressInsns guest instructions since the previous one restarts the count, so a finite
-    // Sleep-paced worker finishes and only an endless poller reaches kMaxWorkerSleepPolls.
+    // A worker body that polls Sleep() is parked when it hits kMaxWorkerSleepPolls consecutive polls with fewer than
+    // kSleepProgressInsns guest instructions of work between them: a poll after at least kSleepProgressInsns restarts the
+    // count, so short Sleep-paced or active workers finish while an idle poller is parked.
     static constexpr uint32_t kMaxWorkerSleepPolls = 64;
     static constexpr uint64_t kSleepProgressInsns = 10000;
     uint32_t worker_sleep_polls = 0;
     uint64_t worker_last_sleep_insn = 0;
+    struct GlobalAtomEntry { std::u16string name; std::u16string key; uint32_t refs = 0; };
+    static char16_t fold_upper16(char16_t ch) {
+        // ASCII
+        if (ch >= 0x0061u && ch <= 0x007Au) return char16_t(ch - 0x0020u);
+        // Latin-1 Supplement (skip division sign 0x00F7)
+        if (ch >= 0x00E0u && ch <= 0x00F6u) return char16_t(ch - 0x0020u);
+        if (ch >= 0x00F8u && ch <= 0x00FEu) return char16_t(ch - 0x0020u);
+        if (ch == 0x00FFu) return 0x0178u;
+        // Latin Extended-A
+        if (ch >= 0x0101u && ch <= 0x012Fu && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x0133u && ch <= 0x0137u && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x013Au && ch <= 0x0148u && !(ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x014Bu && ch <= 0x0177u && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x017Au && ch <= 0x017Eu && !(ch & 1u)) return char16_t(ch - 1u);
+        if (ch == 0x017Fu) return 0x0053u;
+        // Greek and Coptic
+        if (ch == 0x03ACu) return 0x0386u;
+        if (ch >= 0x03ADu && ch <= 0x03AFu) return char16_t(ch - 0x0025u);
+        if (ch >= 0x03B1u && ch <= 0x03C1u) return char16_t(ch - 0x0020u);
+        if (ch == 0x03C2u) return 0x03A3u;
+        if (ch >= 0x03C3u && ch <= 0x03CBu) return char16_t(ch - 0x0020u);
+        if (ch == 0x03CCu) return 0x038Cu;
+        if (ch == 0x03CDu) return 0x038Eu;
+        if (ch == 0x03CEu) return 0x038Fu;
+        // Cyrillic
+        if (ch >= 0x0430u && ch <= 0x044Fu) return char16_t(ch - 0x0020u);
+        if (ch >= 0x0450u && ch <= 0x045Fu) return char16_t(ch - 0x0050u);
+        if (ch >= 0x0461u && ch <= 0x0481u && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x048Bu && ch <= 0x04BFu && (ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x04C2u && ch <= 0x04CEu && !(ch & 1u)) return char16_t(ch - 1u);
+        if (ch >= 0x04D1u && ch <= 0x04FFu && (ch & 1u)) return char16_t(ch - 1u);
+        return ch;
+    }
+    static std::u16string fold_global_atom_key(const std::u16string& s) {
+        std::u16string out;
+        out.reserve(s.size());
+        for (char16_t ch : s) out.push_back(fold_upper16(ch));
+        return out;
+    }
+    std::map<std::u16string, uint16_t> global_atoms_by_key;
+    std::map<uint16_t, GlobalAtomEntry> global_atoms_by_id;
+    uint16_t add_global_atom(const std::u16string& name) {
+        const std::u16string key = fold_global_atom_key(name);
+        auto it = global_atoms_by_key.find(key);
+        if (it != global_atoms_by_key.end()) {
+            ++global_atoms_by_id[it->second].refs;
+            return it->second;
+        }
+        for (uint32_t id = 0xC000u; id <= 0xFFFFu; ++id) {
+            const uint16_t atom = static_cast<uint16_t>(id);
+            if (!global_atoms_by_id.count(atom) && !host.window_class_atoms.count(atom)) {
+                global_atoms_by_key[key] = atom;
+                global_atoms_by_id[atom] = GlobalAtomEntry{name, key, 1u};
+                return atom;
+            }
+        }
+        return 0u;
+    }
     uint32_t thread_exit_code = 0;
     std::map<uint32_t, uint32_t> thread_exit_codes;  // handle -> exit code
     std::map<uint32_t, uint32_t> thread_ids;         // handle -> thread identifier
@@ -2393,6 +2451,7 @@ inline void register_iocp_desktop_routes(Guest& g);  // x86_iocp_desktop.h
 inline void register_wave6_routes(Guest& g);  // x86_wave6_routes.h
 inline void register_wave6_media_routes(Guest& g);  // x86_wave6_media_routes.h
 inline void register_msvcrt_ext3_routes(Guest& g);  // x86_msvcrt_ext3.h
+inline void register_msvcrt_ext4_routes(Guest& g);  // x86_msvcrt_ext4.h
 inline void register_wave8_routes(Guest& g);  // x86_wave8_routes.h
 inline void register_wave9_routes(Guest& g);  // x86_wave9_routes.h
 inline void register_ddraw_routes(Guest& g);  // x86_ddraw.h
@@ -2404,6 +2463,7 @@ inline void register_wave13_routes(Guest& g);  // x86_wave13_routes.h
 inline void register_donor_deps_routes(Guest& g);  // x86_donor_deps_routes.h
 inline void register_wave14_routes(Guest& g);  // x86_wave14_routes.h
 inline void register_wave15_routes(Guest& g);  // x86_wave15_routes.h
+inline void register_wave16_routes(Guest& g);  // x86_wave16_routes.h
 inline void register_dep_nt_routes(Guest& g);  // x86_dep_nt_routes.h
 
 inline void Guest::register_all() {
@@ -6746,6 +6806,7 @@ inline void Guest::register_all() {
     register_wave6_routes(*this);
     register_wave6_media_routes(*this);
     register_msvcrt_ext3_routes(*this);
+    register_msvcrt_ext4_routes(*this);
     register_wave8_routes(*this);
     register_wave9_routes(*this);
     register_wave10_routes(*this);
@@ -6756,6 +6817,7 @@ inline void Guest::register_all() {
     register_donor_deps_routes(*this);
     register_wave14_routes(*this);
     register_wave15_routes(*this);
+    register_wave16_routes(*this);
     register_dep_nt_routes(*this);
     register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
 }
@@ -6787,8 +6849,12 @@ inline void Guest::register_all() {
 #include "x86_donor_deps_routes.h"
 #include "x86_wave14_routes.h"
 #include "x86_wave15_routes.h"
+#include "x86_wave16_routes.h"
 #include "x86_dep_nt_routes.h"
 #include "x86_ddraw.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"
+#endif
+#if !defined(X86_DELAY_EXT3_INCLUDE) && !defined(X86_DELAY_EXT4_INCLUDE)
+#include "x86_msvcrt_ext4.h"
 #endif

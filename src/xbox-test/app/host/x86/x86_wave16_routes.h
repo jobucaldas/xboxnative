@@ -8,7 +8,7 @@
 //  - Does the work: GetSecurityDescriptorSacl, InitializeAcl, GetFileTitleA, PathSkipRootA, CharToOemW, CopyStgMedium
 //    (for TYMED_NULL), GetLayout, SetLayout (per-DC table with a 4096-entry cap and dead-DC reclamation),
 //    GetTextExtentPointW (forwards to GetTextExtentPoint32W, with a local fallback when unbound), and
-//    GlobalGetAtomNameW (mirrors GlobalAddAtomW and GlobalDeleteAtom when bound beforehand).
+//    GlobalGetAtomNameW (reads the global atom table shared across A and W calls on Guest).
 //  - Forwards to bound routes after validating arguments: CreatePenIndirect, CreateBitmapIndirect, SetPixelV,
 //    GdipDrawImageI, SHGetDiskFreeSpaceExW and DefFrameProcW (NULL MDI client only).
 //  - Answers from fixed host state: GetTextCharacterExtra returns 0 for a known DC, FlashWindow returns 0 for a known
@@ -39,11 +39,8 @@
 //  - ShellExecuteExW: writes hInstApp = 5 and hProcess = 0 only when cbSize >= 60 and the struct is writable.
 //
 // Intentional divergences from Wine:
-//  - GlobalGetAtomNameW mirrors GlobalAddAtomW and GlobalDeleteAtom and observes GlobalAddAtomA when bound before
-//    register_wave16_routes(). Every string atom ID returned by GlobalAddAtomA (0xC000..0xFFFF) is recorded, and
-//    GlobalGetAtomNameW fails closed with 0 and ERROR_FILE_NOT_FOUND for those IDs so colliding or A-table IDs never
-//    return the wrong string. Atoms added before register_wave16_routes() are not in the mirror. Wine shares one
-//    global atom table across A and W calls. An atom of 0 or an unknown string atom fails with ERROR_INVALID_HANDLE;
+//  - GlobalGetAtomNameW reads Guest's unified global atom table shared across GlobalAddAtomA, GlobalAddAtomW,
+//    GlobalFindAtomW and GlobalDeleteAtom. An atom of 0 or an unknown string atom fails with ERROR_INVALID_HANDLE;
 //    a size <= 0 returns 0 with ERROR_MORE_DATA without writing. On truncation (0 < nSize <= name.size()), it writes
 //    nSize - 1 characters plus NUL and returns nSize - 1 with ERROR_MORE_DATA (Wine/Windows leave ERROR_SUCCESS).
 //  - PathSkipRootA handles drive roots ("C:\", "C:"), single-backslash root ("\"), and UNC "\\server\share[\...]"
@@ -86,7 +83,6 @@
 #include <map>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -120,7 +116,6 @@ constexpr uint32_t kShellExecInfoBytes = 60u, kShellExecHInstAppOffset = 32u, kS
 constexpr uint32_t kLogPenBytes = 16u, kBitmapBytes = 24u, kBitmapDataBytes = 24u;
 constexpr uint32_t kStgMediumBytes = 12u, kMsgBytes = 28u;
 constexpr uint32_t kAtomNameChars = 255u, kIntAtomMax = 0xBFFFu;
-constexpr uint32_t kStringAtomFirst = 0xC000u, kStringAtomLast = 0xFFFFu;
 constexpr uint32_t kMaxPathChars = 260u, kMaxWideChars = 0x8000u, kMaxFileTitle = 0x7FFFu;
 
 // CP437 glyphs for bytes 0x80..0xFF as Unicode code points (matches x86_u32_tail.h).
@@ -255,16 +250,6 @@ struct HeapTemp {
 
 struct LayoutState {
     std::map<uint32_t, uint32_t> layouts;
-};
-
-struct GlobalAtomEntry {
-    std::u16string name;
-    uint32_t refs = 0u;
-};
-
-struct GlobalAtomMirror {
-    std::map<uint16_t, GlobalAtomEntry> entries;
-    std::set<uint16_t> ansi_ids;
 };
 
 // ---- advapi32.dll ----
@@ -502,7 +487,7 @@ inline std::u16string format_int_atom(uint16_t id) {
     return out;
 }
 
-inline uint32_t global_get_atom_name_w(Guest& g, Cpu& c, const GlobalAtomMirror& mirror) {
+inline uint32_t global_get_atom_name_w(Guest& g, Cpu& c) {
     const uint16_t id = static_cast<uint16_t>(c.arg(0u) & 0xFFFFu);
     const uint32_t buf = c.arg(1u);
     const int32_t size = static_cast<int32_t>(c.arg(2u));
@@ -511,9 +496,8 @@ inline uint32_t global_get_atom_name_w(Guest& g, Cpu& c, const GlobalAtomMirror&
     if (id <= kIntAtomMax) {
         name = format_int_atom(id);
     } else {
-        if (mirror.ansi_ids.count(id) != 0) return fail(g, kErrFileNotFound, 0u);
-        const auto it = mirror.entries.find(id);
-        if (it == mirror.entries.end()) return fail(g, kErrInvalidHandle, 0u);
+        const auto it = g.global_atoms_by_id.find(id);
+        if (it == g.global_atoms_by_id.end()) return fail(g, kErrInvalidHandle, 0u);
         name = it->second.name;
     }
     if (size <= 0) return fail(g, kErrMoreData, 0u);
@@ -925,56 +909,9 @@ inline void register_wave16_routes(Guest& g) {
     bind_route(g, Conv::Stdcall, "hid.dll", "HidP_SetUsageValueArray", 9u,
                constant(wave16::kHidStatusInvalidPreparsedData));
 
-    // kernel32.dll (1): wrap GlobalAddAtomW, GlobalAddAtomA and GlobalDeleteAtom only when binding GlobalGetAtomNameW.
-    if (!wave16::bound(g, "kernel32.dll", "GlobalGetAtomNameW")) {
-        auto atoms = std::make_shared<wave16::GlobalAtomMirror>();
-        if (auto add_a_it = g.reg.map.find({"kernel32.dll", Registry::key_sym("GlobalAddAtomA")});
-            add_a_it != g.reg.map.end()) {
-            add_a_it->second.fn = [atoms, inner = add_a_it->second.fn](Cpu& c) -> uint32_t {
-                const uint32_t atom = inner(c);
-                if (atom >= wave16::kStringAtomFirst && atom <= wave16::kStringAtomLast) {
-                    atoms->ansi_ids.insert(static_cast<uint16_t>(atom));
-                }
-                return atom;
-            };
-        }
-        if (auto add_it = g.reg.map.find({"kernel32.dll", Registry::key_sym("GlobalAddAtomW")});
-            add_it != g.reg.map.end()) {
-            add_it->second.fn = [&g, atoms, inner = add_it->second.fn](Cpu& c) -> uint32_t {
-                const uint32_t ptr = c.arg(0u);
-                std::u16string name;
-                const bool have_name =
-                    (ptr & 0xFFFF0000u) != 0u && wave16::read_wide(g.mem, ptr, wave16::kAtomNameChars, name);
-                const uint32_t atom = inner(c);
-                if (have_name && atom >= wave16::kStringAtomFirst && atom <= wave16::kStringAtomLast) {
-                    const uint16_t id = static_cast<uint16_t>(atom);
-                    auto entry = atoms->entries.find(id);
-                    if (entry != atoms->entries.end()) {
-                        ++entry->second.refs;
-                    } else {
-                        atoms->entries[id] = wave16::GlobalAtomEntry{name, 1u};
-                    }
-                }
-                return atom;
-            };
-        }
-        if (auto del_it = g.reg.map.find({"kernel32.dll", Registry::key_sym("GlobalDeleteAtom")});
-            del_it != g.reg.map.end()) {
-            del_it->second.fn = [atoms, inner = del_it->second.fn](Cpu& c) -> uint32_t {
-                const uint16_t id = static_cast<uint16_t>(c.arg(0u) & 0xFFFFu);
-                const uint32_t ret = inner(c);
-                if (ret == 0u && id >= wave16::kStringAtomFirst) {
-                    const auto entry = atoms->entries.find(id);
-                    if (entry != atoms->entries.end() && --entry->second.refs == 0u) {
-                        atoms->entries.erase(entry);
-                    }
-                }
-                return ret;
-            };
-        }
-        bind_route(g, Conv::Stdcall, "kernel32.dll", "GlobalGetAtomNameW", 3u,
-                   [&g, atoms](Cpu& c) -> uint32_t { return wave16::global_get_atom_name_w(g, c, *atoms); });
-    }
+    // kernel32.dll (1): reads the unified global atom table on Guest.
+    bind_route(g, Conv::Stdcall, "kernel32.dll", "GlobalGetAtomNameW", 3u,
+               [&g](Cpu& c) -> uint32_t { return wave16::global_get_atom_name_w(g, c); });
 
     // ole32.dll (7)
     bind_route(g, Conv::Stdcall, "ole32.dll", "CreateBindCtx", 2u,

@@ -755,6 +755,14 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-dep-nt-routes.sh
       - name: "x86 VirtualQuery image metadata, DF host guard, processor features and companion DLL lookup"
         run: bash src/xbox-test/app/tests/x86-runtime-image-df.sh
+      - name: "x86 Win32 wave 16 route contracts"
+        run: bash src/xbox-test/app/tests/x86-wave16-routes.sh
+      - name: "x86 msvcrt extension routes batch 4 contracts"
+        run: bash src/xbox-test/app/tests/x86-msvcrt-ext4.sh
+      - name: "x86 stack VirtualQuery, EFLAGS.ID, worker sleep, loader snapshot and null-State checks"
+        run: bash src/xbox-test/app/tests/x86-stack-eflags-loader.sh
+      - name: "x86 IOCP, window station and desktop handle contracts"
+        run: bash src/xbox-test/app/tests/x86-iocp-desktop.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

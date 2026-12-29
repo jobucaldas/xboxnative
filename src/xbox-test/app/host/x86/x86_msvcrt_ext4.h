@@ -43,9 +43,10 @@
 //    parameter handler.
 //  - sprintf_s, vsprintf_s, swprintf_s and _snwprintf_s reject %n, trailing '%', unknown specifiers, and widths or
 //    precisions above 4096, returning -1 with EINVAL instead of invoking an invalid parameter handler.
-//  - fwprintf knows stdout and stderr only, caps widths/precisions at 4096, honors %n length modifiers (hh, h, default,
-//    l, ll, I64, j), and narrows output to bytes (EILSEQ above U+00FF). clearerr accepts stdin, stdout and stderr as
-//    no-ops. _putws and fputws narrow to bytes (EILSEQ above U+00FF) and return WEOF (0xFFFF) on error.
+//  - fwprintf knows stdout and stderr only, caps widths/precisions at 4096, honors %n length modifiers
+//    (hh, h, default, l, L, w, z, t, I, I32, ll, j, I64), and narrows output to bytes (EILSEQ above U+00FF).
+//    clearerr accepts stdin, stdout and stderr as no-ops. _putws and fputws narrow to bytes (EILSEQ above U+00FF)
+//    and return WEOF (0xFFFF) on error.
 //  - system(NULL) returns 0 (no command interpreter); system(non-NULL) returns -1 with EACCES.
 //  - tmpfile returns NULL with EACCES; tmpnam clears a writable destination byte and returns NULL with EACCES.
 //  - getwchar returns WEOF (0xFFFF) and fscanf returns EOF (-1) after validating stdin and format (no console input).

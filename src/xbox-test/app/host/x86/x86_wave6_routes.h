@@ -80,7 +80,7 @@ constexpr uint32_t kWndClassASize = 40u, kWndClassExASize = 48u;               /
 constexpr uint32_t kShellExecInfoSize = 60u;                                    // SHELLEXECUTEINFOA on PE32
 constexpr uint32_t kShellExecHInstAppOffset = 32u, kShellExecHProcessOffset = 56u;
 constexpr uint32_t kLogPaletteVersion = 0x300u, kMaxPalette = 1024u;
-constexpr uint32_t kAtomFirst = 0xC000u, kAtomMax = 0xFFFFu;   // string atoms; a pointer at most kAtomMax is an integer atom
+constexpr uint32_t kAtomMax = 0xFFFFu;  // a pointer at most kAtomMax is an integer atom
 constexpr uint32_t kMaxText = 0x8000u, kMaxName = 255u;        // characters: the longest value a route reads
 constexpr uint32_t kMaxBlock = 0x10000000u;                    // largest guest block a route requests
 constexpr size_t kMaxPalettes = 4096, kMaxAccelerators = 4096, kMaxScrollBars = 4096, kMaxClipboardViewers = 4096;
@@ -239,9 +239,6 @@ struct Scroll {
 };
 struct State {
     uint64_t start_ft = 0;                                         // FILETIME the process state was created at
-    std::map<std::string, uint32_t> atoms;                         // folded name -> string atom
-    std::map<uint32_t, uint32_t> atom_refs;                        // atom -> reference count
-    uint32_t next_atom = kAtomFirst;
     std::map<std::pair<uint32_t, uint32_t>, Scroll> scrolls;       // (window, bar) -> scroll state
     std::vector<uint32_t> clipboard_chain;                         // viewers, next viewer first
     uint32_t cd_error = 0u;                                        // CommDlgExtendedError
@@ -266,17 +263,6 @@ inline uint32_t mint_handle(const Guest& g, State& st) {
     }
     return 0u;
 }
-
-// Atoms run from kAtomFirst to kAtomMax. Values the host's window class atoms hold are skipped. 0 when none is free.
-inline uint32_t next_free_atom(const Guest& g, State& st) {
-    for (uint32_t i = 0; i < 0x4000u; ++i) {
-        const uint32_t atom = st.next_atom;
-        st.next_atom = atom == kAtomMax ? kAtomFirst : atom + 1u;
-        if (!st.atom_refs.count(atom) && !g.host.window_class_atoms.count(atom)) return atom;
-    }
-    return 0u;
-}
-
 
 // Whether a window class with this name is registered by the guest. Names compare without case.
 inline bool class_registered(const Guest& g, const std::string& name) {
@@ -576,23 +562,20 @@ inline uint32_t get_thread_times(Guest& g, Cpu& c, State& st) {
     return 1u;
 }
 
-// Atoms are shared by name, without regard to case. Each add counts a reference. Names longer than 255 are refused.
-inline uint32_t global_add_atom_a(Guest& g, Cpu& c, State& st) {
+// Atoms are shared with GlobalAddAtomW, GlobalFindAtomW, GlobalDeleteAtom and GlobalGetAtomNameW on Guest.
+inline uint32_t global_add_atom_a(Guest& g, Cpu& c) {
     const uint32_t p = c.arg(0);
     if (p <= kAtomMax) return fail(g, kErrInvalidParameter);
     std::string name;
     if (!read_ansi(g.mem, p, kMaxText, name)) return fail(g, kErrNoAccess);
     if (name.empty() || name.size() > kMaxName) return fail(g, kErrInvalidParameter);
-    const std::string key = fold(name);
-    const auto found = st.atoms.find(key);
-    if (found != st.atoms.end()) {
-        ++st.atom_refs[found->second];
-        return found->second;
+    std::u16string wide_name;
+    wide_name.reserve(name.size());
+    for (char ch : name) {
+        wide_name.push_back(static_cast<char16_t>(static_cast<uint8_t>(ch)));
     }
-    const uint32_t atom = next_free_atom(g, st);
+    const uint16_t atom = g.add_global_atom(wide_name);
     if (!atom) return fail(g, kErrNotEnoughMemory);
-    st.atoms[key] = atom;
-    st.atom_refs[atom] = 1u;
     return atom;
 }
 
@@ -970,7 +953,7 @@ inline void register_wave6_routes(Guest& g) {
     wave6::bind_route(g, "kernel32.dll", "GetQueuedCompletionStatus", 5, [&g](Cpu&) -> uint32_t { return wave6::bad_handle(g); });
     wave6::bind_route(g, "kernel32.dll", "GetSystemDefaultLangID", 0, [&g](Cpu& c) -> uint32_t { return wave6::get_system_default_lang_id(g, c); });
     wave6::bind_route(g, "kernel32.dll", "GetThreadTimes", 5, [&g, st](Cpu& c) -> uint32_t { return wave6::get_thread_times(g, c, *st); });
-    wave6::bind_route(g, "kernel32.dll", "GlobalAddAtomA", 1, [&g, st](Cpu& c) -> uint32_t { return wave6::global_add_atom_a(g, c, *st); });
+    wave6::bind_route(g, "kernel32.dll", "GlobalAddAtomA", 1, [&g](Cpu& c) -> uint32_t { return wave6::global_add_atom_a(g, c); });
     wave6::bind_route(g, "kernel32.dll", "LocalHandle", 1, [&g](Cpu& c) -> uint32_t { return wave6::local_handle(g, c); });
     wave6::bind_route(g, "kernel32.dll", "LocalLock", 1, [&g](Cpu& c) -> uint32_t { return wave6::local_lock(g, c); });
     wave6::bind_route(g, "kernel32.dll", "LocalSize", 1, [&g](Cpu& c) -> uint32_t { return wave6::local_size(g, c); });
