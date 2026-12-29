@@ -22,7 +22,7 @@ static int g_checks = 0, g_failures = 0;
 #define CHECK(cond, ...) do { ++g_checks; if (!(cond)) { ++g_failures; std::printf("FAIL %s:%d: %s: ", __FILE__, __LINE__, #cond); std::printf(__VA_ARGS__); std::printf("\n"); } } while (0)
 
 constexpr uint32_t kSOk = 0, kENotImpl = 0x80004001u, kENoInterface = 0x80004002u, kEPointer = 0x80004003u, kEFail = 0x80004005u,
-    kWriteFault = 0x8007001Du, kDispException = 0x80020009u;
+    kWriteFault = 0x8007001Du, kOutOfMemory = 0x8007000Eu, kDispException = 0x80020009u;
 
 // ---- an in-memory registry behind Host::registry_call, with the same refusals as regb: a key with children or an open handle cannot be deleted
 struct MemReg {
@@ -301,6 +301,17 @@ HKU { Software { val C = d '-1' val D = b '' } }
     e.registry.fail_set_at = -1;
     CHECK(e.registry.handles.empty(), "a failed write leaked %zu registry handles", e.registry.handles.size());
 
+    // The registrar holds at most 1 Mi UTF-16 chars of replacements in total: an overwrite swaps its share, Clear resets it.
+    {
+        const uint32_t key_a = e.guest.put_wstr(u"BigA"), key_b = e.guest.put_wstr(u"BigB"), small = e.guest.put_wstr(u"s");
+        const uint32_t big = e.guest.put_wstr(std::u16string(600000, u'a'));
+        CHECK(e.slot(obj, 3, {key_a, big}) == kSOk, "600000 chars fit");
+        CHECK(e.slot(obj, 3, {key_b, big}) == kOutOfMemory, "a second 600000 chars pass the total cap");
+        CHECK(e.slot(obj, 3, {key_a, small}) == kSOk && e.slot(obj, 3, {key_b, big}) == kSOk, "an overwrite gives its share back");
+        CHECK(e.slot(obj, 3, {key_a, big}) == kOutOfMemory, "an overwrite that grows past the cap fails");
+        CHECK(e.slot(obj, 4, {}) == kSOk && e.slot(obj, 3, {key_a, big}) == kSOk && e.slot(obj, 3, {key_b, big}) == kOutOfMemory, "Clear resets the total");
+    }
+
     // ClearReplacements drops every replacement.
     CHECK(e.slot(obj, 4, {}, &delta) == kSOk && delta == 0, "ClearReplacements");
     CHECK(reg_script(u"HKCR { Foo = s '%MODULE%' }") == kDispException, "a cleared replacement is unknown");
@@ -393,7 +404,7 @@ struct Process {
             return true;
         };
         host.diag = [](const std::string& line) { std::printf("  guest: %s\n", line.c_str()); };
-        guest.exe_path = "wic-test.exe"; guest.cmdline = guest.exe_path;
+        guest.exe_path = "wic-test"; guest.cmdline = guest.exe_path;
         guest.register_all();
         guest.preseed_os_modules(table);
         guest.dll_source = [dir](const std::string& name) {
@@ -405,7 +416,7 @@ struct Process {
         Image img; img.base = 0x400000; img.size = 0x2000; img.entry = 0x401000;
         init_process(mem, cpu, img);
         guest.image_base = img.base; guest.image_size = img.size; guest.image_entry = img.entry;
-        guest.add_module("wic-test.exe", img.base);
+        guest.add_module("wic-test", img.base);
         guest.sync_ldr();
         init_process_parameters(guest);
     }

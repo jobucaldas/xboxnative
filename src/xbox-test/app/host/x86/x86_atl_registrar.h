@@ -38,6 +38,7 @@ constexpr uint32_t kHkcr = 0x80000000u, kLastRoot = 0x80000006u;
 constexpr uint32_t kRegSz = 1u, kRegBinary = 3u, kRegDword = 4u;
 constexpr size_t kMaxScript = size_t(1) << 24;  // chars of script text, before and after %NAME% expansion
 constexpr size_t kMaxReplacements = 4096;
+constexpr size_t kMaxReplacementChars = size_t(1) << 20;  // UTF-16 chars of every key and item a registrar holds, together
 constexpr unsigned kMaxDepth = 64;              // nested key blocks (a script of N levels needs N * 3 chars)
 constexpr uint32_t kMaxChildren = 65536;        // subkeys one delete walks per key
 constexpr unsigned kIRegistrarSlots = 13;
@@ -332,7 +333,10 @@ inline uint32_t string_register(Host& host, const Replacements& replacements, co
 }
 
 // ---- the guest COM object
-struct Registrar { Replacements replacements; };
+struct Registrar {
+    Replacements replacements;
+    size_t chars = 0;  // key plus item chars over every entry, never above kMaxReplacementChars
+};
 
 // A NUL terminated UTF-16 string at a guest address, at most kMaxScript chars. False: null pointer or no terminator in range.
 inline bool read_wstr(Cpu& c, uint32_t address, std::u16string& out) {
@@ -367,13 +371,26 @@ inline void register_com(ComSpace& space, Host& host) {
     method(3, [](Proxy& p, Cpu& c) -> uint32_t {
         std::u16string name, item;
         if (!read_wstr(c, c.arg(1), name) || !read_wstr(c, c.arg(2), item)) return kEPointer;
-        Replacements& list = static_cast<Registrar*>(p.host)->replacements;
-        for (auto& entry : list) if (ieq(entry.first, name)) { entry.second = item; return kSOk; }
-        if (list.size() >= kMaxReplacements) return kEOutOfMemory;
+        Registrar& registrar = *static_cast<Registrar*>(p.host);
+        Replacements& list = registrar.replacements;
+        for (auto& entry : list) if (ieq(entry.first, name)) {
+            const size_t next = registrar.chars - entry.second.size() + item.size();
+            if (next > kMaxReplacementChars) return kEOutOfMemory;
+            registrar.chars = next;
+            entry.second = item;
+            return kSOk;
+        }
+        if (list.size() >= kMaxReplacements || name.size() + item.size() > kMaxReplacementChars - registrar.chars) return kEOutOfMemory;
+        registrar.chars += name.size() + item.size();
         list.emplace_back(std::move(name), std::move(item));
         return kSOk;
     });
-    method(4, [](Proxy& p, Cpu&) -> uint32_t { static_cast<Registrar*>(p.host)->replacements.clear(); return kSOk; });
+    method(4, [](Proxy& p, Cpu&) -> uint32_t {
+        Registrar& registrar = *static_cast<Registrar*>(p.host);
+        registrar.replacements.clear();
+        registrar.chars = 0;
+        return kSOk;
+    });
     method(9, [&host](Proxy& p, Cpu& c) -> uint32_t {
         std::u16string data;
         if (!read_wstr(c, c.arg(1), data)) return kEPointer;
@@ -455,7 +472,7 @@ inline void Guest::register_donor_if_needed(Cpu& c, const std::string& name) {
         ~LastErrorKeep() { try { guest.set_last_error(saved); } catch (...) {} }
     } keep(*this);
     const uint32_t hr = c.call(entry, {});
-    batch.commit = static_cast<int32_t>(hr) >= 0;
+    batch.commit = hr == atl_registrar::kSOk;  // S_FALSE is not a registration: roll it back
     const bool committed = batch.finish();
     if (!batch.commit) atl_registrar::diag(host, "DllRegisterServer failed", hr);
     else if (!committed) atl_registrar::diag(host, "registration did not commit", 0);

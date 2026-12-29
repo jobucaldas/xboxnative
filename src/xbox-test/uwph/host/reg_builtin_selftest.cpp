@@ -24,6 +24,17 @@ void regb_dbg(const char* s) { puts(s); }
 static int bad;
 static void say(const char* s) { puts(s); }
 #define EXPECT(c) do { if(!(c)) { printf("SELFTEST FAIL line %d: %s\n",__LINE__,#c); bad++; } } while(0)
+// Helpers for the batch checks: HKCU\<sub> existence, a REG_SZ value, and a create + set (optionally keeping the handle open).
+static bool batch_has(const wchar_t* sub) { HKEY k=0; LONG r=regb::RegOpenKeyExW(HKEY_CURRENT_USER,sub,0,KEY_READ,&k); if(r==0) regb::RegCloseKey(k); return r==0; }
+static bool batch_value(const wchar_t* sub,const wchar_t* name,std::wstring& out) {
+    HKEY k=0; if(regb::RegOpenKeyExW(HKEY_CURRENT_USER,sub,0,KEY_READ,&k)) return false;
+    wchar_t b[64]; DWORD cb=sizeof b,t=0; LONG r=regb::RegQueryValueExW(k,name,nullptr,&t,(LPBYTE)b,&cb); regb::RegCloseKey(k);
+    if(r) return false; out.assign(b); return true;
+}
+static LONG batch_put(const wchar_t* sub,const wchar_t* name,const wchar_t* v,HKEY* keep=nullptr) {
+    HKEY k=0; LONG r=regb::RegCreateKeyExW(HKEY_CURRENT_USER,sub,0,nullptr,0,KEY_ALL_ACCESS,nullptr,&k,nullptr); if(r) return r;
+    r=regb::RegSetValueExW(k,name,0,REG_SZ,(const BYTE*)v,(DWORD)((wcslen(v)+1)*2)); if(keep) *keep=k; else regb::RegCloseKey(k); return r;
+}
 int main(int argc,char** argv) {
     std::wstring dir=L"."; if(argc>1) { dir.assign(argv[1],argv[1]+strlen(argv[1])); }
     std::string mode=argc>2?argv[2]:"";
@@ -162,6 +173,66 @@ int main(int argc,char** argv) {
       EXPECT(seen.size()==3 && seen[1]==utf8_of(dir)+"\\runtime\\vulkan-null-icd.json");
       EXPECT(seen.size()==3 && seen[2]==utf8_of(dir)+"\\third-party\\vulkan-icd.json");
       EXPECT(regb::RegCloseKey(vk)==0); }
+    // Batches: begin_batch/end_batch make every mutation in between ONE transaction. Commit persists, rollback restores
+    // memory and disk, nesting commits only at the outermost end, an inner rollback poisons the outer batch, deletes join
+    // the batch, and regb::init drops an open batch.
+    regb::init(dir,say);
+    { std::wstring s;
+      EXPECT(regb::begin_batch());
+      EXPECT(batch_put(L"Software\\BatchTest\\A\\B",L"v",L"one")==0 && batch_put(L"Software\\BatchTest\\A",L"w",L"two")==0);
+      EXPECT(regb::end_batch());
+      regb::init(dir,say);
+      EXPECT(batch_value(L"Software\\BatchTest\\A\\B",L"v",s) && s==L"one" && batch_value(L"Software\\BatchTest\\A",L"w",s) && s==L"two");   // committed, survives a reload
+      // rollback: the cache and the disk both return to the start, and handles to keys the batch made are dropped
+      HKEY stale=nullptr;
+      EXPECT(regb::begin_batch());
+      EXPECT(batch_put(L"Software\\BatchTest\\R\\X",L"v",L"gone",&stale)==0);
+      EXPECT(!regb::end_batch(false));
+      EXPECT(!batch_has(L"Software\\BatchTest\\R") && !batch_has(L"Software\\BatchTest\\R\\X"));
+      EXPECT(regb::RegSetValueExW(stale,L"q",0,REG_SZ,(const BYTE*)L"x",4)==ERROR_INVALID_HANDLE);
+      regb::init(dir,say);
+      EXPECT(!batch_has(L"Software\\BatchTest\\R") && batch_has(L"Software\\BatchTest\\A\\B"));
+      // nesting: only the outermost end commits
+      EXPECT(regb::begin_batch() && regb::begin_batch());
+      EXPECT(batch_put(L"Software\\BatchTest\\N",L"v",L"nested")==0);
+      EXPECT(regb::end_batch());
+      EXPECT(regb::end_batch());
+      regb::init(dir,say);
+      EXPECT(batch_value(L"Software\\BatchTest\\N",L"v",s) && s==L"nested");
+      // an inner rollback poisons the outer batch
+      EXPECT(regb::begin_batch() && regb::begin_batch());
+      EXPECT(batch_put(L"Software\\BatchTest\\P",L"v",L"x")==0);
+      EXPECT(!regb::end_batch(false));
+      EXPECT(!regb::end_batch(true));
+      EXPECT(!batch_has(L"Software\\BatchTest\\P"));
+      EXPECT(!regb::end_batch());   // unbalanced: nothing to end
+      // deletes inside a batch roll back with it: a value delete (no transaction of its own) and a key delete
+      EXPECT(regb::begin_batch());
+      { HKEY k=0; EXPECT(regb::RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\BatchTest\\A",0,KEY_ALL_ACCESS,&k)==0); EXPECT(regb::RegDeleteValueW(k,L"w")==0); regb::RegCloseKey(k); }
+      EXPECT(regb::RegDeleteKeyW(HKEY_CURRENT_USER,L"Software\\BatchTest\\N")==0);
+      EXPECT(!batch_value(L"Software\\BatchTest\\A",L"w",s) && !batch_has(L"Software\\BatchTest\\N"));
+      EXPECT(!regb::end_batch(false));
+      EXPECT(batch_value(L"Software\\BatchTest\\A",L"w",s) && s==L"two" && batch_has(L"Software\\BatchTest\\N"));
+      regb::init(dir,say);
+      EXPECT(batch_value(L"Software\\BatchTest\\A",L"w",s) && s==L"two" && batch_has(L"Software\\BatchTest\\N"));
+      // and a commit applies the same deletes for good
+      EXPECT(regb::begin_batch());
+      { HKEY k=0; EXPECT(regb::RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\BatchTest\\A",0,KEY_ALL_ACCESS,&k)==0); EXPECT(regb::RegDeleteValueW(k,L"w")==0); regb::RegCloseKey(k); }
+      EXPECT(regb::RegDeleteKeyW(HKEY_CURRENT_USER,L"Software\\BatchTest\\N")==0);
+      EXPECT(regb::end_batch());
+      regb::init(dir,say);
+      EXPECT(!batch_value(L"Software\\BatchTest\\A",L"w",s) && !batch_has(L"Software\\BatchTest\\N") && batch_has(L"Software\\BatchTest\\A\\B"));
+      // plain mutations after all that are their own transactions again
+      EXPECT(batch_put(L"Software\\BatchTest\\Z",L"v",L"plain")==0);
+      regb::init(dir,say);
+      EXPECT(batch_value(L"Software\\BatchTest\\Z",L"v",s) && s==L"plain");
+      // init inside an open batch resets the batch state
+      EXPECT(regb::begin_batch());
+      regb::init(dir,say);
+      EXPECT(!regb::end_batch());
+      EXPECT(batch_put(L"Software\\BatchTest\\Y",L"v",L"after")==0);
+      regb::init(dir,say);
+      EXPECT(batch_value(L"Software\\BatchTest\\Y",L"v",s) && s==L"after"); }
     printf(bad?"SELFTEST FAILED %d\n":"SELFTEST OK\n",bad);
     return bad!=0;
 }

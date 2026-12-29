@@ -289,7 +289,7 @@ static bool exists(const std::wstring& l) { return is_root(l) || keys.count(l); 
 // poisons it and the outermost end rolls everything back. Rolling back restores `keys` to its state at the outermost begin
 // and drops handles that point at keys the batch created. Returns false when the batch could not open (begin_batch) or
 // did not commit (end_batch); an unbalanced end_batch also returns false and changes nothing.
-static bool begin_batch() {
+[[maybe_unused]] static bool begin_batch() {
     std::lock_guard<std::mutex> g(lock); ensure();
     if(batch_depth==0) {
         batch_keys=keys; batch_failed=false;
@@ -299,7 +299,7 @@ static bool begin_batch() {
     ++batch_depth;
     return !batch_failed;
 }
-static bool end_batch(bool commit=true) {
+[[maybe_unused]] static bool end_batch(bool commit=true) {
     std::lock_guard<std::mutex> g(lock);
     if(batch_depth<=0) return false;
     if(!commit) batch_failed=true;
