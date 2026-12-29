@@ -394,11 +394,194 @@ static void test_arity_and_balance() {
     }
 }
 
+// EnumDevices. The guest callback is a host thunk that copies each DIDEVICEINSTANCE it is handed and returns `keep_going`.
+struct EnumSeen { uint32_t size = 0, pv = 0; std::vector<uint8_t> bytes; };
+static uint32_t make_enum_callback(Machine& m, std::vector<EnumSeen>& seen, uint32_t keep_going) {
+    return m.thunks.add(Thunk{"test.dll", "EnumDevicesCallback", Conv::Stdcall, 2, [&m, &seen, keep_going](Cpu& c) -> uint32_t {
+        EnumSeen s;
+        s.pv = c.arg(1);
+        s.size = m.mem.r32(c.arg(0));
+        s.bytes = m.mem.read_bytes(c.arg(0), s.size < 1100u ? s.size : 1100u);
+        seen.push_back(s);
+        return keep_going;
+    }});
+}
+// IDirectInput8::EnumDevices through the vtable (slot 4): this, dwDevType, lpCallback, pvRef, dwFlags.
+static uint32_t enum_devices(Machine& m, uint32_t factory, uint32_t dev_type, uint32_t callback, uint32_t pv_ref, uint32_t flags) {
+    return m.cpu.call(stub(m, factory, 4), {factory, dev_type, callback, pv_ref, flags});
+}
+static uint32_t make_wide_factory(Machine& m) {
+    put_guid(m, m.at(dl::IID_W), dinput8_iid::input8w);
+    put32(m, m.at(dl::OUT), 0);
+    EXPECT(dinput8_create(m.com, m.cpu, m.at(dl::IID_W), m.at(dl::OUT), 0) == kDiOk, "DirectInput8Create W succeeds");
+    return get32(m, m.at(dl::OUT));
+}
+static uint32_t word32(const std::vector<uint8_t>& b, size_t at) {
+    uint32_t v = 0;
+    if (b.size() >= at + 4) std::memcpy(&v, b.data() + at, 4);
+    return v;
+}
+static bool guid_at(const std::vector<uint8_t>& b, size_t at, const DInput8Guid& guid) {
+    return b.size() >= at + 16 && std::memcmp(b.data() + at, &guid, 16) == 0;
+}
+// True when `at` holds `name` as ASCII, or as UTF-16LE when `wide`, followed by a NUL unit.
+static bool name_at(const std::vector<uint8_t>& b, size_t at, const char* name, bool wide) {
+    const size_t len = std::strlen(name), unit = wide ? 2 : 1;
+    if (b.size() < at + (len + 1) * unit) return false;
+    for (size_t i = 0; i <= len; ++i) {
+        if (b[at + i * unit] != (i < len ? uint8_t(name[i]) : 0)) return false;
+        if (wide && b[at + i * unit + 1] != 0) return false;
+    }
+    return true;
+}
+// Checks one DIDEVICEINSTANCE handed out by EnumDevices: the system mouse or keyboard in the A or W form.
+static void expect_instance(const EnumSeen& s, bool wide, bool keyboard, uint32_t pv_ref) {
+    const uint32_t full_size = wide ? 1100u : 580u, name_bytes = wide ? 520u : 260u;
+    const DInput8Guid& guid = keyboard ? dinput8_iid::sys_keyboard : dinput8_iid::sys_mouse;
+    const char* name = keyboard ? "Keyboard" : "Mouse";
+    const auto& b = s.bytes;
+    EXPECT(s.pv == pv_ref, "EnumDevices passes pvRef unchanged");
+    EXPECT(s.size == full_size && word32(b, 0) == full_size, "EnumDevices passes the DX8 dwSize");
+    EXPECT(guid_at(b, 4, guid), "guidInstance is the system device");
+    EXPECT(guid_at(b, 20, guid), "guidProduct is the system device");
+    EXPECT(word32(b, 36) == (keyboard ? kDi8DevTypeKeyboard : kDi8DevTypeMouse), "dwDevType is the system device type");
+    EXPECT(name_at(b, 40, name, wide), "tszInstanceName is the device name");
+    EXPECT(name_at(b, 40 + name_bytes, name, wide), "tszProductName is the device name");
+    EXPECT(word32(b, full_size - 4) == (keyboard ? 0x00060001u : 0x00020001u), "HID page 1 with usage 6 (keyboard) or 2 (mouse)");
+}
+
+static void test_enum_devices() {
+    constexpr uint32_t pv_ref = 0x5A5A1234u;
+    for (const bool wide : {false, true}) {
+        Machine m;
+        const uint32_t factory = wide ? make_wide_factory(m) : make_factory(m);
+        std::vector<EnumSeen> seen;
+        const uint32_t callback = make_enum_callback(m, seen, 1);
+        const uint32_t esp = m.cpu.reg[ESP];
+        EXPECT(enum_devices(m, factory, 0, callback, pv_ref, 0) == kDiOk, "EnumDevices with ALL succeeds");
+        EXPECT(m.cpu.reg[ESP] == esp, "EnumDevices leaves ESP balanced");
+        EXPECT(seen.size() == 2, "ALL reports the mouse and the keyboard");
+        if (seen.size() != 2) continue;
+        expect_instance(seen[0], wide, false, pv_ref);
+        expect_instance(seen[1], wide, true, pv_ref);
+    }
+}
+
+static void test_enum_device_filters() {
+    Machine m;
+    const uint32_t factory = make_factory(m);
+    std::vector<EnumSeen> seen;
+    const uint32_t callback = make_enum_callback(m, seen, 1);
+    // POINTER (2) and MOUSE (0x12) select the mouse. KEYBOARD (3) and 0x13 select the keyboard. DEVICE (1), GAMECTRL (4)
+    // and other classes select neither.
+    struct Case { uint32_t dev_type; size_t calls; bool keyboard; };
+    for (const Case k : {Case{2, 1, false}, Case{3, 1, true}, Case{0x12, 1, false}, Case{0x13, 1, true}, Case{1, 0, false}, Case{4, 0, false}, Case{0x99, 0, false}}) {
+        seen.clear();
+        EXPECT(enum_devices(m, factory, k.dev_type, callback, 0, 0) == kDiOk, "EnumDevices with a class filter succeeds");
+        EXPECT(seen.size() == k.calls, "the class filter selects the expected number of devices");
+        if (k.calls == 1 && seen.size() == 1) expect_instance(seen[0], false, k.keyboard, 0);
+    }
+}
+
+static void test_enum_flags_and_stop() {
+    Machine m;
+    const uint32_t factory = make_factory(m);
+    std::vector<EnumSeen> seen;
+    const uint32_t callback = make_enum_callback(m, seen, 1);
+    EXPECT(enum_devices(m, factory, 0, callback, 0, 0x100u) == kDiOk, "DIEDFL_FORCEFEEDBACK with ALL succeeds");
+    EXPECT(seen.empty(), "DIEDFL_FORCEFEEDBACK reports no devices");
+    EXPECT(enum_devices(m, factory, 0, 0, 0, 0) == kDiInvalidArg, "EnumDevices with a NULL callback is E_INVALIDARG");
+    // A callback that returns DIENUM_STOP (0) ends the walk after the mouse.
+    const uint32_t stop = make_enum_callback(m, seen, 0);
+    EXPECT(enum_devices(m, factory, 0, stop, 0, 0) == kDiOk, "EnumDevices stopped by the callback succeeds");
+    EXPECT(seen.size() == 1, "DIENUM_STOP skips the keyboard");
+    if (seen.size() == 1) expect_instance(seen[0], false, false, 0);
+    // A device `this` is not a factory, so the factory's EnumDevices refuses it without a callback.
+    put_guid(m, m.at(dl::SYS_KBD), dinput8_iid::sys_keyboard);
+    EXPECT(create_device(m, factory, m.at(dl::SYS_KBD)) == kDiOk, "keyboard created");
+    const uint32_t dev = get32(m, m.at(dl::OUT2));
+    seen.clear();
+    EXPECT(m.cpu.call(stub(m, factory, 4), {dev, 0, callback, 0, 0}) == kDiInvalidArg, "EnumDevices on a device this is E_INVALIDARG");
+    EXPECT(seen.empty(), "a refused EnumDevices calls no callback");
+}
+
+// The expected DIDEVICEINSTANCE for the system mouse or keyboard: every byte is zero except the fields EnumDevices sets.
+static std::vector<uint8_t> reference_instance(bool wide, bool keyboard) {
+    const size_t full_size = wide ? 1100 : 580, name_bytes = wide ? 520 : 260;
+    std::vector<uint8_t> r(full_size, 0);
+    auto put = [&r](size_t at, const void* src, size_t n) { std::memcpy(r.data() + at, src, n); };
+    const DInput8Guid& guid = keyboard ? dinput8_iid::sys_keyboard : dinput8_iid::sys_mouse;
+    const uint32_t size32 = uint32_t(full_size), dev_type = keyboard ? kDi8DevTypeKeyboard : kDi8DevTypeMouse;
+    const uint16_t page = 1, usage = keyboard ? 6 : 2;
+    const char* name = keyboard ? "Keyboard" : "Mouse";
+    put(0, &size32, 4);
+    put(4, &guid, 16);
+    put(20, &guid, 16);
+    put(36, &dev_type, 4);
+    for (size_t at : {size_t(40), size_t(40) + name_bytes}) {
+        for (size_t i = 0; name[i]; ++i) r[at + (wide ? 2 * i : i)] = uint8_t(name[i]);
+    }
+    put(full_size - 4, &page, 2);
+    put(full_size - 2, &usage, 2);
+    return r;
+}
+
+// A callback that overwrites the whole structure it was handed must not change the device that follows: EnumDevices
+// rewrites the structure before every call.
+static void test_enum_callback_mutation() {
+    for (const bool wide : {false, true}) {
+        Machine m;
+        const uint32_t factory = wide ? make_wide_factory(m) : make_factory(m);
+        std::vector<EnumSeen> seen;
+        const uint32_t callback = m.thunks.add(Thunk{"test.dll", "EnumDevicesClobber", Conv::Stdcall, 2, [&m, &seen](Cpu& c) -> uint32_t {
+            EnumSeen s;
+            s.pv = c.arg(1);
+            s.size = m.mem.r32(c.arg(0));
+            s.bytes = m.mem.read_bytes(c.arg(0), s.size < 1100u ? s.size : 1100u);
+            seen.push_back(s);
+            // Overwrite dwSize, dwDevType, both GUIDs, the names and the HID fields, then continue.
+            const std::vector<uint8_t> junk(s.bytes.size(), uint8_t(0xEE));
+            m.mem.write_bytes(c.arg(0), junk.data(), uint32_t(junk.size()));
+            return 1u;  // DIENUM_CONTINUE
+        }});
+        EXPECT(enum_devices(m, factory, 0, callback, 0x77u, 0) == kDiOk, "EnumDevices with a clobbering callback succeeds");
+        EXPECT(seen.size() == 2, "a DIENUM_CONTINUE callback is called for the keyboard too");
+        if (seen.size() != 2) continue;
+        EXPECT(seen[0].bytes == reference_instance(wide, false), "the mouse structure is clean when the callback runs");
+        EXPECT(seen[1].pv == 0x77u, "pvRef reaches the keyboard call unchanged");
+        EXPECT(seen[1].bytes == reference_instance(wide, true), "the keyboard structure is rewritten clean after a clobbering callback");
+    }
+}
+
+// A callback that throws must not leave ESP inside the EnumDevices frame. The stub's guard restores ESP to its entry
+// value while the Fault unwinds: 24 bytes below the caller's ESP (five stdcall dwords plus the return address).
+static void test_enum_callback_fault() {
+    Machine m;
+    const uint32_t factory = make_factory(m);
+    const uint32_t callback = m.thunks.add(Thunk{"test.dll", "EnumDevicesFault", Conv::Stdcall, 2, [](Cpu& c) -> uint32_t {
+        throw Fault(FaultKind::Unsupported, c.eip, 0, "test callback fault");
+    }});
+    const uint32_t esp = m.cpu.reg[ESP];
+    bool faulted = false;
+    try {
+        enum_devices(m, factory, 0, callback, 0, 0);
+    } catch (const Fault&) {
+        faulted = true;
+    }
+    EXPECT(faulted, "a fault thrown by the callback reaches the caller");
+    EXPECT(m.cpu.reg[ESP] == esp - 24, "ESP is restored to the EnumDevices entry value after a callback fault");
+}
+
 int main() {
     test_factory_paths();
     test_create_device();
     test_device_methods();
     test_properties_and_info();
+    test_enum_devices();
+    test_enum_device_filters();
+    test_enum_flags_and_stop();
+    test_enum_callback_mutation();
+    test_enum_callback_fault();
     test_cross_family_this();
     test_device_cap();
     test_arity_and_balance();
