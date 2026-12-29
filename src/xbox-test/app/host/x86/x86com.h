@@ -155,22 +155,41 @@ struct ComSpace {
         return stored.guest;
     }
 
-    Proxy& by_guest(uint32_t guest) {
-        if (torn_down) {
-            char b[96]; snprintf(b, sizeof b, "COM: the space was torn down (proxy 0x%08x)", guest);
-            throw Fault(FaultKind::AccessViolation, 0, guest, b);
+    Proxy& by_guest(uint32_t guest, Cpu* caller = nullptr, const char* iface = nullptr, unsigned slot = 0) {
+        if (!torn_down) {
+            auto it = proxies.find(guest);
+            if (it != proxies.end()) return it->second;
         }
-        auto it = proxies.find(guest);
-        if (it == proxies.end()) {
-            char b[96]; snprintf(b, sizeof b, "COM: use of a released or foreign proxy at 0x%08x", guest);
-            throw Fault(FaultKind::AccessViolation, 0, guest, b);
+        proxy_fault(guest, caller, iface, slot, torn_down);
+    }
+    // Names a dead or foreign proxy. The fault carries the stub address when a
+    // caller is given, and the guest return address read from ESP (stdcall
+    // stubs see it there on entry), so a stale call says where it came from.
+    [[noreturn]] void proxy_fault(uint32_t guest, Cpu* caller, const char* iface, unsigned slot, bool torn) {
+        const uint32_t fault_eip = caller ? caller->eip : 0u;
+        if (!iface) {
+            char b[96];
+            if (torn) snprintf(b, sizeof b, "COM: the space was torn down (proxy 0x%08x)", guest);
+            else snprintf(b, sizeof b, "COM: use of a released or foreign proxy at 0x%08x", guest);
+            throw Fault(FaultKind::AccessViolation, fault_eip, guest, b);
         }
-        return it->second;
+        uint32_t ret = 0;
+        const bool has_ret = caller && caller->peek32(caller->reg[ESP], ret);
+        char tail[96] = "";
+        if (has_ret) {
+            const std::string label = caller->label_eip(ret);
+            if (label.empty()) snprintf(tail, sizeof tail, " (caller 0x%08x)", ret);
+            else snprintf(tail, sizeof tail, " (caller 0x%08x %.56s)", ret, label.c_str());
+        }
+        char b[256];
+        if (torn) snprintf(b, sizeof b, "COM: %.64s#%u: the space was torn down (proxy 0x%08x)%s", iface, slot, guest, tail);
+        else snprintf(b, sizeof b, "COM: %.64s#%u: use of a released or foreign proxy at 0x%08x%s", iface, slot, guest, tail);
+        throw Fault(FaultKind::AccessViolation, fault_eip, guest, b);
     }
     // Marshalled Release path: decrement, destroy at zero, return the new count.
     // The caller must not touch the Proxy& after this (the entry is gone).
-    unsigned guest_release(Proxy& p) {
-        if (torn_down) throw Fault(FaultKind::AccessViolation, 0, p.guest, "COM: Release on a torn-down space");
+    unsigned guest_release(Proxy& p, uint32_t fault_eip = 0) {
+        if (torn_down) throw Fault(FaultKind::AccessViolation, fault_eip, p.guest, "COM: Release on a torn-down space");
         unsigned left = --p.guest_refs;
         if (left == 0) {
             auto fn = p.host_release;
@@ -224,7 +243,7 @@ private:
     static std::string slot_label(const char* iface, unsigned s) { return std::string(iface) + "#" + std::to_string(s); }
 
     static uint32_t default_addref(Proxy& p, Cpu&) { return ++p.guest_refs; }
-    static uint32_t default_release(Proxy& p, Cpu&) { return p.space->guest_release(p); }
+    static uint32_t default_release(Proxy& p, Cpu& c) { return p.space->guest_release(p, c.eip); }
 
     uint32_t dispatch(const char* iface, unsigned slot, Cpu& c) {
         auto it = ifaces.find(iface);
@@ -232,7 +251,7 @@ private:
             char b[128]; snprintf(b, sizeof b, "COM: %s slot %u on an unregistered interface", iface, slot);
             throw Fault(FaultKind::UnresolvedImport, c.eip, 0, b);
         }
-        Proxy& p = by_guest(c.arg(0));
+        Proxy& p = by_guest(c.arg(0), &c, iface, slot);
         auto m = it->second.methods.find(slot);
         if (m != it->second.methods.end() && m->second.fn) return m->second.fn(p, c);
         if (slot == 0) return default_qi(p, c);        // QueryInterface(riid, out)
