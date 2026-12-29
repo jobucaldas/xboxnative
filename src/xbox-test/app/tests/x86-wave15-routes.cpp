@@ -875,9 +875,16 @@ int main() {
             }
         }
         run_out_cases(r, {
-            {"usp10.dll", "ScriptRecordDigitSubstitution", 2, 1, 8, kHrNotImplemented, 0u},
+            {"usp10.dll", "ScriptRecordDigitSubstitution", 2, 1, 12, kHrNotImplemented, 0u},
             {"usp10.dll", "ScriptStringCPtoX", 4, 3, 4, kHrNotImplemented, 0u},
         });
+        // SCRIPT_DIGITSUBSTITUTE is 12 bytes: all 12 are zeroed, and the four bytes past them are left alone
+        const uint32_t dsub = buf(r, 16u);
+        fill(r, dsub, 16u, 0xAAu);
+        CHECK(invoke(r, "usp10.dll", "ScriptRecordDigitSubstitution", {0u, dsub}).ret == kHrNotImplemented);
+        bool zeroed = true;
+        for (uint32_t i = 0; i < 12u; ++i) zeroed = zeroed && r.mem.r8(dsub + i) == 0u;
+        CHECK(zeroed && r.mem.r32(dsub + 12u) == 0xAAAAAAAAu);
         const uint32_t pp = buf(r, 4u), num = buf(r, 4u);
         fill(r, pp, 4u, 0xAAu);
         fill(r, num, 4u, 0xAAu);

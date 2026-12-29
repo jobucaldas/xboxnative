@@ -697,8 +697,9 @@ inline void register_wave15_routes(Guest& g) {
         return wave15::menu_not_implemented(g, c.arg(0u));
     });
     bind_route(g, Conv::Stdcall, "user32.dll", "NotifyWinEvent", 4u, constant(0u));
-    // usp10.dll (19): every Uniscribe call is E_NOTIMPL, except ScriptGetFontProperties (fixed values) and ScriptString_pSize (NULL).
-    // ScriptStringAnalyse also clears its analysis output.
+    // usp10.dll (19): every Uniscribe call is E_NOTIMPL, except ScriptGetFontProperties, which returns S_OK with fixed values or
+    // E_INVALIDARG, and ScriptString_pSize, which returns 0 (NULL). ScriptGetProperties, ScriptRecordDigitSubstitution,
+    // ScriptStringAnalyse and ScriptStringCPtoX also zero their output pointers. The other E_NOTIMPL stubs leave outputs untouched.
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptApplyDigitSubstitution", 3u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptBreak", 4u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptCPtoX", 9u, constant(wave15::kHrNotImplemented));
@@ -715,8 +716,9 @@ inline void register_wave15_routes(Guest& g) {
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptJustify", 6u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptLayout", 4u, constant(wave15::kHrNotImplemented));
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptPlace", 9u, constant(wave15::kHrNotImplemented));
+    // SCRIPT_DIGITSUBSTITUTE is 12 bytes, all of which are zeroed.
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptRecordDigitSubstitution", 2u, [&g](Cpu& c) -> uint32_t {
-        wave15::zero_bytes(g.mem, c.arg(1u), 8u);
+        wave15::zero_bytes(g.mem, c.arg(1u), 12u);
         return wave15::kHrNotImplemented;
     });
     bind_route(g, Conv::Stdcall, "usp10.dll", "ScriptShape", 10u, constant(wave15::kHrNotImplemented));
