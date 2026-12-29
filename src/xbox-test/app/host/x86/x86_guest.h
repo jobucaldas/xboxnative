@@ -5418,7 +5418,7 @@ inline void Guest::register_all() {
             while(done<n){
                 const uint32_t want=std::min(n-done,1u<<24);
                 uint32_t got=0,error=0;
-                if(!file_read_at(it->second,pos+done,want,chunk.data(),got,error)){set_last_error(error?error:120);return 0;}
+                if(!file_read_at(it->second,pos+done,want,chunk.data(),got,error)){if(out)mem.w32(out,done);finish_overlapped(ov,0xC0000001u,done);set_last_error(error?error:120);return 0;}
                 if(got)mem.write_bytes(c.arg(1)+done,chunk.data(),got);
                 done+=got;if(got<want)break;
             }
@@ -5778,6 +5778,7 @@ inline void Guest::register_all() {
                     uint32_t error = 0;
                     if (!file_write_at(it->second, pos + done, bytes.data(), want, error)) {
                         if (written) mem.w32(written, done);
+                        finish_overlapped(ov, 0xC0000001u, done);
                         set_last_error(error ? error : 120); return 0;
                     }
                     done += want;

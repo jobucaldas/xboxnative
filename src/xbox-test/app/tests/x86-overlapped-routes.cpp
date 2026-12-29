@@ -26,7 +26,7 @@ constexpr uint32_t kRo = 0x40000, kBig = 0x1000000, kBigSize = 0x1100000;
 constexpr uint32_t kUnmapped = 0x40000000u, kSentinel = 0xdeadbeefu;
 constexpr uint32_t kFail = 0xFFFFFFFFu, kWaitTimeout = 258u, kStatusPending = 0x103u, kStatusEof = 0xC0000011u;
 constexpr uint32_t kErrAccessDenied = 5u, kErrInvalidHandle = 6u, kErrEbadf = 9u, kErrNotEnoughMemory = 8u;
-constexpr uint32_t kErrInvalidParameter = 87u, kErrHandleEof = 38u, kErrEinval = 22u;
+constexpr uint32_t kErrInvalidParameter = 87u, kErrHandleEof = 38u, kErrEinval = 22u, kErrIoIncomplete = 996u;
 const char* const kKernel = "kernel32.dll", *const kGdi = "gdi32.dll", *const kShlwapi = "shlwapi.dll", *const kMsvcrt = "msvcrt.dll";
 
 // An in-memory host. Files are copied into a native handle when opened; a size can be forced past 4 GiB.
@@ -35,6 +35,7 @@ struct NativeFile {
     size_t pos = 0;
     bool writable = false, has_size = false;
     uint64_t size = 0;
+    int reads_left = -1, writes_left = -1;  // host calls that still succeed, -1 for no limit
 };
 
 struct FakeHost {
@@ -62,6 +63,8 @@ struct FakeHost {
         NativeFile& f = it->second;
         switch (q.kind) {
         case K::Read: {
+            if (f.reads_left == 0) { q.error = 23; return; }  // a host read failure
+            if (f.reads_left > 0) --f.reads_left;
             const size_t from = std::min(f.pos, f.data.size());
             const size_t got = std::min<size_t>(f.data.size() - from, q.args[0]);
             q.data.assign(f.data.begin() + static_cast<std::ptrdiff_t>(from), f.data.begin() + static_cast<std::ptrdiff_t>(from + got));
@@ -72,6 +75,8 @@ struct FakeHost {
         }
         case K::Write:
             if (!f.writable) { q.error = 5; return; }
+            if (f.writes_left == 0) { q.error = 23; return; }  // a host write failure
+            if (f.writes_left > 0) --f.writes_left;
             if (f.data.size() < f.pos + q.data.size()) f.data.resize(f.pos + q.data.size(), '\0');
             if (!q.data.empty()) std::memcpy(&f.data[f.pos], q.data.data(), q.data.size());
             f.pos += q.data.size();
@@ -225,7 +230,8 @@ static void test_overlapped_io() {
     o = invoke(r, kKernel, "ReadFile", {h, kBuf, 8u, kOut, kOv});
     CHECK(is(o, 1u, 0u) && r.mem.r32(kOut) == 2u && bytes_of(r, kBuf, 2u) == "ld" && r.mem.r32(kOv + 4) == 2u);
 
-    // hEvent is signaled with bit 0 clear and with bit 0 set.
+    // ev is the first event, so its handle is odd (the host mints from serial 1). ev | 1 is the same value and matches
+    // exactly, so this block does not reach the flag-cleared fallback. The even handle below does.
     CHECK(invoke(r, kKernel, "WaitForSingleObject", {ev, 0u}).ret == kWaitTimeout);
     set_ov(r, kOv, 0, ev);
     CHECK(is(invoke(r, kKernel, "ReadFile", {h, kBuf, 2u, kOut, kOv}), 1u, 0u));
@@ -234,6 +240,16 @@ static void test_overlapped_io() {
     set_ov(r, kOv, 0, ev | 1u);
     CHECK(is(invoke(r, kKernel, "ReadFile", {h, kBuf, 2u, kOut, kOv}), 1u, 0u));
     CHECK(invoke(r, kKernel, "WaitForSingleObject", {ev, 0u}).ret == 0u);
+
+    // ev2 is an even handle, checked explicitly. ev2 | 1 is not tracked, so the flag-cleared value signals ev2.
+    uint32_t ev2 = 0;
+    for (int i = 0; i < 4 && (ev2 == 0u || (ev2 & 1u) != 0u); ++i) ev2 = invoke(r, kKernel, "CreateEventW", {0u, 1u, 0u, 0u}).ret;
+    CHECK(ev2 != 0u && (ev2 & 1u) == 0u);
+    CHECK(invoke(r, kKernel, "ResetEvent", {ev2}).ret == 1u);
+    CHECK(invoke(r, kKernel, "WaitForSingleObject", {ev2, 0u}).ret == kWaitTimeout);
+    set_ov(r, kOv, 0, ev2 | 1u);
+    CHECK(is(invoke(r, kKernel, "ReadFile", {h, kBuf, 2u, kOut, kOv}), 1u, 0u));
+    CHECK(invoke(r, kKernel, "WaitForSingleObject", {ev2, 0u}).ret == 0u);
 
     // Reading at the end of the file: STATUS_END_OF_FILE, ERROR_HANDLE_EOF, the event signaled, and
     // GetOverlappedResult reports the same failure.
@@ -297,12 +313,17 @@ static void test_overlapped_io() {
     CHECK(is(invoke(r, kKernel, "WriteFile", {0x12345u, kBuf, 3u, kOut, kOv}), 0u, kErrInvalidHandle));
     CHECK(is(invoke(r, kKernel, "WriteFile", {hw, kBuf, 3u, kOut, kUnmapped}), 0u, kErrInvalidParameter));
     CHECK(is(invoke(r, kKernel, "WriteFile", {hw, kUnmapped, 3u, kOut, kOv}), 0u, kErrInvalidParameter));
+    CHECK(is(invoke(r, kKernel, "WriteFile", {hw, kBuf, 3u, kOut, kRo}), 0u, kErrInvalidParameter));  // read-only page
 
-    // The event is signaled by a write, with bit 0 set.
+    // Events are signaled by a write: the odd first event with bit 0 set, then the even one through the fallback.
     CHECK(invoke(r, kKernel, "ResetEvent", {ev}).ret == 1u);
     set_ov(r, kOv, 0, ev | 1u);
     CHECK(is(invoke(r, kKernel, "WriteFile", {hw, kBuf, 1u, kOut, kOv}), 1u, 0u));
     CHECK(invoke(r, kKernel, "WaitForSingleObject", {ev, 0u}).ret == 0u);
+    CHECK(invoke(r, kKernel, "ResetEvent", {ev2}).ret == 1u);
+    set_ov(r, kOv, 0, ev2 | 1u);
+    CHECK(is(invoke(r, kKernel, "WriteFile", {hw, kBuf, 1u, kOut, kOv}), 1u, 0u));
+    CHECK(invoke(r, kKernel, "WaitForSingleObject", {ev2, 0u}).ret == 0u);
 
     // Without OVERLAPPED a write still returns the count, and out may be NULL.
     CHECK(is(invoke(r, kKernel, "WriteFile", {hw, kBuf, 2u, kOut, 0u}), 1u, 0u) && r.mem.r32(kOut) == 2u);
@@ -404,8 +425,74 @@ static void test_halftone_palette() {
     CHECK(is(full, 0u, kErrNotEnoughMemory));
 }
 
+static uint32_t new_event(Rig& r) { return invoke(r, kKernel, "CreateEventW", {0u, 1u, 0u, 0u}).ret; }
+
+// After a failed transfer the request is complete: Internal is STATUS_UNSUCCESSFUL, not STATUS_PENDING, InternalHigh holds
+// the bytes that did transfer, the event is signaled, and GetOverlappedResult fails with a status other than
+// ERROR_IO_INCOMPLETE.
+static void expect_failed_request(Rig& r, uint32_t h, uint32_t ev, uint32_t done) {
+    CHECK(r.mem.r32(kOv) == 0xC0000001u && r.mem.r32(kOv) != kStatusPending);
+    CHECK(r.mem.r32(kOv + 4) == done);
+    CHECK(invoke(r, kKernel, "WaitForSingleObject", {ev, 0u}).ret == 0u);
+    const Outcome gor = invoke(r, kKernel, "GetOverlappedResult", {h, kOv, kOut, 0u});
+    CHECK(gor.ret == 0u && gor.err != kErrIoIncomplete);
+}
+
+static void test_overlapped_errors() {
+    Rig r;
+    r.fake.files["e.txt"] = "hello world";
+    r.fake.files["we.txt"] = "hello world";
+    r.fake.files["big.bin"] = std::string(kBigSize, 'b');
+    r.fake.files["bigw.bin"] = "";
+    const uint64_t ne = native_open(r, "e.txt", false);
+    const uint32_t h = r.guest->add_file_handle(ne, false);
+    const uint64_t nwe = native_open(r, "we.txt", true);
+    const uint32_t hwe = r.guest->add_file_handle(nwe, true);
+    const uint64_t nb = native_open(r, "big.bin", false);
+    const uint32_t hb = r.guest->add_file_handle(nb, false);
+    const uint64_t nbw = native_open(r, "bigw.bin", true);
+    const uint32_t hbw = r.guest->add_file_handle(nbw, true);
+
+    // The host read fails on its first call: nothing transferred.
+    const uint32_t ev1 = new_event(r);
+    r.fake.handles.erase(ne);
+    r.mem.w32(kOut, 0xffffffffu);
+    set_ov(r, kOv, 0, ev1);
+    CHECK(is(invoke(r, kKernel, "ReadFile", {h, kBuf, 4u, kOut, kOv}), 0u, kErrInvalidHandle));
+    CHECK(r.mem.r32(kOut) == 0u);
+    expect_failed_request(r, h, ev1, 0u);
+
+    // The host read fails on the second 16 MiB chunk: the first chunk is counted in InternalHigh.
+    const uint32_t ev2 = new_event(r);
+    r.fake.handles[nb].reads_left = 1;
+    r.mem.w32(kOut, 0xffffffffu);
+    set_ov(r, kOv, 0, ev2);
+    CHECK(is(invoke(r, kKernel, "ReadFile", {hb, kBig, kBigSize, kOut, kOv}), 0u, 23u));
+    CHECK(r.mem.r32(kOut) == 0x1000000u);
+    expect_failed_request(r, hb, ev2, 0x1000000u);
+
+    // The host write fails on its first call: nothing transferred.
+    const uint32_t ev3 = new_event(r);
+    r.fake.handles.erase(nwe);
+    r.mem.w32(kOut, 0xffffffffu);
+    set_ov(r, kOv, 0, ev3);
+    CHECK(is(invoke(r, kKernel, "WriteFile", {hwe, kBuf, 3u, kOut, kOv}), 0u, kErrInvalidHandle));
+    CHECK(r.mem.r32(kOut) == 0u);
+    expect_failed_request(r, hwe, ev3, 0u);
+
+    // The host write fails on the second 16 MiB chunk: the first chunk is counted in InternalHigh.
+    const uint32_t ev4 = new_event(r);
+    r.fake.handles[nbw].writes_left = 1;
+    r.mem.w32(kOut, 0xffffffffu);
+    set_ov(r, kOv, 0, ev4);
+    CHECK(is(invoke(r, kKernel, "WriteFile", {hbw, kBig, kBigSize, kOut, kOv}), 0u, 23u));
+    CHECK(r.mem.r32(kOut) == 0x1000000u && r.fake.handles[nbw].data.size() == 0x1000000u);
+    expect_failed_request(r, hbw, ev4, 0x1000000u);
+}
+
 int main() {
     test_overlapped_io();
+    test_overlapped_errors();
     test_path_components();
     test_filelength();
     test_halftone_palette();

@@ -28,7 +28,8 @@ static int checks, failures;
 // the mingw-w64 14 UCRT headers, or intentionally kept off api-ms-win-crt-*
 // aliasing so UCRT images use the ucrtbase.dll donor without splitting heap,
 // fd, thread, or setjmp state). apiset::declared() is false for them, so
-// served_by() leaves the contract name in place.
+// served_by() leaves the contract name in place. _filelength is declared by the toolchain's io.h but is not in the
+// apiset UCRT table; it stays literal for the reason _close does, since its descriptor lives in the CRT fd table.
 // _fstat and _fstati64 are macros over _fstat32/_fstat64i32/_fstat64 in mingw.
 static const std::set<std::string> kMsvcrtOnly = {
     "_amsg_exit", "_free", "_fstat", "_fstati64", "__getmainargs", "_lock",
