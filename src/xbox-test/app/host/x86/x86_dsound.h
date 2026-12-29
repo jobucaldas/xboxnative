@@ -133,7 +133,8 @@ inline void register_dsound_com(ComSpace& s,Host& h) {
         uint32_t out=c.arg(2);if(out)c.mem.w32(out,0);
         IDirectSound8* dev=device(p);if(!dev)return DSERR_UNINITIALIZED_X86;
         if(!out)return E_POINTER;if(c.arg(3))return DSERR_NOAGGREGATION;DSBUFFERDESC desc{};desc.dwSize=sizeof(desc);
-        uint32_t addr=c.arg(1);if(!addr)return E_POINTER;if(c.mem.r32(addr)<36u)return DSERR_INVALIDPARAM;
+        // DSBUFFERDESC1 (20 bytes) and DSBUFFERDESC (36 bytes) share offsets +0..+16.
+        uint32_t addr=c.arg(1);if(!addr)return E_POINTER;const uint32_t desc_size=c.mem.r32(addr);if(desc_size!=20u&&desc_size!=36u)return DSERR_INVALIDPARAM;
         desc.dwFlags=c.mem.r32(addr+4);desc.dwBufferBytes=c.mem.r32(addr+8);desc.dwReserved=c.mem.r32(addr+12);
         uint32_t fmt_addr=c.mem.r32(addr+16);WAVEFORMATEX fmt{};if(fmt_addr){auto bytes=c.mem.read_bytes(fmt_addr,sizeof(fmt));memcpy(&fmt,bytes.data(),sizeof(fmt));desc.lpwfxFormat=&fmt;}
         IDirectSoundBuffer* object=nullptr;HRESULT hr=dev->CreateSoundBuffer(&desc,&object,reinterpret_cast<IUnknown*>(uintptr_t(c.arg(3))));

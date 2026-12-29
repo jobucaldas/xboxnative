@@ -67,6 +67,8 @@ void WINAPI entry(void) {
     adapter_box.guard=0xDEADBEEFu;
     if(IDirect3D9_GetAdapterIdentifier(d3d,0,0,&adapter_box.id)!=D3D_OK||adapter_box.guard!=0xDEADBEEFu)ExitProcess(111);
     if(IDirect3D9_GetAdapterIdentifier(d3d,0,0,NULL)!=D3DERR_INVALIDCALL)ExitProcess(112);
+    if(!IDirect3D9_GetAdapterMonitor(d3d,0))ExitProcess(113);
+    if(IDirect3D9_GetAdapterMonitor(d3d,99)!=NULL)ExitProcess(114);
     D3DPRESENT_PARAMETERS pp={0};
     pp.BackBufferWidth=64;pp.BackBufferHeight=64;pp.BackBufferFormat=D3DFMT_A8R8G8B8;
     pp.BackBufferCount=1;pp.SwapEffect=D3DSWAPEFFECT_DISCARD;pp.Windowed=TRUE;pp.hDeviceWindow=(HWND)1;

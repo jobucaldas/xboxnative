@@ -3,6 +3,9 @@
 // host/x86/x86_d3d9.h and that GetMonitorInfoA, registered by Guest::register_all(), accepts the same handle.
 // The COM binding itself is Windows-only and is covered by the Wine contract test (x86-d3d9.cpp).
 #include <cstdio>
+#include <functional>
+#include <string>
+#include <vector>
 #include "../host/x86/x86_u32_tail.h"
 #include "../host/x86/x86_d3d9.h"
 
@@ -15,6 +18,32 @@ int main() {
     CHECK(kD3d9PrimaryMonitor == 0xCE000001u);
     CHECK(d3d9_guest_monitor_handle(true) == 0xCE000001u);
     CHECK(d3d9_guest_monitor_handle(false) == 0u);
+    CHECK(d3d9_adapter_monitor_handle(false, 0, 1) == 0xCE000001u);
+    CHECK(d3d9_adapter_monitor_handle(false, 99, 1) == 0u);
+    CHECK(d3d9_adapter_monitor_handle(false, 0, 0) == 0u);
+    CHECK(d3d9_adapter_monitor_handle(true, 0, 0) == 0xCE000001u);
+
+    CHECK(d3d9_enum_mode_trace(0, 21, 3, 0, 1280, 720, 60) == "D3D9 EnumAdapterModes adapter=0 fmt=21 index=3 -> 0x00000000 mode=1280x720@60Hz");
+    CHECK(d3d9_multisample_trace(0, 1, 21, 1, 2, 0x80004001u) == "D3D9 CheckDeviceMultiSampleType adapter=0 type=1 fmt=21 win=1 ms=2 -> 0x80004001");
+    CHECK(d3d9_depth_match_trace(0, 1, 21, 22, 25, 0) == "D3D9 CheckDepthStencilMatch adapter=0 type=1 afmt=21 rtfmt=22 dsfmt=25 -> 0x00000000");
+    CHECK(d3d9_monitor_trace(0, 0xCE000001u) == "D3D9 GetAdapterMonitor adapter=0 -> 0xce000001");
+    CHECK(d3d9_create_device_trace(false, 0, 1, 0x1234u, 0x20u, 64, 64, 21, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0) == "D3D9 CreateDevice adapter=0 type=1 focus=0x00001234 flags=0x00000020 size=64x64 fmt=21 count=1 ms=0 swap=1 win=1 autods=0 dsfmt=0 ppflags=0x00000000 hz=0 interval=0 -> 0x00000000");
+    CHECK(d3d9_create_device_trace(true, 0, 1, 0, 0, 64, 64, 21, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0).rfind("D3D9 CreateDeviceEx ", 0) == 0);
+
+    // Each category stops emitting after kD3d9TraceCap lines and spends its cap only on lines it emits.
+    Memory trace_mem; ThunkTable trace_table; Cpu trace_cpu(trace_mem, trace_table);
+    std::vector<std::string> lines;
+    std::function<void(const std::string&)> sink = [&](const std::string& s) { lines.push_back(s); };
+    auto capped = [&](auto line) {
+        uint32_t emitted = 0; lines.clear();
+        for (uint32_t i = 0; i < kD3d9TraceCap + 5; ++i) d3d9_trace(trace_cpu, sink, emitted, line);
+        return lines.size() == kD3d9TraceCap && emitted == kD3d9TraceCap;
+    };
+    CHECK(capped([] { return d3d9_enum_mode_trace(0, 21, 0, 0, 640, 480, 60); }));
+    CHECK(capped([] { return d3d9_multisample_trace(0, 1, 21, 1, 0, 0); }));
+    CHECK(capped([] { return d3d9_depth_match_trace(0, 1, 21, 22, 25, 0); }));
+    CHECK(capped([] { return d3d9_monitor_trace(0, kD3d9PrimaryMonitor); }));
+    CHECK(capped([] { return d3d9_create_device_trace(false, 0, 1, 0, 0, 64, 64, 21, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0); }));
 
     Memory mem; mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X); mem.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
     ThunkTable table; Host host; Registry reg; Guest guest(mem, host, reg); guest.cur_teb = 0x1000;

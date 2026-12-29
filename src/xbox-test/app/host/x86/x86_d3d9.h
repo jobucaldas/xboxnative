@@ -20,6 +20,8 @@ inline void register_d3d9_perf(Registry& r) {
 // The one guest HMONITOR: any valid host monitor is the virtual display, as MonitorFromWindow and DXGI_OUTPUT_DESC report it.
 inline constexpr uint32_t kD3d9PrimaryMonitor = 0xCE000001u;
 inline uint32_t d3d9_guest_monitor_handle(bool valid) { return valid ? kD3d9PrimaryMonitor : 0u; }
+// Every adapter below the adapter count reports the one guest monitor, even when the host returns no HMONITOR for it.
+inline uint32_t d3d9_adapter_monitor_handle(bool host_valid, uint32_t adapter, uint32_t adapter_count) { return d3d9_guest_monitor_handle(host_valid || adapter < adapter_count); }
 // The mode and device-type queries run in hot loops, so their trace is capped. d3d9_trace_admit() passes the first
 // kD3d9TraceCap lines of each counter and refuses the rest. The caller formats a line only after it is admitted.
 inline constexpr uint32_t kD3d9TraceCap = 64u;
@@ -42,6 +44,32 @@ inline std::string d3d9_mode_count_trace(uint32_t adapter, uint32_t format, uint
 inline std::string d3d9_check_device_type_trace(uint32_t adapter, uint32_t type, uint32_t adapter_format, uint32_t back_format, uint32_t windowed, uint32_t hr) {
     char line[192];
     snprintf(line, sizeof line, "D3D9 CheckDeviceType adapter=%u type=%u afmt=%u bfmt=%u win=%u -> 0x%08x", adapter, type, adapter_format, back_format, windowed, hr);
+    return line;
+}
+inline std::string d3d9_enum_mode_trace(uint32_t adapter, uint32_t format, uint32_t index, uint32_t hr, uint32_t w, uint32_t h, uint32_t hz) {
+    char line[192];
+    snprintf(line, sizeof line, "D3D9 EnumAdapterModes adapter=%u fmt=%u index=%u -> 0x%08x mode=%ux%u@%uHz", adapter, format, index, hr, w, h, hz);
+    return line;
+}
+inline std::string d3d9_multisample_trace(uint32_t adapter, uint32_t type, uint32_t format, uint32_t windowed, uint32_t ms, uint32_t hr) {
+    char line[192];
+    snprintf(line, sizeof line, "D3D9 CheckDeviceMultiSampleType adapter=%u type=%u fmt=%u win=%u ms=%u -> 0x%08x", adapter, type, format, windowed, ms, hr);
+    return line;
+}
+inline std::string d3d9_depth_match_trace(uint32_t adapter, uint32_t type, uint32_t adapter_format, uint32_t rt_format, uint32_t ds_format, uint32_t hr) {
+    char line[192];
+    snprintf(line, sizeof line, "D3D9 CheckDepthStencilMatch adapter=%u type=%u afmt=%u rtfmt=%u dsfmt=%u -> 0x%08x", adapter, type, adapter_format, rt_format, ds_format, hr);
+    return line;
+}
+inline std::string d3d9_monitor_trace(uint32_t adapter, uint32_t handle) {
+    char line[96];
+    snprintf(line, sizeof line, "D3D9 GetAdapterMonitor adapter=%u -> 0x%08x", adapter, handle);
+    return line;
+}
+inline std::string d3d9_create_device_trace(bool ex, uint32_t adapter, uint32_t type, uint32_t focus, uint32_t flags, uint32_t w, uint32_t h, uint32_t fmt, uint32_t count, uint32_t ms, uint32_t swap, uint32_t windowed, uint32_t autods, uint32_t dsfmt, uint32_t ppflags, uint32_t hz, uint32_t interval, uint32_t hr) {
+    char line[512];
+    snprintf(line, sizeof line, "D3D9 %s adapter=%u type=%u focus=0x%08x flags=0x%08x size=%ux%u fmt=%u count=%u ms=%u swap=%u win=%u autods=%u dsfmt=%u ppflags=0x%08x hz=%u interval=%u -> 0x%08x",
+        ex ? "CreateDeviceEx" : "CreateDevice", adapter, type, focus, flags, w, h, fmt, count, ms, swap, windowed, autods, dsfmt, ppflags, hz, interval, hr);
     return line;
 }
 }
@@ -230,35 +258,39 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     method("IDirect3D9",5,4,[d3d9](Proxy& p,Cpu& c)->uint32_t { uint32_t a=c.arg(3); if(!a) return uint32_t(D3DERR_INVALIDCALL); D3DADAPTER_IDENTIFIER9 x{}; HRESULT hr=d3d9(p)->GetAdapterIdentifier(c.arg(1),c.arg(2),&x); if(SUCCEEDED(hr)){c.mem.write_bytes(a,&x,kD3dAdapterIdentifier9Bytes32);}return uint32_t(hr);});
     method("IDirect3D9Ex",5,4,[d3d9](Proxy& p,Cpu& c)->uint32_t { uint32_t a=c.arg(3); if(!a) return uint32_t(D3DERR_INVALIDCALL); D3DADAPTER_IDENTIFIER9 x{};HRESULT hr=d3d9(p)->GetAdapterIdentifier(c.arg(1),c.arg(2),&x);if(SUCCEEDED(hr))c.mem.write_bytes(a,&x,kD3dAdapterIdentifier9Bytes32);return uint32_t(hr);});
     auto mode_traces=std::make_shared<uint32_t>(0u),check_traces=std::make_shared<uint32_t>(0u);
+    auto enum_traces=std::make_shared<uint32_t>(0u),multisample_traces=std::make_shared<uint32_t>(0u),depth_traces=std::make_shared<uint32_t>(0u);
+    auto monitor_traces=std::make_shared<uint32_t>(0u),device_traces=std::make_shared<uint32_t>(0u);
     method("IDirect3D9",6,3,[d3d9,&h,mode_traces](Proxy& p,Cpu& c)->uint32_t{UINT n=d3d9(p)->GetAdapterModeCount(c.arg(1),D3DFORMAT(c.arg(2)));d3d9_trace(c,h.route_trace,*mode_traces,[&]{return d3d9_mode_count_trace(c.arg(1),c.arg(2),n);});return n;});
     method("IDirect3D9Ex",6,3,[d3d9,&h,mode_traces](Proxy& p,Cpu& c)->uint32_t{UINT n=d3d9(p)->GetAdapterModeCount(c.arg(1),D3DFORMAT(c.arg(2)));d3d9_trace(c,h.route_trace,*mode_traces,[&]{return d3d9_mode_count_trace(c.arg(1),c.arg(2),n);});return n;});
-    method("IDirect3D9",7,5,[d3d9](Proxy& p,Cpu& c)->uint32_t { D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->EnumAdapterModes(c.arg(1),D3DFORMAT(c.arg(2)),c.arg(3),&m);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(4),&m,sizeof(m));return uint32_t(hr);});
-    method("IDirect3D9Ex",7,5,[d3d9](Proxy& p,Cpu& c)->uint32_t { D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->EnumAdapterModes(c.arg(1),D3DFORMAT(c.arg(2)),c.arg(3),&m);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(4),&m,sizeof(m));return uint32_t(hr);});
+    method("IDirect3D9",7,5,[d3d9,&h,enum_traces](Proxy& p,Cpu& c)->uint32_t { D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->EnumAdapterModes(c.arg(1),D3DFORMAT(c.arg(2)),c.arg(3),&m);if(SUCCEEDED(hr)&&c.arg(4))c.mem.write_bytes(c.arg(4),&m,sizeof(m));d3d9_trace(c,h.route_trace,*enum_traces,[&]{return d3d9_enum_mode_trace(c.arg(1),c.arg(2),c.arg(3),uint32_t(hr),uint32_t(m.Width),uint32_t(m.Height),uint32_t(m.RefreshRate));});return uint32_t(hr);});
+    method("IDirect3D9Ex",7,5,[d3d9,&h,enum_traces](Proxy& p,Cpu& c)->uint32_t { D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->EnumAdapterModes(c.arg(1),D3DFORMAT(c.arg(2)),c.arg(3),&m);if(SUCCEEDED(hr)&&c.arg(4))c.mem.write_bytes(c.arg(4),&m,sizeof(m));d3d9_trace(c,h.route_trace,*enum_traces,[&]{return d3d9_enum_mode_trace(c.arg(1),c.arg(2),c.arg(3),uint32_t(hr),uint32_t(m.Width),uint32_t(m.Height),uint32_t(m.RefreshRate));});return uint32_t(hr);});
     method("IDirect3D9",8,3,[d3d9](Proxy& p,Cpu& c)->uint32_t {D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->GetAdapterDisplayMode(c.arg(1),&m);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(2),&m,sizeof(m));return uint32_t(hr);});
     method("IDirect3D9Ex",8,3,[d3d9](Proxy& p,Cpu& c)->uint32_t {D3DDISPLAYMODE m{};HRESULT hr=d3d9(p)->GetAdapterDisplayMode(c.arg(1),&m);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(2),&m,sizeof(m));return uint32_t(hr);});
     method("IDirect3D9",9,6,[d3d9,&h,check_traces](Proxy& p,Cpu& c)->uint32_t{uint32_t hr=uint32_t(d3d9(p)->CheckDeviceType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),c.arg(5)));d3d9_trace(c,h.route_trace,*check_traces,[&]{return d3d9_check_device_type_trace(c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),hr);});return hr;});
     method("IDirect3D9Ex",9,6,[d3d9,&h,check_traces](Proxy& p,Cpu& c)->uint32_t{uint32_t hr=uint32_t(d3d9(p)->CheckDeviceType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),c.arg(5)));d3d9_trace(c,h.route_trace,*check_traces,[&]{return d3d9_check_device_type_trace(c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),hr);});return hr;});
     method("IDirect3D9",10,7,[d3d9,&h](Proxy& p,Cpu& c){if(h.route_trace)h.route_trace("D3D9 CheckDeviceFormat");return uint32_t(d3d9(p)->CheckDeviceFormat(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),c.arg(4),D3DRESOURCETYPE(c.arg(5)),D3DFORMAT(c.arg(6))));});
     method("IDirect3D9Ex",10,7,[d3d9](Proxy& p,Cpu& c){return uint32_t(d3d9(p)->CheckDeviceFormat(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),c.arg(4),D3DRESOURCETYPE(c.arg(5)),D3DFORMAT(c.arg(6))));});
-    auto check_multisample=[&](const char* iface){method(iface,11,7,[d3d9](Proxy& p,Cpu& c)->uint32_t {DWORD quality=0;HRESULT hr=d3d9(p)->CheckDeviceMultiSampleType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),c.arg(4),D3DMULTISAMPLE_TYPE(c.arg(5)),c.arg(6)?&quality:nullptr);if(SUCCEEDED(hr)&&c.arg(6))c.mem.w32(c.arg(6),quality);return uint32_t(hr);});method(iface,12,6,[d3d9](Proxy& p,Cpu& c){return uint32_t(d3d9(p)->CheckDepthStencilMatch(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),D3DFORMAT(c.arg(5))));});};
+    auto check_multisample=[&](const char* iface){method(iface,11,7,[d3d9,&h,multisample_traces](Proxy& p,Cpu& c)->uint32_t {DWORD quality=0;HRESULT hr=d3d9(p)->CheckDeviceMultiSampleType(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),c.arg(4),D3DMULTISAMPLE_TYPE(c.arg(5)),c.arg(6)?&quality:nullptr);if(SUCCEEDED(hr)&&c.arg(6))c.mem.w32(c.arg(6),quality);d3d9_trace(c,h.route_trace,*multisample_traces,[&]{return d3d9_multisample_trace(c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),uint32_t(hr));});return uint32_t(hr);});method(iface,12,6,[d3d9,&h,depth_traces](Proxy& p,Cpu& c){uint32_t hr=uint32_t(d3d9(p)->CheckDepthStencilMatch(c.arg(1),D3DDEVTYPE(c.arg(2)),D3DFORMAT(c.arg(3)),D3DFORMAT(c.arg(4)),D3DFORMAT(c.arg(5))));d3d9_trace(c,h.route_trace,*depth_traces,[&]{return d3d9_depth_match_trace(c.arg(1),c.arg(2),c.arg(3),c.arg(4),c.arg(5),hr);});return hr;});};
     check_multisample("IDirect3D9");check_multisample("IDirect3D9Ex");
     method("IDirect3D9",14,4,[d3d9](Proxy& p,Cpu& c)->uint32_t {D3DCAPS9 x{};HRESULT hr=d3d9(p)->GetDeviceCaps(c.arg(1),D3DDEVTYPE(c.arg(2)),&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(3),&x,sizeof(x));return uint32_t(hr);});
     method("IDirect3D9Ex",14,4,[d3d9](Proxy& p,Cpu& c)->uint32_t {D3DCAPS9 x{};HRESULT hr=d3d9(p)->GetDeviceCaps(c.arg(1),D3DDEVTYPE(c.arg(2)),&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(3),&x,sizeof(x));return uint32_t(hr);});
     // GetAdapterMonitor: the host HMONITOR is never truncated, it becomes the guest's one virtual monitor (or 0 for NULL).
-    method("IDirect3D9",15,2,[d3d9](Proxy& p,Cpu& c)->uint32_t {return d3d9_guest_monitor_handle(d3d9(p)->GetAdapterMonitor(c.arg(1))!=nullptr);});
-    method("IDirect3D9Ex",15,2,[d3d9](Proxy& p,Cpu& c)->uint32_t {return d3d9_guest_monitor_handle(d3d9(p)->GetAdapterMonitor(c.arg(1))!=nullptr);});
+    method("IDirect3D9",15,2,[d3d9,&h,monitor_traces](Proxy& p,Cpu& c)->uint32_t {uint32_t adapter=c.arg(1);uint32_t handle=d3d9_adapter_monitor_handle(d3d9(p)->GetAdapterMonitor(adapter)!=nullptr,adapter,d3d9(p)->GetAdapterCount());d3d9_trace(c,h.route_trace,*monitor_traces,[&]{return d3d9_monitor_trace(adapter,handle);});return handle;});
+    method("IDirect3D9Ex",15,2,[d3d9,&h,monitor_traces](Proxy& p,Cpu& c)->uint32_t {uint32_t adapter=c.arg(1);uint32_t handle=d3d9_adapter_monitor_handle(d3d9(p)->GetAdapterMonitor(adapter)!=nullptr,adapter,d3d9(p)->GetAdapterCount());d3d9_trace(c,h.route_trace,*monitor_traces,[&]{return d3d9_monitor_trace(adapter,handle);});return handle;});
     // IDirect3D9Ex slots 17..21: the mode and LUID queries, and CreateDeviceEx at slot 20.
     auto d3d9ex=[](Proxy& p)->IDirect3D9Ex* { return static_cast<IDirect3D9Ex*>(p.host); };
     method("IDirect3D9Ex",17,3,[d3d9ex](Proxy& p,Cpu& c)->uint32_t {D3DDISPLAYMODEFILTER filter{};const D3DDISPLAYMODEFILTER* fp=nullptr;if(c.arg(2)){filter=d3d9_read_struct<D3DDISPLAYMODEFILTER>(c,c.arg(2));fp=&filter;}return d3d9ex(p)->GetAdapterModeCountEx(c.arg(1),fp);});
     method("IDirect3D9Ex",18,5,[d3d9ex](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(4))return E_POINTER;D3DDISPLAYMODEFILTER filter{};const D3DDISPLAYMODEFILTER* fp=nullptr;if(c.arg(2)){filter=d3d9_read_struct<D3DDISPLAYMODEFILTER>(c,c.arg(2));fp=&filter;}D3DDISPLAYMODEEX mode=d3d9_read_struct<D3DDISPLAYMODEEX>(c,c.arg(4));mode.Size=UINT(sizeof(mode));HRESULT hr=d3d9ex(p)->EnumAdapterModesEx(c.arg(1),fp,c.arg(3),&mode);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(4),&mode,sizeof(mode));return uint32_t(hr);});
     method("IDirect3D9Ex",19,4,[d3d9ex](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;D3DDISPLAYMODEEX mode=d3d9_read_struct<D3DDISPLAYMODEEX>(c,c.arg(2));mode.Size=UINT(sizeof(mode));D3DDISPLAYROTATION rotation=D3DDISPLAYROTATION_IDENTITY;HRESULT hr=d3d9ex(p)->GetAdapterDisplayModeEx(c.arg(1),&mode,c.arg(3)?&rotation:nullptr);if(SUCCEEDED(hr)){c.mem.write_bytes(c.arg(2),&mode,sizeof(mode));if(c.arg(3))c.mem.w32(c.arg(3),uint32_t(rotation));}return uint32_t(hr);});
-    method("IDirect3D9Ex",20,8,[d3d9ex,&s,&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(7))return E_POINTER;c.mem.w32(c.arg(7),0);D3DPRESENT_PARAMETERS pp{};if(FAILED(d3d9_present_parameters(h,c,c.arg(5),pp)))return E_POINTER;D3DDISPLAYMODEEX mode{};D3DDISPLAYMODEEX* mode_ptr=nullptr;if(c.arg(6)){mode=d3d9_read_struct<D3DDISPLAYMODEEX>(c,c.arg(6));if(mode.Size!=UINT(sizeof(mode)))return D3DERR_INVALIDCALL;mode_ptr=&mode;}HWND focus=reinterpret_cast<HWND>(h.d3d9_window?h.d3d9_window(c.arg(3)):0);IDirect3DDevice9Ex* object=nullptr;HRESULT hr=d3d9ex(p)->CreateDeviceEx(c.arg(1),D3DDEVTYPE(c.arg(2)),focus,c.arg(4),&pp,mode_ptr,&object);d3d9_write_present_parameters(c,c.arg(5),pp);if(SUCCEEDED(hr)&&object){object->AddRef();s.d3d9_focus_windows[object]={c.arg(3),[object](){object->Release();}};uint32_t guest=d3d9_wrap(s,c,"IDirect3DDevice9Ex",object);s.by_guest(guest).d3d9_focus_window=c.arg(3);c.mem.w32(c.arg(7),guest);}return uint32_t(hr);});
+    method("IDirect3D9Ex",20,8,[d3d9ex,&s,&h,device_traces](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(7))return E_POINTER;c.mem.w32(c.arg(7),0);D3DPRESENT_PARAMETERS pp{};if(FAILED(d3d9_present_parameters(h,c,c.arg(5),pp)))return E_POINTER;D3DDISPLAYMODEEX mode{};D3DDISPLAYMODEEX* mode_ptr=nullptr;if(c.arg(6)){mode=d3d9_read_struct<D3DDISPLAYMODEEX>(c,c.arg(6));if(mode.Size!=UINT(sizeof(mode)))return D3DERR_INVALIDCALL;mode_ptr=&mode;}HWND focus=reinterpret_cast<HWND>(h.d3d9_window?h.d3d9_window(c.arg(3)):0);IDirect3DDevice9Ex* object=nullptr;const D3DPRESENT_PARAMETERS requested=pp;HRESULT hr=d3d9ex(p)->CreateDeviceEx(c.arg(1),D3DDEVTYPE(c.arg(2)),focus,c.arg(4),&pp,mode_ptr,&object);d3d9_write_present_parameters(c,c.arg(5),pp);d3d9_trace(c,h.route_trace,*device_traces,[&]{return d3d9_create_device_trace(true,c.arg(1),c.arg(2),c.arg(3),c.arg(4),uint32_t(requested.BackBufferWidth),uint32_t(requested.BackBufferHeight),uint32_t(requested.BackBufferFormat),requested.BackBufferCount,uint32_t(requested.MultiSampleType),uint32_t(requested.SwapEffect),uint32_t(requested.Windowed),uint32_t(requested.EnableAutoDepthStencil),uint32_t(requested.AutoDepthStencilFormat),requested.Flags,requested.FullScreen_RefreshRateInHz,uint32_t(requested.PresentationInterval),uint32_t(hr));});if(SUCCEEDED(hr)&&object){object->AddRef();s.d3d9_focus_windows[object]={c.arg(3),[object](){object->Release();}};uint32_t guest=d3d9_wrap(s,c,"IDirect3DDevice9Ex",object);s.by_guest(guest).d3d9_focus_window=c.arg(3);c.mem.w32(c.arg(7),guest);}return uint32_t(hr);});
     method("IDirect3D9Ex",21,3,[d3d9ex](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;LUID luid{};HRESULT hr=d3d9ex(p)->GetAdapterLUID(c.arg(1),&luid);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(2),&luid,sizeof(luid));return uint32_t(hr);});
-    auto create_device=[&](const char* iface) { method(iface,16,7,[d3d9,&s,&h](Proxy& p,Cpu& c)->uint32_t {
+    auto create_device=[&](const char* iface) { method(iface,16,7,[d3d9,&s,&h,device_traces](Proxy& p,Cpu& c)->uint32_t {
         if(!c.arg(6))return E_POINTER;
         D3DPRESENT_PARAMETERS pp{};if(FAILED(d3d9_present_parameters(h,c,c.arg(5),pp)))return E_POINTER;
+        const D3DPRESENT_PARAMETERS requested=pp;
         IDirect3DDevice9* object=nullptr;HWND focus=reinterpret_cast<HWND>(h.d3d9_window?h.d3d9_window(c.arg(3)):0);HRESULT hr=d3d9(p)->CreateDevice(c.arg(1),D3DDEVTYPE(c.arg(2)),focus,c.arg(4),&pp,&object);
         d3d9_write_present_parameters(c,c.arg(5),pp);
+        d3d9_trace(c,h.route_trace,*device_traces,[&]{return d3d9_create_device_trace(false,c.arg(1),c.arg(2),c.arg(3),c.arg(4),uint32_t(requested.BackBufferWidth),uint32_t(requested.BackBufferHeight),uint32_t(requested.BackBufferFormat),requested.BackBufferCount,uint32_t(requested.MultiSampleType),uint32_t(requested.SwapEffect),uint32_t(requested.Windowed),uint32_t(requested.EnableAutoDepthStencil),uint32_t(requested.AutoDepthStencilFormat),requested.Flags,requested.FullScreen_RefreshRateInHz,uint32_t(requested.PresentationInterval),uint32_t(hr));});
         if(SUCCEEDED(hr)&&object){object->AddRef();s.d3d9_focus_windows[object]={c.arg(3),[object](){object->Release();}};uint32_t guest=d3d9_wrap(s,c,"IDirect3DDevice9",object);s.by_guest(guest).d3d9_focus_window=c.arg(3);c.mem.w32(c.arg(6),guest);}else if(c.arg(6))c.mem.w32(c.arg(6),0);
         return uint32_t(hr);
     });};
