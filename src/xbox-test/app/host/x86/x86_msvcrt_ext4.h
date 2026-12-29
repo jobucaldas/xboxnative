@@ -11,6 +11,7 @@
 //  - ??_U@YAPAXI@Z and ??_V@YAXPAX@Z are 1-dword cdecl array new/delete wrappers over the guest heap.
 //  - tanh takes one double (two stack slots, low dword first) and pushes the double result onto x87 ST(0).
 //  - _time64 and _mktime64 return __time64_t in EDX:EAX; _gmtime64 and _localtime64 take const __time64_t*.
+//    All three accept [0, 0x793406fff] (3001-01-01 07:59:59 UTC), matching MSVC _MAX__TIME64_T.
 //  - _stat64 and _wstat64 write the 56-byte 8-byte-aligned struct _stat64 layout.
 //  - Varargs routes (sprintf_s, vsprintf_s, swprintf_s, _snwprintf_s, fwprintf) read i386 4-byte-aligned slots.
 //
@@ -18,30 +19,33 @@
 //  - Guest string reads and buffer writes are range checked before access; bad pointers fail with EINVAL.
 //  - _chmod, _wrename (both source and target) and _wsopen (write/create intent) pass a lexically canonicalized path
 //    to Host::destructive_file_guard and fail closed with EACCES when the guard is missing or denies the call.
-//    When the host current directory is available, relative paths join against it first. When it is not available,
-//    leading ".." segments stay on relative paths (including drive-relative "C:.."), while rooted, drive-rooted and
-//    UNC paths clamp ".." at their root.
+//    When the host current directory is available, relative paths join against it first. Drive-relative paths
+//    ("X:rel") fail closed with EACCES when cwd is unavailable, has no drive letter, or sits on a different drive.
+//    Non-drive relative paths keep leading ".." when cwd is unavailable, while rooted, drive-rooted and UNC paths
+//    clamp ".." at their root.
 //  - Varargs formatters cap format strings at 65536 units, literal and "*" widths/precisions at 4096, and output at
 //    1 MiB. Every stack or va_list slot read is range checked. %n is rejected in all *_s formatting routes.
 //  - system (non-NULL command), tmpfile, tmpnam, getwchar, fscanf, _dup and __unDName fail closed.
 //
 // Intentional divergences from Wine 10.0 and known limits:
-//  - Local time is UTC in _gmtime64, _localtime64 and _mktime64; negative times and times above 0x793406fff
-//    (3001-01-01 07:59:59 UTC) fail with EINVAL or ERANGE.
+//  - Local time is UTC in _gmtime64, _localtime64 and _mktime64; _mktime64 sets ERANGE on range failure.
 //  - Wide filesystem routes narrow UTF-16 paths to bytes, failing with EINVAL for code units above U+00FF.
 //  - _stat64 and _wstat64 derive timestamps and 64-bit size from Host::FileCall AttributesA; drive number falls
 //    back to 2 (C:) when no drive letter is present, and executable mode checks .exe, .com, .cmd and .bat.
 //  - _wsopen shares the 32-entry descriptor table of x86_msvcrt_ext2.h (binary I/O only).
 //  - _ismbblead, _mbscmp and _mbstrlen assume a single-byte C locale (no DBCS lead bytes).
 //  - _memicmp, _wcsicmp and _wcsnicmp fold ASCII A-Z only; _memicmp caps count at 16 MiB.
+//  - wcstol streams up to 1 MiB UTF-16 units (msvcrt_ext2::kStringLimit).
+//  - memcpy_s copies through a temporary host buffer so overlapping ranges succeed, matching MSVC/Wine rather than
+//    C11 Annex K rejection.
 //  - _wgetenv reads the guest UTF-16 environment block and returns a pointer valid until the next environment change.
 //  - Secure copy and path functions return errno codes and clear the destination without invoking an invalid
 //    parameter handler.
 //  - sprintf_s, vsprintf_s, swprintf_s and _snwprintf_s reject %n, trailing '%', unknown specifiers, and widths or
 //    precisions above 4096, returning -1 with EINVAL instead of invoking an invalid parameter handler.
-//  - fwprintf knows stdout and stderr only, caps widths/precisions at 4096, and narrows output to bytes (EILSEQ above
-//    U+00FF). clearerr accepts stdin, stdout and stderr as no-ops. _putws and fputws narrow to bytes (EILSEQ above
-//    U+00FF).
+//  - fwprintf knows stdout and stderr only, caps widths/precisions at 4096, honors %n length modifiers (hh, h, default,
+//    l, ll, I64, j), and narrows output to bytes (EILSEQ above U+00FF). clearerr accepts stdin, stdout and stderr as
+//    no-ops. _putws and fputws narrow to bytes (EILSEQ above U+00FF) and return WEOF (0xFFFF) on error.
 //  - system(NULL) returns 0 (no command interpreter); system(non-NULL) returns -1 with EACCES.
 //  - tmpfile returns NULL with EACCES; tmpnam clears a writable destination byte and returns NULL with EACCES.
 //  - getwchar returns WEOF (0xFFFF) and fscanf returns EOF (-1) after validating stdin and format (no console input).
@@ -183,7 +187,8 @@ inline bool probe_cwd(Guest& g, std::string& out) {
     return true;
 }
 
-inline bool guard_allowed(Guest& g, e2::State& st, const char* op, const std::string& path) {
+inline bool guard_allowed(Guest& g, e2::State& st, const char* op, const std::string& path,
+                          std::string* resolved_out = nullptr) {
     if (!g.host.destructive_file_guard) {
         e2::fail(g, st, e2::kEacces, 5u);
         return false;
@@ -194,14 +199,21 @@ inline bool guard_allowed(Guest& g, e2::State& st, const char* op, const std::st
     const bool is_unc = candidate.size() >= 2u && candidate[0] == '\\' && candidate[1] == '\\';
     const bool has_drive = candidate.size() >= 2u && candidate[1] == ':' && e2::is_alpha(candidate[0]);
     const bool is_drive_abs = has_drive && candidate.size() >= 3u && candidate[2] == '\\';
-    if (!is_unc && !is_drive_abs) {
+    const bool is_drive_rel = has_drive && !is_drive_abs;
+    if (is_drive_rel) {
+        std::string cwd;
+        const bool cwd_ok = probe_cwd(g, cwd);
+        const bool cwd_drive = cwd_ok && cwd.size() >= 2u && cwd[1] == ':' && e2::is_alpha(cwd[0]);
+        if (!cwd_drive || e2::lower_of(cwd[0]) != e2::lower_of(candidate[0])) {
+            e2::fail(g, st, e2::kEacces, 5u);
+            return false;
+        }
+        candidate = cwd + "\\" + candidate.substr(2u);
+    } else if (!is_unc && !is_drive_abs) {
         std::string cwd;
         if (probe_cwd(g, cwd)) {
-            const bool cwd_drive = cwd.size() >= 2u && cwd[1] == ':';
-            if (has_drive) {
-                const bool same = cwd_drive && e2::lower_of(cwd[0]) == e2::lower_of(candidate[0]);
-                candidate = same ? cwd + "\\" + candidate.substr(2u) : candidate.substr(0u, 2u) + "\\" + candidate.substr(2u);
-            } else if (!candidate.empty() && candidate[0] == '\\') {
+            const bool cwd_drive = cwd.size() >= 2u && cwd[1] == ':' && e2::is_alpha(cwd[0]);
+            if (!candidate.empty() && candidate[0] == '\\') {
                 candidate = (cwd_drive ? cwd.substr(0u, 2u) : std::string()) + candidate;
             } else {
                 candidate = candidate.empty() ? cwd : cwd + "\\" + candidate;
@@ -210,9 +222,15 @@ inline bool guard_allowed(Guest& g, e2::State& st, const char* op, const std::st
     }
 
     const std::u16string canonical = canonical_path(e3::wide_of(candidate));
-    if (g.host.destructive_file_guard(op, canonical)) return true;
-    e2::fail(g, st, e2::kEacces, 5u);
-    return false;
+    if (!g.host.destructive_file_guard(op, canonical)) {
+        e2::fail(g, st, e2::kEacces, 5u);
+        return false;
+    }
+    if (resolved_out != nullptr) {
+        std::string narrowed;
+        if (e3::narrow_of(canonical, narrowed)) *resolved_out = std::move(narrowed);
+    }
+    return true;
 }
 
 inline bool read_stack_slot(Cpu& c, unsigned index, uint32_t& out) {
@@ -421,13 +439,7 @@ inline uint32_t wsopen_route(Guest& g, e2::State& st, Cpu& c) {
 
     const bool writes = rights != 0u || (oflag & (kAppend | kCreat | kTrunc | kTemporary)) != 0u;
     std::string full = path;
-    if (writes) {
-        if (!guard_allowed(g, st, "_wsopen", path)) return e2::kFail;
-        std::string resolved;
-        if (probe_cwd(g, resolved)) {
-            if (!e2::absolute_path(g, st, path, full)) return e2::kFail;
-        }
-    }
+    if (writes && !guard_allowed(g, st, "_wsopen", path, &full)) return e2::kFail;
 
     uint32_t fd = e2::kFirstFd;
     while (fd < e2::kFirstFd + e2::kMaxFds && st.fds.count(fd) != 0u) ++fd;
@@ -679,39 +691,99 @@ inline uint32_t wcstol_route(Guest& g, e2::State& st, Cpu& c) {
     auto set_end = [&](uint32_t value) {
         if (end_ptr != 0u && e2::writable(g.mem, end_ptr, 4u)) g.mem.w32(end_ptr, value);
     };
-    std::u16string in;
-    if (text_ptr == 0u || e3::read_wide(g.mem, text_ptr, e2::kNumberLimit - 1u, in) == e2::Text::unreadable ||
-        base_arg == 1 || base_arg < 0 || base_arg > 36) {
+    if (text_ptr == 0u || base_arg == 1 || base_arg < 0 || base_arg > 36) {
         e2::fail(g, st, e2::kEinval);
         set_end(text_ptr);
         return 0u;
     }
-    const size_t n = in.size();
-    uint32_t base = static_cast<uint32_t>(base_arg);
+    auto read_unit = [&](size_t idx, char16_t& out_ch, bool& hit_limit) -> bool {
+        if (idx >= e2::kStringLimit) {
+            hit_limit = true;
+            return false;
+        }
+        uint32_t addr = 0u;
+        if (!e3::unit_address(text_ptr, idx, addr) || !e2::readable(g.mem, addr, 2u)) {
+            hit_limit = false;
+            return false;
+        }
+        out_ch = static_cast<char16_t>(g.mem.r(addr, 2u));
+        return true;
+    };
+
     size_t pos = 0u;
-    while (pos < n && (in[pos] == u' ' || (in[pos] >= u'\t' && in[pos] <= u'\r'))) ++pos;
+    char16_t ch = u'\0';
+    bool hit_limit = false;
+    if (!read_unit(pos, ch, hit_limit)) {
+        e2::fail(g, st, e2::kEinval);
+        set_end(text_ptr);
+        return 0u;
+    }
+    while (ch == u' ' || (ch >= u'\t' && ch <= u'\r')) {
+        ++pos;
+        if (!read_unit(pos, ch, hit_limit)) {
+            e2::fail(g, st, e2::kEinval);
+            set_end(text_ptr);
+            return 0u;
+        }
+    }
     bool negative = false;
-    if (pos < n && (in[pos] == u'+' || in[pos] == u'-')) negative = in[pos++] == u'-';
-    const bool hex_prefix = pos + 2u < n && in[pos] == u'0' && (in[pos + 1u] == u'x' || in[pos + 1u] == u'X') &&
-                            wdigit_value(in[pos + 2u]) < 16u;
-    if ((base == 0u || base == 16u) && hex_prefix) {
-        pos += 2u;
-        base = 16u;
+    if (ch == u'+' || ch == u'-') {
+        negative = ch == u'-';
+        ++pos;
+        if (!read_unit(pos, ch, hit_limit)) {
+            e2::fail(g, st, e2::kEinval);
+            set_end(text_ptr);
+            return 0u;
+        }
+    }
+    uint32_t base = static_cast<uint32_t>(base_arg);
+    if ((base == 0u || base == 16u) && ch == u'0') {
+        char16_t ch1 = u'\0', ch2 = u'\0';
+        bool lim1 = false, lim2 = false;
+        if (!read_unit(pos + 1u, ch1, lim1)) {
+            e2::fail(g, st, e2::kEinval);
+            set_end(text_ptr);
+            return 0u;
+        }
+        if (ch1 == u'x' || ch1 == u'X') {
+            if (!read_unit(pos + 2u, ch2, lim2)) {
+                e2::fail(g, st, e2::kEinval);
+                set_end(text_ptr);
+                return 0u;
+            }
+            if (wdigit_value(ch2) < 16u) {
+                pos += 2u;
+                ch = ch2;
+                base = 16u;
+            }
+        }
+        if (base == 0u) base = 8u;
     } else if (base == 0u) {
-        base = (pos < n && in[pos] == u'0') ? 8u : 10u;
+        base = 10u;
     }
 
     const uint64_t limit = negative ? 0x80000000ull : 0x7fffffffull;
     uint64_t value = 0u;
     size_t digits = 0u;
     bool overflow = false;
-    while (pos < n && wdigit_value(in[pos]) < base) {
+    while (wdigit_value(ch) < base) {
         if (!overflow) {
-            value = value * base + wdigit_value(in[pos]);
+            value = value * base + wdigit_value(ch);
             if (value > limit) overflow = true;
         }
         ++pos;
         ++digits;
+        if (!read_unit(pos, ch, hit_limit)) {
+            if (hit_limit && overflow) {
+                uint32_t end_addr = text_ptr;
+                if (e3::unit_address(text_ptr, pos, end_addr)) set_end(end_addr);
+                e2::fail(g, st, e2::kErange);
+                return negative ? 0x80000000u : 0x7fffffffu;
+            }
+            e2::fail(g, st, e2::kEinval);
+            set_end(text_ptr);
+            return 0u;
+        }
     }
     if (digits == 0u) {
         set_end(text_ptr);
@@ -1190,7 +1262,8 @@ inline uint32_t wsplitpath_s_route(Guest& g, e2::State& st, Cpu& c) {
         return e2::kEinval;
     }
     auto is_slash = [](char16_t ch) { return ch == u'\\' || ch == u'/'; };
-    const std::u16string drive = (path.size() >= 2u && path[1] == u':') ? path.substr(0u, 2u) : std::u16string();
+    const std::u16string drive =
+        (path.size() >= 2u && is_ascii_letter(path[0]) && path[1] == u':') ? path.substr(0u, 2u) : std::u16string();
     const size_t at = drive.size();
     size_t last_slash = std::u16string::npos;
     for (size_t i = at; i < path.size(); ++i) if (is_slash(path[i])) last_slash = i;
@@ -1414,11 +1487,17 @@ inline bool format_core(Guest& g, e2::State& st, const std::u16string& fmt,
                     return false;
                 }
                 const uint32_t dst = next_arg();
-                if (!e2::writable(g.mem, dst, 4u)) {
+                const uint32_t width_bytes =
+                    len == "hh" ? 1u : len == "h" ? 2u : (len == "ll" || len == "I64") ? 8u : 4u;
+                if (!e2::writable(g.mem, dst, width_bytes)) {
                     e2::fail(g, st, e2::kEinval);
                     return false;
                 }
-                g.mem.w32(dst, static_cast<uint32_t>(out.size()));
+                const uint64_t count = static_cast<uint64_t>(out.size());
+                if (width_bytes == 1u) g.mem.w8(dst, static_cast<uint8_t>(count & 0xffull));
+                else if (width_bytes == 2u) g.mem.w(dst, static_cast<uint32_t>(count & 0xffffull), 2u);
+                else if (width_bytes == 8u) g.mem.w64(dst, count);
+                else g.mem.w32(dst, static_cast<uint32_t>(count & 0xffffffffull));
             } else if (conv == u's' || conv == u'S') {
                 const bool is_wide_arg = wide_mode
                                              ? ((conv == u's' && len != "h") || (conv == u'S' && (len == "l" || len == "w")))
@@ -1713,14 +1792,14 @@ inline uint32_t fputws_route(Guest& g, e2::State& st, Cpu& c) {
     const int index = g.file_index(stream);
     if (index < 1) {
         e2::fail(g, st, stream == 0u ? e2::kEinval : e2::kEbadf, stream == 0u ? 87u : 6u);
-        return e2::kEof;
+        return e3::kWeof;
     }
     std::u16string wide;
-    if (!e3::wide_arg(g, st, c.arg(0), wide)) return e2::kEof;
+    if (!e3::wide_arg(g, st, c.arg(0), wide)) return e3::kWeof;
     std::string narrow;
     if (!e3::narrow_of(wide, narrow)) {
         e2::fail(g, st, kEilseq);
-        return e2::kEof;
+        return e3::kWeof;
     }
     g.emit(index, narrow);
     return 0u;

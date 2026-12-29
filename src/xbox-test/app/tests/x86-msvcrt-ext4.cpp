@@ -80,7 +80,14 @@ struct FakeFs {
     }
     std::string full(std::string p) const {
         for (char& ch : p) if (ch == '/') ch = '\\';
-        const std::string joined = (p.size() >= 2u && p[1] == ':') ? p : cwd + "\\" + p;
+        std::string joined;
+        const bool has_drive = p.size() >= 2u && p[1] == ':';
+        if (has_drive && (p.size() == 2u || p[2] != '\\')) {
+            const bool same = cwd.size() >= 2u && cwd[1] == ':' && lower(cwd.substr(0u, 1u)) == lower(p.substr(0u, 1u));
+            joined = same ? cwd + "\\" + p.substr(2u) : p;
+        } else {
+            joined = has_drive ? p : cwd + "\\" + p;
+        }
         std::vector<std::string> parts;
         for (size_t at = 0u; at <= joined.size();) {
             size_t end = joined.find('\\', at);
@@ -263,7 +270,8 @@ struct Env {
         fs.add("C:\\App", true, "", 0u);
         fs.add("C:\\App\\a.txt", false, "hello", 0x80u);
         fs.add("C:\\App\\ro.txt", false, "locked", 0x01u);
-        fs.add("C:\\App\\tool.exe", false, "MZ", 0x80u);
+        fs.add("C:\\App\\tool.bin", false, "MZ", 0x80u);
+        fs.add("C:\\App\\script.cmd", false, "ok", 0x80u);
         fs.add("C:\\App\\big.bin", false, "", 0x80u);
         fs.nodes["c:\\app\\big.bin"].size_override = (1ull << 33) + 1234ull;
         fs.nodes["c:\\app\\big.bin"].atime = 2200000100ll;
@@ -554,7 +562,12 @@ static void test_stat64(Env& e) {
     CHECK(e.mem.r64(kStat + 40u) == 2200000200ull);
     CHECK(e.mem.r64(kStat + 48u) == 2200000050ull);
 
-    put_w(e, kB, u"C:\\App\\tool.exe");
+    put_w(e, kB, u"C:\\App\\tool.bin");
+    CHECK(call(e, "_wstat64", Args().u(kB).u(kStat)) == 0u);
+    CHECK(e.mem.r(kStat + 6u, 2u) == 0x8180u);
+    CHECK(e.mem.r64(kStat + 24u) == 2ull);
+
+    put_w(e, kB, u"C:\\App\\script.cmd");
     CHECK(call(e, "_wstat64", Args().u(kB).u(kStat)) == 0u);
     CHECK(e.mem.r(kStat + 6u, 2u) == 0x81c0u);
     CHECK(e.mem.r64(kStat + 24u) == 2ull);
@@ -704,12 +717,53 @@ static void test_guarded_files_and_env(Env& e) {
     put_w(e, kA, u"BAD\u0100VAR");
     CHECK(call(e, "_wgetenv", Args().u(kA)) == 0u);
 
-    // Without file_call: relative paths keep leading "..", rooted/drive/UNC paths clamp ".." at root
+    // Matching-drive X:rel resolves against cwd; mismatched or drive-less cwd fails closed with EACCES
+    put_c(e, kA, "C:..\\protected\\x.txt");
+    clear_err(e);
+    const int m3 = e.fs.mutations;
+    CHECK(call(e, "_chmod", Args().u(kA).u(0x100u)) == kFail && err(e) == kEacces);
+    CHECK(last_guard(e) == "_chmod:C:\\protected\\x.txt" && e.fs.mutations == m3);
+
+    put_c(e, kA, "C:renamed.txt");
+    CHECK(call(e, "_chmod", Args().u(kA).u(0x100u)) == 0u);
+    CHECK((e.fs.nodes["c:\\app\\renamed.txt"].attrs & 0x01u) != 0u);
+
+    e.fs.add("D:\\app", true, "", 0u);
+    e.fs.cwd = "D:\\app";
+    e.fs.guard_log.clear();
+    const int m4 = e.fs.mutations;
+    put_c(e, kA, "C:x.txt");
+    clear_err(e);
+    CHECK(call(e, "_chmod", Args().u(kA).u(0x100u)) == kFail && err(e) == kEacces);
+    CHECK(e.fs.guard_log.empty() && e.fs.mutations == m4);
+    put_w(e, kA, u"C:x.txt");
+    put_w(e, kB, u"D:\\app\\y.txt");
+    clear_err(e);
+    CHECK(call(e, "_wrename", Args().u(kA).u(kB)) == kFail && err(e) == kEacces);
+    CHECK(e.fs.guard_log.empty() && e.fs.mutations == m4);
+    e.fs.guard_log.clear();
+    clear_err(e);
+    CHECK(call(e, "_wrename", Args().u(kB).u(kA)) == kFail && err(e) == kEacces);
+    CHECK(e.fs.guard_log.size() == 1u && e.fs.guard_log[0] == "_wrename:D:\\app\\y.txt" && e.fs.mutations == m4);
+    e.fs.guard_log.clear();
+    clear_err(e);
+    CHECK(call(e, "_wsopen", Args().u(kA).u(0x101u).u(0x40u).u(0x180u)) == kFail && err(e) == kEacces);
+    CHECK(e.fs.guard_log.empty() && e.fs.mutations == m4);
+
+    e.fs.cwd = "\\app";
+    e.fs.guard_log.clear();
+    put_c(e, kA, "C:x.txt");
+    clear_err(e);
+    CHECK(call(e, "_chmod", Args().u(kA).u(0x100u)) == kFail && err(e) == kEacces);
+    CHECK(e.fs.guard_log.empty() && e.fs.mutations == m4);
+    e.fs.cwd = "C:\\App";
+
+    // Without file_call: relative paths keep leading "..", rooted/drive/UNC paths clamp ".." at root,
+    // and drive-relative X:rel fails closed with EACCES
     Env nofs(false);
     const struct { const char* in; const char* expect; } rel_cases[] = {
         {"..\\..\\secret.txt", "_chmod:..\\..\\secret.txt"},
         {"sub\\..\\..\\secret.txt", "_chmod:..\\secret.txt"},
-        {"C:..\\secret.txt", "_chmod:C:..\\secret.txt"},
         {"C:\\..\\..\\secret.txt", "_chmod:C:\\secret.txt"},
         {"\\..\\..\\secret.txt", "_chmod:\\secret.txt"},
         {"\\\\srv\\share\\a\\..\\..\\secret.txt", "_chmod:\\\\srv\\share\\secret.txt"},
@@ -721,6 +775,12 @@ static void test_guarded_files_and_env(Env& e) {
         CHECK(call(nofs, "_chmod", Args().u(kA).u(0x100u)) == kFail);
         CHECK(last_guard(nofs) == tc.expect);
     }
+    CHECK(ext4::canonical_path(u"C:..\\secret.txt") == u"C:..\\secret.txt");
+    nofs.fs.guard_log.clear();
+    put_c(nofs, kA, "C:..\\secret.txt");
+    clear_err(nofs);
+    CHECK(call(nofs, "_chmod", Args().u(kA).u(0x100u)) == kFail && err(nofs) == kEacces);
+    CHECK(nofs.fs.guard_log.empty());
     nofs.fs.guard_log.clear();
     put_w(nofs, kA, u"..\\..\\from.txt");
     put_w(nofs, kB, u"C:\\..\\..\\to.txt");
@@ -808,6 +868,34 @@ static void test_mb_mem_wcs(Env& e) {
     CHECK(call(e, "wcstol", Args().u(kA).u(0u).u(10u)) == 0x80000000u && err(e) == kErange);
     clear_err(e);
     CHECK(call(e, "wcstol", Args().u(kA).u(kOut).u(1u)) == 0u && err(e) == kEinval && e.mem.r32(kOut) == kA);
+
+    // Overlong digit runs past kNumberLimit (65536) must stream through all digits and not truncate
+    {
+        constexpr uint32_t kLong = 0x500000u;
+        e.mem.map(kLong, 0x40000u, PROT_R | PROT_W);
+        std::u16string zeros(70000u, u'0');
+        zeros += u"42Z";
+        put_w(e, kLong, zeros);
+        clear_err(e);
+        CHECK(s32(call(e, "wcstol", Args().u(kLong).u(kOut).u(10u))) == 42 && err(e) == 0u);
+        CHECK(e.mem.r32(kOut) == kLong + 2u * 70002u);
+
+        std::u16string nines(70000u, u'9');
+        nines.push_back(u'Z');
+        put_w(e, kLong, nines);
+        clear_err(e);
+        CHECK(call(e, "wcstol", Args().u(kLong).u(kOut).u(10u)) == 0x7fffffffu && err(e) == kErange);
+        CHECK(e.mem.r32(kOut) == kLong + 2u * 70000u);
+
+        std::u16string neg_nines;
+        neg_nines.push_back(u'-');
+        neg_nines.append(70000u, u'9');
+        neg_nines.push_back(u'Z');
+        put_w(e, kLong, neg_nines);
+        clear_err(e);
+        CHECK(call(e, "wcstol", Args().u(kLong).u(kOut).u(10u)) == 0x80000000u && err(e) == kErange);
+        CHECK(e.mem.r32(kOut) == kLong + 2u * 70001u);
+    }
 }
 
 // ---- secure copy and path routes ----
@@ -888,6 +976,9 @@ static void test_secure_copy_and_path(Env& e) {
     CHECK(e.mem.r(drv, 2u) == 0u && e.mem.r(dir, 2u) == 0u && e.mem.r(fn, 2u) == 0u && e.mem.r(ext, 2u) == 0u);
     clear_err(e);
     CHECK(call(e, "_wsplitpath_s", Args().u(kE).u(drv).u(0u).u(dir).u(32u).u(0u).u(0u).u(0u).u(0u)) == kEinval);
+    put_w(e, kE, u"1:\\foo.txt");
+    CHECK(call(e, "_wsplitpath_s", Args().u(kE).u(drv).u(4u).u(dir).u(32u).u(fn).u(32u).u(ext).u(32u)) == 0u);
+    CHECK(get_w(e, drv).empty() && get_w(e, dir) == u"1:\\" && get_w(e, fn) == u"foo" && get_w(e, ext) == u".txt");
 }
 
 // ---- varargs printf routes ----
@@ -981,6 +1072,63 @@ static void test_printf_routes(Env& e) {
 
     e.host.out.clear();
     CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kD)) == 2u && e.mem.r32(kD) == 2u);
+    {
+        auto reset_guard = [&]() {
+            const std::vector<uint8_t> fill(16u, 0xAAu);
+            e.mem.write_bytes(kD, fill.data(), 16u);
+        };
+        auto tail_intact = [&](uint32_t written) {
+            for (uint32_t i = written; i < 16u; ++i) {
+                if (e.mem.r8(kD + i) != 0xAAu) return false;
+            }
+            return true;
+        };
+        reset_guard();
+        put_w(e, kC, u"abc%hhn");
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kD)) == 3u);
+        CHECK(e.mem.r8(kD) == 3u && tail_intact(1u));
+
+        reset_guard();
+        put_w(e, kC, u"abcd%hn");
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kD)) == 4u);
+        CHECK(e.mem.r(kD, 2u) == 4u && tail_intact(2u));
+
+        reset_guard();
+        put_w(e, kC, u"abcde%n");
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kD)) == 5u);
+        CHECK(e.mem.r32(kD) == 5u && tail_intact(4u));
+
+        reset_guard();
+        put_w(e, kC, u"abcde%ln");
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kD)) == 5u);
+        CHECK(e.mem.r32(kD) == 5u && tail_intact(4u));
+
+        reset_guard();
+        put_w(e, kC, u"abcdef%lln");
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kD)) == 6u);
+        CHECK(e.mem.r64(kD) == 6ull && tail_intact(8u));
+
+        reset_guard();
+        put_w(e, kC, u"abcdef%I64n");
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kD)) == 6u);
+        CHECK(e.mem.r64(kD) == 6ull && tail_intact(8u));
+
+        e.mem.w32(kEnd - 4u, 0x55555555u);
+        put_w(e, kC, u"ab%I64n");
+        clear_err(e);
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kEnd - 4u)) == kFail && err(e) == kEinval);
+        CHECK(e.mem.r32(kEnd - 4u) == 0x55555555u);
+
+        e.mem.w8(kEnd - 1u, 0x55u);
+        put_w(e, kC, u"ab%hn");
+        clear_err(e);
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kEnd - 1u)) == kFail && err(e) == kEinval);
+        CHECK(e.mem.r8(kEnd - 1u) == 0x55u);
+
+        put_w(e, kC, u"ab%hhn");
+        CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kEnd - 1u)) == 2u);
+        CHECK(e.mem.r8(kEnd - 1u) == 2u);
+    }
     clear_err(e);
     CHECK(call(e, "fwprintf", Args().u(e.guest->file_ptr(1)).u(kC).u(kRo)) == kFail && err(e) == kEinval);
     put_c(e, kB, "%d");
@@ -1013,7 +1161,12 @@ static void test_stdio_and_fail_closed(Env& e) {
     put_w(e, kA, u"err");
     CHECK(call(e, "fputws", Args().u(kA).u(e.guest->file_ptr(2))) == 0u && e.host.err == "err");
     clear_err(e);
-    CHECK(call(e, "fputws", Args().u(kA).u(e.guest->file_ptr(0))) == kFail && err(e) == kEbadf);
+    CHECK(call(e, "fputws", Args().u(kA).u(e.guest->file_ptr(0))) == kWeof && err(e) == kEbadf);
+    clear_err(e);
+    CHECK(call(e, "fputws", Args().u(kA).u(0u)) == kWeof && err(e) == kEinval);
+    put_w(e, kA, u"bad\u0100");
+    clear_err(e);
+    CHECK(call(e, "fputws", Args().u(kA).u(e.guest->file_ptr(2))) == kWeof && err(e) == kEilseq);
 
     clear_err(e);
     CHECK(call(e, "system", Args().u(0u)) == 0u && err(e) == 0u);
