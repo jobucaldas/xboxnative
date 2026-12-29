@@ -6304,6 +6304,59 @@ static void rep_string_wraps_at_the_ends_of_the_address_space() {
                 (unsigned long long)cases, (unsigned long long)faults, (unsigned long long)wrapped);
 }
 
+// The fault ring, oldest first.
+static std::vector<uint32_t> recent_pcs(const Cpu& cpu) {
+    std::vector<uint32_t> pcs;
+    for (unsigned i = 0; i < cpu.recent_count; ++i)
+        pcs.push_back(cpu.recent_eip[(cpu.recent_next + cpu.recent_eip.size() - cpu.recent_count + i) % cpu.recent_eip.size()]);
+    return pcs;
+}
+
+// With trace_fault_context, each translated block is recorded at its guest PC in order, and a fault from a block that
+// jumped to 0 reports that block in its fault context.
+static void recent_eip_tracks_translated_blocks() {
+    static RuntimeMachine chain, jump;
+    std::vector<uint8_t> code(0x30, 0xCC);
+    const uint8_t blocks[] = {0xB8, 1, 0, 0, 0, 0xE9, 6, 0, 0, 0};  // mov eax, 1; jmp CODE+0x10
+    const uint8_t next[] = {0xBB, 2, 0, 0, 0, 0xE9, 6, 0, 0, 0};    // mov ebx, 2; jmp CODE+0x20
+    std::copy(blocks, blocks + sizeof blocks, code.begin());
+    std::copy(next, next + sizeof next, code.begin() + 0x10);
+    chain.cpu.dbt_enabled = true; chain.cpu.trace_fault_context = true; chain.cpu.clear_dbt_cache();
+    chain.load(code); chain.cpu.recent_count = chain.cpu.recent_next = 0;
+    chain.cpu.run(CODE + 0x20);
+    if (chain.cpu.reg[EAX] != 1 || chain.cpu.reg[EBX] != 2 || chain.cpu.eip != CODE + 0x20)
+        throw std::runtime_error("translated block chain did not run to its stop address");
+    if (recent_pcs(chain.cpu) != std::vector<uint32_t>{CODE, CODE + 0x10})
+        throw std::runtime_error("translated block chain did not record each block's guest PC in order");
+
+    jump.cpu.dbt_enabled = true; jump.cpu.trace_fault_context = true; jump.cpu.clear_dbt_cache();
+    jump.load({0xB8, 0, 0, 0, 0, 0xFF, 0xE0});  // mov eax, 0; jmp eax
+    jump.cpu.recent_count = jump.cpu.recent_next = 0;
+    FaultKind kind = FaultKind::Breakpoint; std::string context;
+    try { jump.cpu.run(CODE + 0x40); }
+    catch (const Fault& f) { kind = f.kind; context = jump.cpu.fault_context(); }
+    if (kind != FaultKind::ExecuteViolation)
+        throw std::runtime_error("a translated jump to 0 did not raise an execute violation");
+    if (context.compare(0, 22, "recent x86: 0x00010000") != 0)
+        throw std::runtime_error("the fault context does not start with the translated block's guest PC: '" + context + "'");
+    std::printf("X86-DBT PASS: translated blocks record their guest PCs in order and show in the fault context of a jump to 0\n");
+}
+
+// A REP MOVSB past the string limit falls back to step() at the block's own start PC. That PC is recorded once.
+static void recent_eip_skips_fallback_start_duplicate() {
+    static RuntimeMachine m;
+    m.cpu.dbt_enabled = true; m.cpu.trace_fault_context = true; m.cpu.clear_dbt_cache(); m.cpu.dbt_fallbacks.clear();
+    m.load({0xF3, 0xA4, 0xF4});  // rep movsb; hlt
+    m.cpu.reg[ECX] = 100; m.cpu.reg[ESI] = DATA; m.cpu.reg[EDI] = DATA + 0x800;
+    m.cpu.recent_count = m.cpu.recent_next = 0; m.cpu.translated_blocks = m.cpu.interpreted_blocks = 0;
+    m.cpu.run(CODE + 2);
+    if (m.cpu.reg[ECX] != 0 || m.cpu.reg[EDI] != DATA + 0x800 + 100 || m.cpu.interpreted_blocks != 1)
+        throw std::runtime_error("the REP MOVSB past the string limit did not fall back to the interpreter");
+    if (recent_pcs(m.cpu) != std::vector<uint32_t>{CODE})
+        throw std::runtime_error("a block that fell back at its start PC recorded that PC more than once");
+    std::printf("X86-DBT PASS: a block that falls back to step() at its start PC records that PC once\n");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -6450,6 +6503,8 @@ int main(int argc, char** argv) {
         rep_word_string_differential();
         rep_word_string_fault_differential();
         rep_string_wraps_at_the_ends_of_the_address_space();
+        recent_eip_tracks_translated_blocks();
+        recent_eip_skips_fallback_start_duplicate();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;
