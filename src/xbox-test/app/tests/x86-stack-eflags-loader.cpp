@@ -5,8 +5,8 @@
 //   (b) null-State safety in the host runtime (source contract: that code only builds for the Windows host);
 //   (c) EFLAGS.ID (bit 21) survives pushfd/popfd in the interpreter and the translator, popfw leaves it alone, and
 //       the CPUID availability probe (toggle ID, read it back) leaves DF clear;
-//   (d) a worker body that polls Sleep() parks like a timed wait, without sleeping on the host clock, and the
-//       per-body instruction budget is 300M;
+//   (d) a worker body never sleeps on the host clock: a finite or active Sleep-paced worker finishes, an endless
+//       poller parks on its 64th poll, and the per-body instruction budget is 300M;
 //   (e) an import descriptor with OriginalFirstThunk == FirstThunk keeps its Hint/Name RVAs for the donor rebind.
 // Runs in-memory i686 code, so it needs no cross compiler. Built with ASan and UBSan by x86-stack-eflags-loader.sh.
 #include <cctype>
@@ -94,6 +94,24 @@ static void stack_checks() {
         e.mem.configure_stack(RESERVE_BASE, TOP - 3 * PAGE, TEB + 8, TOP);
         CHECK(e.mem.stack_top == TOP);
         check_stack_layout(e, RESERVE_BASE, TOP);
+    }
+    {   // Stack growth: touching the guard page commits it and moves the guard down one page. The commit run, the
+        // guard page and the reserved run below it follow, and AllocationBase stays the reserve base throughout.
+        Env e;
+        const uint32_t limit = TOP - 3 * PAGE, guard = limit - PAGE;
+        e.mem.map(limit, 3 * PAGE, PROT_R | PROT_W);
+        e.mem.configure_stack(RESERVE_BASE, limit, TEB + 8, TOP);
+        CHECK(e.mem.stack_guard == guard);
+        e.mem.w8(guard + 8, 0x5A);
+        CHECK(e.mem.stack_limit == guard && e.mem.stack_guard == guard - PAGE && e.mem.r32(TEB + 8) == guard);
+        auto grown = e.query(guard);
+        CHECK(grown.base == guard && grown.allocation_base == RESERVE_BASE && grown.size == 4 * PAGE);
+        CHECK(grown.state == MEM_COMMIT && grown.protect == PAGE_READWRITE && grown.type == MEM_PRIVATE);
+        auto next = e.query(guard - PAGE);
+        CHECK(next.base == guard - PAGE && next.allocation_base == RESERVE_BASE && next.size == PAGE);
+        CHECK(next.state == MEM_COMMIT && next.protect == PAGE_GUARD_RW && next.type == MEM_PRIVATE);
+        auto below = e.query(RESERVE_BASE + 0x50000);
+        CHECK(below.allocation_base == RESERVE_BASE && below.state == MEM_RESERVE && below.size == (guard - PAGE) - (RESERVE_BASE + 0x50000));
     }
     {   // Without a recorded top, VirtualQuery falls back to STACK_TOP.
         Env e;
@@ -248,30 +266,80 @@ struct GuestRig {
     uint32_t stub(const char* dll, const char* name, Conv conv, unsigned argc) { return th.add(Thunk{dll, name, conv, argc, reg.map.at(key(dll, name)).fn}); }
 };
 
-static void worker_checks() {
-    CHECK(Guest::kThreadBudget == 300ull * 1000 * 1000);
+// Runs `body` as a worker thread: the creator's zero sleep runs the pending body. Reports whether the body parked,
+// the marker (0x3000) and counter (0x3004) words it left, and the host time the run took.
+struct WorkerRun { bool parked; uint32_t marker, counter; long long ms; uint32_t esp; };
+static std::vector<uint8_t> body_with_sleep_loop(GuestRig& rig, uint32_t code_at, uint32_t timeout, unsigned iterations, uint32_t work_loops, bool marker) {
+    const uint32_t sleep_stub = rig.stub("kernel32.dll", "Sleep", Conv::Stdcall, 1);
+    std::vector<uint8_t> code;
+    if (iterations) { code.push_back(0xBB); put32(code, iterations); }                 // mov ebx, iterations
+    const size_t top = code.size();
+    code.insert(code.end(), {0xFF, 0x05}); put32(code, 0x3004);                         // inc dword [counter]
+    if (work_loops) {
+        code.push_back(0xB9); put32(code, work_loops);                                  // mov ecx, work_loops
+        const size_t spin = code.size();
+        code.push_back(0x49); code.push_back(0x75); code.push_back(uint8_t(spin - (code.size() + 1)));  // dec ecx; jnz spin
+    }
+    code.push_back(0x68); put32(code, timeout);                                         // push timeout
+    code.push_back(0xE8); put32(code, sleep_stub - (code_at + uint32_t(code.size()) + 4));  // call Sleep
+    if (iterations) { code.push_back(0x4B); code.push_back(0x75); code.push_back(uint8_t(top - (code.size() + 1))); }  // dec ebx; jnz top
+    else { code.push_back(0xEB); code.push_back(uint8_t(top - (code.size() + 1))); }    // jmp top: endless poller
+    if (marker) { code.insert(code.end(), {0xC7, 0x05}); put32(code, 0x3000); put32(code, 1); }  // mov dword [marker], 1
+    code.push_back(0xC3);
+    return code;
+}
+static WorkerRun run_worker(uint32_t timeout, unsigned iterations, uint32_t work_loops) {
     using Clock = std::chrono::steady_clock;
     GuestRig rig;
     constexpr uint32_t CODE = 0x40000;
-    const uint32_t sleep_stub = rig.stub("kernel32.dll", "Sleep", Conv::Stdcall, 1);
-    // Body: loop { Sleep(60000) }. Four non-zero sleeps is the idle-streak limit; 60 s each would stall the host.
-    std::vector<uint8_t> code = {0x68}; put32(code, 60000u);
-    code.push_back(0xE8); put32(code, sleep_stub - (CODE + uint32_t(code.size()) + 4));
-    code.push_back(0xEB); code.push_back(uint8_t(-int(code.size() + 1)));
+    const std::vector<uint8_t> code = body_with_sleep_loop(rig, CODE, timeout, iterations, work_loops, iterations != 0);
     rig.mem.write_bytes(CODE, code.data(), uint32_t(code.size()));
+    rig.mem.w32(0x3000, 0); rig.mem.w32(0x3004, 0);
     rig.call("kernel32.dll", "CreateThread", {0, 0, CODE, 0, 0, 0});
     const auto t0 = Clock::now();
-    rig.call("kernel32.dll", "Sleep", {0});     // the creator's zero sleep runs the pending body
-    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
-    CHECK(ms < 5000);
-    CHECK(rig.host.err.find("worker thread parked in Sleep") != std::string::npos);
-    CHECK(rig.host.err.find("repeated timed waits") != std::string::npos);
-    CHECK(rig.cpu.reg[ESP] == 0x2f000);
+    rig.call("kernel32.dll", "Sleep", {0});
+    const long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t0).count();
+    return {rig.host.err.find("worker thread parked in Sleep") != std::string::npos, rig.mem.r32(0x3000), rig.mem.r32(0x3004), ms, rig.cpu.reg[ESP]};
+}
 
-    // The creator's own Sleep still waits on the host clock.
-    const auto t1 = Clock::now();
-    rig.call("kernel32.dll", "Sleep", {60});
-    CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t1).count() >= 50);
+static void worker_checks() {
+    CHECK(Guest::kThreadBudget == 300ull * 1000 * 1000);
+    CHECK(Guest::kMaxWorkerSleepPolls == 64 && Guest::kSleepProgressInsns == 10000);
+    // A finite Sleep-paced worker: 5 short sleeps, then it records completion. It must not park.
+    {
+        const WorkerRun r = run_worker(10, 5, 0);
+        CHECK(!r.parked && r.marker == 1 && r.counter == 5 && r.esp == 0x2f000);
+        CHECK(r.ms < 500);
+    }
+    // An active worker: more than kSleepProgressInsns instructions of work between 80 sleeps. Progress restarts the
+    // poll count, so it never reaches the limit even though it sleeps more often than kMaxWorkerSleepPolls.
+    {
+        const WorkerRun r = run_worker(10, 80, 6000);
+        CHECK(!r.parked && r.marker == 1 && r.counter == 80);
+        CHECK(r.ms < 600);   // 80 sleeps of 10 ms would take 800 ms on the host clock
+    }
+    // An endless poller parks on the 64th poll, and neither 60 s sleep touches the host clock.
+    {
+        const WorkerRun r = run_worker(60000, 0, 0);
+        CHECK(r.parked && r.marker == 0 && r.counter == Guest::kMaxWorkerSleepPolls && r.esp == 0x2f000);
+        CHECK(r.ms < 5000);
+    }
+    // The diagnostic names the repeated timed wait.
+    {
+        GuestRig rig;
+        constexpr uint32_t CODE = 0x40000;
+        const std::vector<uint8_t> code = body_with_sleep_loop(rig, CODE, 60000, 0, 0, false);
+        rig.mem.write_bytes(CODE, code.data(), uint32_t(code.size()));
+        rig.call("kernel32.dll", "CreateThread", {0, 0, CODE, 0, 0, 0});
+        rig.call("kernel32.dll", "Sleep", {0});
+        CHECK(rig.host.err.find("worker thread parked in Sleep") != std::string::npos);
+        CHECK(rig.host.err.find("repeated timed waits") != std::string::npos);
+        // The creator's own Sleep still waits on the host clock.
+        using Clock = std::chrono::steady_clock;
+        const auto t1 = Clock::now();
+        rig.call("kernel32.dll", "Sleep", {60});
+        CHECK(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - t1).count() >= 50);
+    }
 }
 
 // ---- (e) OriginalFirstThunk == FirstThunk ----

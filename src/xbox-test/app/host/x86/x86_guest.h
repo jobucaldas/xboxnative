@@ -458,6 +458,13 @@ struct Guest {
     // however large its own timeout is, so it cannot hold the single-threaded creator forever.
     uint32_t worker_idle_waits = 0;
     static constexpr uint32_t kMaxWorkerIdleWaits = 4u;
+    // A worker body that polls Sleep() is parked only when it keeps sleeping without doing work: a poll that follows
+    // at least kSleepProgressInsns guest instructions since the previous one restarts the count, so a finite
+    // Sleep-paced worker finishes and only an endless poller reaches kMaxWorkerSleepPolls.
+    static constexpr uint32_t kMaxWorkerSleepPolls = 64;
+    static constexpr uint64_t kSleepProgressInsns = 10000;
+    uint32_t worker_sleep_polls = 0;
+    uint64_t worker_last_sleep_insn = 0;
     uint32_t thread_exit_code = 0;
     std::map<uint32_t, uint32_t> thread_exit_codes;  // handle -> exit code
     std::map<uint32_t, uint32_t> thread_ids;         // handle -> thread identifier
@@ -946,7 +953,7 @@ struct Guest {
         return wait_timed_out(timeout,"WaitForSingleObject");
     }
     // A satisfied wait ends the running worker body's idle streak (see worker_idle_waits).
-    uint32_t wait_acquired(uint32_t r) { if(in_thread_body)worker_idle_waits=0; return r; }
+    uint32_t wait_acquired(uint32_t r) { if(in_thread_body){worker_idle_waits=0;worker_sleep_polls=0;} return r; }
     // A wait that timed out: returns WAIT_TIMEOUT. In a worker body a non-zero finite timeout counts
     // toward the idle streak and parks the body once it reaches kMaxWorkerIdleWaits; a zero-timeout
     // poll and an INFINITE wait (parked by its caller) are not counted. A capped native-event slice counts
@@ -1319,18 +1326,21 @@ struct Guest {
     struct ThreadScope {
         Guest& g; Cpu& c;
         uint32_t main_teb, main_fs, main_stack_teb_limit; uint64_t main_limit; bool main_in_body; uint32_t main_idle_waits;
+        uint32_t main_sleep_polls; uint64_t main_last_sleep_insn;
         uint32_t main_worker_handle; std::vector<Apc> main_apcs;
         ThreadScope(Guest& gg, Cpu& cc, uint32_t teb, uint64_t budget, uint32_t handle = 0)
             : g(gg), c(cc), main_teb(gg.cur_teb), main_fs(cc.fs_base), main_stack_teb_limit(cc.mem.stack_teb_limit), main_limit(cc.limit), main_in_body(gg.in_thread_body), main_idle_waits(gg.worker_idle_waits),
+              main_sleep_polls(gg.worker_sleep_polls), main_last_sleep_insn(gg.worker_last_sleep_insn),
               main_worker_handle(gg.current_worker_handle), main_apcs(std::move(gg.apcs)) {
             g.apcs.clear(); g.current_worker_handle = handle;
             g.cur_teb = teb; c.fs_base = teb; c.mem.stack_teb_limit = teb + 0x08; g.in_thread_body = true; g.worker_idle_waits = 0;
+            g.worker_sleep_polls = 0; g.worker_last_sleep_insn = 0;
             // Each body gets `budget` instructions per run. The interpreter is
             // single-threaded, so a body that never returns (a worker that waits on
             // the main thread) must fail the run by name instead of hanging the host.
             if (c.executed + budget < c.limit) c.limit = c.executed + budget;
         }
-        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
+        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.worker_sleep_polls = main_sleep_polls; g.worker_last_sleep_insn = main_last_sleep_insn; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
     };
     // Thread-library notifications exclude the executable, which has no DllMain
     // entry in dll_order. DisableThreadLibraryCalls suppresses only DllMain
@@ -3390,10 +3400,15 @@ inline void Guest::register_all() {
     auto guest_sleep = [this](Cpu& c) -> uint32_t {
         uint32_t timeout=c.arg(0); auto deadline=Clock::now()+std::chrono::milliseconds(timeout);
         run_pending_threads(c); c.wait_heartbeat(timeout);
-        // A worker body never sleeps on the host clock: a polling worker counts toward the idle streak and parks like sync_wait.
+        // A worker body never sleeps on the host clock. It parks only after kMaxWorkerSleepPolls polls with fewer than
+        // kSleepProgressInsns guest instructions of work between them (see worker_sleep_polls).
         if(timeout&&!in_thread_body) sleep_until(deadline);
         run_pending_threads(c);  // the second run fires timers due during the sleep
-        if(in_thread_body&&timeout&&++worker_idle_waits>=kMaxWorkerIdleWaits) park_unsatisfiable_worker("Sleep",true);
+        if(in_thread_body&&timeout){
+            if(worker_sleep_polls>0&&c.executed-worker_last_sleep_insn>=kSleepProgressInsns) worker_sleep_polls=0;
+            worker_last_sleep_insn=c.executed;
+            if(++worker_sleep_polls>=kMaxWorkerSleepPolls) park_unsatisfiable_worker("Sleep",true);
+        }
         return 0;
     };
     reg.add("kernel32.dll", "Sleep", Conv::Stdcall, 1, guest_sleep);
