@@ -229,6 +229,28 @@ inline uint32_t dinput8_set_data_format(Proxy& p, Cpu& c) {
     device.format_set = true;
     return kDiOk;
 }
+// Writes a DIDEVICEINSTANCE of `size` bytes at guest `addr`: dwSize, both GUIDs, dwDevType, the names and, for the DX8
+// form, the HID generic desktop page and usage. The caller checks that the range is writable.
+inline void dinput8_write_device_instance(Cpu& c, uint32_t addr, uint32_t size, bool wide, bool keyboard, const DInput8Guid& guid, uint32_t dev_type) {
+    const uint32_t name_bytes = wide ? 520u : 260u;
+    const uint32_t dx3_size = 40u + 2u * name_bytes, full_size = dx3_size + 20u;
+    uint8_t out[1100]{};
+    std::memcpy(out, &size, 4);
+    std::memcpy(out + 4, &guid, 16);   // guidInstance
+    std::memcpy(out + 20, &guid, 16);  // guidProduct
+    std::memcpy(out + 36, &dev_type, 4);
+    const char* name = keyboard ? "Keyboard" : "Mouse";
+    const size_t len = std::strlen(name);
+    for (size_t at : {size_t(40), size_t(40) + name_bytes}) {  // tszInstanceName, tszProductName
+        for (size_t i = 0; i < len; ++i) out[at + (wide ? 2 * i : i)] = uint8_t(name[i]);
+    }
+    if (size == full_size) {
+        const uint16_t page = 1, usage = keyboard ? 6 : 2;  // HID generic desktop: keyboard or mouse
+        std::memcpy(out + dx3_size + 16, &page, 2);
+        std::memcpy(out + dx3_size + 18, &usage, 2);
+    }
+    c.mem.write_bytes(addr, out, size);
+}
 inline uint32_t dinput8_device_info(Proxy& p, Cpu& c) {
     if (!dinput8_is_device(p)) return kDiInvalidArg;
     const uint32_t info = c.arg(1);
@@ -241,21 +263,40 @@ inline uint32_t dinput8_device_info(Proxy& p, Cpu& c) {
     if (size != dx3_size && size != full_size) return kDiInvalidArg;
     if (!dinput8_guest(c, info, size, PROT_W)) return kDiPointer;
     const auto& device = *static_cast<const DInput8Device*>(p.host);
-    std::vector<uint8_t> out(size, 0);
-    std::memcpy(out.data() + 4, &device.guid, 16);   // guidInstance
-    std::memcpy(out.data() + 20, &device.guid, 16);  // guidProduct
-    std::memcpy(out.data() + 36, &device.dev_type, 4);
-    const char* name = device.keyboard ? "Keyboard" : "Mouse";
-    const size_t len = std::strlen(name);
-    for (size_t at : {size_t(40), size_t(40) + name_bytes}) {  // tszInstanceName, tszProductName
-        for (size_t i = 0; i < len; ++i) out[at + (wide ? 2 * i : i)] = uint8_t(name[i]);
+    dinput8_write_device_instance(c, info, size, wide, device.keyboard, device.guid, device.dev_type);
+    return kDiOk;
+}
+// EnumDevices: the system mouse, then the system keyboard, each handed to the guest callback as a DIDEVICEINSTANCE.
+// The structure sits in a stack frame that is rewritten before every call, so a callback cannot change the next device.
+inline uint32_t dinput8_enum_devices(Proxy& p, Cpu& c) {
+    if (!dinput8_is_factory(p)) return kDiInvalidArg;
+    const uint32_t dev_type = c.arg(1), callback = c.arg(2), pv_ref = c.arg(3), flags = c.arg(4);
+    if (!callback) return kDiInvalidArg;
+    if (flags & 0x100u) return kDiOk;  // DIEDFL_FORCEFEEDBACK: neither system device has force feedback
+    // DI8DEVCLASS_ALL, POINTER, MOUSE and KEYBOARD select devices. DEVICE, GAMECTRL and other classes select none.
+    const bool want_mouse = dev_type == 0u || dev_type == 2u || dev_type == 0x12u;
+    const bool want_keyboard = dev_type == 0u || dev_type == 3u || dev_type == 0x13u;
+    if (!want_mouse && !want_keyboard) return kDiOk;
+    const bool wide = std::strcmp(p.iface, "IDirectInput8W") == 0;
+    const uint32_t full_size = wide ? 1100u : 580u, frame = (full_size + 15u) & ~15u;
+    if (c.reg[ESP] <= frame + 64u) return kDiOutOfMemory;
+    // Restores ESP on every exit, including a Fault thrown out of the callback.
+    struct EspRestore {
+        Cpu& cpu;
+        uint32_t esp;
+        ~EspRestore() { cpu.reg[ESP] = esp; }
+    } restore{c, c.reg[ESP]};
+    c.reg[ESP] -= frame;
+    const uint32_t lpddi = c.reg[ESP];
+    c.grow_stack(lpddi, frame);
+    if (!dinput8_guest(c, lpddi, full_size, PROT_W)) return kDiPointer;
+    for (const bool keyboard : {false, true}) {
+        if (!(keyboard ? want_keyboard : want_mouse)) continue;
+        dinput8_write_device_instance(c, lpddi, full_size, wide, keyboard,
+            keyboard ? dinput8_iid::sys_keyboard : dinput8_iid::sys_mouse,
+            keyboard ? kDi8DevTypeKeyboard : kDi8DevTypeMouse);
+        if (c.call(callback, {lpddi, pv_ref}) == 0u || c.exited) break;
     }
-    if (size == full_size) {
-        const uint16_t page = 1, usage = device.keyboard ? 6 : 2;  // HID generic desktop: keyboard or mouse
-        std::memcpy(out.data() + dx3_size + 16, &page, 2);
-        std::memcpy(out.data() + dx3_size + 18, &usage, 2);
-    }
-    c.mem.write_bytes(info + 4, out.data() + 4, size - 4);
     return kDiOk;
 }
 inline uint32_t dinput8_device_state(Proxy& p, Cpu& c) {
@@ -304,7 +345,7 @@ inline void register_dinput8_com(ComSpace& space) {
         method(0, 3, [](Proxy& p, Cpu& c) -> uint32_t { return dinput8_query_interface(p, c); });
         // Slots 3-10 follow IDirectInput8A/W in dinput.h. The factory has no joystick or gamepad, so callers probe XInput.
         method(3, 4, [](Proxy& p, Cpu& c) -> uint32_t { return dinput8_create_device(p, c); });
-        method(4, 5, [](Proxy& p, Cpu&) -> uint32_t { return dinput8_is_factory(p) ? kDiOk : kDiInvalidArg; });
+        method(4, 5, [](Proxy& p, Cpu& c) -> uint32_t { return dinput8_enum_devices(p, c); });  // EnumDevices: system mouse and keyboard
         method(5, 2, [](Proxy& p, Cpu&) -> uint32_t { return dinput8_is_factory(p) ? kDiDeviceNotReg : kDiInvalidArg; });
         method(6, 3, [](Proxy& p, Cpu&) -> uint32_t { return dinput8_is_factory(p) ? kDiNotImpl : kDiInvalidArg; });
         method(7, 3, [](Proxy& p, Cpu&) -> uint32_t { return dinput8_is_factory(p) ? kDiOk : kDiInvalidArg; });

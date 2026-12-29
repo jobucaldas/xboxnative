@@ -58,6 +58,47 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
                          bool steam_provider, bool steamstub, bool trace, bool dbt,
                          const Bindings& bindings, void (*log)(const char*), const Output& tee,
                          const Observer& loaded, const Observer& imports, const FileGuard& file_guard);
+// A managed (Mono x64) game may P/Invoke a 32-bit DLL shipped beside it. The bridge serves those lookups from
+// an x86 library session that starts on the first such lookup, so a managed app with no 32-bit DLL never
+// spawns an x86 worker thread. Every other library is left to Mono's own loader.
+struct ManagedBridgeConfig {
+    std::wstring exe_path, exe_dir, package_dir, provider_dir;
+    bool steam_provider = false, steamstub = false, trace = false, dbt = false;
+    Bindings bindings{};
+    void (*log)(const char*) = nullptr;
+    Output tee;
+    FileGuard file_guard;
+};
+
+class ManagedPInvokeBridge {
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+public:
+    explicit ManagedPInvokeBridge(const ManagedBridgeConfig& config);
+    ~ManagedPInvokeBridge();
+    ManagedPInvokeBridge(const ManagedPInvokeBridge&) = delete;
+    ManagedPInvokeBridge& operator=(const ManagedPInvokeBridge&) = delete;
+    ManagedPInvokeBridge(ManagedPInvokeBridge&&) = delete;
+    ManagedPInvokeBridge& operator=(ManagedPInvokeBridge&&) = delete;
+
+    // Reads the P/Invoke declarations of the entry assembly and of every assembly Mono has loaded.
+    void on_assembly_loaded(void* assembly, const std::function<void*(const char*)>& symbol);
+    // A null symbol asks whether the bridge serves the library; otherwise the result is a thunk Mono can call.
+    // Null means Mono's normal loader should handle the request.
+    void* resolve(const char* library, const char* symbol);
+    // Stops the thunks first, then the x86 session. Idempotent.
+    void shutdown() noexcept;
+};
+
+// True when exe_dir directly holds a native 32-bit DLL the bridge could load: a regular file, no reparse point, PE32 for
+// i386, no CLR header. Managed assemblies do not count. False for an empty or unreadable directory.
+bool has_app_local_pe32_dll(const std::wstring& exe_dir);
+// The Steam client registry entry and staged module paths the x86 guest reads.
+void clear_steam_staging();
+// Registers the provider DLLs found in provider_dir as staged modules, with account as the signed-in Steam
+// account for a staged steamclient.dll. False when the main provider DLL is absent.
+bool stage_provider_modules(const std::wstring& provider_dir, bool steamstub, uint32_t account, uint32_t appid);
+
 x86::PlayResult run_fixture(const std::wstring& path, const std::string& cmdline, const Output& tee);
 bool dbt_selftest();
 } // namespace x86_host

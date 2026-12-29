@@ -802,6 +802,8 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-ui-shell-routes.sh
       - name: "Mono ImplMap metadata signature collector"
         run: bash src/xbox-test/app/tests/mono-implmap.sh
+      - name: "Mono wrong-arch PE32 P/Invoke bridge"
+        run: bash src/xbox-test/app/tests/mono-pinvoke-bridge.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

@@ -118,6 +118,20 @@ static const DWORD cubeVs[]={0xFFFE0200,0x0200001F,0x80000000,0x900F0000,0x02000
 static const DWORD cubePs[]={0xFFFF0200,0x0200001F,0x80000000,0xB00F0000,0x0200001F,0x98000000,0xA00F0800,
                              0x03000042,0x800F0000,0xB0E40000,0xA0E40800,
                              0x02000001,0x800F0800,0x80E40000,0x0000FFFF};
+// Mixed-stage fixtures. A vs_2_0 passing a float3 POSITION and a D3DCOLOR through
+// (`mov oPos, v0` / `mov oD0, v1`), the same with a TEXCOORD0 added (`mov oT0, v2`),
+// and a ps_2_0 that writes its first texture coordinate (`dcl t0` / `mov oC0, t0`).
+static const DWORD colourVs[]={0xFFFE0200,0x0200001F,0x80000000,0x900F0000,0x0200001F,0x8000000A,0x900F0001,
+                               0x02000001,0xC00F0000,0x90E40000,0x02000001,0xD00F0000,0x90E40001,0x0000FFFF};
+static const DWORD texVs[]={0xFFFE0200,0x0200001F,0x80000000,0x900F0000,0x0200001F,0x8000000A,0x900F0001,
+                            0x0200001F,0x80000005,0x900F0002,
+                            0x02000001,0xC00F0000,0x90E40000,0x02000001,0xD00F0000,0x90E40001,
+                            0x02000001,0xE00F0000,0x90E40002,0x0000FFFF};
+static const DWORD texcoordPs[]={0xFFFF0200,0x0200001F,0x80000000,0xB00F0000,
+                                 0x02000001,0x800F0800,0xB0E40000,0x0000FFFF};
+// The same for the second coordinate (`dcl t1` / `mov oC0, t1`).
+static const DWORD texcoord1Ps[]={0xFFFF0200,0x0200001F,0x80000000,0xB00F0001,
+                                  0x02000001,0x800F0800,0xB0E40001,0x0000FFFF};
 struct ColourVertex { float x,y,z,w; DWORD colour; };
 // A pre-transformed (XYZRHW) triangle covering the middle of a 64x64 target.
 static IDirect3DVertexBuffer9* colourTriangle(IDirect3DDevice9Ex* device,DWORD colour) {
@@ -162,6 +176,38 @@ static DWORD drawAndRead(IDirect3DDevice9Ex* device,IDirect3DSurface9* target,ID
     const DWORD rgb=DWORD(p[2])<<16|DWORD(p[1])<<8|p[0];
     staging->UnlockRect();
     return rgb;
+}
+// Clears `target` to `clear`, draws the first triangle of the bound stream and
+// copies the target into `staging` for pixelAt.
+static HRESULT drawToStaging(IDirect3DDevice9Ex* device,IDirect3DSurface9* target,
+                             IDirect3DSurface9* staging,DWORD clear) {
+    HRESULT hr=device->SetRenderTarget(0,target);
+    if(FAILED(hr))return hr;
+    hr=device->Clear(0,nullptr,D3DCLEAR_TARGET,clear,1.0f,0);
+    if(FAILED(hr))return hr;
+    device->BeginScene();
+    hr=device->DrawPrimitive(D3DPT_TRIANGLELIST,0,1);
+    device->EndScene();
+    if(FAILED(hr))return hr;
+    return device->GetRenderTargetData(target,staging);
+}
+// One A8R8G8B8 pixel of a staging surface, or 0xDEADBEEF when it cannot be read.
+static DWORD pixelAt(IDirect3DSurface9* staging,unsigned x,unsigned y) {
+    D3DLOCKED_RECT locked{};
+    if(FAILED(staging->LockRect(&locked,nullptr,D3DLOCK_READONLY))||!locked.pBits)return 0xDEADBEEFu;
+    const DWORD value=reinterpret_cast<const DWORD*>(
+        static_cast<const unsigned char*>(locked.pBits)+y*locked.Pitch)[x];
+    staging->UnlockRect();
+    return value;
+}
+static void expectPixel(IDirect3DSurface9* staging,unsigned x,unsigned y,DWORD expect,const char* what) {
+    const DWORD got=pixelAt(staging,x,y);
+    ++checks;
+    if(got!=expect) {
+        ++failures;
+        out("FAIL pixel ");out(what);out("\n");
+        outHex("  got=",got);outHex("  expected=",expect);
+    }
 }
 static bool sameMatrix(const D3DMATRIX& a,const D3DMATRIX& b) {
     for(unsigned r=0;r<4;++r)for(unsigned c=0;c<4;++c)if(a.m[r][c]!=b.m[r][c])return false;
@@ -3142,6 +3188,227 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
         if(postBack)postBack->Release();
         if(postStaging)postStaging->Release();
         if(postRt)postRt->Release();
+    }
+
+    // A guest shader in one stage with the fixed-function pipeline in the other,
+    // and the generated shaders' constants kept apart from the guest's arrays.
+    // Colours are A8R8G8B8; the clear colour differs from every expected pixel.
+    {
+        IDirect3DSurface9* target=nullptr;
+        IDirect3DSurface9* staging=nullptr;
+        CHECK_HR(device->CreateRenderTarget(64,64,D3DFMT_A8R8G8B8,D3DMULTISAMPLE_NONE,0,FALSE,&target,nullptr));
+        CHECK_HR(device->CreateOffscreenPlainSurface(64,64,D3DFMT_A8R8G8B8,D3DPOOL_SYSTEMMEM,&staging,nullptr));
+        auto makeBuffer=[&](const void* data,UINT bytes)->IDirect3DVertexBuffer9* {
+            IDirect3DVertexBuffer9* buffer=nullptr;
+            if(FAILED(device->CreateVertexBuffer(bytes,D3DUSAGE_WRITEONLY,0,D3DPOOL_MANAGED,&buffer,nullptr))
+                    ||!buffer)return nullptr;
+            void* mapped=nullptr;
+            if(SUCCEEDED(buffer->Lock(0,0,&mapped,0))&&mapped)memcpy(mapped,data,bytes);
+            buffer->Unlock();
+            return buffer;
+        };
+        struct ClipColour { float x,y,z; DWORD colour; };
+        struct ClipTexture { float x,y,z; DWORD colour; float u,v; };
+        const DWORD diffuse=0xff3070d0u,clear=0xff102030u;
+        const ClipColour clipColour[3]={{-0.75f,-0.75f,0.5f,diffuse},{0.75f,-0.75f,0.5f,diffuse},
+                                        {0.0f,0.75f,0.5f,diffuse}};
+        const DWORD textureDiffuse=0xffff80ffu;
+        const ClipTexture clipTexture[3]={{-0.75f,-0.75f,0.5f,textureDiffuse,0.5f,0.5f},
+                                          {0.75f,-0.75f,0.5f,textureDiffuse,0.5f,0.5f},
+                                          {0.0f,0.75f,0.5f,textureDiffuse,0.5f,0.5f}};
+        IDirect3DVertexBuffer9* screen=colourTriangle(device,diffuse);
+        IDirect3DVertexBuffer9* clipped=makeBuffer(clipColour,sizeof clipColour);
+        IDirect3DVertexBuffer9* clippedTexture=makeBuffer(clipTexture,sizeof clipTexture);
+        IDirect3DVertexShader9* vsColour=nullptr;
+        IDirect3DVertexShader9* vsTexture=nullptr;
+        IDirect3DPixelShader9* psC0=nullptr;
+        IDirect3DPixelShader9* psT0=nullptr;
+        IDirect3DPixelShader9* psT1=nullptr;
+        IDirect3DVertexBuffer9* secondCoordinate=nullptr;
+        IDirect3DVertexDeclaration9* secondCoordinateDecl=nullptr;
+        IDirect3DVertexDeclaration9* colourDecl=nullptr;
+        IDirect3DVertexDeclaration9* textureDecl=nullptr;
+        IDirect3DTexture9* solid=nullptr;
+        CHECK_HR(device->CreateVertexShader(colourVs,&vsColour));
+        CHECK_HR(device->CreateVertexShader(texVs,&vsTexture));
+        CHECK_HR(device->CreatePixelShader(constantPs0,&psC0));
+        CHECK_HR(device->CreatePixelShader(texcoordPs,&psT0));
+        CHECK_HR(device->CreatePixelShader(texcoord1Ps,&psT1));
+        // A pre-transformed triangle whose only coordinate is TEXCOORD1, a float4
+        // of (128/255, 64/255, 0, 1): a declaration with a gap before its index.
+        struct SecondCoordinate { float x,y,z,w; float u,v,s,t; };
+        const float half=128.0f/255.0f,quarter=64.0f/255.0f;
+        const SecondCoordinate second[3]={{ 8.0f, 8.0f,0.0f,1.0f,half,quarter,0.0f,1.0f},
+                                          {56.0f, 8.0f,0.0f,1.0f,half,quarter,0.0f,1.0f},
+                                          {32.0f,56.0f,0.0f,1.0f,half,quarter,0.0f,1.0f}};
+        secondCoordinate=makeBuffer(second,sizeof second);
+        const D3DVERTEXELEMENT9 secondElements[]={
+            {0,0,D3DDECLTYPE_FLOAT4,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_POSITIONT,0},
+            {0,16,D3DDECLTYPE_FLOAT4,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_TEXCOORD,1},D3DDECL_END()};
+        CHECK_HR(device->CreateVertexDeclaration(secondElements,&secondCoordinateDecl));
+        const D3DVERTEXELEMENT9 colourElements[]={
+            {0,0,D3DDECLTYPE_FLOAT3,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_POSITION,0},
+            {0,12,D3DDECLTYPE_D3DCOLOR,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_COLOR,0},D3DDECL_END()};
+        const D3DVERTEXELEMENT9 textureElements[]={
+            {0,0,D3DDECLTYPE_FLOAT3,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_POSITION,0},
+            {0,12,D3DDECLTYPE_D3DCOLOR,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_COLOR,0},
+            {0,16,D3DDECLTYPE_FLOAT2,D3DDECLMETHOD_DEFAULT,D3DDECLUSAGE_TEXCOORD,0},D3DDECL_END()};
+        CHECK_HR(device->CreateVertexDeclaration(colourElements,&colourDecl));
+        CHECK_HR(device->CreateVertexDeclaration(textureElements,&textureDecl));
+        CHECK_HR(device->CreateTexture(1,1,1,0,D3DFMT_A8R8G8B8,D3DPOOL_MANAGED,&solid,nullptr));
+        if(solid) {
+            D3DLOCKED_RECT locked{};
+            CHECK_HR(solid->LockRect(0,&locked,nullptr,0));
+            if(locked.pBits)*static_cast<DWORD*>(locked.pBits)=0xff80c040u;
+            CHECK_HR(solid->UnlockRect(0));
+        }
+        const bool ready=target&&staging&&screen&&clipped&&clippedTexture&&vsColour&&vsTexture&&psC0&&psT0&&psT1
+                         &&secondCoordinate&&secondCoordinateDecl&&colourDecl&&textureDecl&&solid;
+        CHECK(ready);
+        if(ready) {
+            D3DVIEWPORT9 full{0,0,64,64,0.0f,1.0f};
+            CHECK_HR(device->SetViewport(&full));
+            CHECK_HR(device->SetRenderState(D3DRS_LIGHTING,FALSE));
+            CHECK_HR(device->SetRenderState(D3DRS_CULLMODE,D3DCULL_NONE));
+            CHECK_HR(device->SetRenderState(D3DRS_ZENABLE,FALSE));
+            CHECK_HR(device->SetRenderState(D3DRS_ALPHABLENDENABLE,FALSE));
+            CHECK_HR(device->SetTexture(0,nullptr));
+            CHECK_HR(device->SetTextureStageState(1,D3DTSS_COLOROP,D3DTOP_DISABLE));
+            CHECK_HR(device->SetTextureStageState(1,D3DTSS_ALPHAOP,D3DTOP_DISABLE));
+            auto stageZero=[&](DWORD op,DWORD arg1,DWORD arg2) {
+                CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLOROP,op));
+                CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLORARG1,arg1));
+                CHECK_HR(device->SetTextureStageState(0,D3DTSS_COLORARG2,arg2));
+                CHECK_HR(device->SetTextureStageState(0,D3DTSS_ALPHAOP,D3DTOP_SELECTARG1));
+                CHECK_HR(device->SetTextureStageState(0,D3DTSS_ALPHAARG1,arg1&D3DTA_SELECTMASK));
+            };
+
+            // (a) fixed-function vertex stage, guest pixel shader: the triangle is
+            // the shader's c0, and nothing outside it is drawn.
+            CHECK_HR(device->SetVertexShader(nullptr));
+            CHECK_HR(device->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE));
+            CHECK_HR(device->SetStreamSource(0,screen,0,sizeof(ColourVertex)));
+            CHECK_HR(device->SetPixelShader(psC0));
+            static const float cyan[4]={0,1,1,1};
+            CHECK_HR(device->SetPixelShaderConstantF(0,cyan,1));
+            CHECK_HR(drawToStaging(device,target,staging,clear));
+            expectPixel(staging,32,32,0xff00ffffu,"ffp vs + guest ps: inside is c0");
+            expectPixel(staging,2,2,clear,"ffp vs + guest ps: outside is the clear colour");
+
+            // (e) the guest pixel shader reads t0 and the vertex data has no
+            // texture coordinate: the draw still lands, t0 is (0,0,0,1).
+            CHECK_HR(device->SetPixelShader(psT0));
+            CHECK_HR(drawToStaging(device,target,staging,0x80a0b0c0u));
+            expectPixel(staging,32,32,0xff000000u,"ffp vs + guest ps: missing t0 is (0,0,0,1)");
+            expectPixel(staging,2,2,0x80a0b0c0u,"ffp vs + guest ps: missing t0, outside");
+            // A shader that reads t1 instead: the extra output moves from
+            // TEXCOORD0 to TEXCOORD1, so the generated vertex shader is rebuilt.
+            CHECK_HR(device->SetPixelShader(psT1));
+            CHECK_HR(drawToStaging(device,target,staging,0x80a0b0c0u));
+            expectPixel(staging,32,32,0xff000000u,"ffp vs + guest ps: missing t1 is (0,0,0,1)");
+            expectPixel(staging,2,2,0x80a0b0c0u,"ffp vs + guest ps: missing t1, outside");
+            // Back to a shader that reads no texture coordinate: the generated
+            // vertex shader is rebuilt without the extra output.
+            CHECK_HR(device->SetPixelShader(psC0));
+            CHECK_HR(drawToStaging(device,target,staging,clear));
+            expectPixel(staging,32,32,0xff00ffffu,"ffp vs + guest ps: rebuilt without t0");
+
+            // (f) a declaration with TEXCOORD1 and no TEXCOORD0: t1 is the vertex
+            // data, and t0 is still the missing-input (0,0,0,1).
+            CHECK_HR(device->SetVertexDeclaration(secondCoordinateDecl));
+            CHECK_HR(device->SetStreamSource(0,secondCoordinate,0,sizeof(SecondCoordinate)));
+            CHECK_HR(device->SetPixelShader(psT1));
+            CHECK_HR(drawToStaging(device,target,staging,0x80a0b0c0u));
+            expectPixel(staging,32,32,0xff804000u,"sparse decl: t1 reads TEXCOORD1");
+            expectPixel(staging,2,2,0x80a0b0c0u,"sparse decl: t1, outside");
+            CHECK_HR(device->SetPixelShader(psT0));
+            CHECK_HR(drawToStaging(device,target,staging,0x80a0b0c0u));
+            expectPixel(staging,32,32,0xff000000u,"sparse decl: t0 is (0,0,0,1), not TEXCOORD1");
+            CHECK_HR(device->SetPixelShader(psT1));
+            CHECK_HR(drawToStaging(device,target,staging,0x80a0b0c0u));
+            expectPixel(staging,32,32,0xff804000u,"sparse decl: t1 again after t0");
+            CHECK_HR(device->SetStreamSource(0,screen,0,sizeof(ColourVertex)));
+            CHECK_HR(device->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE));
+            CHECK_HR(device->SetPixelShader(nullptr));
+
+            // (b) guest vertex stage, fixed-function pixel stage: the vertex colour
+            // passes through, then D3DTA_TFACTOR wins over the guest's c1.
+            CHECK_HR(device->SetVertexShader(vsColour));
+            CHECK_HR(device->SetVertexDeclaration(colourDecl));
+            CHECK_HR(device->SetStreamSource(0,clipped,0,sizeof(ClipColour)));
+            stageZero(D3DTOP_SELECTARG1,D3DTA_DIFFUSE,D3DTA_CURRENT);
+            static const float guestC1[4]={1,0,0,1};
+            CHECK_HR(device->SetPixelShaderConstantF(1,guestC1,1));
+            CHECK_HR(drawToStaging(device,target,staging,clear));
+            expectPixel(staging,32,32,diffuse,"guest vs + ffp ps: vertex colour passes through");
+            expectPixel(staging,2,2,clear,"guest vs + ffp ps: outside is the clear colour");
+            stageZero(D3DTOP_SELECTARG1,D3DTA_TFACTOR,D3DTA_CURRENT);
+            CHECK_HR(device->SetRenderState(D3DRS_TEXTUREFACTOR,0xff10c050u));
+            CHECK_HR(drawToStaging(device,target,staging,clear));
+            expectPixel(staging,32,32,0xff10c050u,"guest vs + ffp ps: TFACTOR wins");
+            float readBack[4]={};
+            CHECK_HR(device->GetPixelShaderConstantF(1,readBack,1));
+            CHECK(readBack[0]==1.0f&&readBack[1]==0.0f&&readBack[2]==0.0f&&readBack[3]==1.0f);
+
+            // (d) guest vertex shader writes oT0, the generated pixel shader samples
+            // stage 0: texture x diffuse, from a 1x1 texture.
+            CHECK_HR(device->SetVertexShader(vsTexture));
+            CHECK_HR(device->SetVertexDeclaration(textureDecl));
+            CHECK_HR(device->SetStreamSource(0,clippedTexture,0,sizeof(ClipTexture)));
+            CHECK_HR(device->SetTexture(0,solid));
+            stageZero(D3DTOP_MODULATE,D3DTA_TEXTURE,D3DTA_DIFFUSE);
+            CHECK_HR(drawToStaging(device,target,staging,clear));
+            expectPixel(staging,32,32,0xff806040u,"guest vs + ffp ps: texcoord passes through");
+            CHECK_HR(device->SetTexture(0,nullptr));
+            CHECK_HR(device->SetVertexShader(nullptr));
+
+            // (c) constant isolation: a fixed-function draw leaves the guest's
+            // vertex constants alone, and a zeroed guest c0 does not break the
+            // complement modifier.
+            CHECK_HR(device->SetFVF(D3DFVF_XYZRHW|D3DFVF_DIFFUSE));
+            CHECK_HR(device->SetStreamSource(0,screen,0,sizeof(ColourVertex)));
+            float marker[7][4];
+            for(unsigned r=0;r<7;++r)for(unsigned c=0;c<4;++c)marker[r][c]=float(r*4+c)+0.5f;
+            CHECK_HR(device->SetVertexShaderConstantF(0,&marker[0][0],7));
+            stageZero(D3DTOP_SELECTARG1,D3DTA_DIFFUSE,D3DTA_CURRENT);
+            CHECK_HR(drawToStaging(device,target,staging,clear));
+            expectPixel(staging,32,32,diffuse,"pure ffp draw still draws");
+            float kept[7][4]={};
+            CHECK_HR(device->GetVertexShaderConstantF(0,&kept[0][0],7));
+            bool vertexKept=true;
+            for(unsigned r=0;r<7;++r)for(unsigned c=0;c<4;++c)if(kept[r][c]!=marker[r][c])vertexKept=false;
+            CHECK(vertexKept);
+            static const float zero[4]={0,0,0,0},sentinel[4]={0.5f,0.25f,0.125f,2.0f};
+            CHECK_HR(device->SetPixelShaderConstantF(0,zero,1));
+            CHECK_HR(device->SetPixelShaderConstantF(1,sentinel,1));
+            stageZero(D3DTOP_SELECTARG1,D3DTA_DIFFUSE|D3DTA_COMPLEMENT,D3DTA_CURRENT);
+            CHECK_HR(drawToStaging(device,target,staging,clear));
+            expectPixel(staging,32,32,0xffcf8f2fu,"complement is 1 - x with a zeroed guest c0");
+            float pixelKept[2][4]={};
+            CHECK_HR(device->GetPixelShaderConstantF(0,&pixelKept[0][0],2));
+            CHECK(pixelKept[0][0]==0.0f&&pixelKept[0][1]==0.0f&&pixelKept[0][2]==0.0f&&pixelKept[0][3]==0.0f);
+            CHECK(pixelKept[1][0]==sentinel[0]&&pixelKept[1][1]==sentinel[1]
+                  &&pixelKept[1][2]==sentinel[2]&&pixelKept[1][3]==sentinel[3]);
+        }
+        CHECK_HR(device->SetVertexShader(nullptr));
+        CHECK_HR(device->SetPixelShader(nullptr));
+        CHECK_HR(device->SetStreamSource(0,nullptr,0,0));
+        if(backBuffer)CHECK_HR(device->SetRenderTarget(0,backBuffer));
+        if(solid)solid->Release();
+        if(textureDecl)textureDecl->Release();
+        if(colourDecl)colourDecl->Release();
+        if(psT1)psT1->Release();
+        if(secondCoordinateDecl)secondCoordinateDecl->Release();
+        if(secondCoordinate)secondCoordinate->Release();
+        if(psT0)psT0->Release();
+        if(psC0)psC0->Release();
+        if(vsTexture)vsTexture->Release();
+        if(vsColour)vsColour->Release();
+        if(clippedTexture)clippedTexture->Release();
+        if(clipped)clipped->Release();
+        if(screen)screen->Release();
+        if(staging)staging->Release();
+        if(target)target->Release();
     }
 
     // Release everything the guest holds before the device: Wine never finishes

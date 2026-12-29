@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <cstring>
 #include <functional>
 #include <mutex>
@@ -210,7 +211,10 @@ inline ClassifyResult classify_pinvoke(uint16_t impl_flags, uint8_t ret_mono_typ
 // Up to kMaxSlots thunks per pool, drawn from the process-wide table. Thunk
 // indices are never reused, so a thunk left behind by a destroyed pool is
 // refused rather than routed to a later pool. deactivate() and destruction
-// must not race with thunk calls that are still running on another thread.
+// wait for thunk calls that are already running on other threads, so the pool is
+// never torn down under a call. A call that arrives after deactivate() is refused.
+// They must not run from inside a thunk call (that would wait on itself): such a
+// deactivate() logs a note and returns without deactivating.
 class ThunkPool {
 public:
     using ThunkFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t,
@@ -233,16 +237,26 @@ public:
 
     // Returns false, leaving the current pool active, when another pool holds the slot.
     bool activate() {
-        ThunkPool* expected = nullptr;
-        if (active_.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) return true;
-        if (expected == this) return true;
+        {
+            std::lock_guard<std::mutex> lock(active_mutex_);
+            ThunkPool* expected = nullptr;
+            if (active_.compare_exchange_strong(expected, this, std::memory_order_acq_rel)) return true;
+            if (expected == this) return true;
+        }
         note("mono pinvoke x86: refusing activation while another pool is active");
         return false;
     }
 
+    // Stops new thunk calls, then waits until every call already inside this pool has returned.
     void deactivate() {
+        if (in_dispatch_) {
+            note("mono pinvoke x86: refusing to deactivate during a thunk call");
+            return;
+        }
+        std::unique_lock<std::mutex> lock(active_mutex_);
         ThunkPool* self = this;
         active_.compare_exchange_strong(self, nullptr, std::memory_order_acq_rel);
+        active_cv_.wait(lock, [this] { return in_flight_ == 0; });
     }
 
     ThunkFn bind(const std::string& dll, const std::string& symbol, uint32_t guest_fn,
@@ -450,8 +464,10 @@ private:
     }
 
     // Last-resort containment for a C++ exception that reached a thunk boundary.
+    // The lock keeps an active pool alive here: deactivate() needs it to clear active_ before any teardown.
     static void contain_thunk_exception() noexcept {
         try {
+            std::lock_guard<std::mutex> lock(active_mutex_);
             ThunkPool* pool = active_.load(std::memory_order_acquire);
             if (!pool) return;
             pool->broken_ = true;
@@ -460,9 +476,27 @@ private:
         }
     }
 
+    // Counts a call as in flight for as long as it runs inside the pool. deactivate() waits for the count to reach 0.
+    struct InFlight {
+        ThunkPool* pool;
+        explicit InFlight(ThunkPool* p) : pool(p) {}
+        ~InFlight() {
+            std::lock_guard<std::mutex> lock(active_mutex_);
+            if (--pool->in_flight_ == 0) active_cv_.notify_all();
+        }
+        InFlight(const InFlight&) = delete;
+        InFlight& operator=(const InFlight&) = delete;
+    };
+
     static uint64_t active_dispatch(size_t global_index, const std::array<uint64_t, kMaxParams>& raw) {
-        ThunkPool* pool = active_.load(std::memory_order_acquire);
-        if (!pool) return 0;
+        ThunkPool* pool = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(active_mutex_);
+            pool = active_.load(std::memory_order_acquire);
+            if (!pool) return 0;
+            ++pool->in_flight_;
+        }
+        const InFlight in_flight(pool);
         const detail::GlobalEntry& entry = globals_[global_index];
         if (entry.owner_pool_id.load(std::memory_order_acquire) != pool->pool_id_) {
             pool->note("mono pinvoke x86: stale thunk refused");
@@ -472,6 +506,8 @@ private:
     }
 
     static inline std::atomic<ThunkPool*> active_{nullptr};
+    static inline std::mutex active_mutex_;  // guards active_ changes and every pool's in_flight_
+    static inline std::condition_variable active_cv_;
     static inline std::atomic<uint64_t> next_pool_id_{0};
     static inline std::mutex global_mutex_;
     static inline size_t next_global_ = 0;
@@ -484,6 +520,7 @@ private:
     std::mutex mutex_;
     std::vector<Slot> slots_;
     std::atomic<bool> broken_{false};
+    uint32_t in_flight_ = 0;  // guarded by active_mutex_
     bool exhausted_logged_ = false;
 };
 

@@ -481,6 +481,17 @@ unsigned readInputSignature(const void* dxbc,unsigned bytes,SignatureElement* ou
     }
     return 0;
 }
+// True when a signature element's semantic is `name` (upper case), ignoring the
+// case the translator happened to emit.
+bool signatureNameIs(const SignatureElement& element,const char* name) {
+    unsigned n=0;
+    for(;name[n];++n) {
+        char c=element.name[n];
+        if(c>='a'&&c<='z')c=char(c-'a'+'A');
+        if(c!=name[n])return false;
+    }
+    return !element.name[n];
+}
 }
 
 namespace {
@@ -1168,6 +1179,8 @@ struct PixelShader : d3dshim::Base, IDirect3DPixelShader9 {
     ID3D11PixelShader* shader=nullptr;  // also `inner`
     DWORD* bytecode=nullptr;
     unsigned bytecodeBytes=0;
+    SignatureElement signature[16]{};   // the inputs the shader reads
+    unsigned signatureCount=0;
     // `shader` is `inner`, so ~Base releases it.
     ~PixelShader() {
         d3dshim::release(bytecode);
@@ -1531,6 +1544,8 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         if(inputLayout)inputLayout->Release();
         if(vertexConstants)vertexConstants->Release();
         if(pixelConstants)pixelConstants->Release();
+        if(ffpVertexConstants)ffpVertexConstants->Release();
+        if(ffpPixelConstants)ffpPixelConstants->Release();
         if(blendState)blendState->Release();
         if(depthState)depthState->Release();
         if(rasterState)rasterState->Release();
@@ -1578,6 +1593,11 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
     ID3D11InputLayout* inputLayout=nullptr;
     ID3D11Buffer* vertexConstants=nullptr;
     ID3D11Buffer* pixelConstants=nullptr;
+    // The generated shaders' own constants, kept apart from the guest's arrays:
+    // 8 float4 vertex registers (c0..c3 WVP, c4 material, c5/c6 viewport, c7
+    // (0,0,0,1)) and 2 float4 pixel registers (c0 one, c1 texture factor).
+    ID3D11Buffer* ffpVertexConstants=nullptr;
+    ID3D11Buffer* ffpPixelConstants=nullptr;
     ID3D11BlendState* blendState=nullptr;
     ID3D11DepthStencilState* depthState=nullptr;
     ID3D11RasterizerState* rasterState=nullptr;
@@ -1646,11 +1666,6 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
             samplerStates[i][D3DSAMP_ADDRESSV]=D3DTADDRESS_WRAP;
             samplerStates[i][D3DSAMP_ADDRESSW]=D3DTADDRESS_WRAP;
         }
-        // The pixel shader's own constants: the complement source and the
-        // texture factor, which the shim overwrites from the render state.
-        pixelConstF[ffp::PcOne][0]=pixelConstF[ffp::PcOne][1]=1.0f;
-        pixelConstF[ffp::PcOne][2]=pixelConstF[ffp::PcOne][3]=1.0f;
-        for(unsigned i=0;i<4;++i)pixelConstF[ffp::PcTFactor][i]=1.0f;
     }
 
     ID3D11Device* device() const { return host.device; }
@@ -2652,60 +2667,70 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
     bool syncConstants() {
         ID3D11Device* dev=device();
         ID3D11DeviceContext* ctx=context();
-        // The fixed-function vertex shader reads world x view x projection from
-        // c0..c3 and the material's diffuse from c4. A game's own shader reads
-        // whatever it set, so these are written only into the registers the
-        // generated shader uses - and only when it is the one bound.
-        if(!vertexShader) {
+        auto ensure=[&](ID3D11Buffer*& buffer,unsigned bytes)->bool {
+            if(buffer)return true;
+            D3D11_BUFFER_DESC desc{};
+            desc.ByteWidth=bytes;
+            desc.Usage=D3D11_USAGE_DYNAMIC;
+            desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
+            desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
+            return SUCCEEDED(dev->CreateBuffer(&desc,nullptr,&buffer));
+        };
+        auto upload=[&](ID3D11Buffer* buffer,const void* data,unsigned bytes)->bool {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if(FAILED(ctx->Map(buffer,0,D3D11_MAP_WRITE_DISCARD,0,&mapped)))return false;
+            memcpy(mapped.pData,data,bytes);
+            ctx->Unmap(buffer,0);
+            return true;
+        };
+        // Each stage reads one buffer: the guest's own constants when a guest
+        // shader is bound, otherwise the generated shader's buffer, which is
+        // filled from the transforms and render states and never touches the
+        // guest's arrays. The guest's constants are copied on every draw: it may
+        // have changed any register since the last one, and D3D11's dynamic
+        // buffer makes that a single write rather than a tracking problem.
+        ID3D11Buffer* vertexBuffer=nullptr;
+        if(vertexShader) {
+            if(!ensure(vertexConstants,maxVertexConst*16)
+                    ||!upload(vertexConstants,vertexConstF,maxVertexConst*16))return false;
+            vertexBuffer=vertexConstants;
+        } else {
+            // World x view x projection in c0..c3, the material's diffuse in c4.
+            float c[8][4]{};
             const D3DMATRIX wvp=multiply(multiply(world,view),projection);
             for(unsigned row=0;row<4;++row)
                 for(unsigned column=0;column<4;++column)
-                    vertexConstF[row][column]=wvp.m[row][column];
-            vertexConstF[4][0]=material.Diffuse.r;
-            vertexConstF[4][1]=material.Diffuse.g;
-            vertexConstF[4][2]=material.Diffuse.b;
-            vertexConstF[4][3]=material.Diffuse.a;
+                    c[row][column]=wvp.m[row][column];
+            c[4][0]=material.Diffuse.r;
+            c[4][1]=material.Diffuse.g;
+            c[4][2]=material.Diffuse.b;
+            c[4][3]=material.Diffuse.a;
             // The viewport transform a POSITIONT vertex needs (see ffp.h): x and
             // y go from pixels to clip space, z and w pass through.
             const float width=viewport.Width?float(viewport.Width):1.0f;
             const float height=viewport.Height?float(viewport.Height):1.0f;
-            vertexConstF[5][0]=2.0f/width;vertexConstF[5][1]=-2.0f/height;
-            vertexConstF[5][2]=1.0f;vertexConstF[5][3]=1.0f;
-            vertexConstF[6][0]=-1.0f;vertexConstF[6][1]=1.0f;
-            vertexConstF[6][2]=0.0f;vertexConstF[6][3]=0.0f;
+            c[5][0]=2.0f/width;c[5][1]=-2.0f/height;
+            c[5][2]=1.0f;c[5][3]=1.0f;
+            c[6][0]=-1.0f;c[6][1]=1.0f;
+            c[6][2]=0.0f;c[6][3]=0.0f;
+            c[ffp::VcUnit][3]=1.0f;
+            if(!ensure(ffpVertexConstants,sizeof c)||!upload(ffpVertexConstants,c,sizeof c))return false;
+            vertexBuffer=ffpVertexConstants;
         }
-        if(!vertexConstants) {
-            D3D11_BUFFER_DESC desc{};
-            desc.ByteWidth=maxVertexConst*16;
-            desc.Usage=D3D11_USAGE_DYNAMIC;
-            desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-            desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
-            if(FAILED(dev->CreateBuffer(&desc,nullptr,&vertexConstants)))return false;
+        ID3D11Buffer* pixelBuffer=nullptr;
+        if(pixelShader) {
+            if(!ensure(pixelConstants,maxPixelConst*16)
+                    ||!upload(pixelConstants,pixelConstF,maxPixelConst*16))return false;
+            pixelBuffer=pixelConstants;
+        } else {
+            float c[2][4]{};
+            for(unsigned i=0;i<4;++i)c[ffp::PcOne][i]=1.0f;
+            colorF(c[ffp::PcTFactor],renderStates[D3DRS_TEXTUREFACTOR]);
+            if(!ensure(ffpPixelConstants,sizeof c)||!upload(ffpPixelConstants,c,sizeof c))return false;
+            pixelBuffer=ffpPixelConstants;
         }
-        if(!pixelConstants) {
-            D3D11_BUFFER_DESC desc{};
-            desc.ByteWidth=maxPixelConst*16;
-            desc.Usage=D3D11_USAGE_DYNAMIC;
-            desc.BindFlags=D3D11_BIND_CONSTANT_BUFFER;
-            desc.CPUAccessFlags=D3D11_CPU_ACCESS_WRITE;
-            if(FAILED(dev->CreateBuffer(&desc,nullptr,&pixelConstants)))return false;
-        }
-        // The guest's constants are copied on every draw: it may have changed
-        // any register since the last one, and D3D11's dynamic buffer makes that
-        // a single write rather than a tracking problem.
-        // c1 is the generated pixel shader's texture factor, so only that
-        // shader may have it written; a game's own pixel shader owns c1 and
-        // reads the constant it set there.
-        if(!pixelShader)colorF(pixelConstF[ffp::PcTFactor],renderStates[D3DRS_TEXTUREFACTOR]);
-        D3D11_MAPPED_SUBRESOURCE mapped{};
-        if(FAILED(ctx->Map(vertexConstants,0,D3D11_MAP_WRITE_DISCARD,0,&mapped)))return false;
-        memcpy(mapped.pData,vertexConstF,maxVertexConst*16);
-        ctx->Unmap(vertexConstants,0);
-        if(FAILED(ctx->Map(pixelConstants,0,D3D11_MAP_WRITE_DISCARD,0,&mapped)))return false;
-        memcpy(mapped.pData,pixelConstF,maxPixelConst*16);
-        ctx->Unmap(pixelConstants,0);
-        ctx->VSSetConstantBuffers(0,1,&vertexConstants);
-        ctx->PSSetConstantBuffers(0,1,&pixelConstants);
+        ctx->VSSetConstantBuffers(0,1,&vertexBuffer);
+        ctx->PSSetConstantBuffers(0,1,&pixelBuffer);
         return true;
     }
     // The vertex inputs the declaration or FVF describes, with the register the
@@ -2748,20 +2773,20 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         syncTextures();
         return D3D_OK;
     }
-    // The shaders and layout a draw uses. A game's own shaders win; otherwise
-    // the fixed-function ones are generated from the declaration and the
-    // texture-stage state, and rebuilt when that state changes.
+    // The shaders and layout a draw uses. A game's own shaders win, each stage
+    // on its own; a stage the game left unset gets a fixed-function shader
+    // generated from the declaration and the texture-stage state, rebuilt when
+    // that state changes.
     HRESULT bindShaders() {
         ID3D11DeviceContext* ctx=context();
-        if(vertexShader&&pixelShader) {
-            auto vs=static_cast<VertexShader*>(vertexShader);
-            auto ps=static_cast<PixelShader*>(pixelShader);
+        auto vs=static_cast<VertexShader*>(vertexShader);
+        auto ps=static_cast<PixelShader*>(pixelShader);
+        Element elements[16]{};
+        const unsigned count=collectElements(elements,16);
+        if(vs) {
             ctx->VSSetShader(vs->shader,nullptr,0);
-            ctx->PSSetShader(ps->shader,nullptr,0);
             // A game's shader declares its own inputs; the layout still has to
             // match them, so it is rebuilt for the shader that is bound.
-            Element elements[16]{};
-            const unsigned count=collectElements(elements,16);
             D3D11_INPUT_ELEMENT_DESC descs[16]{};
             unsigned used=0;
             for(unsigned s=0;s<vs->signatureCount&&used<16;++s) {
@@ -2798,20 +2823,14 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
                 shaderLayoutSignature=signature;
             }
             ctx->IASetInputLayout(inputLayout);
-            return D3D_OK;
+            return bindPixelShader(nullptr);
         }
-        if(vertexShader||pixelShader) {
-            d3dshim::noteOnce("D3D9 shim: a draw needs both a vertex and a pixel shader; fixed-function is used only when neither is set");
-            return D3DERR_INVALIDCALL;
-        }
-        // Fixed function. Lighting is out of scope for this milestone and is
-        // reported once rather than approximated.
+        // Fixed-function vertex stage. Lighting is out of scope for this
+        // milestone and is reported once rather than approximated.
         if(renderStates[D3DRS_LIGHTING]&&!reportedLighting) {
             reportedLighting=true;
             d3dshim::noteOnce("D3D9 shim: fixed-function lighting is not implemented; geometry is drawn unlit");
         }
-        Element elements[16]{};
-        const unsigned count=collectElements(elements,16);
         if(!count) {
             d3dshim::noteOnce("D3D9 shim: a fixed-function draw needs a vertex declaration or an FVF");
             return D3DERR_INVALIDCALL;
@@ -2843,15 +2862,35 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         vertex.positionTransformed=elements[position].usage==D3DDECLUSAGE_POSITIONT;
         vertex.colourReg=-1;
         vertex.texcoordCount=0;
+        for(unsigned i=0;i<8;++i)vertex.texcoordReg[i]=-1;
         for(unsigned i=0;i<count;++i) {
             if(i==position)continue;
             if(elements[i].usage==D3DDECLUSAGE_COLOR&&elements[i].index==0&&vertex.colourReg<0) {
                 vertex.colourReg=int(vertex.inputCount);
                 addInput(elements[i],unsigned(vertex.colourReg));
-            } else if(elements[i].usage==D3DDECLUSAGE_TEXCOORD&&vertex.texcoordCount<8) {
+            } else if(elements[i].usage==D3DDECLUSAGE_TEXCOORD&&elements[i].index<8
+                      &&vertex.texcoordReg[elements[i].index]<0) {
+                // Indexed by the declared TEXCOORD index, which is the stage
+                // that reads it and the register a guest pixel shader names.
                 const unsigned reg=vertex.inputCount;
                 addInput(elements[i],reg);
-                vertex.texcoordReg[vertex.texcoordCount++]=int(reg);
+                vertex.texcoordReg[elements[i].index]=int(reg);
+                if(elements[i].index+1>vertex.texcoordCount)vertex.texcoordCount=elements[i].index+1;
+            }
+        }
+        // A guest pixel shader may read a TEXCOORD the vertex data lacks (D3D9
+        // feeds it zero, with w one); the generated vertex shader outputs one for
+        // it. Inputs the generated shader cannot supply at all are reported once
+        // and left unwritten, rather than refusing the draw.
+        if(ps) {
+            for(unsigned s=0;s<ps->signatureCount;++s) {
+                const SignatureElement& input=ps->signature[s];
+                if(signatureNameIs(input,"TEXCOORD")&&input.index<8) {
+                    if(vertex.texcoordReg[input.index]<0)vertex.extraTexcoordMask|=1u<<input.index;
+                } else if(!(signatureNameIs(input,"COLOR")&&input.index==0)
+                          &&!signatureNameIs(input,"POSITION")&&!signatureNameIs(input,"SV_POSITION")) {
+                    d3dshim::noteOnce("D3D9 shim: the pixel shader reads an input the fixed-function vertex shader does not write");
+                }
             }
         }
         const unsigned vertexSignature=vertexShaderSignature(vertex);
@@ -2871,41 +2910,9 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
             ffpVertex=made;
             ffpVertexSignature=vertexSignature;
         }
-        ffp::PixelOptions pixel{};
-        pixel.stageCount=0;
-        pixel.texcoordCount=0;
-        for(unsigned i=0;i<8;++i) {
-            if(i<vertex.texcoordCount)pixel.texcoordReg[pixel.texcoordCount++]=vertex.texcoordReg[i];
-        }
-        for(unsigned i=0;i<8;++i) {
-            ffp::Stage& stage=pixel.stages[pixel.stageCount];
-            stage.colorOp=textureStageStates[i][D3DTSS_COLOROP];
-            stage.colorArg1=textureStageStates[i][D3DTSS_COLORARG1];
-            stage.colorArg2=textureStageStates[i][D3DTSS_COLORARG2];
-            stage.alphaOp=textureStageStates[i][D3DTSS_ALPHAOP];
-            stage.alphaArg1=textureStageStates[i][D3DTSS_ALPHAARG1];
-            stage.alphaArg2=textureStageStates[i][D3DTSS_ALPHAARG2];
-            if(stage.colorOp==ffp::TopDisable)break;
-            // A cube stage samples with a direction, so it declares a cube.
-            pixel.cube[i]=textures[i]&&textures[i]->GetType()==D3DRTYPE_CUBETEXTURE;
-            ++pixel.stageCount;
-        }
-        const unsigned pixelSignature=pixelShaderSignature(pixel);
-        if(pixelSignature!=ffpPixelSignature||!ffpPixel) {
-            DWORD* tokens=static_cast<DWORD*>(d3dshim::allocate(1024*sizeof(DWORD)));
-            if(!tokens)return E_OUTOFMEMORY;
-            const unsigned words=ffp::writePixelShader(pixel,tokens,1024);
-            ID3D11PixelShader* made=nullptr;
-            const HRESULT hr=words?translateShader(tokens,words,false,reinterpret_cast<void**>(&made))
-                                  :D3DERR_INVALIDCALL;
-            d3dshim::release(tokens);
-            if(FAILED(hr))return hr;
-            if(ffpPixel)ffpPixel->Release();
-            ffpPixel=made;
-            ffpPixelSignature=pixelSignature;
-        }
         ctx->VSSetShader(ffpVertex,nullptr,0);
-        ctx->PSSetShader(ffpPixel,nullptr,0);
+        const HRESULT pixelResult=bindPixelShader(&vertex);
+        if(FAILED(pixelResult))return pixelResult;
         // The layout names the generated shader's own inputs: POSITION/COLOR/
         // TEXCOORD as the declaration has them, at the register the generated
         // shader reads.
@@ -2955,6 +2962,62 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         ctx->IASetInputLayout(ffpLayout);
         return D3D_OK;
     }
+    // The pixel stage of a draw: the game's shader when it set one, otherwise a
+    // generated one. `vertex` is the generated vertex shader's options, or null
+    // when the vertex stage is the game's own.
+    HRESULT bindPixelShader(const ffp::VertexOptions* vertex) {
+        ID3D11DeviceContext* ctx=context();
+        if(pixelShader) {
+            ctx->PSSetShader(static_cast<PixelShader*>(pixelShader)->shader,nullptr,0);
+            return D3D_OK;
+        }
+        ffp::PixelOptions pixel{};
+        pixel.stageCount=0;
+        pixel.texcoordCount=0;
+        if(vertex) {
+            // A stage reads the TEXCOORD of its own index; a gap in the
+            // declaration is a negative register, which declares no input.
+            for(unsigned i=0;i<8;++i)pixel.texcoordReg[i]=vertex->texcoordReg[i];
+            pixel.texcoordCount=vertex->texcoordCount;
+        }
+        for(unsigned i=0;i<8;++i) {
+            ffp::Stage& stage=pixel.stages[pixel.stageCount];
+            stage.colorOp=textureStageStates[i][D3DTSS_COLOROP];
+            stage.colorArg1=textureStageStates[i][D3DTSS_COLORARG1];
+            stage.colorArg2=textureStageStates[i][D3DTSS_COLORARG2];
+            stage.alphaOp=textureStageStates[i][D3DTSS_ALPHAOP];
+            stage.alphaArg1=textureStageStates[i][D3DTSS_ALPHAARG1];
+            stage.alphaArg2=textureStageStates[i][D3DTSS_ALPHAARG2];
+            if(stage.colorOp==ffp::TopDisable)break;
+            // A cube stage samples with a direction, so it declares a cube.
+            pixel.cube[i]=textures[i]&&textures[i]->GetType()==D3DRTYPE_CUBETEXTURE;
+            ++pixel.stageCount;
+        }
+        if(!vertex) {
+            // The guest vertex shader writes TEXCOORDi as it likes; a stage
+            // reads its own index, and only a stage that names its texture
+            // declares the input.
+            pixel.texcoordCount=pixel.stageCount;
+            for(unsigned i=0;i<pixel.stageCount;++i)
+                pixel.texcoordReg[i]=ffp::stageUsesTexture(pixel.stages[i])?int(i):-1;
+        }
+        const unsigned pixelSignature=pixelShaderSignature(pixel);
+        if(pixelSignature!=ffpPixelSignature||!ffpPixel) {
+            DWORD* tokens=static_cast<DWORD*>(d3dshim::allocate(1024*sizeof(DWORD)));
+            if(!tokens)return E_OUTOFMEMORY;
+            const unsigned words=ffp::writePixelShader(pixel,tokens,1024);
+            ID3D11PixelShader* made=nullptr;
+            const HRESULT hr=words?translateShader(tokens,words,false,reinterpret_cast<void**>(&made))
+                                  :D3DERR_INVALIDCALL;
+            d3dshim::release(tokens);
+            if(FAILED(hr))return hr;
+            if(ffpPixel)ffpPixel->Release();
+            ffpPixel=made;
+            ffpPixelSignature=pixelSignature;
+        }
+        ctx->PSSetShader(ffpPixel,nullptr,0);
+        return D3D_OK;
+    }
     static unsigned vertexShaderSignature(const ffp::VertexOptions& options) {
         unsigned hash=2166136261u;
         for(unsigned i=0;i<options.inputCount;++i) {
@@ -2964,11 +3027,13 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         }
         hash=mix(hash,options.positionTransformed?1u:0u);
         hash=mix(hash,unsigned(options.colourReg+1));
-        for(unsigned i=0;i<options.texcoordCount;++i)hash=mix(hash,unsigned(options.texcoordReg[i]+1));
+        for(unsigned i=0;i<8;++i)hash=mix(hash,unsigned(options.texcoordReg[i]+1));
+        hash=mix(hash,options.extraTexcoordMask);
         return hash;
     }
     static unsigned pixelShaderSignature(const ffp::PixelOptions& options) {
         unsigned hash=2166136261u;
+        hash=mix(hash,options.texcoordCount);
         for(unsigned i=0;i<options.texcoordCount;++i)hash=mix(hash,unsigned(options.texcoordReg[i]+1));
         for(unsigned i=0;i<options.stageCount;++i) {
             hash=mix(hash,options.stages[i].colorOp);
@@ -3506,9 +3571,15 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
         if(!wrapper->bytecode){d3dshim::destroy(wrapper);return E_OUTOFMEMORY;}
         memcpy(wrapper->bytecode,code,words*sizeof(DWORD));
         wrapper->bytecodeBytes=words*sizeof(DWORD);
-        HRESULT hr=translateShader(code,words,false,reinterpret_cast<void**>(&wrapper->shader));
+        void* blob=nullptr;unsigned blobBytes=0;
+        HRESULT hr=translateShaderBlob(code,words,false,
+            reinterpret_cast<void**>(&wrapper->shader),&blob,&blobBytes);
         if(FAILED(hr)){d3dshim::destroy(wrapper);return hr;}
         wrapper->inner=wrapper->shader;
+        // The signature is what a fixed-function vertex shader is completed
+        // against; the DXBC itself is not needed again.
+        wrapper->signatureCount=readInputSignature(blob,blobBytes,wrapper->signature,16);
+        d3dshim::release(blob);
         *out=wrapper;
         return D3D_OK;
     }

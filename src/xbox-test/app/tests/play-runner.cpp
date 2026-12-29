@@ -58,6 +58,8 @@ static std::wstring g_dir;
 #include "../host/play_runtime.h"
 #include "../host/mono_host.h"
 #include "../host/fna_driver.h"
+#include "../host/x86/x86_file_guard.h"
+#include "../x86_host.h"
 #include "../host/guest_watchdog.h"
 #include "../steam_leaderboards.h"
 #include "../steam_persona.h"
@@ -354,6 +356,23 @@ static std::wstring runner_env(const wchar_t* name) {
     if(!got||got>=needed)return {};
     value.resize(got);
     return value;
+}
+// The x86 bridge of a managed game, as launch.h wires it: Mesa maps through Play's loader from this runner's own
+// directory (the donor gate already ran in game mode), and the guest stops when the managed process finishes.
+static bool managedX86MesaMap() {
+    static const bool ok=[]{
+        wchar_t self[2048];DWORD n=GetModuleFileNameW(nullptr,self,2048);
+        if(!n||n>=2048)return false;
+        std::wstring dir(self,n);const size_t slash=dir.find_last_of(L"\\/");
+        if(slash==std::wstring::npos)return false;
+        dir.resize(slash);
+        return play_runtime::map_opengl_runtime(dir,logline)!=nullptr;
+    }();
+    return ok;
+}
+static bool managedHostExiting() {
+    auto s=play_runtime::state;
+    return s&&s->finished.load(std::memory_order_acquire);
 }
 int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
     wchar_t path[32768];GetModuleFileNameW(nullptr,path,32768);std::wstring root=path;root.resize(root.find_last_of(L"\\/"));
@@ -719,6 +738,47 @@ int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
         const std::wstring monoPath=packageRoot+L"\\runtime\\mono\\mono-2.0-sgen.dll";
         auto mono=play_runtime::map_managed_runtime(packageRoot,monoPath,root+L"\\"+gameExe,gameArgs,gameCwd,logline);
         if(!mono){logline("MONO PLAY-LOADER FAIL: Mono image mapping failed");ExitProcess(1);}
+        // A managed game may P/Invoke 32-bit DLLs shipped beside it, as in launch.h lp_run_managed: the x86 session
+        // starts on the first such import. PRUN_STEAM_PROVIDER_DIR stages the x86 Steam provider for it.
+        x86_host::clear_steam_staging();
+        const std::wstring x86Exe=root+L"\\"+gameExe,x86Provider=runner_env(L"PRUN_STEAM_PROVIDER_DIR");
+        const bool x86Steam=!x86Provider.empty()&&x86_host::stage_provider_modules(x86Provider,false,22202u,uint32_t(_wtoi(runner_env(L"PRUN_GAME_APPID").c_str())));
+        if(x86Steam) {
+            // The game's own steam_api.dll names the interface versions it wants: beside its exe first, then the game root.
+            steam_interfaces_txt::write_from_folders_if_missing({std::filesystem::path(x86Exe).parent_path(),std::filesystem::path(root)},L"steam_api.dll",
+                steam_interfaces_txt::settings_beside(std::filesystem::path(x86Provider)/L"steam_api.dll"));
+            logline("PRUN CLR off-device x86 Steam provider staged (fixture account)");
+        }
+        x86_host::ManagedBridgeConfig bridgeConfig;
+        bridgeConfig.exe_path=x86Exe;
+        bridgeConfig.exe_dir=x86Exe.substr(0,x86Exe.find_last_of(L"\\/"));
+        bridgeConfig.package_dir=packageRoot;
+        bridgeConfig.provider_dir=x86Provider;
+        bridgeConfig.steam_provider=x86Steam;
+        bridgeConfig.bindings=x86_host::Bindings{
+            {regb::RegOpenKeyExA, regb::RegCreateKeyExA, regb::RegQueryValueExA, regb::RegSetValueExA,
+             regb::RegDeleteValueA, regb::RegDeleteKeyA, regb::RegEnumKeyExA, regb::RegEnumValueA},
+            {regb::RegOpenKeyExW, regb::RegCreateKeyExW, regb::RegQueryValueExW, regb::RegSetValueExW,
+             regb::RegDeleteValueW, regb::RegDeleteKeyW, regb::RegEnumKeyExW, regb::RegEnumValueW},
+            regb::RegCloseKey, play_runtime::createDevice, play_runtime::createDeviceAndSwapChain,
+            play_graphics::factory, LoadPackagedLibrary, managedX86MesaMap, play_runtime::openglExport,
+            regb::begin_batch, regb::end_batch, managedHostExiting,
+        };
+        bridgeConfig.log=logline;
+        bridgeConfig.tee=[](const std::string& text){
+            std::string row=text;
+            while(!row.empty()&&(row.back()=='\n'||row.back()=='\r'))row.pop_back();
+            if(!row.empty())logline(("PE32 OUT "+row).c_str());
+        };
+        auto toU16=[](const std::wstring& s){return std::u16string(s.begin(),s.end());};
+        x86_file_guard::Policy x86FileGuard({toU16(packageRoot)},{toU16(root),toU16(x86Provider)},
+            toU16(gameCwd.empty()?bridgeConfig.exe_dir:gameCwd),[](const std::string& message){logline(message.c_str());});
+        bridgeConfig.file_guard=[&x86FileGuard,toU16](const char* operation,const std::u16string& guestPath){
+            wchar_t current[32768]{};DWORD n=GetCurrentDirectoryW(32768,current);
+            if(!n||n>=32768)return false;
+            return x86FileGuard.allow(operation,guestPath,toU16(std::wstring(current,n)));
+        };
+        x86_host::ManagedPInvokeBridge bridge(bridgeConfig); // after the policy it borrows
         struct ManagedWatch {std::mutex mutex;std::condition_variable cv;bool done=false;std::atomic<bool> started{false};};
         mono_host::Result result;
         {
@@ -754,8 +814,15 @@ int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
             result=mono_host::run(play_runtime::narrow(packageRoot+L"\\runtime\\mono"),play_runtime::narrow(root+L"\\"+gameExe),managedArgs,
                 [watch]{watch->started.store(true);},
                 [mono](const char* name){return (void*)play_runtime::managed_export(mono,name);},
-                [](const char* library,const char* symbol){return play_runtime::managed_pinvoke(library,symbol);});
+                [&bridge](const char* library,const char* symbol)->void* {
+                    if(void* routed=play_runtime::managed_pinvoke(library,symbol))return routed;
+                    return bridge.resolve(library,symbol);
+                },
+                [&bridge](void* assembly,const std::function<void*(const char*)>& symbol){bridge.on_assembly_loaded(assembly,symbol);},
+                [&bridge]{bridge.shutdown();x86_host::clear_steam_staging();});
         }
+        bridge.shutdown(); // on_cleanup does not run when Mono never initialised
+        x86_host::clear_steam_staging();
         snprintf(line,sizeof line,"PRUN CLR loaded=%d executed=%d exit=%d",result.loaded?1:0,result.executed?1:0,result.exit_code);logline(line);
         if(!result.error.empty())logline(("MONO PLAY-LOADER FAIL: "+result.error).c_str());
         ExitProcess(result.loaded&&result.executed&&result.exit_code==0?0:1);
