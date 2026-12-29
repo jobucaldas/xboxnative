@@ -709,8 +709,9 @@ int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
     if(game&&mono_host::managed_pe_file(play_runtime::narrow(root+L"\\"+gameExe))) {
         fna_driver::Scope fnaDriver;
         char line[512];
-        wchar_t seconds[16];DWORD sn=GetEnvironmentVariableW(L"PRUN_GAME_SECONDS",seconds,16);
-        const DWORD limit=sn&&sn<16?DWORD(_wtoi(seconds)):10;
+        wchar_t seconds[16]{};GetEnvironmentVariableW(L"PRUN_GAME_SECONDS",seconds,16);
+        const int seconds_v=_wtoi(seconds);
+        const DWORD limit=seconds_v>0?DWORD(seconds_v):10;
         const std::wstring gameArgs=play_runtime::wide(launch_target::arguments(nullptr,GetFileAttributesW((root+L"\\UnityPlayer.dll").c_str())!=INVALID_FILE_ATTRIBUTES).c_str());
         std::vector<std::string> managedArgs;
         for(const auto& token:play_runtime::command_line_tokens(gameArgs))managedArgs.push_back(play_runtime::narrow(token));
@@ -718,22 +719,43 @@ int WINAPI WinMain(HINSTANCE,HINSTANCE,LPSTR args,int){
         const std::wstring monoPath=packageRoot+L"\\runtime\\mono\\mono-2.0-sgen.dll";
         auto mono=play_runtime::map_managed_runtime(packageRoot,monoPath,root+L"\\"+gameExe,gameArgs,gameCwd,logline);
         if(!mono){logline("MONO PLAY-LOADER FAIL: Mono image mapping failed");ExitProcess(1);}
-        std::atomic<bool> managedStarted{false},managedDone{false};
-        std::mutex managedMutex;
-        std::condition_variable managedCv;
-        std::thread timer([&]{
-            std::unique_lock<std::mutex> lock(managedMutex);
-            if(managedCv.wait_for(lock,std::chrono::seconds(limit),[&]{return managedDone.load();}))return;
-            if(managedStarted.load()) {logline("PLAY-TEST-ALIVE managed guest still running at PRUN_GAME_SECONDS; not a completion");ExitProcess(124);}
-            logline("MONO PLAY-LOADER FAIL: managed startup timed out at PRUN_GAME_SECONDS");ExitProcess(1);
-        });
-        auto result=mono_host::run(play_runtime::narrow(packageRoot+L"\\runtime\\mono"),play_runtime::narrow(root+L"\\"+gameExe),managedArgs,
-            [&]{managedStarted=true;},
-            [mono](const char* name){return (void*)play_runtime::managed_export(mono,name);},
-            [](const char* library,const char* symbol){return play_runtime::managed_pinvoke(library,symbol);});
-        {std::lock_guard<std::mutex> lock(managedMutex);managedDone=true;}
-        managedCv.notify_all();
-        timer.join();
+        struct ManagedWatch {std::mutex mutex;std::condition_variable cv;bool done=false;std::atomic<bool> started{false};};
+        mono_host::Result result;
+        {
+            // The watch is shared, so the timer never reads WinMain's stack after ExitThread abandons it.
+            auto watch=std::make_shared<ManagedWatch>();
+            std::thread timer([watch,limit]{
+                const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(limit);
+                const auto exited=[]{
+                    auto r=play_runtime::state;
+                    if(!r||!r->finished.load())return;
+                    logline(("PRUN CLR guest exited via ExitProcess code="+std::to_string(r->code)).c_str());
+                    ExitProcess(r->success&&r->code==0?0:1);
+                };
+                std::unique_lock<std::mutex> lock(watch->mutex);
+                for(;;) {
+                    if(watch->cv.wait_for(lock,std::chrono::milliseconds(50),[&]{return watch->done;}))return;
+                    const bool expired=std::chrono::steady_clock::now()>=deadline;
+                    exited();
+                    if(expired)break;
+                }
+                if(watch->started.load()) {logline("PLAY-TEST-ALIVE managed guest still running at PRUN_GAME_SECONDS; not a completion");ExitProcess(124);}
+                logline("MONO PLAY-LOADER FAIL: managed startup timed out at PRUN_GAME_SECONDS");ExitProcess(1);
+            });
+            struct TimerJoin {
+                std::shared_ptr<ManagedWatch> watch;
+                std::thread& thread;
+                ~TimerJoin() {
+                    {std::lock_guard<std::mutex> lock(watch->mutex);watch->done=true;}
+                    watch->cv.notify_all();
+                    if(thread.joinable())thread.join();
+                }
+            } timerJoin{watch,timer};
+            result=mono_host::run(play_runtime::narrow(packageRoot+L"\\runtime\\mono"),play_runtime::narrow(root+L"\\"+gameExe),managedArgs,
+                [watch]{watch->started.store(true);},
+                [mono](const char* name){return (void*)play_runtime::managed_export(mono,name);},
+                [](const char* library,const char* symbol){return play_runtime::managed_pinvoke(library,symbol);});
+        }
         snprintf(line,sizeof line,"PRUN CLR loaded=%d executed=%d exit=%d",result.loaded?1:0,result.executed?1:0,result.exit_code);logline(line);
         if(!result.error.empty())logline(("MONO PLAY-LOADER FAIL: "+result.error).c_str());
         ExitProcess(result.loaded&&result.executed&&result.exit_code==0?0:1);
