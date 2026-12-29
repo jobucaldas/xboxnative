@@ -36,9 +36,23 @@ int main(int argc,char** argv) {
     if(!translate){printf("FAIL no d3d9Translate export\n");return 1;}
     long size=0;unsigned char* code=readFile(argv[2],&size);
     if(!code){printf("FAIL cannot read %s\n",argv[2]);return 1;}
+    // An undersized buffer is refused with rc 3, and the translator names the
+    // byte count the shader needs, which is what a caller grows its buffer to.
+    static unsigned small[16];unsigned required=0;
+    int rc=translate((const unsigned*)code,small,16,&required);
+    if(rc!=3||!required){printf("FAIL undersized translate rc=%d required=%u\n",rc,required);return 1;}
+    printf("undersized rc=3 required=%u\n",required);
     static unsigned buffer[16384];unsigned bytes=0;
-    int rc=translate((const unsigned*)code,buffer,sizeof buffer/sizeof buffer[0],&bytes);
+    rc=translate((const unsigned*)code,buffer,sizeof buffer/sizeof buffer[0],&bytes);
     if(rc){printf("FAIL translate rc=%d\n",rc);return 1;}
+    if(bytes!=required){printf("FAIL required=%u but translated bytes=%u\n",required,bytes);return 1;}
+    // A retry at exactly the words the hint asks for must give the same bytes.
+    static unsigned exact[16384];unsigned exactBytes=0;
+    const unsigned exactWords=(required+3)/4;
+    rc=translate((const unsigned*)code,exact,exactWords,&exactBytes);
+    if(rc||exactBytes!=bytes){printf("FAIL exact retry rc=%d bytes=%u expected=%u\n",rc,exactBytes,bytes);return 1;}
+    for(unsigned i=0;i<bytes/4;++i)if(exact[i]!=buffer[i]){printf("FAIL exact retry differs at word %u\n",i);return 1;}
+    printf("exact retry ok words=%u bytes=%u\n",exactWords,exactBytes);
     FILE* f=fopen(argv[3],"wb");fwrite(buffer,1,bytes,f);fclose(f);
     printf("translate ok bytes=%u\n",bytes);
     // The same input again, in the same process: the translator keeps one

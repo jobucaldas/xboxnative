@@ -45,6 +45,33 @@ int main() {
     CHECK(capped([] { return d3d9_monitor_trace(0, kD3d9PrimaryMonitor); }));
     CHECK(capped([] { return d3d9_create_device_trace(false, 0, 1, 0, 0, 64, 64, 21, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0); }));
 
+    // Shader blob length: END is the exact token, a comment payload is skipped whole, SM 1.x operands and def
+    // constants are stepped over, and a blob with no END inside the scan window faults as Unsupported.
+    auto put = [](Memory& m, uint32_t at, std::initializer_list<uint32_t> words) { for (uint32_t w : words) { m.w32(at, w); at += 4; } };
+    auto unsupported = [](Cpu& cpu, uint32_t address) {
+        try { d3d9_shader_bytes(cpu, address); } catch (const Fault& f) { return f.kind == FaultKind::Unsupported; }
+        return false;
+    };
+    Memory blob_mem; blob_mem.map(0x10000, 0x1000, PROT_R | PROT_W);
+    ThunkTable blob_table; Cpu blob_cpu(blob_mem, blob_table);
+    put(blob_mem, 0x10000, {0xFFFE0200u, 0x0200001Fu, 0x80000000u, 0x900F0000u, 0x02000001u, 0xC00F0000u, 0x90E40000u, 0x0000FFFFu});
+    CHECK(d3d9_shader_bytes(blob_cpu, 0x10000) == 32);
+    put(blob_mem, 0x10100, {0xFFFE0200u, 0x0001FFFEu, 0x0000FFFFu, 0x02000001u, 0xC00F0000u, 0x90E40000u, 0x0000FFFFu});
+    CHECK(d3d9_shader_bytes(blob_cpu, 0x10100) == 28);
+    put(blob_mem, 0x10200, {0xFFFE0101u, 0x05000051u, 0xA00F0000u, 0x3F7FFFFFu, 0x0000FFFFu, 0x3F7FFFFEu, 0x00000000u, 0x0000FFFFu});
+    CHECK(d3d9_shader_bytes(blob_cpu, 0x10200) == 32);
+    put(blob_mem, 0x10300, {0xFFFE0101u, 0x02000001u, 0xC00F0000u, 0x80000051u, 0x0000FFFFu});
+    CHECK(d3d9_shader_bytes(blob_cpu, 0x10300) == 20);
+    Memory scan_mem; scan_mem.map(0x10000, 0x120000, PROT_R | PROT_W);
+    ThunkTable scan_table; Cpu scan_cpu(scan_mem, scan_table);
+    scan_mem.w32(0x10000, 0xFFFE0200u);
+    CHECK(unsupported(scan_cpu, 0x10000));
+    Memory comment_mem; comment_mem.map(0x10000, 0x120000, PROT_R | PROT_W);
+    ThunkTable comment_table; Cpu comment_cpu(comment_mem, comment_table);
+    comment_mem.w32(0x10000, 0xFFFE0200u);
+    comment_mem.w32(0x10000 + (kD3d9ShaderScanWords - 4) * 4, 0x7FFFFFFEu);
+    CHECK(unsupported(comment_cpu, 0x10000));
+
     Memory mem; mem.map(0x1000, 0x30000, PROT_R | PROT_W | PROT_X); mem.map(TEB_ADDR, 0x1000, PROT_R | PROT_W);
     ThunkTable table; Host host; Registry reg; Guest guest(mem, host, reg); guest.cur_teb = 0x1000;
     guest.register_all();

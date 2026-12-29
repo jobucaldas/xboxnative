@@ -72,6 +72,24 @@ inline std::string d3d9_create_device_trace(bool ex, uint32_t adapter, uint32_t 
         ex ? "CreateDeviceEx" : "CreateDevice", adapter, type, focus, flags, w, h, fmt, count, ms, swap, windowed, autods, dsfmt, ppflags, hz, interval, hr);
     return line;
 }
+// The byte length of a D3D9 shader blob in guest memory, found by the same walk as bytecodeWords in
+// uwph/d3d9/d3d9.cpp: END is the exact token 0x0000FFFF, a comment payload is skipped whole, SM 2.0+
+// instructions give their length in bits 24-27, and SM 1.x operand tokens (bit 31 set) and `def` constants
+// are stepped over. The walk stops at kD3d9ShaderScanWords, so a blob with no END in that window faults.
+inline constexpr uint32_t kD3d9ShaderScanWords = 1u << 18;
+inline uint32_t d3d9_shader_bytes(Cpu& c, uint32_t address) {
+    const uint32_t major = (c.mem.r32(address) >> 8) & 0xFFu;
+    uint32_t i = 1;
+    while (i < kD3d9ShaderScanWords) {
+        const uint32_t token = c.mem.r32(address + i * 4);
+        if (major < 2u && (token & 0x80000000u)) { ++i; continue; }
+        if (token == 0x0000FFFFu) return (i + 1) * 4;
+        if ((token & 0xFFFFu) == 0xFFFEu) { i += 1u + ((token >> 16) & 0x7FFFu); continue; }
+        if (major >= 2u) i += 1u + ((token >> 24) & 0xFu);
+        else i += (token & 0xFFFFu) == 0x51u ? 6u : 1u;
+    }
+    throw Fault(FaultKind::Unsupported, c.eip, address, "D3D9 shader bytecode has no END token");
+}
 }
 #if defined(_WIN32)
 #include <windows.h>
@@ -210,10 +228,6 @@ inline uint32_t d3d9_guest_buffer(Host& h, Cpu& c, uint32_t size) {
     if(mapped>previous)c.mem.map(previous,mapped-previous,PROT_R|PROT_W);
     h.d3d9_guest_top=uint32_t(end);
     return address;
-}
-inline uint32_t d3d9_shader_bytes(Cpu& c,uint32_t address) {
-    for(uint32_t i=0;i<(1u<<18);++i)if(c.mem.r32(address+i*4)==0x0000FFFFu)return (i+1)*4;
-    throw Fault(FaultKind::Unsupported,c.eip,address,"D3D9 shader bytecode has no END token");
 }
 inline float d3d9_float_slot(Cpu& c,unsigned slot) {
     uint32_t bits=c.arg(slot);float value;memcpy(&value,&bits,sizeof(value));return value;

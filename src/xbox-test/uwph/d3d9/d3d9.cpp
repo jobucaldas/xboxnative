@@ -257,18 +257,73 @@ struct Translator {
 Translator translator;
 
 // The length of a D3D9 shader blob in 32-bit words. The API never passes one:
-// the version token opens the blob and the END token closes it.
+// the version token opens the blob and the END token closes it. END is the exact
+// token 0x0000FFFF, and a comment payload is skipped whole, so a word inside it
+// that looks like END is data. SM 2.0+ instructions give their length in bits
+// 24-27; SM 1.x tokens do not, so its operand tokens (bit 31 set) are stepped
+// over one at a time and a `def` (0x51) is stepped over with its four constants.
 unsigned bytecodeWords(const DWORD* code) {
     if(!code)return 0;
+    constexpr unsigned scanWords=262144u;
+    const unsigned major=(code[0]>>8)&0xFFu;
     unsigned i=1;
-    for(unsigned guard=0;guard<262144;++guard) {
+    while(i<scanWords) {
         const DWORD token=code[i];
-        const DWORD opcode=token&0xFFFF;
-        if(opcode==0xFFFF)return i+1;                             // D3DSIO_END
-        if(opcode==0xFFFE){i+=1+((token>>16)&0x7FFF);continue;}    // D3DSIO_COMMENT
-        i+=1+((token>>24)&0xF);                                   // D3DSI_INSTLENGTH
+        if(major<2u&&(token&0x80000000u)){++i;continue;}          // SM 1.x operand
+        if(token==0x0000FFFFu)return i+1;                        // D3DSIO_END
+        if((token&0xFFFFu)==0xFFFEu){i+=1u+((token>>16)&0x7FFFu);continue;}   // D3DSIO_COMMENT
+        if(major>=2u)i+=1u+((token>>24)&0xFu);                   // D3DSI_INSTLENGTH
+        else i+=(token&0xFFFFu)==0x51u?6u:1u;                    // SM 1.x def
     }
     return 0;
+}
+
+// Translates a blob into a freshly allocated DXBC buffer, returned through
+// `outBuf` (the caller releases it) with its size in `outBytes`. The buffer starts
+// from the source size with headroom. When the translator refuses it with rc 3 it
+// names the bytes it needs, and the buffer grows to exactly that and the blob is
+// translated again. A translator that names no size (bytes 0) gets a doubled
+// buffer instead. Growth stops at kMaxWords.
+constexpr unsigned kMaxWords=4u*1024u*1024u;   // 16 MiB of DXBC
+HRESULT translateToBuffer(const DWORD* code,unsigned words,bool vertex,unsigned** outBuf,unsigned* outBytes) {
+    auto translate=translator.get();
+    if(!translate) {
+        d3dshim::noteOnce("D3D9 shim: shader creation refused, d3d9translator.dll is not available");
+        return D3DERR_INVALIDCALL;
+    }
+    const unsigned long long start=static_cast<unsigned long long>(words)*16u+1024u;
+    unsigned capacity=unsigned(start<kMaxWords?start:kMaxWords);
+    for(;;) {
+        unsigned* buffer=static_cast<unsigned*>(d3dshim::allocate(capacity*sizeof(unsigned)));
+        if(!buffer)return E_OUTOFMEMORY;
+        unsigned bytes=0;
+        const int rc=translate(reinterpret_cast<const unsigned*>(code),
+                               reinterpret_cast<unsigned*>(buffer),capacity,&bytes);
+        if(rc==0) {
+            if(dumpWanted()) {
+                dumpHex(vertex?"D3D9 shim: dump vs-src words=":"D3D9 shim: dump ps-src words=",code,words);
+                dumpHex(vertex?"D3D9 shim: dump vs-dxbc words=":"D3D9 shim: dump ps-dxbc words=",reinterpret_cast<const DWORD*>(buffer),bytes/4);
+            }
+            *outBuf=buffer;
+            *outBytes=bytes;
+            return D3D_OK;
+        }
+        d3dshim::release(buffer);
+        if(rc==3) {
+            const unsigned long long need=(static_cast<unsigned long long>(bytes)+3u)/4u;
+            unsigned next=0;
+            if(bytes>static_cast<unsigned long long>(capacity)*4u&&need<=kMaxWords)next=unsigned(need);
+            else if(bytes==0&&capacity<kMaxWords)next=capacity<=kMaxWords/2u?capacity*2u:kMaxWords;
+            if(next>capacity){capacity=next;continue;}
+            d3dshim::Line line("D3D9 shim: the shader translator needs more DXBC than the cap rc=3 bytes=");
+            line.dec(bytes);line.add(" capacity=");line.dec(capacity);line.emit();
+            return D3DERR_INVALIDCALL;
+        }
+        if(dumpWanted())dumpHex(vertex?"D3D9 shim: dump vs-src words=":"D3D9 shim: dump ps-src words=",code,words);
+        d3dshim::Line line("D3D9 shim: the shader translator refused the bytecode rc=");
+        line.dec(unsigned(rc));line.emit();
+        return D3DERR_INVALIDCALL;
+    }
 }
 
 // ------------------------------------------------------- vertex declarations
@@ -2330,32 +2385,11 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
     // ----------------------------------------------------------------- drawing
     // ------------------------------------------------------------ translation
     HRESULT translateShader(const DWORD* code,unsigned words,bool vertex,void** out) {
-        auto translate=translator.get();
-        if(!translate) {
-            d3dshim::noteOnce("D3D9 shim: shader creation refused, d3d9translator.dll is not available");
-            return D3DERR_INVALIDCALL;
-        }
-        // The translator writes DXBC, which is larger than the D3D9 source for a
-        // short shader; the buffer is sized from the source with headroom and
-        // the translator refuses rather than truncating.
-        const unsigned capacity=words*16+1024;
-        unsigned* buffer=static_cast<unsigned*>(d3dshim::allocate(capacity*sizeof(unsigned)));
-        if(!buffer)return E_OUTOFMEMORY;
+        unsigned* buffer=nullptr;
         unsigned bytes=0;
-        const int rc=translate(reinterpret_cast<const unsigned*>(code),
-                               reinterpret_cast<unsigned*>(buffer),capacity,&bytes);
-        if(dumpWanted()) {
-            dumpHex(vertex?"D3D9 shim: dump vs-src words=":"D3D9 shim: dump ps-src words=",code,words);
-            if(!rc)dumpHex(vertex?"D3D9 shim: dump vs-dxbc words=":"D3D9 shim: dump ps-dxbc words=",reinterpret_cast<const DWORD*>(buffer),bytes/4);
-        }
-        if(rc) {
-            d3dshim::release(buffer);
-            d3dshim::Line line("D3D9 shim: the shader translator refused the bytecode rc=");
-            line.dec(unsigned(rc));line.emit();
-            return D3DERR_INVALIDCALL;
-        }
+        HRESULT hr=translateToBuffer(code,words,vertex,&buffer,&bytes);
+        if(FAILED(hr))return hr;
         const HRESULT removedBefore=device()->GetDeviceRemovedReason();
-        HRESULT hr;
         if(vertex) {
             hr=device()->CreateVertexShader(buffer,bytes,nullptr,
                 reinterpret_cast<ID3D11VertexShader**>(out));
@@ -2377,29 +2411,11 @@ struct Device : d3dshim::Base, IDirect3DDevice9Ex {
     // built against its blob, so the blob outlives the CreateVertexShader call.
     HRESULT translateShaderBlob(const DWORD* code,unsigned words,bool vertex,void** shader,void** blob,
                                 unsigned* blobBytes) {
-        auto translate=translator.get();
-        if(!translate) {
-            d3dshim::noteOnce("D3D9 shim: shader creation refused, d3d9translator.dll is not available");
-            return D3DERR_INVALIDCALL;
-        }
-        const unsigned capacity=words*16+1024;
-        unsigned* buffer=static_cast<unsigned*>(d3dshim::allocate(capacity*sizeof(unsigned)));
-        if(!buffer)return E_OUTOFMEMORY;
+        unsigned* buffer=nullptr;
         unsigned bytes=0;
-        const int rc=translate(reinterpret_cast<const unsigned*>(code),
-                               reinterpret_cast<unsigned*>(buffer),capacity,&bytes);
-        if(dumpWanted()) {
-            dumpHex(vertex?"D3D9 shim: dump vs-src words=":"D3D9 shim: dump ps-src words=",code,words);
-            if(!rc)dumpHex(vertex?"D3D9 shim: dump vs-dxbc words=":"D3D9 shim: dump ps-dxbc words=",reinterpret_cast<const DWORD*>(buffer),bytes/4);
-        }
-        if(rc) {
-            d3dshim::release(buffer);
-            d3dshim::Line line("D3D9 shim: the shader translator refused the bytecode rc=");
-            line.dec(unsigned(rc));line.emit();
-            return D3DERR_INVALIDCALL;
-        }
+        HRESULT hr=translateToBuffer(code,words,vertex,&buffer,&bytes);
+        if(FAILED(hr))return hr;
         const HRESULT removedBefore=device()->GetDeviceRemovedReason();
-        HRESULT hr;
         if(vertex) {
             hr=device()->CreateVertexShader(buffer,bytes,nullptr,
                 reinterpret_cast<ID3D11VertexShader**>(shader));
