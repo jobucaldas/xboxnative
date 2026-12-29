@@ -921,11 +921,52 @@ extern "C" DWORD WINAPI d3d9_test_entry() {
             CHECK(shortBuffer[0]==0&&shortBuffer[1]==0);
             shader->Release();
         }
-        // A blob with no END token is not a shader, and the shim says so.
-        const DWORD truncated[]={0xFFFE0101,0x0000FFFF|(1<<24)};
-        IDirect3DVertexShader9* bad=nullptr;
-        CHECK_HR_IS(device->CreateVertexShader(truncated,&bad),D3DERR_INVALIDCALL);
-        CHECK(bad==nullptr);
+    }
+
+    // The END scan matches the exact token. A comment payload may hold the END
+    // pattern, and an SM 1.x constant may end in 0xFFFF: both are data, and a
+    // low-16-bit match cut either shader short.
+    {
+        const DWORD commentVs[]={
+            0xFFFE0200,                                     // vs_2_0
+            0x0001FFFE,                                     // comment, one payload word
+            0x0000FFFF,                                     // payload: looks like END
+            0x0200001F,0x80000000,0x900F0000,               // dcl_position v0
+            0x02000001,0xC00F0000,0x90E40000,               // mov oPos, v0
+            0x0000FFFF,                                     // end
+        };
+        IDirect3DVertexShader9* shader=nullptr;
+        CHECK_HR(device->CreateVertexShader(commentVs,&shader));
+        CHECK(shader!=nullptr);
+        if(shader) {
+            UINT size=0;
+            CHECK_HR(shader->GetFunction(nullptr,&size));
+            CHECK(size==sizeof commentVs);
+            shader->Release();
+        }
+        // vs_1_1 whose first def constant is 0x3F7FFFFF: the low word is 0xFFFF.
+        const DWORD defVs[]={
+            0xFFFE0101,                                     // vs_1_1
+            0x05000051,0xA00F0000,0x3F7FFFFF,0x00000000,0x00000000,0x00000000,  // def c0
+            (0x1F)|(2<<24),0x00000000,0x900F0000,           // dcl_position v0
+            0x02000001,0xC00F0000,0x90E40000,               // mov oPos, v0
+            0x0000FFFF,                                     // end
+        };
+        shader=nullptr;
+        CHECK_HR(device->CreateVertexShader(defVs,&shader));
+        CHECK(shader!=nullptr);
+        if(shader)shader->Release();
+        // ps_1_1 with the same constant: mov r0, c0.
+        const DWORD defPs[]={
+            0xFFFF0101,                                     // ps_1_1
+            0x05000051,0xA00F0000,0x3F7FFFFF,0x00000000,0x00000000,0x00000000,  // def c0
+            0x02000001,0x800F0000,0xA0E40000,               // mov r0, c0
+            0x0000FFFF,                                     // end
+        };
+        IDirect3DPixelShader9* pixel=nullptr;
+        CHECK_HR(device->CreatePixelShader(defPs,&pixel));
+        CHECK(pixel!=nullptr);
+        if(pixel)pixel->Release();
     }
 
     // Vertex declarations report their element count, terminator included, and

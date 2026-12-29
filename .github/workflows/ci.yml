@@ -796,6 +796,12 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wic-registrar.sh
       - name: "Mono x86 P/Invoke classifier and thunk pool"
         run: bash src/xbox-test/app/tests/mono-pinvoke-x86.sh
+      - name: "x86 exe-less LibrarySession and Cpu::call_args"
+        run: bash src/xbox-test/app/tests/x86-library-session.sh
+      - name: "x86 shell, DWM, uxtheme, WTS and touch route contracts"
+        run: bash src/xbox-test/app/tests/x86-ui-shell-routes.sh
+      - name: "Mono ImplMap metadata signature collector"
+        run: bash src/xbox-test/app/tests/mono-implmap.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

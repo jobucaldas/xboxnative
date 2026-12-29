@@ -119,10 +119,15 @@ inline void* pinvoke_symbol(void* raw, const char* name, char**, void* data) {
 inline void* pinvoke_close(void*, void*) { return nullptr; }
 #endif
 
+// on_assembly_loaded runs only when jit_init and assembly_open succeed, before on_started.
+// on_cleanup runs after jit_cleanup whenever jit_init succeeded, before fallback_unregister.
 inline Result run(const std::string& runtime_dir, const std::string& assembly,
                   const std::vector<std::string>& args, const std::function<void()>& on_started = {},
                   const std::function<void*(const char*)>& mapped_symbol = {},
-                  const std::function<void*(const char*, const char*)>& pinvoke_resolver = {}) {
+                  const std::function<void*(const char*, const char*)>& pinvoke_resolver = {},
+                  const std::function<void(void* assembly, const std::function<void*(const char*)>& symbol)>&
+                      on_assembly_loaded = {},
+                  const std::function<void()>& on_cleanup = {}) {
     Result r;
     std::string library = runtime_dir + "/mono-2.0-sgen.dll";
 #ifdef _WIN32
@@ -208,6 +213,8 @@ inline Result run(const std::string& runtime_dir, const std::string& assembly,
         if (!image) r.error = "Mono could not load managed assembly";
         else {
             r.loaded = true;
+            // Runs once the assembly is open, before on_started and before the entry point executes.
+            if (on_assembly_loaded) on_assembly_loaded(image, symbol);
             if (on_started) on_started();
             std::vector<std::string> argv; argv.reserve(args.size() + 1); argv.push_back(assembly);
             argv.insert(argv.end(), args.begin(), args.end());
@@ -217,6 +224,8 @@ inline Result run(const std::string& runtime_dir, const std::string& assembly,
             r.executed = true;
         }
         jit_cleanup(domain);
+        // Runs after the domain is cleaned up and before the P/Invoke fallback is unregistered.
+        if (on_cleanup) on_cleanup();
     }
 #ifdef _WIN32
     if (fallback) fallback_unregister(fallback);
