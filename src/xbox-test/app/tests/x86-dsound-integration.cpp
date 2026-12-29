@@ -26,6 +26,112 @@ int main() {
     WAVEFORMATEX format{WAVE_FORMAT_PCM, 2, 48000, 192000, 4, 16, 0};
     if (FAILED(primary->SetFormat(&format))) return 13;
 
+    // A primary without CTRL3D exposes no listener; a CTRL3D primary does.
+    IDirectSound3DListener *no_listener = nullptr;
+    if (primary->QueryInterface(IID_IDirectSound3DListener, reinterpret_cast<void **>(&no_listener)) != E_NOINTERFACE || no_listener) return 100;
+    DSBUFFERDESC primary3d_desc{};
+    primary3d_desc.dwSize = sizeof(primary3d_desc);
+    primary3d_desc.dwFlags = DSBCAPS_PRIMARYBUFFER | DSBCAPS_CTRL3D | DSBCAPS_CTRLVOLUME;
+    IDirectSoundBuffer *primary3d = nullptr;
+    if (FAILED(device->CreateSoundBuffer(&primary3d_desc, &primary3d, nullptr)) || !primary3d) return 101;
+    IDirectSound3DListener *listener = nullptr;
+    if (FAILED(primary3d->QueryInterface(IID_IDirectSound3DListener, reinterpret_cast<void **>(&listener))) || !listener) return 102;
+    IUnknown *buffer_identity = nullptr, *listener_identity = nullptr;
+    if (FAILED(primary3d->QueryInterface(IID_IUnknown, reinterpret_cast<void **>(&buffer_identity))) || !buffer_identity) return 103;
+    if (FAILED(listener->QueryInterface(IID_IUnknown, reinterpret_cast<void **>(&listener_identity))) || !listener_identity) return 103;
+    const bool same_identity = buffer_identity == listener_identity;
+    listener_identity->Release();
+    buffer_identity->Release();
+    if (!same_identity) return 134;
+
+    DS3DLISTENER all{};
+    all.dwSize = sizeof(all);
+    if (FAILED(listener->GetAllParameters(&all))) return 104;
+    if (all.dwSize != sizeof(all) ||
+        all.vPosition.x != 0.0f || all.vPosition.y != 0.0f || all.vPosition.z != 0.0f ||
+        all.vVelocity.x != 0.0f || all.vVelocity.y != 0.0f || all.vVelocity.z != 0.0f ||
+        all.vOrientFront.x != 0.0f || all.vOrientFront.y != 0.0f || all.vOrientFront.z != 1.0f ||
+        all.vOrientTop.x != 0.0f || all.vOrientTop.y != 1.0f || all.vOrientTop.z != 0.0f ||
+        all.flDistanceFactor != 1.0f || all.flRolloffFactor != 1.0f || all.flDopplerFactor != 1.0f) return 105;
+
+    // DS3D_IMMEDIATE is visible at once; DS3D_DEFERRED only after CommitDeferredSettings.
+    D3DVECTOR pos{}, vel{}, front{}, top{};
+    float scalar = 0.0f;
+    if (FAILED(listener->SetPosition(1.0f, 2.0f, 3.0f, DS3D_IMMEDIATE)) || FAILED(listener->GetPosition(&pos)) ||
+        pos.x != 1.0f || pos.y != 2.0f || pos.z != 3.0f) return 106;
+    if (FAILED(listener->SetVelocity(4.0f, 5.0f, 6.0f, DS3D_DEFERRED)) || FAILED(listener->GetVelocity(&vel)) ||
+        vel.x != 0.0f || vel.y != 0.0f || vel.z != 0.0f) return 107;
+    if (FAILED(listener->SetOrientation(1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, DS3D_IMMEDIATE)) ||
+        FAILED(listener->GetOrientation(&front, &top)) ||
+        front.x != 1.0f || front.y != 0.0f || front.z != 0.0f || top.x != 0.0f || top.y != 1.0f || top.z != 0.0f) return 108;
+    if (FAILED(listener->GetOrientation(&front, nullptr)) || FAILED(listener->GetOrientation(nullptr, &top))) return 109;
+    if (FAILED(listener->SetDistanceFactor(2.0f, DS3D_IMMEDIATE)) || FAILED(listener->GetDistanceFactor(&scalar)) || scalar != 2.0f) return 110;
+    if (FAILED(listener->SetRolloffFactor(3.0f, DS3D_DEFERRED)) || FAILED(listener->GetRolloffFactor(&scalar)) || scalar != 1.0f) return 111;
+    if (FAILED(listener->SetDopplerFactor(4.0f, DS3D_DEFERRED)) || FAILED(listener->GetDopplerFactor(&scalar)) || scalar != 1.0f) return 112;
+    if (FAILED(listener->CommitDeferredSettings())) return 113;
+    if (FAILED(listener->GetVelocity(&vel)) || vel.x != 4.0f || vel.y != 5.0f || vel.z != 6.0f) return 114;
+    if (FAILED(listener->GetRolloffFactor(&scalar)) || scalar != 3.0f) return 115;
+    if (FAILED(listener->GetDopplerFactor(&scalar)) || scalar != 4.0f) return 116;
+
+    DS3DLISTENER set_all{};
+    set_all.dwSize = sizeof(set_all);
+    set_all.vPosition = {7.0f, 8.0f, 9.0f};
+    set_all.vOrientFront = {0.0f, 0.0f, 1.0f};
+    set_all.vOrientTop = {0.0f, 1.0f, 0.0f};
+    set_all.flDistanceFactor = 0.5f;
+    set_all.flRolloffFactor = 0.0f;
+    set_all.flDopplerFactor = 10.0f;
+    if (FAILED(listener->SetAllParameters(&set_all, DS3D_IMMEDIATE))) return 117;
+    DS3DLISTENER read_back{};
+    read_back.dwSize = sizeof(read_back);
+    if (FAILED(listener->GetAllParameters(&read_back)) || read_back.vPosition.x != 7.0f || read_back.vPosition.z != 9.0f ||
+        read_back.flDistanceFactor != 0.5f || read_back.flRolloffFactor != 0.0f || read_back.flDopplerFactor != 10.0f) return 118;
+    set_all.vPosition = {-1.0f, -2.0f, -3.0f};
+    if (FAILED(listener->SetAllParameters(&set_all, DS3D_DEFERRED)) || FAILED(listener->GetPosition(&pos)) || pos.x != 7.0f) return 119;
+    if (FAILED(listener->CommitDeferredSettings()) || FAILED(listener->GetPosition(&pos)) || pos.x != -1.0f || pos.z != -3.0f) return 120;
+
+    // Invalid arguments are rejected and leave the state untouched.
+    const DWORD nan_bits = 0x7FC00000u, inf_bits = 0x7F800000u;
+    float nan_value = 0.0f, inf_value = 0.0f;
+    memcpy(&nan_value, &nan_bits, sizeof(nan_value));
+    memcpy(&inf_value, &inf_bits, sizeof(inf_value));
+    if (listener->GetAllParameters(nullptr) != DSERR_INVALIDPARAM) return 121;
+    DS3DLISTENER small_size{};
+    small_size.dwSize = sizeof(small_size) - 4;
+    if (listener->GetAllParameters(&small_size) != DSERR_INVALIDPARAM || listener->SetAllParameters(&small_size, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM) return 122;
+    if (listener->SetAllParameters(nullptr, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM) return 123;
+    if (listener->GetDistanceFactor(nullptr) != DSERR_INVALIDPARAM || listener->GetDopplerFactor(nullptr) != DSERR_INVALIDPARAM ||
+        listener->GetRolloffFactor(nullptr) != DSERR_INVALIDPARAM || listener->GetPosition(nullptr) != DSERR_INVALIDPARAM ||
+        listener->GetVelocity(nullptr) != DSERR_INVALIDPARAM || listener->GetOrientation(nullptr, nullptr) != DSERR_INVALIDPARAM) return 124;
+    if (listener->SetPosition(0.0f, 0.0f, 0.0f, 2) != DSERR_INVALIDPARAM || listener->SetDistanceFactor(1.0f, 2) != DSERR_INVALIDPARAM) return 125;
+    if (listener->SetDistanceFactor(0.0f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM || listener->SetDistanceFactor(-1.0f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM ||
+        listener->SetDistanceFactor(nan_value, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM || listener->SetDistanceFactor(inf_value, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM) return 126;
+    if (listener->SetRolloffFactor(-0.5f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM || listener->SetRolloffFactor(10.5f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM ||
+        listener->SetRolloffFactor(nan_value, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM) return 127;
+    if (listener->SetDopplerFactor(-0.5f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM || listener->SetDopplerFactor(10.5f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM ||
+        listener->SetDopplerFactor(inf_value, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM) return 128;
+    if (listener->SetOrientation(0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM ||
+        listener->SetOrientation(0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 2.0f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM ||
+        listener->SetOrientation(nan_value, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM ||
+        listener->SetOrientation(0.0f, 0.0f, 1.0f, inf_value, 1.0f, 0.0f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM) return 129;
+    if (listener->SetPosition(nan_value, 0.0f, 0.0f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM || listener->SetVelocity(0.0f, inf_value, 0.0f, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM) return 130;
+    DS3DLISTENER bad_all = set_all;
+    bad_all.vOrientTop = bad_all.vOrientFront;
+    if (listener->SetAllParameters(&bad_all, DS3D_IMMEDIATE) != DSERR_INVALIDPARAM) return 131;
+    if (FAILED(listener->GetDistanceFactor(&scalar)) || scalar != 0.5f || FAILED(listener->GetPosition(&pos)) || pos.x != -1.0f) return 132;
+
+    // A secondary buffer cannot be 3D.
+    DSBUFFERDESC sec3d_desc{};
+    sec3d_desc.dwSize = sizeof(sec3d_desc);
+    sec3d_desc.dwFlags = DSBCAPS_CTRL3D;
+    sec3d_desc.dwBufferBytes = 4096;
+    sec3d_desc.lpwfxFormat = &format;
+    IDirectSoundBuffer *sec3d = reinterpret_cast<IDirectSoundBuffer *>(1);
+    if (device->CreateSoundBuffer(&sec3d_desc, &sec3d, nullptr) != E_NOINTERFACE || sec3d != nullptr) return 133;
+
+    listener->Release();
+    primary3d->Release();
+
     DSBUFFERDESC desc{};
     desc.dwSize = sizeof(desc);
     desc.dwFlags = DSBCAPS_CTRLVOLUME | DSBCAPS_CTRLPAN | DSBCAPS_CTRLFREQUENCY |
@@ -220,11 +326,13 @@ static bool audit_dsound_slots() {
     static constexpr unsigned device_arities[] = {3,1,1,4,2,3,3,1,2,2,2,2};
     static constexpr unsigned buffer_arities[] = {3,1,1,2,3,4,2,2,2,2,3,8,4,2,2,2,2,2,1,5,1,4,4,5};
     static constexpr unsigned notify_arities[] = {3,1,1,3};
+    static constexpr unsigned listener_arities[] = {3,1,1,2,2,2,3,2,2,2,3,3,3,8,5,3,5,1};
     struct Expected { const char *name; const unsigned *arities; unsigned slots; };
     static constexpr Expected expected[] = {
         {"IDirectSound8", device_arities, sizeof(device_arities) / sizeof(device_arities[0])},
         {"IDirectSoundBuffer8", buffer_arities, sizeof(buffer_arities) / sizeof(buffer_arities[0])},
         {"IDirectSoundNotify", notify_arities, sizeof(notify_arities) / sizeof(notify_arities[0])},
+        {"IDirectSound3DListener", listener_arities, sizeof(listener_arities) / sizeof(listener_arities[0])},
     };
     x86::Host host;
     x86::register_dsound_com(host.com, host);

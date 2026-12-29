@@ -60,6 +60,7 @@ namespace dsound_iid {
 inline constexpr GUID unknown{0x00000000,0x0000,0x0000,{0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46}};
 inline constexpr GUID sound{0x279AFA83,0x4981,0x11CE,{0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60}};
 inline constexpr GUID sound8{0xC50A7E93,0xF395,0x4834,{0x9E,0xF6,0x7F,0xA9,0x9D,0xE5,0x09,0x66}};
+inline constexpr GUID listener3d{0x279AFA84,0x4981,0x11CE,{0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60}};
 inline constexpr GUID buffer{0x279AFA85,0x4981,0x11CE,{0xA5,0x21,0x00,0x20,0xAF,0x0B,0xE5,0x60}};
 inline constexpr GUID buffer8{0x6825A449,0x7524,0x4D82,{0x92,0x0F,0x50,0xE3,0x6A,0xB3,0xAB,0x1E}};
 inline constexpr GUID notify{0xB0210783,0x89CD,0x11D0,{0xAF,0x08,0x00,0xA0,0xC9,0x25,0xCD,0x16}};
@@ -114,18 +115,20 @@ inline HRESULT dsound_qi(Proxy& proxy,Cpu& cpu) {
     }
     void* result=nullptr;HRESULT hr=static_cast<IUnknown*>(proxy.host)->QueryInterface(iid,&result);if(FAILED(hr))return hr;
     const char* iface=nullptr;
-    if(IsEqualIID(iid,dsound_iid::unknown))iface=strcmp(proxy.iface,"IDirectSoundNotify")==0?"IDirectSoundBuffer8":proxy.iface;
+    if(IsEqualIID(iid,dsound_iid::unknown))iface=strcmp(proxy.iface,"IDirectSoundNotify")==0||strcmp(proxy.iface,"IDirectSound3DListener")==0?"IDirectSoundBuffer8":proxy.iface;
     else if(IsEqualIID(iid,dsound_iid::buffer8)||IsEqualIID(iid,dsound_iid::buffer))iface="IDirectSoundBuffer8";
     else if(IsEqualIID(iid,dsound_iid::notify))iface="IDirectSoundNotify";
+    else if(IsEqualIID(iid,dsound_iid::listener3d))iface="IDirectSound3DListener";
     if(!iface){static_cast<IUnknown*>(result)->Release();return E_NOINTERFACE;}
     cpu.mem.w32(out,dsound_wrap(*proxy.space,cpu,iface,static_cast<IUnknown*>(result)));return hr;
 }
 struct DSoundLock {void* first=nullptr;void* second=nullptr;DWORD first_bytes=0,second_bytes=0;uint32_t guest=0;};
 inline std::map<uint32_t,DSoundLock>& dsound_locks(){static std::map<uint32_t,DSoundLock> locks;return locks;}
 inline void register_dsound_com(ComSpace& s,Host& h) {
-    s.interface_("IDirectSound8",12);s.interface_("IDirectSoundBuffer8",24);s.interface_("IDirectSoundNotify",4);
+    s.interface_("IDirectSound8",12);s.interface_("IDirectSoundBuffer8",24);s.interface_("IDirectSoundNotify",4);s.interface_("IDirectSound3DListener",18);
+    static_assert(sizeof(DS3DLISTENER)==64&&sizeof(D3DVECTOR)==12);
     auto method=[&](const char* iface,unsigned slot,unsigned argc,Marshaller fn){s.method(iface,slot,argc,std::move(fn));};
-    for(const char* iface:{"IDirectSound8","IDirectSoundBuffer8","IDirectSoundNotify"})method(iface,0,3,[](Proxy& p,Cpu& c){return uint32_t(dsound_qi(p,c));});
+    for(const char* iface:{"IDirectSound8","IDirectSoundBuffer8","IDirectSoundNotify","IDirectSound3DListener"})method(iface,0,3,[](Proxy& p,Cpu& c){return uint32_t(dsound_qi(p,c));});
     auto device_state=[](Proxy& p){return static_cast<DSoundDevice*>(p.host);};
     auto device=[](Proxy& p)->IDirectSound8*{return static_cast<DSoundDevice*>(p.host)->inner;};
     auto buffer=[](Proxy& p){return static_cast<IDirectSoundBuffer8*>(p.host);};
@@ -180,6 +183,37 @@ inline void register_dsound_com(ComSpace& s,Host& h) {
     method("IDirectSoundBuffer8",22,4,[](Proxy&,Cpu&){return uint32_t(DSERR_UNSUPPORTED);});
     method("IDirectSoundBuffer8",23,5,[](Proxy&,Cpu& c)->uint32_t {if(c.arg(4))c.mem.w32(c.arg(4),0);return uint32_t(DSERR_OBJECTNOTFOUND);});
     method("IDirectSoundNotify",3,3,[&h](Proxy& p,Cpu& c)->uint32_t {DWORD count=c.arg(1);if(count>64||(!c.arg(2)&&count))return E_INVALIDARG;DSBPOSITIONNOTIFY list[64]{};for(DWORD i=0;i<count;++i){uint32_t address=c.arg(2)+i*8;uint32_t token=c.mem.r32(address+4);uintptr_t event=h.dsound_event?h.dsound_event(token):0;if(!event)return E_INVALIDARG;list[i].dwOffset=c.mem.r32(address);list[i].hEventNotify=reinterpret_cast<HANDLE>(event);}return uint32_t(static_cast<IDirectSoundNotify*>(p.host)->SetNotificationPositions(count,list));});
+    // IDirectSound3DListener: slots 3..17, float arguments arrive as raw stack DWORDs.
+    auto listener=[](Proxy& p){return static_cast<IDirectSound3DListener*>(p.host);};
+    auto arg_float=[](Cpu& c,unsigned index){const uint32_t bits=c.arg(index);float value=0;memcpy(&value,&bits,sizeof(value));return value;};
+    auto put_float=[](Cpu& c,uint32_t address,float value){uint32_t bits=0;memcpy(&bits,&value,sizeof(bits));c.mem.w32(address,bits);};
+    auto put_vector=[](Cpu& c,uint32_t address,const D3DVECTOR& v){c.mem.write_bytes(address,&v,sizeof(v));};
+    method("IDirectSound3DListener",3,2,[listener](Proxy& p,Cpu& c)->uint32_t {
+        if(!c.arg(1))return DSERR_INVALIDPARAM;
+        DS3DLISTENER value{};value.dwSize=c.mem.r32(c.arg(1));if(value.dwSize<sizeof(value))return DSERR_INVALIDPARAM;
+        HRESULT hr=listener(p)->GetAllParameters(&value);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(1),&value,sizeof(value));return uint32_t(hr);
+    });
+    method("IDirectSound3DListener",4,2,[listener,put_float](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return DSERR_INVALIDPARAM;float value=0;HRESULT hr=listener(p)->GetDistanceFactor(&value);if(SUCCEEDED(hr))put_float(c,c.arg(1),value);return uint32_t(hr);});
+    method("IDirectSound3DListener",5,2,[listener,put_float](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return DSERR_INVALIDPARAM;float value=0;HRESULT hr=listener(p)->GetDopplerFactor(&value);if(SUCCEEDED(hr))put_float(c,c.arg(1),value);return uint32_t(hr);});
+    method("IDirectSound3DListener",6,3,[listener,put_vector](Proxy& p,Cpu& c)->uint32_t {
+        D3DVECTOR front{},top{};HRESULT hr=listener(p)->GetOrientation(c.arg(1)?&front:nullptr,c.arg(2)?&top:nullptr);
+        if(SUCCEEDED(hr)){if(c.arg(1))put_vector(c,c.arg(1),front);if(c.arg(2))put_vector(c,c.arg(2),top);}return uint32_t(hr);
+    });
+    method("IDirectSound3DListener",7,2,[listener,put_vector](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return DSERR_INVALIDPARAM;D3DVECTOR value{};HRESULT hr=listener(p)->GetPosition(&value);if(SUCCEEDED(hr))put_vector(c,c.arg(1),value);return uint32_t(hr);});
+    method("IDirectSound3DListener",8,2,[listener,put_float](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return DSERR_INVALIDPARAM;float value=0;HRESULT hr=listener(p)->GetRolloffFactor(&value);if(SUCCEEDED(hr))put_float(c,c.arg(1),value);return uint32_t(hr);});
+    method("IDirectSound3DListener",9,2,[listener,put_vector](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return DSERR_INVALIDPARAM;D3DVECTOR value{};HRESULT hr=listener(p)->GetVelocity(&value);if(SUCCEEDED(hr))put_vector(c,c.arg(1),value);return uint32_t(hr);});
+    method("IDirectSound3DListener",10,3,[listener](Proxy& p,Cpu& c)->uint32_t {
+        if(!c.arg(1)||c.mem.r32(c.arg(1))<sizeof(DS3DLISTENER))return DSERR_INVALIDPARAM;
+        DS3DLISTENER value{};auto bytes=c.mem.read_bytes(c.arg(1),sizeof(value));memcpy(&value,bytes.data(),sizeof(value));
+        return uint32_t(listener(p)->SetAllParameters(&value,c.arg(2)));
+    });
+    method("IDirectSound3DListener",11,3,[listener,arg_float](Proxy& p,Cpu& c)->uint32_t {return uint32_t(listener(p)->SetDistanceFactor(arg_float(c,1),c.arg(2)));});
+    method("IDirectSound3DListener",12,3,[listener,arg_float](Proxy& p,Cpu& c)->uint32_t {return uint32_t(listener(p)->SetDopplerFactor(arg_float(c,1),c.arg(2)));});
+    method("IDirectSound3DListener",13,8,[listener,arg_float](Proxy& p,Cpu& c)->uint32_t {return uint32_t(listener(p)->SetOrientation(arg_float(c,1),arg_float(c,2),arg_float(c,3),arg_float(c,4),arg_float(c,5),arg_float(c,6),c.arg(7)));});
+    method("IDirectSound3DListener",14,5,[listener,arg_float](Proxy& p,Cpu& c)->uint32_t {return uint32_t(listener(p)->SetPosition(arg_float(c,1),arg_float(c,2),arg_float(c,3),c.arg(4)));});
+    method("IDirectSound3DListener",15,3,[listener,arg_float](Proxy& p,Cpu& c)->uint32_t {return uint32_t(listener(p)->SetRolloffFactor(arg_float(c,1),c.arg(2)));});
+    method("IDirectSound3DListener",16,5,[listener,arg_float](Proxy& p,Cpu& c)->uint32_t {return uint32_t(listener(p)->SetVelocity(arg_float(c,1),arg_float(c,2),arg_float(c,3),c.arg(4)));});
+    method("IDirectSound3DListener",17,1,[listener](Proxy& p,Cpu&)->uint32_t {return uint32_t(listener(p)->CommitDeferredSettings());});
 }
 struct X86WaveHeader { WAVEHDR host{}; std::vector<uint8_t> bytes; bool notified=false; };
 struct X86WaveOutput { Host* host=nullptr; HWAVEOUT native=nullptr; HANDLE native_event=nullptr; DWORD_PTR callback=0,instance=0,flags=0; std::map<uint32_t,X86WaveHeader> headers; std::vector<uint32_t> order; bool processing=false,close_pending=false,closing=false; };
