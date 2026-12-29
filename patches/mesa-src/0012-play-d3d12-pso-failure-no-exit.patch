@@ -26,6 +26,27 @@
           return NULL;
        }
     }
+@@ -459,10 +460,6 @@
+ 
+       data->key = ctx->gfx_pipeline_state;
+       data->pso = create_gfx_pipeline_state(ctx);
+-      if (!data->pso) {
+-         FREE(data);
+-         return NULL;
+-      }
+ 
+       entry = _mesa_hash_table_insert_pre_hashed(ctx->pso_cache, hash, &data->key, data);
+       assert(entry);
+@@ -481,7 +478,8 @@
+ delete_gfx_entry(struct hash_entry *entry)
+ {
+    struct d3d12_gfx_pso_entry *data = (struct d3d12_gfx_pso_entry *)entry->data;
+-   data->pso->Release();
++   if (data->pso)
++      data->pso->Release();
+    FREE(data);
+ }
+ 
 --- a/src/gallium/drivers/d3d12/d3d12_draw.cpp
 +++ b/src/gallium/drivers/d3d12/d3d12_draw.cpp
 @@ -1037,7 +1037,12 @@
