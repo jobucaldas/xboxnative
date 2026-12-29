@@ -306,6 +306,19 @@ static void check_window_caps() {
     CHECK(invoke(r, kUser, "OpenInputDesktop", {0u, 0u, 0u}).ret == 0x56000101u);
 }
 
+// The main thread cannot satisfy an INFINITE wait on an empty port, so the wait faults instead of reporting WAIT_TIMEOUT.
+static void check_main_infinite_wait(Rig& r) {
+    const uint32_t port = invoke(r, kKernel, "CreateIoCompletionPort", {kInvalid, 0u, 0u, 0u}).ret;
+    const uint32_t out_bytes = buf(r, 4), out_key = buf(r, 4), out_ov = buf(r, 4);
+    bool faulted = false;
+    try {
+        invoke(r, kKernel, "GetQueuedCompletionStatus", {port, out_bytes, out_key, out_ov, kInfinite});
+    } catch (const Fault& f) {
+        faulted = f.kind == FaultKind::Unsupported;
+    }
+    CHECK(faulted);
+}
+
 int main() {
     {
         Rig r;
@@ -313,6 +326,7 @@ int main() {
         check_completion_ports(r);
         check_queue_cap(r);
         check_worker_bodies(r);
+        check_main_infinite_wait(r);
         check_window_stations(r);
         check_desktops(r);
     }

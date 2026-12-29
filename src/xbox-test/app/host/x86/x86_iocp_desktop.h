@@ -3,8 +3,9 @@
 //
 // Completion ports (kernel32): a port is a FIFO of packets queued by PostQueuedCompletionStatus. GetQueuedCompletionStatus
 // takes the oldest packet. When the queue is empty, the main thread first runs the pending worker bodies once, so a worker that
-// posts to the port can wake it, and then gets WAIT_TIMEOUT. A worker body parks on an INFINITE wait and counts a finite one
-// toward its idle streak. CreateIoCompletionPort records the completion key of each file it associates, but no file operation
+// posts to the port can wake it. A finite wait then gets WAIT_TIMEOUT, and a worker body counts it toward its idle streak. An
+// INFINITE wait on an empty queue is never satisfied: a worker body parks on its first such wait, as WaitForSingleObject does, and
+// the main thread gets an Unsupported fault. CreateIoCompletionPort records the completion key of each file it associates, but no file operation
 // posts a packet, so a recorded key is never delivered. At most 256 ports are open, and each port queues 4096 packets.
 //
 // Window stations and desktops (user32): handles are tracked, not resolved. A name must be a NUL-terminated string of 1 to 260
@@ -73,7 +74,7 @@ inline uint32_t check_name(Memory& mem, uint32_t p, bool wide) {
 // Whether tid names a thread this host knows: the running thread, the main thread, or a thread this surface created.
 // A thread that has exited stays known, as its handle does.
 inline bool known_thread(Guest& g, Cpu& c, uint32_t tid) {
-    if (tid == c.mem.r32(c.fs_base + 0x24u) || tid == g.mem.r32(TEB_ADDR + 0x24u)) return true;
+    if ((c.fs_base && tid == c.mem.r32(c.fs_base + 0x24u)) || tid == g.mem.r32(TEB_ADDR + 0x24u)) return true;
     for (const auto& t : g.thread_ids) {
         if (t.second == tid) return true;
     }
@@ -126,14 +127,16 @@ inline uint32_t post_queued_completion_status(Guest& g, Cpu& c) {
 }
 
 // GetQueuedCompletionStatus(CompletionPort, lpNumberOfBytesTransferred, lpCompletionKey, lpOverlapped, dwMilliseconds).
-// The oldest packet is returned. An empty queue gives WAIT_TIMEOUT with *lpOverlapped set to NULL. An INFINITE wait parks a
-// worker body, and a finite one counts toward the worker's idle streak.
+// The oldest packet is returned. An empty queue gives WAIT_TIMEOUT with *lpOverlapped set to NULL, and a finite wait counts
+// toward a worker body's idle streak. An INFINITE wait on an empty queue parks a worker body on its first call. On the main
+// thread it throws an Unsupported fault, since nothing in this model can satisfy it.
 inline uint32_t get_queued_completion_status(Guest& g, Cpu& c) {
     const uint32_t port = c.arg(0), bytes_at = c.arg(1), key_at = c.arg(2), overlapped_at = c.arg(3), timeout = c.arg(4);
     if (!bytes_at || !key_at || !overlapped_at) return fail(g, kErrInvalidParameter);
-    if (!writable_dword(g.mem, bytes_at) || !writable_dword(g.mem, key_at) || !writable_dword(g.mem, overlapped_at)) {
-        return fail(g, kErrNoAccess);
-    }
+    auto outputs_writable = [&g, bytes_at, key_at, overlapped_at]() {
+        return writable_dword(g.mem, bytes_at) && writable_dword(g.mem, key_at) && writable_dword(g.mem, overlapped_at);
+    };
+    if (!outputs_writable()) return fail(g, kErrNoAccess);
     // A port that is not open gives NULL through lpOverlapped, the same as an empty queue does.
     auto closed = [&g, overlapped_at]() -> uint32_t {
         g.mem.w32(overlapped_at, 0u);
@@ -144,6 +147,8 @@ inline uint32_t get_queued_completion_status(Guest& g, Cpu& c) {
     if (!g.in_thread_body && it->second.queue.empty()) {
         // A pending worker body may post to this port, so it runs once before an empty queue is reported.
         g.run_pending_threads(c);
+        // A worker body may have changed the mapping, so the output pointers are checked again before any write.
+        if (!outputs_writable()) return fail(g, kErrNoAccess);
         it = g.iocp_ports.find(port);  // a worker body may have closed the port
         if (it == g.iocp_ports.end()) return closed();
     }
@@ -158,12 +163,14 @@ inline uint32_t get_queued_completion_status(Guest& g, Cpu& c) {
         return fail(g, 0u, 1u);
     }
     g.mem.w32(overlapped_at, 0u);
+    c.wait_heartbeat(timeout);
     if (timeout == kInfinite) {
-        g.park_unsatisfiable_worker("GetQueuedCompletionStatus");  // parks a worker body; the main thread falls through
-    } else {
-        if (timeout != 0u && !g.in_thread_body) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
-        g.wait_timed_out(timeout, "GetQueuedCompletionStatus");
+        g.park_unsatisfiable_worker("GetQueuedCompletionStatus");  // a worker body parks here and never returns
+        throw Fault(FaultKind::Unsupported, c.eip, c.eip,
+                    "GetQueuedCompletionStatus: empty infinite wait on handle " + std::to_string(port));
     }
+    if (timeout != 0u && !g.in_thread_body) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
+    g.wait_timed_out(timeout, "GetQueuedCompletionStatus");
     return fail(g, kWaitTimeout, 0u);
 }
 
