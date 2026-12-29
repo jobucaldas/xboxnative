@@ -256,7 +256,9 @@ static bool verify_guest_bugbot_routes() {
     if(!find_resource_ex||find_resource_ex->argc!=4||!load_resource||!lock_resource)return false;
     guest.image_base=0x400000; guest.resource_handles[0x74000001]={0x400000,0x8000,4};
     args({0x400000,0x74000001});
-    if(load_resource->fn(cpu)!=0x74000001)return false;
+    if(load_resource->fn(cpu)!=0x8000)return false;  // the data address, which LockResource also accepts
+    args({0x8000});
+    if(lock_resource->fn(cpu)!=0x8000)return false;
     args({0x74000001});
     if(lock_resource->fn(cpu)!=0x8000)return false;
     std::fprintf(stderr,"X86-GUEST-ROUTES PASS: NULL heaps, sort-key bytes, security attributes, find CloseHandle, and resource handles\n");

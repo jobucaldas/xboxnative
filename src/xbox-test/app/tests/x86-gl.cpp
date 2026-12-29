@@ -433,9 +433,83 @@ static bool verify_gl_pointer_returns() {
     return true;
 }
 
+// WGL extension strings and swap control: wglGetProcAddress hands out callable thunks, the stdcall frame is popped
+// exactly, the HDC is resolved like wglCreateContext, and the strings are interned as guest C strings.
+static bool verify_wgl_extension_routes() {
+    x86::Memory mem; mem.map(0x1000, 0x30000, x86::PROT_R | x86::PROT_W); mem.map(x86::TEB_ADDR, 0x1000, x86::PROT_R | x86::PROT_W);
+    x86::ThunkTable table; x86::Host host; x86::Registry registry; x86::register_gl(registry, host);
+    x86::Cpu cpu(mem, table); cpu.reg[x86::ESP] = 0x2f000; cpu.fs_base = x86::TEB_ADDR;
+    host.dc_handles[7] = 0x1234;  // guest HDC token 7 resolves to host HDC 0x1234
+    uint32_t swap_interval = 0;
+    unsigned ext_mode = 0;  // 0 normal, 1 gap, 2 oversized, 3 missing (NULL, no gap)
+    host.gl_call = [&](x86::Host::GlCall& q) {
+        if (q.name == "wglSwapIntervalEXT") { swap_interval = uint32_t(q.args[0]); q.result = 1; return; }
+        if (q.name == "wglGetSwapIntervalEXT") { q.result = swap_interval; return; }
+        if (q.name != "wglGetExtensionsStringARB" && q.name != "wglGetExtensionsStringEXT") return;
+        if (ext_mode == 1) { q.gap = true; return; }
+        if (ext_mode == 2) { q.output.assign(1u << 20, uint8_t('A')); q.result = 1; return; }
+        if (ext_mode == 3) return;
+        const char* s = nullptr;
+        if (q.name == "wglGetExtensionsStringEXT") s = "GL_EXT_only";
+        else if (q.args[0] == 0x1234u) s = "GL_ARB_a GL_EXT_b";
+        if (!s) return;
+        const size_t n = std::strlen(s);
+        q.output.assign(reinterpret_cast<const uint8_t*>(s), reinterpret_cast<const uint8_t*>(s) + n + 1);
+        q.result = 1;
+    };
+    auto route = [&](const char* name) -> x86::Thunk* {
+        auto it = registry.map.find({"opengl32.dll", x86::Registry::key_sym(name)});
+        return it == registry.map.end() ? nullptr : &it->second;
+    };
+    auto args = [&](std::initializer_list<uint32_t> values) {
+        unsigned slot = 0; for (uint32_t value : values) mem.w32(cpu.reg[x86::ESP] + 4 + 4 * slot++, value);
+    };
+    // Calls a stub through the CPU's own host_call, so the stdcall pop is the one the guest sees.
+    auto stdcall = [&](uint32_t stub, std::initializer_list<uint32_t> values, uint32_t& result) {
+        const uint32_t esp = cpu.reg[x86::ESP];
+        mem.w32(esp, 0x00400000u);
+        args(values);
+        cpu.host_call(*table.at(stub));
+        result = cpu.reg[x86::EAX];
+        return cpu.eip == 0x00400000u && cpu.reg[x86::ESP] == esp + 4 + 4 * unsigned(values.size());
+    };
+    auto get_proc = route("wglGetProcAddress");
+    if (!get_proc) return false;
+    const char* names[] = {"wglSwapIntervalEXT", "wglGetSwapIntervalEXT", "wglGetExtensionsStringARB", "wglGetExtensionsStringEXT"};
+    uint32_t stub[4] = {};
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint32_t at = 0x5000 + 0x40 * i;
+        mem.write_bytes(at, names[i], uint32_t(std::strlen(names[i]) + 1));
+        args({at}); stub[i] = get_proc->fn(cpu);
+        if (!stub[i] || !table.at(stub[i])) return false;
+    }
+    uint32_t result = 0;
+    if (!stdcall(stub[0], {3}, result) || result != 1 || swap_interval != 3) return false;
+    if (!stdcall(stub[1], {}, result) || result != 3) return false;
+    // The HDC is resolved through the guest token; the string is an interned guest C string and repeats at one address.
+    if (!stdcall(stub[2], {7}, result) || !result || mem.read_cstr(result) != "GL_ARB_a GL_EXT_b") return false;
+    const uint32_t arb_addr = result;
+    if (!stdcall(stub[2], {7}, result) || result != arb_addr) return false;
+    if (!stdcall(stub[3], {}, result) || !result || mem.read_cstr(result) != "GL_EXT_only") return false;
+
+    // Unknown HDC token fails with ERROR_INVALID_HANDLE and never reaches the host.
+    mem.w32(cpu.fs_base + 0x34, 0);
+    if (!stdcall(stub[2], {0xDEADu}, result) || result != 0 || mem.r32(cpu.fs_base + 0x34) != 6) return false;
+    // Host gap, missing string and oversized string all return 0 (gap logs an error, missing does not).
+    host.err.clear(); ext_mode = 1;
+    if (!stdcall(stub[3], {}, result) || result != 0 || mem.r32(cpu.fs_base + 0x34) != 120 ||
+        host.err.find("x86 GL gap: wglGetExtensionsStringEXT") == std::string::npos) return false;
+    host.err.clear(); ext_mode = 3;
+    if (!stdcall(stub[2], {7}, result) || result != 0 || !host.err.empty()) return false;
+    host.err.clear(); ext_mode = 2;
+    if (!stdcall(stub[3], {}, result) || result != 0 || host.err.find("x86 GL gap: wglGetExtensionsStringEXT") == std::string::npos) return false;
+    return true;
+}
+
 int main(int argc, char** argv) {
     if (!verify_gl_host_errors_and_sizes()) { std::fprintf(stderr, "X86-GL FAIL host error or packed/matrix marshalling\n"); return 1; }
     if (!verify_gl_pointer_returns()) { std::fprintf(stderr, "X86-GL FAIL pointer-return marshalling or fail-closed guard\n"); return 1; }
+    if (!verify_wgl_extension_routes()) { std::fprintf(stderr, "X86-GL FAIL WGL extension routes, stdcall balance or string interning\n"); return 1; }
     if (argc != 2) { std::fprintf(stderr, "usage: x86-gl <fixture.exe>\n"); return 2; }
     auto signature = [](const char* name) -> unsigned short { for (unsigned i = 0; i < sizeof(x86::kGlExports) / sizeof(x86::kGlExports[0]); ++i) if (std::strcmp(x86::kGlExports[i].name, name) == 0) return x86::kGlSignatureIds[i]; return 65535; };
     float color[] = {0.25f, 0.5f, 0.75f, 1.0f}; uintptr_t color_words[4]{};

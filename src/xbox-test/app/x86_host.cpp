@@ -129,6 +129,16 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
             case x86::Host::RegistryCall::Kind::Close: q.status=close(key);break;
             }
         };
+        if(bindings.begin_registry_batch&&bindings.end_registry_batch)
+        host.registry_batch=[begin=bindings.begin_registry_batch,end=bindings.end_registry_batch](x86::Host::RegistryBatch op)->bool {
+            switch(op) {
+            case x86::Host::RegistryBatch::Begin: return begin();
+            case x86::Host::RegistryBatch::Commit: return end(true);
+            case x86::Host::RegistryBatch::Rollback: return end(false);
+            }
+            return false;
+        };
+        if(bindings.is_exiting) host.host_exiting=bindings.is_exiting;
         host.random_bytes=[](uint8_t* data,uint32_t size) { return BCryptGenRandom(nullptr,data,size,BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0; };
         static HMODULE records=bindings.load_packaged(L"uwph-u32c.dll",0);
         static HMODULE d3d9=bindings.load_packaged(L"runtime\\d3d9.dll",0);
@@ -404,6 +414,19 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
             if(q.name=="wglMakeCurrent"){using Fn=BOOL(WINAPI*)(HDC,HGLRC);auto p=pointer(q.name.c_str());q.result=p&&reinterpret_cast<Fn>(p)(reinterpret_cast<HDC>(q.args[0]),reinterpret_cast<HGLRC>(q.args[1]));return;}
             if(q.name=="wglGetCurrentContext"){using Fn=HGLRC(WINAPI*)();auto p=pointer(q.name.c_str());q.result=p?reinterpret_cast<uintptr_t>(reinterpret_cast<Fn>(p)()):0;return;}
             if(q.name=="wglGetCurrentDC"){using Fn=HDC(WINAPI*)();auto p=pointer(q.name.c_str());q.result=p?reinterpret_cast<uintptr_t>(reinterpret_cast<Fn>(p)()):0;return;}
+            if(q.name=="wglSwapIntervalEXT"){using Fn=BOOL(WINAPI*)(int);auto p=pointer(q.name.c_str());if(!p){missing();return;}q.result=reinterpret_cast<Fn>(p)(int(q.args[0]));return;}
+            if(q.name=="wglGetSwapIntervalEXT"){using Fn=int(WINAPI*)();auto p=pointer(q.name.c_str());if(!p){missing();return;}q.result=uintptr_t(reinterpret_cast<Fn>(p)());return;}
+            if(q.name=="wglGetExtensionsStringARB"||q.name=="wglGetExtensionsStringEXT"){
+                auto p=pointer(q.name.c_str());if(!p){missing();return;}
+                const char* s=q.name=="wglGetExtensionsStringARB"
+                    ?reinterpret_cast<const char*(WINAPI*)(HDC)>(p)(reinterpret_cast<HDC>(q.args[0]))
+                    :reinterpret_cast<const char*(WINAPI*)()>(p)();
+                if(!s){q.result=0;return;}
+                size_t n=0;while(n<(1u<<20)&&s[n])++n;
+                if(n==(1u<<20)){missing();return;}
+                q.output.assign(reinterpret_cast<const uint8_t*>(s),reinterpret_cast<const uint8_t*>(s)+n+1);
+                q.result=1;return;
+            }
             if(q.name=="glClearColor"){using Fn=void(APIENTRY*)(float,float,float,float);auto p=pointer(q.name.c_str());if(p)reinterpret_cast<Fn>(p)(float_arg(0),float_arg(1),float_arg(2),float_arg(3));else missing();return;}
             if(q.name=="glClear"){using Fn=void(APIENTRY*)(unsigned);auto p=pointer(q.name.c_str());if(p)reinterpret_cast<Fn>(p)(unsigned(q.args[0]));else missing();return;}
             if(q.name=="glViewport"){using Fn=void(APIENTRY*)(int,int,int,int);auto p=pointer(q.name.c_str());if(p)reinterpret_cast<Fn>(p)(int(q.args[0]),int(q.args[1]),int(q.args[2]),int(q.args[3]));else missing();return;}

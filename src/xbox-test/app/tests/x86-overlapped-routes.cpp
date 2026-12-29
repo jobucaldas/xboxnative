@@ -33,7 +33,7 @@ const char* const kKernel = "kernel32.dll", *const kGdi = "gdi32.dll", *const kS
 struct NativeFile {
     std::string data;
     size_t pos = 0;
-    bool writable = false, has_size = false;
+    bool writable = false, has_size = false, overlapped = false;
     uint64_t size = 0;
     int reads_left = -1, writes_left = -1;  // host calls that still succeed, -1 for no limit
 };
@@ -42,17 +42,22 @@ struct FakeHost {
     std::map<std::string, std::string> files;
     std::map<uint64_t, NativeFile> handles;
     uint64_t next = 0x100;
+    uint32_t last_create_flags = 0;  // dwFlagsAndAttributes of the last create the host saw
 
     void call(Host::FileCall& q) {
         using K = Host::FileCall::Kind;
         q.succeeded = false;
         q.error = 0;
-        if (q.kind == K::CreateA) {
-            const auto found = files.find(q.path_a);
+        if (q.kind == K::CreateA || q.kind == K::CreateW) {
+            std::string name = q.path_a;
+            if (q.kind == K::CreateW) { name.clear(); for (char16_t ch : q.path_w) name.push_back(static_cast<char>(ch)); }
+            const auto found = files.find(name);
             if (found == files.end()) { q.error = 2; return; }
             NativeFile f;
             f.data = found->second;
             f.writable = (q.args[0] & 0x40000000u) != 0;
+            f.overlapped = (q.args[3] & 0x40000000u) != 0;  // FILE_FLAG_OVERLAPPED: synchronous Read and Write fail
+            last_create_flags = q.args[3];
             q.value = next;
             handles[next++] = std::move(f);
             q.succeeded = true;
@@ -63,6 +68,7 @@ struct FakeHost {
         NativeFile& f = it->second;
         switch (q.kind) {
         case K::Read: {
+            if (f.overlapped) { q.error = 87; return; }  // ERROR_INVALID_PARAMETER, as Windows does
             if (f.reads_left == 0) { q.error = 23; return; }  // a host read failure
             if (f.reads_left > 0) --f.reads_left;
             const size_t from = std::min(f.pos, f.data.size());
@@ -74,6 +80,7 @@ struct FakeHost {
             return;
         }
         case K::Write:
+            if (f.overlapped) { q.error = 87; return; }  // ERROR_INVALID_PARAMETER, as Windows does
             if (!f.writable) { q.error = 5; return; }
             if (f.writes_left == 0) { q.error = 23; return; }  // a host write failure
             if (f.writes_left > 0) --f.writes_left;
@@ -490,9 +497,53 @@ static void test_overlapped_errors() {
     expect_failed_request(r, hbw, ev4, 0x1000000u);
 }
 
+// A guest CreateFileA or CreateFileW with 0x60000080 (FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING | FILE_ATTRIBUTE_NORMAL)
+// reaches the host as 0x80, and the handle serves ReadFile, WriteFile, ReadFileEx and WriteFileEx.
+static void check_flagged_handle(Rig& r, uint32_t h) {
+    CHECK(h != 0xffffffffu);
+    CHECK(r.fake.last_create_flags == 0x80u);
+    put_a(r, kBuf, "XYZ");
+    r.mem.w32(kOut, 0xffffffffu);
+    CHECK(is(invoke(r, kKernel, "ReadFile", {h, kBuf, 5u, kOut, 0u}), 1u, 0u) && r.mem.r32(kOut) == 5u);
+    CHECK(is(invoke(r, kKernel, "WriteFile", {h, kBuf, 3u, kOut, 0u}), 1u, 0u) && r.mem.r32(kOut) == 3u);
+    set_ov(r, kOv, 0, 0u);
+    CHECK(is(invoke(r, kKernel, "ReadFileEx", {h, kBuf, 2u, kOv, 0u}), 1u, 0u) && bytes_of(r, kBuf, 2u) == "he");
+    set_ov(r, kOv, 0, 0u);
+    CHECK(is(invoke(r, kKernel, "WriteFileEx", {h, kBuf, 2u, kOv, 0u}), 1u, 0u));
+}
+
+static void test_overlapped_flag_masked() {
+    Rig r;
+    r.host.destructive_file_guard = [](const char*, const std::u16string&) { return true; };  // write access needs a policy
+    r.fake.files["fa.txt"] = "hello world";
+    r.fake.files["fw.txt"] = "hello world";
+    put_a(r, kPath, "fa.txt");
+    check_flagged_handle(r, invoke(r, kKernel, "CreateFileA", {kPath, 0xC0000000u, 3u, 0u, 3u, 0x60000080u, 0u}).ret);
+    put_w(r, kStr, u"fw.txt");
+    check_flagged_handle(r, invoke(r, kKernel, "CreateFileW", {kStr, 0xC0000000u, 3u, 0u, 3u, 0x60000080u, 0u}).ret);
+
+    // The mock refuses synchronous Read and Write on a handle the host opened with FILE_FLAG_OVERLAPPED.
+    Host::FileCall opened{Host::FileCall::Kind::CreateA};
+    opened.path_a = "fa.txt";
+    opened.args[0] = 0xC0000000u;
+    opened.args[3] = 0x40000080u;
+    r.host.file_call(opened);
+    Host::FileCall read{Host::FileCall::Kind::Read};
+    read.handle = opened.value;
+    read.args[0] = 4u;
+    r.host.file_call(read);
+    CHECK(!read.succeeded && read.error == kErrInvalidParameter);
+    Host::FileCall write{Host::FileCall::Kind::Write};
+    write.handle = opened.value;
+    write.data = std::vector<uint8_t>{'a'};
+    r.host.file_call(write);
+    CHECK(!write.succeeded && write.error == kErrInvalidParameter);
+}
+
 int main() {
     test_overlapped_io();
     test_overlapped_errors();
+    test_overlapped_flag_masked();
     test_path_components();
     test_filelength();
     test_halftone_palette();

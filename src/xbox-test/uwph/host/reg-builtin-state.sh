@@ -9,7 +9,7 @@ hdr="$here/reg_builtin.h"
 play="$here/../../app/tests/play-runner.cpp"
 fail=0
 inline_count=$(grep -c '^inline ' "$hdr" || true)
-[[ $inline_count -eq 10 ]] || { echo "reg-builtin-state: want 10 inline state variables, found $inline_count" >&2; fail=1; }
+[[ $inline_count -eq 14 ]] || { echo "reg-builtin-state: want 14 inline state variables, found $inline_count" >&2; fail=1; }
 grep -Eq '^static [^(]*(lock|file|dbfile|db|db_ok|keys|handles|next_handle|loaded|logger)[ =;]' "$hdr" && { echo "reg-builtin-state: a state variable is still static" >&2; fail=1; } || true
 close_count=$(grep -c 'sqlite3_close(' "$hdr" || true)
 [[ $close_count -eq 0 ]] || { echo "reg-builtin-state: $close_count sqlite3_close( call(s) left, want sqlite3_close_v2" >&2; fail=1; }

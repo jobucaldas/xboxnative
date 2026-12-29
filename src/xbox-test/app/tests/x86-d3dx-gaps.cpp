@@ -175,6 +175,57 @@ static void test_gdi(Guest& g, Cpu& cpu, ThunkTable& thunks) {
     CHECK((g.mem.r8(logattr_ptr + 3) & 0x09u) == 0x09u, "word start after space");
 }
 
+// Both glyph width routes are stdcall with 5 dwords, and every glyph is 8 pixels wide.
+static void check_arity(Guest& g, ThunkTable& thunks, const char* name) {
+    const uint32_t addr = g.os_export_addr(thunks, "gdi32.dll", name);
+    const Thunk* t = addr ? thunks.at(addr) : nullptr;
+    CHECK(t && t->conv == Conv::Stdcall && t->argc == 5u, "%s is not stdcall with 5 dwords", name);
+}
+
+static void test_glyph_widths(Guest& g, Cpu& cpu, ThunkTable& thunks) {
+    const uint32_t hdc = 0x71000001u;
+    const uint32_t gi_ptr = g.heap.alloc(16);
+    const uint32_t abc_ptr = g.heap.alloc(48);
+    const uint32_t int_ptr = g.heap.alloc(16);
+    check_arity(g, thunks, "GetCharABCWidthsI");
+    check_arity(g, thunks, "GetCharWidthI");
+
+    // Valid ranges, with and without a glyph index array.
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {hdc, 65, 3, 0, abc_ptr}) == 1u, "GetCharABCWidthsI");
+    CHECK(g.mem.r32(abc_ptr) == 0u && g.mem.r32(abc_ptr + 4) == 8u && g.mem.r32(abc_ptr + 8) == 0u, "ABC glyph 0");
+    CHECK(g.mem.r32(abc_ptr + 24) == 0u && g.mem.r32(abc_ptr + 28) == 8u, "ABC glyph 2");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {hdc, 0, 3, gi_ptr, abc_ptr}) == 1u, "GetCharABCWidthsI with glyphs");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharWidthI", {hdc, 65, 3, 0, int_ptr}) == 1u, "GetCharWidthI");
+    CHECK(g.mem.r32(int_ptr) == 8u && g.mem.r32(int_ptr + 8) == 8u, "GetCharWidthI values");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharWidthI", {hdc, 0, 3, gi_ptr, int_ptr}) == 1u, "GetCharWidthI with glyphs");
+
+    // A zero count succeeds with a non-null out pointer and writes nothing.
+    g.mem.w32(int_ptr, 0xabcdu);
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharWidthI", {hdc, 0, 0, 0, int_ptr}) == 1u && g.mem.r32(int_ptr) == 0xabcdu, "GetCharWidthI zero count");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {hdc, 0, 0, gi_ptr, abc_ptr}) == 1u, "GetCharABCWidthsI zero count");
+
+    // Null hdc and null out fail.
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {0, 65, 3, 0, abc_ptr}) == 0u, "ABC null hdc");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharWidthI", {0, 65, 3, 0, int_ptr}) == 0u, "GetCharWidthI null hdc");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {hdc, 65, 3, 0, 0}) == 0u, "ABC null out");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharWidthI", {hdc, 65, 3, 0, 0}) == 0u, "GetCharWidthI null out");
+
+    // An out buffer in a read-only page fails, and nothing is written there.
+    const uint32_t ro_ptr = 0x00500000u;
+    g.mem.map(ro_ptr, 0x1000u, PROT_R);
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {hdc, 65, 3, 0, ro_ptr}) == 0u, "ABC read-only out");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharWidthI", {hdc, 65, 3, 0, ro_ptr}) == 0u, "GetCharWidthI read-only out");
+
+    // An unreadable glyph array fails.
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharWidthI", {hdc, 0, 2, 0x00600000u, int_ptr}) == 0u, "GetCharWidthI unreadable pgi");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {hdc, 0, 2, 0x00600000u, abc_ptr}) == 0u, "ABC unreadable pgi");
+
+    // Counts whose byte size passes 4 GiB fail before any write, including counts that wrap 32 bits.
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {hdc, 65, 0x20000000u, 0, abc_ptr}) == 0u, "ABC overflowing cgi");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharWidthI", {hdc, 65, 0x40000000u, 0, int_ptr}) == 0u, "GetCharWidthI overflowing cgi");
+    CHECK(call_api(g, cpu, thunks, "gdi32.dll", "GetCharABCWidthsI", {hdc, 65, 0xffffffffu, gi_ptr, abc_ptr}) == 0u, "ABC cgi 0xffffffff");
+}
+
 int main() {
     Memory mem;
     Host host;
@@ -192,6 +243,7 @@ int main() {
 
     test_istream(g, cpu, thunks);
     test_gdi(g, cpu, thunks);
+    test_glyph_widths(g, cpu, thunks);
 
     if (g_failures) {
         std::printf("X86-D3DX-GAPS FAIL: %d/%d checks failed\n", g_failures, g_checks);

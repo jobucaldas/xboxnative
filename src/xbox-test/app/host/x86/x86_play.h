@@ -792,56 +792,69 @@ inline uint32_t init_process_parameters(Guest& guest) {
 class Pe32Watchdog {
 public:
     using Sink = std::function<void(const std::string&)>;
+    using Cancelled = std::function<bool()>;
+    // The worker thread holds its own share of the snapshot and control state, so the caller's frame can go away first.
+    Pe32Watchdog(std::shared_ptr<Cpu::WatchSnapshot> snapshot, Sink sink,
+                 std::chrono::milliseconds stall = std::chrono::seconds(5),
+                 std::chrono::milliseconds poll = std::chrono::milliseconds(250),
+                 Cancelled cancelled = {})
+        : state_(std::make_shared<State>()),
+          thread_([state = state_, snapshot = std::move(snapshot), sink = std::move(sink), stall, poll,
+                   cancelled = std::move(cancelled)] { run(*state, *snapshot, sink, stall, poll, cancelled); }) {}
+    // A view of a snapshot that outlives the watchdog, such as a local or a Cpu member.
     Pe32Watchdog(Cpu::WatchSnapshot& snapshot, Sink sink,
                  std::chrono::milliseconds stall = std::chrono::seconds(5),
-                 std::chrono::milliseconds poll = std::chrono::milliseconds(250))
-        : snapshot_(snapshot), sink_(std::move(sink)), stall_(stall), poll_(poll),
-          thread_([this] { run(); }) {}
+                 std::chrono::milliseconds poll = std::chrono::milliseconds(250),
+                 Cancelled cancelled = {})
+        : Pe32Watchdog(std::shared_ptr<Cpu::WatchSnapshot>(&snapshot, [](Cpu::WatchSnapshot*) {}),
+                       std::move(sink), stall, poll, std::move(cancelled)) {}
     ~Pe32Watchdog() {
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            stop_ = true;
+            std::lock_guard<std::mutex> lock(state_->mutex);
+            state_->done = true;
         }
-        wake_.notify_all();
+        state_->cv.notify_all();
         if (thread_.joinable()) thread_.join();
     }
     Pe32Watchdog(const Pe32Watchdog&) = delete;
     Pe32Watchdog& operator=(const Pe32Watchdog&) = delete;
 
 private:
-    void run() {
-        std::unique_lock<std::mutex> lock(mutex_);
+    struct State {
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool done = false;
+    };
+    static void run(State& state, const Cpu::WatchSnapshot& snapshot, const Sink& sink, std::chrono::milliseconds stall,
+                    std::chrono::milliseconds poll, const Cancelled& cancelled) {
+        std::unique_lock<std::mutex> lock(state.mutex);
         int64_t last_report = 0;
-        while (!stop_) {
-            wake_.wait_for(lock, poll_, [this] { return stop_; });
-            if (stop_) break;
+        while (!state.done) {
+            state.cv.wait_for(lock, poll, [&state] { return state.done; });
+            if (state.done) break;
             lock.unlock();
-            check(last_report);
+            if (cancelled && cancelled()) return;  // the caller is done with this run: no stall report
+            check(snapshot, sink, stall, last_report);
             lock.lock();
         }
     }
-    void check(int64_t& last_report) {
-        const int64_t call = snapshot_.host_call_ns.load();
+    static void check(const Cpu::WatchSnapshot& snapshot, const Sink& sink, std::chrono::milliseconds stall, int64_t& last_report) {
+        const int64_t call = snapshot.host_call_ns.load();
         if (!call) return;
         const int64_t now = Cpu::steady_ns(std::chrono::steady_clock::now());
-        const int64_t quiet_since = std::max(call, snapshot_.heartbeat_ns.load());
-        const int64_t stall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(stall_).count();
+        const int64_t quiet_since = std::max(call, snapshot.heartbeat_ns.load());
+        const int64_t stall_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(stall).count();
         if (now - quiet_since < stall_ns || now - last_report < stall_ns) return;
         last_report = now;
-        const char* phase = snapshot_.phase.load();
+        const char* phase = snapshot.phase.load();
         char b[320];
         snprintf(b, sizeof b, "PE32 watchdog: no heartbeat for %.1f s inside a host call (phase=%s insns=%llu eip=0x%08x last_import=0x%08x)",
                  double(now - quiet_since) / 1e9, phase ? phase : "?",
-                 (unsigned long long)snapshot_.executed.load(), snapshot_.eip.load(), snapshot_.import_eip.load());
-        sink_(b);
+                 (unsigned long long)snapshot.executed.load(), snapshot.eip.load(), snapshot.import_eip.load());
+        sink(b);
     }
-    Cpu::WatchSnapshot& snapshot_;
-    Sink sink_;
-    std::chrono::milliseconds stall_, poll_;
-    std::mutex mutex_;
-    std::condition_variable wake_;
-    bool stop_ = false;
-    std::thread thread_;  // last: starts only after the members above are set
+    std::shared_ptr<State> state_;
+    std::thread thread_;  // last: starts only after state_ is set
 };
 
 inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string& name, const std::string& cmdline,
@@ -953,7 +966,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
             auto lock = std::make_shared<std::mutex>();
             auto sink = host.diag;
             cpu.diag = [lock, sink](const std::string& s) { std::lock_guard<std::mutex> g(*lock); sink(s); };
-            watchdog.emplace(cpu.watch, cpu.diag);
+            watchdog.emplace(cpu.watch_box, cpu.diag, std::chrono::seconds(5), std::chrono::milliseconds(250), host.host_exiting);
         }
         cpu.on_df_at_host_call = [&cpu](uint32_t stub_eip, uint32_t ret_eip, const std::string& label) {
             if (!cpu.diag) return;

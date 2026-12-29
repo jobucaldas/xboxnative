@@ -6357,6 +6357,68 @@ static void recent_eip_skips_fallback_start_duplicate() {
     std::printf("X86-DBT PASS: a block that falls back to step() at its start PC records that PC once\n");
 }
 
+// A low-address execute fault appends the bytes at the last two distinct non-thunk PCs, newest first.
+static void low_fault_dumps_recent_code_bytes() {
+    static RuntimeMachine m;
+    m.cpu.dbt_enabled = true; m.cpu.trace_fault_context = true; m.cpu.clear_dbt_cache();
+    std::vector<uint8_t> code(0x30, 0xCC);
+    const uint8_t first[] = {0xB8, 0, 0, 0, 0, 0xE9, 6, 0, 0, 0};  // mov eax, 0; jmp CODE+0x10
+    const uint8_t second[] = {0xFF, 0xE0};                          // jmp eax, to address 0
+    std::copy(first, first + sizeof first, code.begin());
+    std::copy(second, second + sizeof second, code.begin() + 0x10);
+    m.load(code); m.cpu.recent_count = m.cpu.recent_next = 0;
+    FaultKind kind = FaultKind::Breakpoint; std::string text;
+    try { m.cpu.run(CODE + 0x40); }
+    catch (const Fault& f) { kind = f.kind; text = m.cpu.fault_text(f); }
+    std::string newest = "; code@0x00010010: ff e0", oldest = "; code@0x00010000: b8 00 00 00 00 e9 06 00 00 00";
+    for (int i = 0; i < 14; ++i) newest += " cc";
+    for (int i = 0; i < 6; ++i) oldest += " cc";
+    const size_t at_newest = text.find(newest), at_oldest = text.find(oldest);
+    if (kind != FaultKind::ExecuteViolation || at_newest == std::string::npos || at_oldest == std::string::npos || at_newest > at_oldest)
+        throw std::runtime_error("a low-address execute fault did not dump the newest-first code bytes: '" + text + "'");
+    std::printf("X86-DBT PASS: a low-address execute fault dumps the bytes of the last two translated PCs, newest first\n");
+}
+
+// Thunk PCs are skipped, a PC already shown is not repeated, and a read stops at the first unmapped byte.
+static void low_fault_code_dump_skips_thunks_and_stops_at_unmapped() {
+    static RuntimeMachine m;
+    m.load(std::vector<uint8_t>(0x30, 0xCC));
+    Cpu& cpu = m.cpu;
+    cpu.trace_fault_context = true;
+    const uint32_t thunk = cpu.thunks.base;
+    const uint32_t edge = CODE + PAGE - 4;  // last four readable bytes of the CODE page
+    cpu.recent_eip[0] = edge; cpu.recent_eip[1] = CODE + 0x10; cpu.recent_eip[2] = thunk; cpu.recent_eip[3] = CODE + 0x10;
+    cpu.recent_next = 4; cpu.recent_count = 4;
+    const std::string text = cpu.fault_text(Fault(FaultKind::ExecuteViolation, 0, 0, "execute violation"));
+    std::string suffix = "; code@0x00010010: ";
+    for (int i = 0; i < 16; ++i) suffix += i ? " cc" : "cc";
+    suffix += "; code@0x00010ffc: 00 00 00 00";
+    if (text.size() < suffix.size() || text.compare(text.size() - suffix.size(), suffix.size(), suffix) != 0)
+        throw std::runtime_error("the low-address code dump skipped a thunk, repeated a PC or read past the mapping: '" + text + "'");
+    if (cpu.fault_text(Fault(FaultKind::AccessViolation, 0, 0, "access violation")).find("; code@") != std::string::npos)
+        throw std::runtime_error("a non-execute fault carried a code dump");
+    std::printf("X86-DBT PASS: the low-address code dump skips thunk PCs, shows each PC once and stops at unmapped memory\n");
+}
+
+// The DBT entry validates a cached block by fetching its bytes. A fault there reports the block's own PC,
+// not the stale PC an earlier thunk call left in mem.fault_eip.
+static void dbt_fault_eip_is_block_pc() {
+    static RuntimeMachine m;
+    m.cpu.dbt_enabled = true; m.cpu.clear_dbt_cache(); m.cpu.dbt_fallbacks.clear();
+    m.load({0xB8, 1, 0, 0, 0, 0xE9, 0, 0, 0, 0});  // mov eax, 1; jmp CODE+10
+    m.cpu.run(CODE + 10);
+    if (m.cpu.reg[EAX] != 1 || m.cpu.eip != CODE + 10) throw std::runtime_error("the cached DBT block did not run");
+    m.cpu.eip = CODE;
+    m.memory.prot[CODE >> 12] = PROT_R | PROT_W;  // revoke execute without moving the page generation, so the block still validates
+    m.cpu.mem.fault_eip = m.cpu.thunks.base;      // stale PC left by an earlier thunk call
+    FaultKind kind = FaultKind::Breakpoint; uint32_t fault_eip = 0xffffffffu;
+    try { m.cpu.run(CODE + 10); }
+    catch (const Fault& f) { kind = f.kind; fault_eip = f.eip; }
+    if (kind != FaultKind::ExecuteViolation || fault_eip != CODE || m.cpu.mem.fault_eip != CODE)
+        throw std::runtime_error("a fault while validating a cached DBT block did not report the block's PC");
+    std::printf("X86-DBT PASS: a DBT block fault reports the block's PC, not a stale thunk address\n");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "--bench") == 0) return benchmark();
@@ -6505,6 +6567,9 @@ int main(int argc, char** argv) {
         rep_string_wraps_at_the_ends_of_the_address_space();
         recent_eip_tracks_translated_blocks();
         recent_eip_skips_fallback_start_duplicate();
+        low_fault_dumps_recent_code_bytes();
+        low_fault_code_dump_skips_thunks_and_stops_at_unmapped();
+        dbt_fault_eip_is_block_pc();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "X86-DBT FAIL: %s\n", e.what()); return 1;

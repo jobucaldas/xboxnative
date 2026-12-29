@@ -607,6 +607,7 @@ struct Guest {
     // it the arena skips whatever is mapped (see GuestHeap).
     Guest(Memory& m, Host& h, Registry& r) : mem(m), host(h), reg(r), heap(m, 0x08000000u) {}
     void register_all();
+    void register_donor_if_needed(Cpu& c, const std::string& name);  // x86_atl_registrar.h
     // Module names are case-insensitive on Windows, and GetModuleHandleA
     // lowercases its lookup, so every insert goes through here: a mixed-case
     // executable name ("Proteus.exe") must still be found by the guest.
@@ -1614,7 +1615,7 @@ struct Guest {
             if (dll->second.image.tls.present) tls_callbacks_call_image(c, dll->second.image, 1 /*DLL_PROCESS_ATTACH*/);
             auto e = dll_entries.find(name);
             if (e == dll_entries.end()) continue;
-            c.call(e->second, {dll->second.image.base, static_cast<uint32_t>(1 /*DLL_PROCESS_ATTACH*/), 0});
+            if (c.call(e->second, {dll->second.image.base, static_cast<uint32_t>(1 /*DLL_PROCESS_ATTACH*/), 0})) register_donor_if_needed(c, name);
         }
     }
     // LoadLibrary core: maps `file` as a guest DLL (or bumps the refcount of a
@@ -2147,7 +2148,7 @@ struct Guest {
             auto e = dll_entries.find(name);
             if (e == dll_entries.end()) continue;
             uint32_t base = dlls[name].image.base;
-            c.call(e->second, {base, static_cast<uint32_t>(1 /*DLL_PROCESS_ATTACH*/), 0});
+            if (c.call(e->second, {base, static_cast<uint32_t>(1 /*DLL_PROCESS_ATTACH*/), 0})) register_donor_if_needed(c, name);
         }
     }
     bool free_library(Cpu& c, uint32_t h) {
@@ -2441,6 +2442,7 @@ inline void register_qt_and_misc_routes(Guest& g);  // x86_qt_and_misc_routes.h
 inline void register_k32_tail(Guest& g);  // x86_k32_tail.h
 inline void register_u32_tail(Guest& g);  // x86_u32_tail.h
 inline void register_d3dx_gaps(Guest& g);  // x86_d3dx_gaps.h
+inline void register_atl_registrar(Guest& g);  // x86_atl_registrar.h
 inline void register_sweep3_routes(Guest& g);  // x86_sweep3_routes.h
 inline void register_wave4_routes(Guest& g);  // x86_wave4_routes.h
 inline void register_msvcrt_ext_routes(Guest& g);  // x86_msvcrt_ext.h
@@ -4911,10 +4913,14 @@ inline void Guest::register_all() {
         }
         return forward("forwarded",module,name);
     });
-    reg.add("kernel32.dll","LoadResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=resource_module(c.arg(0))){set_last_error(1814);return 0;}return c.arg(1);});
-    reg.add("kernel32.dll","LockResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(0));return it==resource_handles.end()?0:it->second.data;});
+    reg.add("kernel32.dll","LoadResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=resource_module(c.arg(0))){set_last_error(1814);return 0;}return it->second.data;});  // the data address, as Windows answers: Wine's own registration code reads LoadResource's result as a pointer
+    reg.add("kernel32.dll","LockResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(0));if(it!=resource_handles.end())return it->second.data;for(const auto& resource:resource_handles)if(resource.second.data==c.arg(0))return c.arg(0);return 0;});
     reg.add("kernel32.dll","SizeofResource",Conv::Stdcall,2,[this](Cpu& c)->uint32_t{auto it=resource_handles.find(c.arg(1));if(it==resource_handles.end()||it->second.module!=resource_module(c.arg(0))){set_last_error(1814);return 0;}return it->second.size;});
-    reg.add("kernel32.dll","FreeResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{return resource_handles.erase(c.arg(0))?0u:1u;});
+    reg.add("kernel32.dll","FreeResource",Conv::Stdcall,1,[this](Cpu& c)->uint32_t{
+        if(resource_handles.erase(c.arg(0)))return 0u;
+        for(auto it=resource_handles.begin();it!=resource_handles.end();++it)if(it->second.data==c.arg(0)){resource_handles.erase(it);return 0u;}
+        return 1u;
+    });
     for(bool wide:{false,true}){std::string name=wide?"LoadStringW":"LoadStringA";reg.add("user32.dll",name,Conv::Stdcall,4,[this,resource_data,wide](Cpu& c)->uint32_t{
         uint32_t module=resource_module(c.arg(0)),id=c.arg(1),buffer=c.arg(2),capacity=c.arg(3);bool known=resource_module_known(module);
         if(!buffer||int32_t(capacity)<0||id>0xffff){set_last_error(87);return 0;}
@@ -5393,14 +5399,16 @@ inline void Guest::register_all() {
     // guest pointers are decoded here, and no synthetic success is returned off-Play.
     reg.add("kernel32.dll", "CreateFileA", Conv::Stdcall, 7, [this,guard_file,narrow_path](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0xffffffffu;}Host::FileCall q{Host::FileCall::Kind::CreateA}; q.path_a=str(c.arg(0));
-        q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5);
+        // FILE_FLAG_OVERLAPPED and FILE_FLAG_NO_BUFFERING stay in the guest: the host file layer is synchronous.
+        q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5)&~0x60000000u;
         const uint32_t writes=0x40000000u|0x10000000u|0x02000000u|0x00000002u|0x00000004u|0x00000010u|0x00000100u|0x00010000u;
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileA",narrow_path(q.path_a)))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
         if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x52000006u)!=0); });
     reg.add("kernel32.dll", "CreateFileW", Conv::Stdcall, 7, [this,guard_file](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0xffffffffu;}Host::FileCall q{Host::FileCall::Kind::CreateW}; q.path_w=wstr(c.arg(0));
-        q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5);
+        // FILE_FLAG_OVERLAPPED and FILE_FLAG_NO_BUFFERING stay in the guest: the host file layer is synchronous.
+        q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5)&~0x60000000u;
         const uint32_t writes=0x40000000u|0x10000000u|0x02000000u|0x00000002u|0x00000004u|0x00000010u|0x00000100u|0x00010000u;
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileW",q.path_w))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
@@ -6907,6 +6915,7 @@ inline void Guest::register_all() {
     register_wave16_routes(*this);
     register_dep_nt_routes(*this);
     register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
+    register_atl_registrar(*this);
 }
 
 }
@@ -6916,6 +6925,7 @@ inline void Guest::register_all() {
 #include "x86_k32_tail.h"
 #include "x86_u32_tail.h"
 #include "x86_d3dx_gaps.h"
+#include "x86_atl_registrar.h"
 #include "x86_sweep3_routes.h"
 #include "x86_wave4_routes.h"
 #include "x86_msvcrt_ext.h"
