@@ -138,7 +138,9 @@ struct RuntimeState {
     Fpu fpu;
     uint32_t fallback_eip = 0xffffffffu;
     uint32_t exit_eip = 0xffffffffu;
-    uint32_t fs_base = 0; // added to FS:-prefixed effective addresses; kept last so the offsets above stay fixed
+    uint32_t fs_base = 0; // added to FS:-prefixed effective addresses; the fields after it were added later so the offsets above stay fixed
+    uint32_t mxcsr = 0x1f80; // the guest MXCSR as LDMXCSR and STMXCSR move it: every bit kept, as Cpu::mxcsr keeps it
+    uint32_t mxcsr_mask = 0xffff; // Cpu::mxcsr_mask, the MXCSR_MASK an FXSAVE reports
 };
 static_assert(offsetof(RuntimeState, eip) == 32, "DBT state layout");
 static_assert(offsetof(RuntimeState, eflags) == 36, "DBT state layout");
@@ -663,6 +665,21 @@ inline void runtime_emit_align16_check(Emitter& out, uint32_t guest_eip, uint8_t
     fallback_jumps.push_back(runtime_jmp(out));
     out.patch32(aligned, int32_t(out.bytes.size() - (aligned + 4))); out.b(0x9d);
 }
+// A block's SSE runs on the host's own MXCSR, which the guest never sets, while the interpreter runs a conversion under the guest's. A conversion whose result
+// depends on the rounding mode, flush-to-zero or denormals-are-zero (RC, FTZ and DAZ in the state's MXCSR: 0xE040) is handed to the interpreter when any of
+// them is set, so it runs under that MXCSR, and the block carries on natively otherwise. R13 is scratch and every flag is kept; R11 is only
+// overwritten on the way out.
+inline void runtime_emit_mxcsr_controls_guard(Emitter& out, uint32_t guest_eip, uint8_t state_slot, std::vector<size_t>& fallback_jumps) {
+    runtime_mov_reg_mem64(out, 13, 4, state_slot);                                                  // r13 = State*
+    out.b(0x9C);                                                                                    // pushfq
+    out.rex(0, 0, 13); out.b(0xF7); out.modrm(2, 0, 13); out.d(uint32_t(offsetof(RuntimeState, mxcsr))); out.d(0xE040u);  // test dword [r13 + mxcsr], RC | FTZ | DAZ
+    const size_t default_controls = runtime_jcc(out, 0x84);                                         // jz
+    out.b(0x9D); runtime_mov_imm(out, 11, guest_eip);
+    runtime_store_reg_mem32(out, 13, uint32_t(offsetof(RuntimeState, fallback_eip)), 11);
+    fallback_jumps.push_back(runtime_jmp(out));
+    out.patch32(default_controls, int32_t(out.bytes.size() - (default_controls + 4)));
+    out.b(0x9D);                                                                                    // popfq
+}
 // DIV r/m32 raises #DE for a zero divisor or a quotient above 0xFFFFFFFF. EDX >= divisor (unsigned) is exactly
 // that set, so it is checked before the native div and sent to the interpreter, which raises the same fault.
 // DIV leaves the guest flags alone, so they are saved around the check and restored on both paths.
@@ -936,7 +953,8 @@ inline size_t runtime_nop_chain(const std::vector<uint8_t>& b, size_t start) {
 // UNPCKHPD and PXOR (66 0F 15 and EF), SQRTSS/SQRTSD (F3/F2 0F 51), CVTSI2SS (F3 0F 2A) and CVTTSD2SI (F2 0F 2C). Any other prefix
 // on these opcodes means something else to the hardware and stays with the interpreter.
 // Also covered: UCOMISS and UCOMISD (0F 2E, 66 0F 2E), CVTSI2SD (F2 0F 2A), UNPCKLPD (66 0F 14), MOVHPD xmm, m64 (66 0F 16), XORPD (66 0F 57),
-// PUNPCKLBW and PUNPCKLWD (66 0F 60 and 61), PCMPEQB and PCMPEQW (66 0F 74 and 75) and PMOVMSKB r32, xmm (66 0F D7).
+// PUNPCKLBW and PUNPCKLWD (66 0F 60 and 61), PCMPEQB and PCMPEQW (66 0F 74 and 75) and PMOVMSKB r32, xmm (66 0F D7), and PCMPGTD (66 0F 66),
+// PUNPCKHBW (66 0F 68), PUNPCKLQDQ (66 0F 6C), CVTPS2DQ (66 0F 5B) and PADDB (66 0F FC).
 inline bool runtime_sse12(uint8_t prefix, uint8_t op2) {
     switch (op2) {
     case 0x13: case 0x2E: case 0x2F: return prefix == 0 || prefix == 0x66;
@@ -945,6 +963,7 @@ inline bool runtime_sse12(uint8_t prefix, uint8_t op2) {
     case 0x52: case 0xE6: return prefix == 0xF3;
     case 0x2A: return prefix == 0xF2 || prefix == 0xF3;
     case 0x14: case 0x15: case 0x16: case 0x57: case 0x60: case 0x61: case 0x74: case 0x75: case 0xD7: case 0xEF: return prefix == 0x66;
+    case 0x5B: case 0x66: case 0x68: case 0x6C: case 0xFC: return prefix == 0x66;
     case 0x2C: return prefix == 0xF2;
     default: return false;
     }
@@ -976,6 +995,9 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
     if (p < b.size() && b[p] == 0x64) { fs = true; ++p; }
     else if (p < b.size() && b[p] == 0xf0) { lock = true; ++p; }
     else if (p < b.size() && (b[p] == 0x66 || b[p] == 0xf2 || b[p] == 0xf3)) prefix = runtime_u8(b, p);
+    // 66 F3 A5 and 66 F3 AB are REP MOVSW and REP STOSW: the 66 sets the width and the F3 is the repeat. Any other stack of prefixes stays with the interpreter.
+    const bool word_rep = prefix == 0x66 && p + 1 < b.size() && b[p] == 0xf3 && (b[p + 1] == 0xA5 || b[p + 1] == 0xAB);
+    if (word_rep) prefix = runtime_u8(b, p);
     uint8_t op = runtime_u8(b, p);
     if (lock) {
         // LOCK on the memory forms of CMPXCHG (0F B1), XADD (0F C1) and INC/DEC m32 (FF /0, /1). The operand is read and, unless a
@@ -1003,7 +1025,13 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
     if (!fs && (!prefix || prefix == 0x66 || prefix == 0xf3) && (op == 0xA4 || op == 0xA5 || op == 0xAA || op == 0xAB)) {  // an FS: override is not translated
         // MOVS and STOS of a byte, a word (66) or a dword, once or with F3 (REP). The source is read and the destination written through ESI and
         // EDI, which are only known at run time: never a fixed absolute, so PROT_R and PROT_W are checked per element when the block runs.
-        memory_operand = true; memory_write = true; memory_size = (op & 1) ? (prefix == 0x66 ? uint8_t(2) : uint8_t(4)) : uint8_t(1);
+        memory_operand = true; memory_write = true; memory_size = (op & 1) ? (prefix == 0x66 || word_rep ? uint8_t(2) : uint8_t(4)) : uint8_t(1);
+        return p - start;
+    }
+    if (!fs && (prefix == 0xf2 || prefix == 0xf3) && (op == 0xA6 || op == 0xAE)) {
+        // REPE and REPNE CMPSB and SCASB: [ESI] and [EDI], or AL and [EDI], are read through registers only known at run time, so PROT_R is checked per element
+        // when the block runs. Nothing is written. The single forms and the dword forms stay with the interpreter.
+        memory_operand = true; memory_size = 1;
         return p - start;
     }
     if (!fs && !prefix && (op == 0xAC || op == 0xAD)) {  // LODSB and LODSD, once: [ESI] is only known at run time, so PROT_R is checked when the block runs
@@ -1270,6 +1298,16 @@ inline size_t runtime_instruction(const std::vector<uint8_t>& b, size_t start,
             return p - start;
         }
         if (op2 >= 0xC8 && op2 <= 0xCF) return p - start;  // BSWAP r32
+        if (op2 == 0xAE) {  // LDMXCSR m32 (/2) and STMXCSR m32 (/3)
+            uint8_t m = runtime_u8(b, p); const unsigned group = (m >> 3) & 7;
+            // x86_cpu.h reads or writes a register operand as a general register, which is not what the hardware does, so the register forms and the
+            // other groups (the fences, FXSAVE and FXRSTOR) stay with the interpreter.
+            if ((m >> 6) == 3 || (group != 2 && group != 3)) throw std::runtime_error("unsupported DBT 0F AE form");
+            RuntimeAddress a = runtime_address(b, p, m); memory_operand = true;
+            if (runtime_fixed_absolute(a)) { memory_ea = a.displacement; absolute_memory = true; }
+            memory_write = group == 3; memory_size = 4;
+            return p - start;
+        }
         throw std::runtime_error("unsupported DBT 0F opcode");
     }
     if (op >= 0x70 && op <= 0x7F) { runtime_u8(b, p); return p - start; }
@@ -1412,6 +1450,9 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
         const bool fs = guest[p] == 0x64, lock = guest[p] == 0xf0;
         if (fs || lock) ++p;
         else if (guest[p] == 0x66 || guest[p] == 0xf2 || guest[p] == 0xf3) prefix = runtime_u8(guest, p);
+        // REP MOVSW and REP STOSW (66 F3 A5 and 66 F3 AB), as runtime_instruction reads them: the repeat is the prefix and the 66 only sets the width.
+        const bool word_rep = prefix == 0x66 && p + 1 < guest.size() && guest[p] == 0xf3 && (guest[p + 1] == 0xA5 || guest[p + 1] == 0xAB);
+        if (word_rep) prefix = runtime_u8(guest, p);
         uint8_t op = runtime_u8(guest, p);
         // REPZ RET and REPNE RET are RET, and an F2 or F3 in front of a conditional branch is a hint the interpreter ignores.
         if ((prefix == 0xf3 || prefix == 0xf2) && (op == 0xC3 || (op >= 0x70 && op <= 0x7F) || (op == 0x0F && p < guest.size() && (guest[p] & 0xF0) == 0x80))) prefix = 0;
@@ -1537,7 +1578,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             // ESI, EDI and ECX change only after the element is stored, so whatever hands the rest to the interpreter (a failed check, an
             // element across a page end, a store into a PROT_X page, which the interpreter retires code for) leaves them as the interpreter's own
             // element loop has them, and its fault is the one the hardware raises. EFLAGS is untouched; DF is read for each element.
-            const uint8_t size = (op & 1) ? (prefix == 0x66 ? uint8_t(2) : uint8_t(4)) : uint8_t(1);
+            const uint8_t size = (op & 1) ? (prefix == 0x66 || word_rep ? uint8_t(2) : uint8_t(4)) : uint8_t(1);
             const bool movs = op <= 0xA5, counted = prefix == 0xf3;
             const uint8_t esi = runtime_reg(6), edi = runtime_reg(7);
             auto to_interpreter = [&] {
@@ -1573,6 +1614,34 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 const size_t back = runtime_jmp(out); out.patch32(back, int32_t(int64_t(loop) - int64_t(back + 4)));
                 out.patch32(nothing_left, int32_t(out.bytes.size() - (nothing_left + 4)));
             }
+        } else if ((prefix == 0xf2 || prefix == 0xf3) && (op == 0xA6 || op == 0xAE)) {
+            // REPE (F3) and REPNE (F2) CMPSB and SCASB for a count of up to runtime_string_limit: a longer one goes to the interpreter, as for MOVS and STOS.
+            // CMPSB compares [ESI] with [EDI] and SCASB AL with [EDI], with the host's CMP, whose CF, PF, AF, ZF, SF and OF are the interpreter's alu(7) flags.
+            // PROT_R is checked on every operand before anything moves, so a failed check, or an element across a page end, hands the rest to the interpreter
+            // with ESI, EDI, ECX and the flags as of the last whole element, and its fault is the one the hardware raises. An ECX of zero is left alone, flags
+            // included. The loop ends when ECX reaches zero or ZF says so (clear for REPE, set for REPNE); the direction is read for each element.
+            const bool scas = op == 0xAE, repne = prefix == 0xf2;
+            const uint8_t esi = runtime_reg(6), edi = runtime_reg(7);
+            out.b(0x9C); runtime_cmp_imm32(out, 1, runtime_string_limit); const size_t short_count = runtime_jcc(out, 0x86);  // pushfq; cmp ecx, limit; jbe
+            out.b(0x9D); runtime_mov_imm(out, 11, guest_pc + uint32_t(begin)); runtime_mov_reg_mem64(out, 13, 4, state_slot);
+            runtime_store_reg_mem32(out, 13, offsetof(RuntimeState, fallback_eip), 11); fallback_jumps.push_back(runtime_jmp(out));
+            out.patch32(short_count, int32_t(out.bytes.size() - (short_count + 4))); out.b(0x9D);
+            out.b(0x67); out.b(0xE3); out.b(2); out.b(0xEB); out.b(5); const size_t nothing_left = runtime_jmp(out);  // jecxz over a jmp, then jmp to the end
+            const size_t loop = out.bytes.size();
+            if (!scas) { runtime_emit_register_address(out, esi); check_memory(true, false, 1); }
+            runtime_emit_register_address(out, edi); check_memory(true, false, 1); mark_memory(false, 1);
+            if (!scas) { out.rex(13, esi, 12); out.b(0x0F); out.b(0xB6); out.modrm(0, 13, 4); out.b(uint8_t(((esi & 7) << 3) | (12 & 7))); }  // movzx r13d, byte [r12 + esi]
+            const uint8_t left = scas ? uint8_t(0) : uint8_t(13);
+            out.rex(left, edi, 12); out.b(0x3A); out.modrm(0, left, 4); out.b(uint8_t(((edi & 7) << 3) | (12 & 7)));  // cmp r13b or al, byte [r12 + edi]
+            runtime_emit_direction(out);
+            if (!scas) runtime_emit_advance(out, esi, 1);
+            runtime_emit_advance(out, edi, 1);
+            out.b(0x8D); out.modrm(1, 1, 1); out.b(0xFF);  // lea ecx, [rcx - 1]
+            out.b(0x67); out.b(0xE3); out.b(2); out.b(0xEB); out.b(5); const size_t drained = runtime_jmp(out);  // ECX is zero: done
+            const size_t back = runtime_jcc(out, repne ? 0x85 : 0x84);  // jnz for REPNE, jz for REPE: the next element
+            out.patch32(back, int32_t(int64_t(loop) - int64_t(back + 4)));
+            out.patch32(nothing_left, int32_t(out.bytes.size() - (nothing_left + 4)));
+            out.patch32(drained, int32_t(out.bytes.size() - (drained + 4)));
         } else if (!prefix && (op == 0xAC || op == 0xAD)) {
             // LODSB and LODSD, once: AL or EAX = [ESI], then ESI moves by one or four, down when DF is set, wrapping at 2^32. PROT_R is checked on
             // [ESI] before AL, EAX or ESI change, so a failed check, or an element across a page end (the top of the address space included),
@@ -1740,6 +1809,8 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 }
                 if ((op2 == 0x70 || op2 == 0x72 || op2 == 0x73) && memory)
                     throw std::runtime_error("unsupported DBT SSE memory form");
+                // CVTPS2DQ rounds by the guest's MXCSR in the interpreter; a block's own conversion would use the host's.
+                if (prefix == 0x66 && op2 == 0x5B) runtime_emit_mxcsr_controls_guard(out, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
                 if (op2 == 0x52) {
                     // RSQRTSS: the interpreter computes 1.0f / sqrtf(x) (x86_cpu.h sse_arith), not the host's 12-bit approximation, and leaves
                     // lanes 1-3. So: the root into the low lane (sqrtss keeps lanes 1-3), parked in the frame's free dword at [rsp + 36], 1.0f
@@ -1907,6 +1978,8 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                     if (op2 != 0x10 && op2 != 0x11 && op2 != 0x5A) check_align16(a);
                     check_memory(!runtime_fixed_absolute(a), memory_write, size); mark_memory(memory_write, size);
                 }
+                // CVTDQ2PS rounds by the guest's MXCSR in the interpreter; a block's own conversion would use the host's.
+                if (op2 == 0x5B) runtime_emit_mxcsr_controls_guard(out, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
                 runtime_sse(out, 0, op2, uint8_t((m >> 3) & 7), uint8_t(m & 7), memory);
                 if (op2 == 0xc6) out.b(runtime_u8(guest, p));
                 if (memory && memory_write) {
@@ -1946,6 +2019,26 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                     }
                     runtime_emit_shld32(out, op2 >= 0xAC, memory ? uint8_t(11) : runtime_reg(m & 7), memory, runtime_reg((m >> 3) & 7), count);
                     if (memory) { runtime_emit_page_protection(out, prot); exit_dynamic_store(true, true); }  // the shift reused R13, the page the store tail needs
+                }
+            } else if (op2 == 0xAE) {
+                // LDMXCSR m32 (/2) and STMXCSR m32 (/3) (runtime_instruction has sent the register forms and the other groups to the interpreter). The dword moves
+                // between the operand and RuntimeState::mxcsr as it is, reserved bits included, as x86_cpu.h keeps it in Cpu::mxcsr, and the host's own MXCSR is never
+                // loaded, so no value can fault the host or leak out of the block; run_raw hands the state's copy back to Cpu::mxcsr. The operand is read (LDMXCSR)
+                // or written (STMXCSR) only after PROT_R or PROT_W is checked, and a store into code leaves the block.
+                const bool store = ((m >> 3) & 7) == 3;
+                const RuntimeAddress a = runtime_address(guest, p, m);
+                runtime_emit_ea(out, a); check_memory(!runtime_fixed_absolute(a), store, 4); mark_memory(store, 4);
+                if (store) {
+                    runtime_mov_reg_mem64(out, 13, 4, state_slot);                                             // r13 = State*
+                    out.rex(13, 0, 13); out.b(0x8B); out.modrm(2, 13, 13); out.d(uint32_t(offsetof(RuntimeState, mxcsr)));  // r13d = state->mxcsr
+                    out.rex(13, 0, 11); out.b(0x89); out.modrm(0, 13, 3);                                      // [operand] = r13d
+                    if (runtime_fixed_absolute(a)) touch_static(a, 4);
+                    else runtime_emit_page_protection(out, prot);                                             // r13 held the page the store tail needs
+                    exit_dynamic_store(!runtime_fixed_absolute(a), true);
+                } else {
+                    out.rex(13, 0, 11); out.b(0x8B); out.modrm(0, 13, 3);                                      // r13d = [operand]
+                    runtime_mov_reg_mem64(out, 11, 4, state_slot);                                             // r11 = State*, once the operand has been read
+                    runtime_store_reg_mem32(out, 11, uint32_t(offsetof(RuntimeState, mxcsr)), 13);             // state->mxcsr = r13d
                 }
             } else if (op2 == 0xBA) {
                 // BT/BTS/BTR/BTC r/m32, imm8: only CF changes, and the host defines it, so it is merged into the old flags. The host
