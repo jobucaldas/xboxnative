@@ -88,6 +88,41 @@ int main(int argc, char** argv) {
         CHECK(release(nullptr) == 0 && release(reinterpret_cast<PVOID>(0x1000)) == 0);
         CHECK(!sysx_native::resolve("kernel32.dll", "NtCreateFile") && !sysx_native::resolve("ntdll.dll", "NtDeleteFile"));
     }
+    {   // NtQueryDirectoryFile: the real export lists a temporary directory holding a marker file.
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        CHECK(sysx_native::resolve("ntdll.dll", "NtQueryDirectoryFile") == reinterpret_cast<uintptr_t>(GetProcAddress(ntdll, "NtQueryDirectoryFile")));
+        CHECK(!sysx_native::resolve("ntdll.dll", "ntquerydirectoryfile") && !sysx_native::resolve("kernel32.dll", "NtQueryDirectoryFile"));
+        auto query_directory = api<LONG (NTAPI*)(HANDLE, HANDLE, PVOID, PVOID, sysx_native::IoStatus*, PVOID, ULONG, ULONG, BOOLEAN, PVOID, BOOLEAN)>("ntdll.dll", "NtQueryDirectoryFile");
+        CHECK(query_directory);
+        wchar_t temp[MAX_PATH];
+        CHECK(GetTempPathW(MAX_PATH, temp) && wcslen(temp) < MAX_PATH - 64);
+        const std::wstring dir = std::wstring(temp) + L"sysx-dir-" + std::to_wstring(GetCurrentProcessId());
+        const std::wstring marker = dir + L"\\probe.txt";
+        CHECK(CreateDirectoryW(dir.c_str(), nullptr));
+        HANDLE probe = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        CHECK(probe != INVALID_HANDLE_VALUE);
+        CloseHandle(probe);
+        HANDLE directory = CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        CHECK(directory != INVALID_HANDLE_VALUE);
+        struct NamesEntry { ULONG next, index, name_length; WCHAR name[1]; };   // FILE_NAMES_INFORMATION
+        alignas(8) unsigned char entries[1024];
+        bool seen = false;
+        for (BOOLEAN restart = TRUE;; restart = FALSE) {
+            sysx_native::IoStatus io{};
+            const LONG status = query_directory(directory, nullptr, nullptr, nullptr, &io, entries, sizeof entries, 12 /* FileNamesInformation */, FALSE, nullptr, restart);
+            if (status == static_cast<LONG>(0x80000006)) break;   // STATUS_NO_MORE_FILES
+            CHECK(status == 0);
+            const auto* entry = reinterpret_cast<const NamesEntry*>(entries);
+            for (;;) {
+                seen = seen || std::wstring(entry->name, entry->name_length / sizeof(WCHAR)) == L"probe.txt";
+                if (!entry->next) break;
+                entry = reinterpret_cast<const NamesEntry*>(reinterpret_cast<const unsigned char*>(entry) + entry->next);
+            }
+        }
+        CHECK(seen);
+        CloseHandle(directory);
+        CHECK(DeleteFileW(marker.c_str()) && RemoveDirectoryW(dir.c_str()));
+    }
 #ifdef SYSX_NATIVE_TEST
     sysx_native::proc_resolver = hide_one_export;
     CHECK(!sysx_native::resolve("dbghelp.dll", "SymLoadModuleEx"));
