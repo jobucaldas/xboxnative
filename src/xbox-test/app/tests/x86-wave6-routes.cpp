@@ -38,6 +38,7 @@ static const Expected expected[] = {
     {"kernel32.dll", "SwitchToFiber", 1}, {"kernel32.dll", "UnregisterWait", 1}, {"kernel32.dll", "VirtualLock", 2},
     {"kernel32.dll", "WinExec", 2},
     {"gdi32.dll", "AddFontResourceExW", 3}, {"gdi32.dll", "CombineRgn", 4}, {"gdi32.dll", "CreatePalette", 1},
+    {"gdi32.dll", "CreateHalftonePalette", 1},
     {"gdi32.dll", "EnumFontFamiliesExW", 5}, {"gdi32.dll", "EnumFontsW", 4}, {"gdi32.dll", "ExtCreateRegion", 3},
     {"gdi32.dll", "GetFontData", 5}, {"gdi32.dll", "GetSystemPaletteEntries", 4}, {"gdi32.dll", "GetSystemPaletteUse", 1},
     {"gdi32.dll", "GetTextExtentExPointA", 7}, {"gdi32.dll", "LineTo", 3}, {"gdi32.dll", "RealizePalette", 1},
@@ -60,7 +61,7 @@ static const Expected expected[] = {
     {"iphlpapi.dll", "FreeMibTable", 1}, {"iphlpapi.dll", "GetUnicastIpAddressTable", 2},
     {"shlwapi.dll", "PathIsDirectoryW", 1}, {"faultrep.dll", "ReportFault", 2}, {"d3d8.dll", "Direct3DCreate8", 1},
 };
-static_assert(sizeof expected / sizeof expected[0] == 121, "121 route names: the 114 listed exports plus the 7 bindings behind the ordinal entries");
+static_assert(sizeof expected / sizeof expected[0] == 122, "122 route names: the 115 listed exports plus the 7 bindings behind the ordinal entries");
 
 // Guest addresses: the stack sits at kStack and grows down, and every buffer comes from the guest heap.
 constexpr uint32_t kStack = 0x2f000;
@@ -355,6 +356,15 @@ static void check_behavior() {
     CHECK(invoke(r, kGdi, "GetSystemPaletteUse", {0x7000u}).ret == 2u);
     CHECK(invoke(r, kGdi, "SetSystemPaletteUse", {0x7000u, 9u}).err == kErrInvalidParameter);
     CHECK(invoke(r, kGdi, "GetSystemPaletteUse", {0x7001u}).err == kErrInvalidHandle);
+    // A halftone palette needs no DC, and it works with the palette routes like a CreatePalette one.
+    const uint32_t halftone = invoke(r, kGdi, "CreateHalftonePalette", {0u}).ret;
+    CHECK(halftone != 0u && halftone != palette);
+    r.guest.gdi_dcs[0x7002u];
+    CHECK(invoke(r, kGdi, "SelectPalette", {0x7002u, halftone, 0u}).ret == 0u);
+    CHECK(invoke(r, kGdi, "RealizePalette", {0x7002u}).ret == 0u);
+    CHECK(invoke(r, kGdi, "SetPaletteEntries", {halftone, 255u, 1u, entry}).ret == 1u);
+    CHECK(invoke(r, kGdi, "SetPaletteEntries", {halftone, 256u, 1u, entry}).err == kErrInvalidParameter);
+    CHECK(invoke(r, kGdi, "UnrealizeObject", {halftone}).ret == 1u);
     CHECK(invoke(r, kGdi, "CombineRgn", {0u, 0u, 0u, 0u}).err == kErrNotImplemented);
     CHECK(invoke(r, kGdi, "GetFontData", {0u, 0u, 0u, 0u, 0u}).ret == kMinusOne);
     CHECK(invoke(r, kGdi, "LineTo", {0x7001u, 1u, 1u}).err == kErrInvalidHandle);
@@ -473,13 +483,13 @@ static void check_registration() {
     CHECK(full.reg.map.size() == after_names && full.reg.ordinals.size() == after_ordinals);
 }
 
-// A route bound before the call is kept, and only the other 120 names are added.
+// A route bound before the call is kept, and only the other 121 names are added.
 static void check_skip_bound() {
     Rig pre;
     pre.reg.add(kUser, "CharLowerA", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0x5au; });
     const size_t before = pre.reg.map.size();
     register_wave6_routes(pre.guest);
-    CHECK(pre.reg.map.size() == before + 120);
+    CHECK(pre.reg.map.size() == before + 121);
     auto it = pre.reg.map.find({std::string(kUser), std::string("charlowera")});
     CHECK(it != pre.reg.map.end() && it->second.fn(pre.cpu) == 0x5au);
 }

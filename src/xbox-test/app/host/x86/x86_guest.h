@@ -2450,6 +2450,7 @@ inline void register_msvcrt_ext2_routes(Guest& g);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_read(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu& c, int32_t fd);  // x86_msvcrt_ext2.h
+inline std::optional<int64_t> msvcrt_ext2_filelength(Guest& g, int32_t fd);  // x86_msvcrt_ext2.h
 inline void register_iocp_desktop_routes(Guest& g);  // x86_iocp_desktop.h
 inline void register_wave6_routes(Guest& g);  // x86_wave6_routes.h
 inline void register_wave6_media_routes(Guest& g);  // x86_wave6_media_routes.h
@@ -5198,6 +5199,20 @@ inline void Guest::register_all() {
         auto it=file_handles.find(h); if(it==file_handles.end()){set_last_error(6);return false;}
         call.handle=it->second; return true;
     };
+    // A synchronous OVERLAPPED request is readable and writable over its 20 bytes.
+    auto overlapped_ok = [this](uint32_t ov) { return mem.range_accessible(ov,20,PROT_R) && mem.range_accessible(ov,20,PROT_W); };
+    // Completes a synchronous OVERLAPPED request: Internal takes the status, InternalHigh the byte count, and the hEvent
+    // is signaled when it names an event. Bit 0 of hEvent is a flag, so the flag-cleared value is the fallback: the
+    // handles this host mints can be odd, so the exact value is tried first.
+    auto finish_overlapped = [this](uint32_t ov, uint32_t status, uint32_t count) {
+        mem.w32(ov,status); mem.w32(ov+4,count);
+        const uint32_t raw=mem.r32(ov+16);
+        auto h=sync_handles.find(raw);
+        if(h==sync_handles.end()) h=sync_handles.find(raw&~1u);
+        if(h==sync_handles.end()||sync_objects[h->second].kind!=SyncKind::Event) return;
+        auto& o=sync_objects[h->second]; o.signaled=true;
+        if(o.native_event) native_event_set(o.native_event);
+    };
     // Simple file operations preserve the native kernel32 result and last error.
     reg.add("kernel32.dll", "CreateDirectoryA", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0;}Host::FileCall q{Host::FileCall::Kind::AttributesA};q.operation=Host::FileCall::Operation::CreateDirectoryA;q.path_a=str(c.arg(0));
@@ -5390,10 +5405,30 @@ inline void Guest::register_all() {
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileW",q.path_w))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
         if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x52000006u)!=0); });
-    reg.add("kernel32.dll", "ReadFile", Conv::Stdcall, 5, [this,native_file](Cpu& c) -> uint32_t {
+    reg.add("kernel32.dll", "ReadFile", Conv::Stdcall, 5, [this,native_file,overlapped_ok,finish_overlapped](Cpu& c) -> uint32_t {
         // Windows has no ReadFile size cap: a whole-file read of a module over
         // 16 MiB must succeed. The host read goes in 16 MiB chunks until EOF.
-        uint32_t n=c.arg(2),out=c.arg(3),done=0; if(!out||c.arg(4)||uint64_t(c.arg(1))+n>(1ull<<32)){set_last_error(87);return 0;}
+        uint32_t n=c.arg(2),out=c.arg(3),done=0; const uint32_t ov=c.arg(4);
+        if((!out&&!ov)||uint64_t(c.arg(1))+n>(1ull<<32)||(n&&!mem.range_accessible(c.arg(1),n,PROT_W))||(out&&!mem.range_accessible(out,4,PROT_W))||(ov&&!overlapped_ok(ov))){set_last_error(87);return 0;}
+        if(ov){
+            // Synchronous OVERLAPPED: the read starts at the 64-bit Offset and the file position is restored afterwards.
+            const auto it=file_handles.find(c.arg(0));if(it==file_handles.end()){set_last_error(6);return 0;}
+            const uint64_t pos=uint64_t(mem.r32(ov+8))|(uint64_t(mem.r32(ov+12))<<32);
+            std::vector<uint8_t> chunk(std::min(n,1u<<24));
+            while(done<n){
+                const uint32_t want=std::min(n-done,1u<<24);
+                uint32_t got=0,error=0;
+                if(!file_read_at(it->second,pos+done,want,chunk.data(),got,error)){set_last_error(error?error:120);return 0;}
+                if(got)mem.write_bytes(c.arg(1)+done,chunk.data(),got);
+                done+=got;if(got<want)break;
+            }
+            if(done==0&&n>0){  // end of file: STATUS_END_OF_FILE and ERROR_HANDLE_EOF
+                if(out)mem.w32(out,0u);
+                finish_overlapped(ov,0xC0000011u,0u);set_last_error(38);return 0;
+            }
+            if(out)mem.w32(out,done);
+            finish_overlapped(ov,0u,done);set_last_error(0);return 1;
+        }
         do {
         const uint32_t want=std::min(n-done,1u<<24);
         Host::FileCall q{Host::FileCall::Kind::Read};if(!native_file(c.arg(0),q))return 0;q.args[0]=want;
@@ -5724,12 +5759,33 @@ inline void Guest::register_all() {
         if(!c.arg(1)||!c.arg(2)){set_last_error(87);return 0;}Host::FileCall q{Host::FileCall::Kind::TimeLocal};q.operation=Host::FileCall::Operation::SystemToTzLocal;q.data=mem.read_bytes(c.arg(1),16);q.args[0]=c.arg(0)!=0;
         if(c.arg(0)){auto tz=mem.read_bytes(c.arg(0),172);q.data.insert(q.data.end(),tz.begin(),tz.end());}
         if(!call_file(q)){set_last_error(q.error?q.error:87);return 0;}mem.write_bytes(c.arg(2),q.data.data(),16);return 1; });
-    reg.add("kernel32.dll", "WriteFile", Conv::Stdcall, 5, [this,native_file](Cpu& c) -> uint32_t {
-        uint32_t handle = c.arg(0), buf = c.arg(1), n = c.arg(2), written = c.arg(3);
+    reg.add("kernel32.dll", "WriteFile", Conv::Stdcall, 5, [this,native_file,overlapped_ok,finish_overlapped](Cpu& c) -> uint32_t {
+        uint32_t handle = c.arg(0), buf = c.arg(1), n = c.arg(2), written = c.arg(3), ov = c.arg(4);
         if (handle != Host::H_STDOUT && handle != Host::H_STDERR) {
             // Disk handle: written through the host in 16 MiB chunks, like ReadFile. A 0-byte write still
             // reaches the host so it enforces handle writability.
-            if (c.arg(4) || uint64_t(buf) + n > (1ull << 32) || (n && !mem.range_accessible(buf, n, PROT_R)) || (written && !mem.range_accessible(written, 4, PROT_W))) { set_last_error(87); return 0; }
+            if (uint64_t(buf) + n > (1ull << 32) || (n && !mem.range_accessible(buf, n, PROT_R)) || (written && !mem.range_accessible(written, 4, PROT_W)) || (ov && !overlapped_ok(ov))) { set_last_error(87); return 0; }
+            if (ov) {
+                // Synchronous OVERLAPPED: the write starts at the 64-bit Offset. A 0-byte write is refused on a read-only handle.
+                const auto it = file_handles.find(handle);
+                if (it == file_handles.end()) { set_last_error(6); return 0; }
+                if (!writable_file_handles.count(handle)) { set_last_error(5); return 0; }  // ERROR_ACCESS_DENIED
+                const uint64_t pos = uint64_t(mem.r32(ov + 8)) | (uint64_t(mem.r32(ov + 12)) << 32);
+                uint32_t done = 0;
+                while (done < n) {
+                    const uint32_t want = std::min(n - done, 1u << 24);
+                    const auto bytes = mem.read_bytes(buf + done, want);
+                    uint32_t error = 0;
+                    if (!file_write_at(it->second, pos + done, bytes.data(), want, error)) {
+                        if (written) mem.w32(written, done);
+                        set_last_error(error ? error : 120); return 0;
+                    }
+                    done += want;
+                }
+                if (written) mem.w32(written, done);
+                finish_overlapped(ov, 0u, done);
+                set_last_error(0); return 1;
+            }
             uint32_t done = 0;
             do {
                 const uint32_t want = std::min(n - done, 1u << 24);
@@ -5989,6 +6045,12 @@ inline void Guest::register_all() {
             uint32_t p=c.arg(0);if(!p)return 0;
             if(wide){auto s=wstr(p);size_t i=s.find_last_of(u"\\\\/:");return p+uint32_t((i==std::u16string::npos?0:i+1)*2);}
             auto s=str(p);size_t i=s.find_last_of("\\\\/:");return p+uint32_t(i==std::string::npos?0:i+1);
+        });
+        // Wine 10.0 contract: the component after the first backslash, passing one more backslash after it. NULL for NULL or empty input.
+        reg.add("shlwapi.dll","PathFindNextComponent"+suffix,Conv::Stdcall,1,[this,wide](Cpu& c)->uint32_t {
+            uint32_t p=c.arg(0);if(!p)return 0;
+            if(wide){auto s=wstr(p);if(s.empty())return 0;size_t i=s.find(u'\\');if(i==std::u16string::npos)return p+uint32_t(s.size()*2);size_t next=i+1;if(s[i+1]==u'\\')++next;return p+uint32_t(next*2);}
+            auto s=str(p);if(s.empty())return 0;size_t i=s.find('\\');if(i==std::string::npos)return p+uint32_t(s.size());size_t next=i+1;if(s[i+1]=='\\')++next;return p+uint32_t(next);
         });
         reg.add("shlwapi.dll","PathFindExtension"+suffix,Conv::Stdcall,1,[this,wide](Cpu& c)->uint32_t {
             uint32_t p=c.arg(0);if(!p)return 0;
@@ -6281,7 +6343,20 @@ inline void Guest::register_all() {
     reg.add("msvcrt.dll", "_fstati64", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });
     reg.add("msvcrt.dll", "_fstat64", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });
     reg.add("msvcrt.dll", "_fstat", Conv::Cdecl, 2, [this](Cpu&) -> uint32_t { set_last_error(9); return 0xFFFFFFFFu; });
-    reg.add("msvcrt.dll", "_filelengthi64", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t { set_last_error(9); c.reg[EDX] = 0xFFFFFFFFu; return 0xFFFFFFFFu; });  // -1LL in EDX:EAX
+    // Length of a descriptor the CRT layer owns (_open and _sopen). Any other descriptor is EBADF; a length above INT_MAX
+    // is EINVAL for _filelength, which returns a 32-bit long, and _filelengthi64 carries it in EDX:EAX.
+    reg.add("msvcrt.dll", "_filelength", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t {
+        const auto size = msvcrt_ext2_filelength(*this, int32_t(c.arg(0)));
+        if (!size && errno_ptr) mem.w32(errno_ptr, 9);  // EBADF
+        if (!size || *size < 0) return 0xFFFFFFFFu;
+        if (*size > 0x7fffffffll) { if (errno_ptr) mem.w32(errno_ptr, 22); return 0xFFFFFFFFu; }  // EINVAL
+        return uint32_t(*size); });
+    reg.add("msvcrt.dll", "_filelengthi64", Conv::Cdecl, 1, [this](Cpu& c) -> uint32_t {
+        const auto size = msvcrt_ext2_filelength(*this, int32_t(c.arg(0)));
+        if (!size && errno_ptr) mem.w32(errno_ptr, 9);  // EBADF
+        if (!size || *size < 0) { c.reg[EDX] = 0xFFFFFFFFu; return 0xFFFFFFFFu; }  // -1LL in EDX:EAX
+        c.reg[EDX] = uint32_t(uint64_t(*size) >> 32);
+        return uint32_t(*size); });
     // wide ctype / collation: the "C" locale answers ASCII-only tables.
     reg.add("msvcrt.dll", "iswctype", Conv::Cdecl, 2, [this](Cpu& c) -> uint32_t {
         uint16_t w = uint16_t(c.arg(0)); uint32_t t = c.arg(1);

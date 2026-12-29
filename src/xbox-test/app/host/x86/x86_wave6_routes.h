@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Sweep #6 PE32 routes (issue #526): 121 route names and 7 ordinal entries that Guest::register_all() and the earlier
-// route sets do not bind. The names span 15 DLLs. They are the 114 listed exports plus the 7 bindings that the ordinal
+// PE32 routes: 122 route names and 7 ordinal entries that Guest::register_all() and the earlier
+// route sets do not bind. The names span 15 DLLs. They are the 115 listed exports plus the 7 bindings that the ordinal
 // entries ws2_32.dll #55, #56, #103, #108 and #113, and wsock32.dll #103 and #108, resolve to.
 // register_wave6_routes() skips every name and ordinal that is already bound, so a second call changes nothing.
 //
@@ -640,6 +640,26 @@ inline uint32_t create_palette(Guest& g, Cpu& c, State& st) {
     return handle;
 }
 
+// A 256-entry halftone palette: the 6 x 6 x 6 colour cube, then a grey ramp. The DC is not checked, because the palette
+// does not depend on the device.
+inline uint32_t create_halftone_palette(Guest& g, State& st) {
+    if (st.palettes.size() >= kMaxPalettes) return fail(g, kErrNotEnoughMemory);
+    static constexpr uint32_t kLevels[6] = {0u, 51u, 102u, 153u, 204u, 255u};
+    std::vector<uint32_t> entries;
+    entries.reserve(256);
+    for (uint32_t r = 0; r < 6u; ++r)
+        for (uint32_t gr = 0; gr < 6u; ++gr)
+            for (uint32_t b = 0; b < 6u; ++b) entries.push_back(kLevels[r] | (kLevels[gr] << 8) | (kLevels[b] << 16));
+    for (uint32_t k = 0; k < 40u; ++k) {
+        const uint32_t level = k * 255u / 39u;
+        entries.push_back(level | (level << 8) | (level << 16));
+    }
+    const uint32_t handle = mint_handle(g, st);
+    if (!handle) return fail(g, kErrNotEnoughMemory);
+    st.palettes[handle] = std::move(entries);
+    return handle;
+}
+
 inline uint32_t enum_fonts_w(Guest& g) { return not_implemented(g); }
 
 inline uint32_t ext_create_region(Guest& g) { return not_implemented(g); }
@@ -965,10 +985,11 @@ inline void register_wave6_routes(Guest& g) {
     wave6::bind_route(g, "kernel32.dll", "VirtualLock", 2, [&g](Cpu& c) -> uint32_t { return wave6::virtual_lock(g, c); });
     wave6::bind_route(g, "kernel32.dll", "WinExec", 2, [&g](Cpu&) -> uint32_t { return wave6::win_exec(g); });
 
-    // gdi32.dll (17)
+    // gdi32.dll (18)
     wave6::bind_route(g, "gdi32.dll", "AddFontResourceExW", 3, [&g](Cpu&) -> uint32_t { return wave6::add_font_resource_ex_w(g); });
     wave6::bind_route(g, "gdi32.dll", "CombineRgn", 4, [&g](Cpu&) -> uint32_t { return wave6::combine_rgn(g); });
     wave6::bind_route(g, "gdi32.dll", "CreatePalette", 1, [&g, st](Cpu& c) -> uint32_t { return wave6::create_palette(g, c, *st); });
+    wave6::bind_route(g, "gdi32.dll", "CreateHalftonePalette", 1, [&g, st](Cpu&) -> uint32_t { return wave6::create_halftone_palette(g, *st); });
     wave6::bind_route(g, "gdi32.dll", "EnumFontFamiliesExW", 5, [&g](Cpu&) -> uint32_t { return wave6::enum_fonts_w(g); });
     wave6::bind_route(g, "gdi32.dll", "EnumFontsW", 4, [&g](Cpu&) -> uint32_t { return wave6::enum_fonts_w(g); });
     wave6::bind_route(g, "gdi32.dll", "ExtCreateRegion", 3, [&g](Cpu&) -> uint32_t { return wave6::ext_create_region(g); });

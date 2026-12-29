@@ -1056,6 +1056,19 @@ inline std::optional<int32_t> fd_close(Guest& g, int32_t fd) {
     return ok ? 0 : -1;
 }
 
+// The size of the file behind an owned descriptor, read through the host Size call. -1 with errno set on a host error.
+inline std::optional<int64_t> fd_filelength(Guest& g, int32_t fd) {
+    const std::shared_ptr<State> st = find_state(g);
+    if (!st || fd < 0) return std::nullopt;
+    const auto it = st->fds.find(static_cast<uint32_t>(fd));
+    if (it == st->fds.end()) return std::nullopt;
+    Host::FileCall q{Host::FileCall::Kind::Size};
+    q.handle = it->second.host;
+    q.args[0] = 1;  // the high dword comes back in args[1]
+    if (!host_file(g, *st, q)) return -1;
+    return static_cast<int64_t>((uint64_t(q.args[1]) << 32) | uint32_t(q.value));
+}
+
 inline uint32_t utime_route(Guest& g, State& st, Cpu& c) {
     std::string path;
     const uint32_t times = c.arg(1);
@@ -1388,6 +1401,11 @@ inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu&, int32_t fd, uint
 }
 inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu&, int32_t fd) {
     return msvcrt_ext2::fd_close(g, fd);
+}
+// The length for the _filelength and _filelengthi64 routes: std::nullopt for a descriptor this table does not own, else the
+// size, or -1 with errno set when the host cannot answer.
+inline std::optional<int64_t> msvcrt_ext2_filelength(Guest& g, int32_t fd) {
+    return msvcrt_ext2::fd_filelength(g, fd);
 }
 
 }  // namespace x86
