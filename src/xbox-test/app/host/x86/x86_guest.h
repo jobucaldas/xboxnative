@@ -16,6 +16,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <optional>
@@ -492,6 +493,11 @@ struct Guest {
     std::map<uint32_t, uint32_t> process_snapshots;     // CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) handle -> next entry cursor
     uint32_t process_snapshot_serial = 0;
     std::set<uint32_t> writable_file_handles;        // guest file handles opened with write access (file mappings need one)
+    // I/O completion ports (x86_iocp_desktop.h). A port queues packets FIFO; file_keys holds the key of each associated file.
+    struct IocpPacket { uint32_t bytes, key, overlapped; };
+    struct IocpPort { std::deque<IocpPacket> queue; std::map<uint32_t, uint32_t> file_keys; };
+    std::map<uint32_t, IocpPort> iocp_ports;
+    uint32_t iocp_serial = 0;
     uint32_t error_mode = 0;                           // SetErrorMode: the process error mode, returned as the previous mode
     std::map<uint32_t, uint32_t> version_text;         // VerQueryValueA text block address -> narrow copy in the guest heap
     std::map<int32_t, uint32_t> std_handles{{-10, Host::H_STDIN}, {-11, Host::H_STDOUT}, {-12, Host::H_STDERR}};
@@ -2383,6 +2389,7 @@ inline void register_msvcrt_ext2_routes(Guest& g);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_read(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_write(Guest& g, Cpu& c, int32_t fd, uint32_t buf, uint32_t count);  // x86_msvcrt_ext2.h
 inline std::optional<int32_t> msvcrt_ext2_close(Guest& g, Cpu& c, int32_t fd);  // x86_msvcrt_ext2.h
+inline void register_iocp_desktop_routes(Guest& g);  // x86_iocp_desktop.h
 inline void register_wave6_routes(Guest& g);  // x86_wave6_routes.h
 inline void register_wave6_media_routes(Guest& g);  // x86_wave6_media_routes.h
 inline void register_msvcrt_ext3_routes(Guest& g);  // x86_msvcrt_ext3.h
@@ -5682,6 +5689,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "FlushFileBuffers", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 1; });
     reg.add("kernel32.dll", "CloseHandle", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         auto it=file_handles.find(c.arg(0));if(it!=file_handles.end()){Host::FileCall q{Host::FileCall::Kind::Close};q.handle=it->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}file_handles.erase(it);writable_file_handles.erase(c.arg(0));return 1;}
+        if(iocp_ports.erase(c.arg(0))){set_last_error(0);return 1;}
         if(process_snapshots.erase(c.arg(0)))return 1;
         auto find=find_handles.find(c.arg(0));if(find!=find_handles.end()){Host::FileCall q{Host::FileCall::Kind::FindClose};q.handle=find->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}find_handles.erase(find);return 1;}
         if(process_handles.erase(c.arg(0)))return 1;
@@ -6734,6 +6742,7 @@ inline void Guest::register_all() {
     register_msvcrt_ext_routes(*this);
     register_wave5_routes(*this);
     register_msvcrt_ext2_routes(*this);
+    register_iocp_desktop_routes(*this);
     register_wave6_routes(*this);
     register_wave6_media_routes(*this);
     register_msvcrt_ext3_routes(*this);
@@ -6763,6 +6772,7 @@ inline void Guest::register_all() {
 #include "x86_msvcrt_ext.h"
 #include "x86_wave5_routes.h"
 #include "x86_msvcrt_ext2.h"
+#include "x86_iocp_desktop.h"
 #include "x86_wave6_routes.h"
 #include "x86_wave6_media_routes.h"
 #include "x86_wave8_routes.h"
