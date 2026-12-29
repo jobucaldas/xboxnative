@@ -30,7 +30,7 @@ for d in /nix/store/*-mcfgthread-x86_64-w64-mingw32-*/lib; do [[ -d $d ]] && ext
 
 "$cc32" -O1 -Wall -Wextra -Werror -Wno-cast-function-type -nostdlib -Wl,--entry,entry@0 -Wl,--subsystem,console \
   -o "$tmp/x86-play-ws2-guest.exe" "$here/x86-play-ws2-guest.c" -lkernel32 -lws2_32
-"$cc64" -std=c++17 -O1 -mno-red-zone -Wall -Wextra -Werror \
+"$cc64" -std=c++17 -O1 -mno-red-zone -Wa,-mbig-obj -Wall -Wextra -Werror \
   -Wno-error=cast-function-type -Wno-error=misleading-indentation -Wno-error=unused-parameter -Wno-error=sign-compare \
   "${extra64[@]}" -static -static-libgcc -static-libstdc++ \
   "$here/x86-play-ws2.cpp" -o "$tmp/x86-play-ws2.exe" -lws2_32

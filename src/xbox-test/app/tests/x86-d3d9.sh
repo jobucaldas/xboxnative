@@ -25,7 +25,7 @@ thread_lib_flags=()
 for candidate in /nix/store/*-mcfgthread-x86_64-w64-mingw32-*/lib/libmcfgthread.a; do
   if [[ -f "$candidate" ]]; then thread_lib_flags=(-L "$(dirname "$candidate")" -lmcfgthread); break; fi
 done
-x86_64-w64-mingw32-g++ -std=c++17 -D_GLIBCXX_HAS_GTHREADS=0 "${thread_flags[@]}" -O1 -mno-red-zone -Wall -Wextra -Wno-cast-function-type -Wno-misleading-indentation -static \
+x86_64-w64-mingw32-g++ -std=c++17 -D_GLIBCXX_HAS_GTHREADS=0 "${thread_flags[@]}" -O1 -mno-red-zone -Wa,-mbig-obj -Wall -Wextra -Wno-cast-function-type -Wno-misleading-indentation -static \
   "$here/x86-d3d9.cpp" -o "$tmp/x86-d3d9.exe" -lws2_32 -luser32 "${thread_lib_flags[@]}" -lkernel32
 prefix=${PRUN_WINEPREFIX:-${WINEPREFIX:-/tmp/xbn-x86-d3d9-bridge-wine}}
 mkdir -p "$prefix"
