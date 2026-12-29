@@ -459,13 +459,15 @@ struct Guest {
     // however large its own timeout is, so it cannot hold the single-threaded creator forever.
     uint32_t worker_idle_waits = 0;
     static constexpr uint32_t kMaxWorkerIdleWaits = 4u;
-    // A worker body that polls Sleep() is parked when it hits kMaxWorkerSleepPolls consecutive polls with fewer than
-    // kSleepProgressInsns guest instructions of work between them: a poll after at least kSleepProgressInsns restarts the
-    // count, so short Sleep-paced or active workers finish while an idle poller is parked.
+    // A worker body may sleep on the host clock for up to kWorkerSleepBudgetMs in total, so short timed delays honor
+    // elapsed time while longer sleeps skip the host clock. A worker that polls Sleep() parks after kMaxWorkerSleepPolls
+    // consecutive polls with fewer than kSleepProgressInsns guest instructions between them; progress resets the count.
     static constexpr uint32_t kMaxWorkerSleepPolls = 64;
     static constexpr uint64_t kSleepProgressInsns = 10000;
+    static constexpr uint32_t kWorkerSleepBudgetMs = 100;
     uint32_t worker_sleep_polls = 0;
     uint64_t worker_last_sleep_insn = 0;
+    uint32_t worker_slept_ms = 0;
     struct GlobalAtomEntry { std::u16string name; std::u16string key; uint32_t refs = 0; };
     static char16_t fold_upper16(char16_t ch) {
         // ASCII
@@ -1390,21 +1392,22 @@ struct Guest {
     struct ThreadScope {
         Guest& g; Cpu& c;
         uint32_t main_teb, main_fs, main_stack_teb_limit; uint64_t main_limit; bool main_in_body; uint32_t main_idle_waits;
-        uint32_t main_sleep_polls; uint64_t main_last_sleep_insn;
+        uint32_t main_sleep_polls; uint64_t main_last_sleep_insn; uint32_t main_slept_ms;
         uint32_t main_worker_handle; std::vector<Apc> main_apcs;
         ThreadScope(Guest& gg, Cpu& cc, uint32_t teb, uint64_t budget, uint32_t handle = 0)
             : g(gg), c(cc), main_teb(gg.cur_teb), main_fs(cc.fs_base), main_stack_teb_limit(cc.mem.stack_teb_limit), main_limit(cc.limit), main_in_body(gg.in_thread_body), main_idle_waits(gg.worker_idle_waits),
               main_sleep_polls(gg.worker_sleep_polls), main_last_sleep_insn(gg.worker_last_sleep_insn),
+              main_slept_ms(gg.worker_slept_ms),
               main_worker_handle(gg.current_worker_handle), main_apcs(std::move(gg.apcs)) {
             g.apcs.clear(); g.current_worker_handle = handle;
             g.cur_teb = teb; c.fs_base = teb; c.mem.stack_teb_limit = teb + 0x08; g.in_thread_body = true; g.worker_idle_waits = 0;
-            g.worker_sleep_polls = 0; g.worker_last_sleep_insn = 0;
+            g.worker_sleep_polls = 0; g.worker_last_sleep_insn = 0; g.worker_slept_ms = 0;
             // Each body gets `budget` instructions per run. The interpreter is
             // single-threaded, so a body that never returns (a worker that waits on
             // the main thread) must fail the run by name instead of hanging the host.
             if (c.executed + budget < c.limit) c.limit = c.executed + budget;
         }
-        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.worker_sleep_polls = main_sleep_polls; g.worker_last_sleep_insn = main_last_sleep_insn; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
+        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.worker_sleep_polls = main_sleep_polls; g.worker_last_sleep_insn = main_last_sleep_insn; g.worker_slept_ms = main_slept_ms; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
     };
     // Thread-library notifications exclude the executable, which has no DllMain
     // entry in dll_order. DisableThreadLibraryCalls suppresses only DllMain
@@ -3467,9 +3470,17 @@ inline void Guest::register_all() {
     auto guest_sleep = [this](Cpu& c) -> uint32_t {
         uint32_t timeout=c.arg(0); auto deadline=Clock::now()+std::chrono::milliseconds(timeout);
         run_pending_threads(c); c.wait_heartbeat(timeout);
-        // A worker body never sleeps on the host clock. It parks only after kMaxWorkerSleepPolls polls with fewer than
-        // kSleepProgressInsns guest instructions of work between them (see worker_sleep_polls).
-        if(timeout&&!in_thread_body) sleep_until(deadline);
+        // Cap real-time host sleeping inside a worker body to kWorkerSleepBudgetMs per body: short timed delays honor
+        // elapsed time, while sleeps above the remaining budget skip the host clock. Idle pollers park via
+        // worker_sleep_polls below.
+        if(timeout){
+            if(!in_thread_body){
+                sleep_until(deadline);
+            }else if(timeout<=kWorkerSleepBudgetMs-worker_slept_ms){
+                worker_slept_ms+=timeout;
+                sleep_until(deadline);
+            }
+        }
         run_pending_threads(c);  // the second run fires timers due during the sleep
         if(in_thread_body&&timeout){
             if(worker_sleep_polls>0&&c.executed-worker_last_sleep_insn>=kSleepProgressInsns) worker_sleep_polls=0;

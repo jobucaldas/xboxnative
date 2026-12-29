@@ -5,8 +5,9 @@
 //   (b) null-State safety in the host runtime (source contract: that code only builds for the Windows host);
 //   (c) EFLAGS.ID (bit 21) survives pushfd/popfd in the interpreter and the translator, popfw leaves it alone, and
 //       the CPUID availability probe (toggle ID, read it back) leaves DF clear;
-//   (d) a worker body never sleeps on the host clock: a finite or active Sleep-paced worker finishes, an endless
-//       poller parks on its 64th poll, and the per-body instruction budget is 300M;
+//   (d) a worker body caps host sleeping at kWorkerSleepBudgetMs (100 ms) per body: short delays honor elapsed time,
+//       finite or active Sleep-paced workers finish, an endless poller parks on its 64th poll, and the per-body
+//       instruction budget is 300M;
 //   (e) an import descriptor with OriginalFirstThunk == FirstThunk keeps its Hint/Name RVAs for the donor rebind.
 // Runs in-memory i686 code, so it needs no cross compiler. Built with ASan and UBSan by x86-stack-eflags-loader.sh.
 #include <cctype>
@@ -305,6 +306,12 @@ static WorkerRun run_worker(uint32_t timeout, unsigned iterations, uint32_t work
 static void worker_checks() {
     CHECK(Guest::kThreadBudget == 300ull * 1000 * 1000);
     CHECK(Guest::kMaxWorkerSleepPolls == 64 && Guest::kSleepProgressInsns == 10000);
+    CHECK(Guest::kWorkerSleepBudgetMs == 100);
+    // A single short sleep inside a worker honors real elapsed time within the per-body budget.
+    {
+        const WorkerRun r = run_worker(25, 1, 0);
+        CHECK(!r.parked && r.marker == 1 && r.counter == 1 && r.ms >= 20 && r.ms < 500);
+    }
     // A finite Sleep-paced worker: 5 short sleeps, then it records completion. It must not park.
     {
         const WorkerRun r = run_worker(10, 5, 0);
