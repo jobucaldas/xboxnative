@@ -42,6 +42,7 @@ static std::map<std::string, wxl::Image*> assets;
 static std::map<std::string, HMODULE> systems;
 static std::vector<std::string> stub_names;
 static wxl::Log log;
+static void emit_log(const char* text) { if(log) log(text); }
 static wxl::Resolver donor_resolve=nullptr;
 // Execution callers reject unresolved addresses. Probe callers retain their
 // existing placeholders and never enter guest code.
@@ -51,7 +52,7 @@ static uintptr_t (*missingResolver)(const char*,const char*,WORD) = nullptr;
 // floating returns or output parameters). No guest code may execute in this mode.
 template<size_t N> static uintptr_t WINAPI failure() {
     std::string message="MLP STUB-CALL "+stub_names[N]+" return=0 error=120 probe-only";
-    log(message.c_str()); SetLastError(ERROR_CALL_NOT_IMPLEMENTED); return 0;
+    emit_log(message.c_str()); SetLastError(ERROR_CALL_NOT_IMPLEMENTED); return 0;
 }
 template<size_t... N> static auto stubs(std::index_sequence<N...>) {
     return std::array<uintptr_t, sizeof...(N)>{(uintptr_t)&failure<N>...};
@@ -142,7 +143,7 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     }
     if(!address && !strcmp(kind,"wine-pe")) {
         if(donor_resolve)address=donor_resolve(key.c_str(),name,ordinal);
-        if(address) { outcome=gap_summary::Outcome::donor; log(("DWPE ROUTE "+key+"!"+symbol).c_str()); }
+        if(address) { outcome=gap_summary::Outcome::donor; emit_log(("DWPE ROUTE "+key+"!"+symbol).c_str()); }
     } else if(!address && !strcmp(kind,"system")) {
         auto it=systems.find(key);
         if(it==systems.end()) {
@@ -150,7 +151,7 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
             // Documented loader search restricted to System32/API sets.
             HMODULE module=LoadLibraryExW(wide.c_str(),nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
             it=systems.emplace(key,module).first;
-            char msg[512]; snprintf(msg,sizeof msg,"MLP SYSTEM %s loaded=%d error=%lu",key.c_str(),!!module,module?0:GetLastError()); log(msg);
+            char msg[512]; snprintf(msg,sizeof msg,"MLP SYSTEM %s loaded=%d error=%lu",key.c_str(),!!module,module?0:GetLastError()); emit_log(msg);
         }
         if(it->second) address=(uintptr_t)GetProcAddress(it->second,name ? name : MAKEINTRESOURCEA(ordinal));
         if(address) outcome=gap_summary::Outcome::resolved;
@@ -229,7 +230,7 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     }
     if(key=="kernel32.dll" && name && !address) {
         address=kernel_tail::resolve(name);
-        log(("K32T ROUTE kernel32.dll!"+symbol+" found="+std::to_string(!!address)).c_str());
+        emit_log(("K32T ROUTE kernel32.dll!"+symbol+" found="+std::to_string(!!address)).c_str());
     }
     // Core API sets (api-ms-win-core-*) name kernel32/kernelbase functions for
     // the most part: take the same guarded kernel32 route (W^X memory, loader
@@ -248,7 +249,7 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
             }
             if(it->second) address=(uintptr_t)GetProcAddress(it->second,name);
         }
-        log(("K32T APISET "+key+"!"+symbol+" found="+std::to_string(!!address)).c_str());
+        emit_log(("K32T APISET "+key+"!"+symbol+" found="+std::to_string(!!address)).c_str());
     }
     if(!address && name && key=="shell32.dll") {
         if(!strcmp(name,"SHCreateDirectoryExW")) address=reinterpret_cast<uintptr_t>(&shell_dir::createDirectoryExW);
@@ -257,10 +258,10 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     }
     if(!address&&name&&key!="kernel32.dll"&&strcmp(kind,"wine-pe")) {
         address=pe_tail::resolve(key.c_str(),name);
-        if(address) { outcome=gap_summary::Outcome::resolved; log(("K32T SYSTEM "+key+"!"+symbol).c_str()); }
+        if(address) { outcome=gap_summary::Outcome::resolved; emit_log(("K32T SYSTEM "+key+"!"+symbol).c_str()); }
     }
     static bool tested=false;
-    if(!tested) { tested=true; audio_routes::discover(log); audio_probe::run(log); kernel_tail::test(log); kernel_tail::test_search(log); pe_tail::discover(log); pe_tail::test(log); sysx_native::discover(log); }
+    if(!tested) { tested=true; audio_routes::discover(emit_log); audio_probe::run(emit_log); kernel_tail::test(emit_log); kernel_tail::test_search(emit_log); pe_tail::discover(emit_log); pe_tail::test(emit_log); sysx_native::discover(emit_log); }
     if(address && outcome==gap_summary::Outcome::missing)
         outcome=!strcmp(kind,"system")?gap_summary::Outcome::resolved:gap_summary::Outcome::routed;
     if(!address && !strcmp(kind,"stub")) outcome=gap_summary::Outcome::stub;
@@ -271,9 +272,9 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
     bool planned=!strcmp(kind,"stub");
     if(!planned && sum.first=="none") sum.first=symbol;
     std::string msg=std::string(planned?"MLP STUB ":"MLP MISSING ")+key+"!"+symbol+" route="+kind+(missingResolver?" execution=reject":" return=0 error=120 probe-only");
-    if(first_report(msg)) log(msg.c_str());
+    if(first_report(msg)) emit_log(msg.c_str());
     if(missingResolver) return missingResolver(dll,name,ordinal);
-    if(stub_names.size()>=stub_functions.size()) { log("MLP FAIL stub capacity"); return 0; }
+    if(stub_names.size()>=stub_functions.size()) { emit_log("MLP FAIL stub capacity"); return 0; }
     stub_names.push_back(key+"!"+symbol);
     return stub_functions[stub_names.size()-1];
 }
@@ -281,26 +282,26 @@ static uintptr_t resolve(const char* dll, const char* name, WORD ordinal) {
 // outcomes. Kernel placeholders remain missing, never counted as native routes.
 static void report_kernel() {
     auto it=summaries.find("kernel32.dll");if(it==summaries.end())return;
-    char line[160];snprintf(line,sizeof line,"K32T SUMMARY kernel32 missing=%u resolved=%u",it->second.stubbed,it->second.resolved);log(line);
+    char line[160];snprintf(line,sizeof line,"K32T SUMMARY kernel32 missing=%u resolved=%u",it->second.stubbed,it->second.resolved);emit_log(line);
 }
 static bool run(const std::wstring& root, wxl::Log logger) {
     log=logger; wxl::logger=logger;
-    log("MLP PROBE begin; NO entry/DllMain/TLS callbacks; zero RWX; failure placeholders are probe-only");
+    emit_log("MLP PROBE begin; NO entry/DllMain/TLS callbacks; zero RWX; failure placeholders are probe-only");
     // Dependencies first so Megabonk's UnityMain and Unity's baselib imports can
     // point to real mapped exports without invoking the Windows DLL loader.
     wxl::Image baselib, unity, exe;
     struct Target { const char* name; const wchar_t* path; wxl::Image* image; };
     Target targets[]={{"baselib.dll",L"baselib.dll",&baselib},{"UnityPlayer.dll",L"UnityPlayer.dll",&unity},{"Megabonk.exe",L"Megabonk.exe",&exe}};
     for(auto& target:targets) {
-        summaries.clear(); log((std::string("MLP IMAGE ")+target.name).c_str());
-        if(!wxl::run((root+L"\\"+target.path).c_str(),logger,target.image,resolve)) { log("MLP-PROBE-FAILED"); return false; }
+        summaries.clear(); emit_log((std::string("MLP IMAGE ")+target.name).c_str());
+        if(!wxl::run((root+L"\\"+target.path).c_str(),emit_log,target.image,resolve)) { emit_log("MLP-PROBE-FAILED"); return false; }
         std::string key=target.name; for(auto& c:key) if(c>='A'&&c<='Z') c+=32;
         assets[key]=target.image;
         for(auto& row:summaries) {
-            char msg[1024]; snprintf(msg,sizeof msg,"MLP SUMMARY image=%s dll=%s resolved=%u stubbed=%u first-missing=%s",target.name,row.first.c_str(),row.second.resolved,row.second.stubbed,row.second.first.c_str()); log(msg);
+            char msg[1024]; snprintf(msg,sizeof msg,"MLP SUMMARY image=%s dll=%s resolved=%u stubbed=%u first-missing=%s",target.name,row.first.c_str(),row.second.resolved,row.second.stubbed,row.second.first.c_str()); emit_log(msg);
         }
     }
-    log("MLP-PROBE-DONE no guest code executed; TLS/unwind deferred; zero RWX requested");
+    emit_log("MLP-PROBE-DONE no guest code executed; TLS/unwind deferred; zero RWX requested");
     assets.clear();
     return true;
 }

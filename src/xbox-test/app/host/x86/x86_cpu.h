@@ -670,7 +670,7 @@ struct Cpu {
                             const StartEntry entry{pc, opcode, store_pages.size(), memory_generations.size(), may_fault};  // state before this instruction's effects
                             if (memory && !absolute_memory) needs_prot = true;
                             if ((opcode >= 0x50 && opcode <= 0x5F) || opcode == 0x68 || opcode == 0x6A ||
-                                opcode == 0x8F || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xC9 || opcode == 0xE8 ||
+                                opcode == 0x8F || opcode == 0x9C || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xC9 || opcode == 0xE8 ||
                                 (opcode == 0xFF && (((bytes[pc + 1] >> 3) & 7) == 2 || ((bytes[pc + 1] >> 3) & 7) == 6)))
                                 needs_prot = true;
                             if ((memory && memory_write) || (opcode == 0xFF && ((bytes[pc + 1] >> 3) & 7) == 2)) needs_generation = true;  // CALL r/m32 stores its return address
@@ -695,8 +695,12 @@ struct Cpu {
                             }
                             starts.push_back(entry);
                             pc += len;
-                            if ((opcode >= 0x70 && opcode <= 0x7F) || (opcode == 0x0F && (bytes[pc - len + 1] & 0xF0) == 0x80) || opcode == 0xC2 || opcode == 0xC3 || opcode == 0xE8 || opcode == 0xE9 || opcode == 0xEB || opcode == 0xE2 ||
-                                (opcode == 0xFF && (((bytes[pc - len + 1] >> 3) & 7) == 2 || ((bytes[pc - len + 1] >> 3) & 7) == 4))) break;
+                            // An F2 or F3 in front of a branch is a hint the hardware ignores: the branch opcode follows it.
+                            const size_t branch_at = pc - len + (len > 1 && (bytes[pc - len] == 0xF2 || bytes[pc - len] == 0xF3) ? 1 : 0);
+                            const uint8_t branch = bytes[branch_at];
+                            if (branch_at != pc - len) last_opcode = branch;
+                            if ((branch >= 0x70 && branch <= 0x7F) || (branch == 0x0F && (bytes[branch_at + 1] & 0xF0) == 0x80) || branch == 0xC2 || branch == 0xC3 || branch == 0xE8 || branch == 0xE9 || branch == 0xEB || branch == 0xE2 || branch == 0xE3 ||
+                                (branch == 0xFF && (((bytes[branch_at + 1] >> 3) & 7) == 2 || ((bytes[branch_at + 1] >> 3) & 7) == 4))) break;
                         }
                         if (!pc) throw std::runtime_error("DBT block has no supported instruction");
                         bytes.resize(pc);
@@ -892,7 +896,7 @@ struct Cpu {
     }
 
     // Instruction decode state (valid for the instruction being executed).
-    uint32_t start = 0, seg = 0; unsigned osz = 4, rep = 0; bool lock = false, p66 = false;
+    uint32_t start = 0, seg = 0; unsigned osz = 4, rep = 0; bool lock = false, p66 = false, addr16 = false;
     uint8_t fetch() { mem.fault_eip = start; return mem.fetch8(eip++); }
     uint32_t fetchn(unsigned n) { uint32_t v = 0; for (unsigned i = 0; i < n; ++i) v |= uint32_t(fetch()) << (8 * i); return v; }
     [[noreturn]] void unsupported(const char* what, uint32_t status = 0) {
@@ -903,9 +907,25 @@ struct Cpu {
     [[noreturn]] void privileged(const char* what) { unsupported(what, 0xC0000096u); }  // STATUS_PRIVILEGED_INSTRUCTION
     struct Rm { bool isreg; uint32_t v; unsigned regno; uint32_t ea; };
     uint32_t modrm_reg = 0;
+    // 16-bit ModR/M (the 0x67 prefix): the offset comes from BX, BP, SI, DI and a displacement and wraps at 16 bits
+    // before the segment base is added, so it never leaves the first 64 KiB of the segment.
+    uint32_t ea16(unsigned mod, unsigned rm) {
+        if (mod == 0 && rm == 6) return fetchn(2);
+        uint32_t ea;
+        switch (rm) {
+        case 0: ea = reg[EBX] + reg[ESI]; break; case 1: ea = reg[EBX] + reg[EDI]; break;
+        case 2: ea = reg[EBP] + reg[ESI]; break; case 3: ea = reg[EBP] + reg[EDI]; break;
+        case 4: ea = reg[ESI]; break; case 5: ea = reg[EDI]; break;
+        case 6: ea = reg[EBP]; break; default: ea = reg[EBX]; break;
+        }
+        if (mod == 1) ea += uint32_t(int32_t(int8_t(fetch())));
+        else if (mod == 2) ea += fetchn(2);
+        return ea & 0xffffu;
+    }
     Rm modrm() {
         uint8_t m = fetch(); unsigned mod = m >> 6, rm = m & 7; modrm_reg = (m >> 3) & 7;
         if (mod == 3) return {true, 0, rm, 0};
+        if (addr16) return {false, 0, 0, ea16(mod, rm)};
         uint32_t ea = 0;
         if (rm == 4) {
             uint8_t sib = fetch(); unsigned sc = sib >> 6, idx = (sib >> 3) & 7, base = sib & 7;
@@ -929,16 +949,20 @@ struct Cpu {
         }
         if (const Thunk* t = thunks.at(eip)) { host_call(*t); return; }
         if (eip >= thunks.base && eip < thunks.base + thunks.span()) { mem.fault_eip = eip; throw Fault(FaultKind::BadThunk, eip, eip, "execution inside thunk page off a stub boundary"); }
-        start = eip; seg = 0; osz = 4; rep = 0; lock = false; p66 = false; mem.fault_eip = eip;
+        start = eip; seg = 0; osz = 4; rep = 0; lock = false; p66 = false; addr16 = false; mem.fault_eip = eip;
         uint8_t op;
         for (;;) {  // prefixes
             op = fetch();
             if (op == 0x66) { osz = 2; p66 = true; } else if (op == 0xF3 || op == 0xF2) rep = op;
             else if (op == 0x64) seg = fs_base; else if (op == 0x65) seg = gs_base;
             else if (op == 0xF0) lock = true;
+            else if (op == 0x67) addr16 = true;
             else if (op == 0x2E || op == 0x36 || op == 0x3E || op == 0x26) {}
             else break;
         }
+        // 0x67 changes the ModR/M and moffs forms; the string, XLAT and loop forms would count in SI, DI and CX instead.
+        if (addr16 && ((op >= 0xA4 && op <= 0xAF && op != 0xA8 && op != 0xA9) || op == 0xD7 || (op >= 0xE0 && op <= 0xE3)))
+            unsupported("0x67 string, xlat or loop form");
         unsigned n = osz;
         if (op < 0x40 && (op & 7) < 6) {  // 00-3F ALU forms
             unsigned aop = op >> 3, form = op & 7;
@@ -979,7 +1003,7 @@ struct Cpu {
         case 0x6C: case 0x6D: case 0x6E: case 0x6F: privileged("ins/outs");
         case 0x9B: return;  // fwait: the interpreter is synchronous
         case 0x9C: {  // pushfd/pushfw
-            uint32_t v = eflags | 2u; if (n == 2) push16(uint16_t(v)); else push(v); return; }
+            uint32_t v = (eflags & 0x0cd7u) | 2u; if (n == 2) push16(uint16_t(v)); else push(v); return; }
         case 0x9D: {  // popfd/popfw
             uint32_t v = n == 2 ? pop16() : pop();
             eflags = (eflags & ~0x0cd5u) | (v & 0x0cd5u) | 2u; return; }
@@ -1062,8 +1086,8 @@ struct Cpu {
         case 0x91: case 0x92: case 0x93: case 0x94: case 0x95: case 0x96: case 0x97: { uint32_t a = getreg(0, n), b = getreg(op & 7, n); setreg(0, n, b); setreg(op & 7, n, a); return; }
         case 0x98: if (n == 4) reg[EAX] = sx(reg[EAX], 2); else setreg(0, 2, sx(reg[EAX], 1)); return;
         case 0x99: if (n == 4) reg[EDX] = int32_t(reg[EAX]) < 0 ? 0xffffffffu : 0; else setreg(2, 2, int16_t(reg[EAX]) < 0 ? 0xffff : 0); return;
-        case 0xA0: case 0xA1: { unsigned sz = (op & 1) ? n : 1; setreg(0, sz, mem.r(fetchn(4) + seg, sz)); return; }
-        case 0xA2: case 0xA3: { unsigned sz = (op & 1) ? n : 1; mem.w(fetchn(4) + seg, getreg(0, sz), sz); return; }
+        case 0xA0: case 0xA1: { unsigned sz = (op & 1) ? n : 1; setreg(0, sz, mem.r(fetchn(addr16 ? 2 : 4) + seg, sz)); return; }
+        case 0xA2: case 0xA3: { unsigned sz = (op & 1) ? n : 1; mem.w(fetchn(addr16 ? 2 : 4) + seg, getreg(0, sz), sz); return; }
         case 0xA4: case 0xA5: case 0xA6: case 0xA7: case 0xAA: case 0xAB: case 0xAC: case 0xAD: case 0xAE: case 0xAF:
             stringop(op, (op & 1) ? n : 1); return;
         case 0xA8: case 0xA9: { unsigned sz = (op & 1) ? n : 1; alu(4, getreg(0, sz), fetchn(sz), sz); return; }
@@ -2103,14 +2127,16 @@ struct Cpu {
                 case 0: fpu.push(Wide(m32())); return;
                 case 2: st32(double(st(0))); return;
                 case 3: st32(double(st(0))); fpu.pop(); return;
-                case 4: unsupported("fldenv");   // 28-byte environment: nothing in the CRT path reads it
+                case 4: x87_fldenv(r.ea + seg); return;
                 case 5: fpu.cw = uint16_t(mem.r(r.ea + seg, 2)); return;
-                case 6: unsupported("fnstenv");
+                case 6: x87_fnstenv(r.ea + seg); return;
                 default: mem.w(r.ea + seg, fpu.cw, 2); return; }  // fnstcw
             case 0xDD: switch (rno) {
                 case 0: fpu.push(Wide(m64())); return;
                 case 2: st64(double(st(0))); return;
                 case 3: st64(double(st(0))); fpu.pop(); return;
+                case 4: x87_frstor(r.ea + seg); return;
+                case 6: x87_fnsave(r.ea + seg); return;
                 case 7: mem.w(r.ea + seg, fpu.status() & ~uint16_t(0x7f), 2); return;  // fnstsw m16 (DD /7 — verified on real hardware; fstp m80 is DB /7)
                 default: unsupported("dd /n"); }
             case 0xDB: switch (rno) {
@@ -2234,6 +2260,57 @@ struct Cpu {
         default: unsupported("x87");
         }
     }
+    // FNSTENV, FLDENV, FNSAVE and FRSTOR use the protected-mode 32-bit layout: CW at +0, SW at +4 (TOP in bits 11 to 13), the
+    // tag word at +8 (two bits per physical register: 0 valid, 1 zero, 2 special, 3 empty), then FIP, FCS/FOP, FDP and FDS at +12,
+    // +16, +20 and +24, which are not tracked and are written as zero. FNSAVE and FRSTOR add ST(0)..ST(7) at +28, ten bytes
+    // each. Every byte is checked or read before any memory or FPU state changes, so a fault leaves both as they were.
+    void x87_span(uint32_t ea, uint32_t size, uint8_t need) {
+        for (uint32_t i = 0; i < size; i += Memory::PAGE - ((ea + i) & (Memory::PAGE - 1))) mem.at(ea + i, need, FaultKind::AccessViolation);
+    }
+    uint16_t x87_tag_word() const {
+        uint16_t tw = 0;
+        for (unsigned p = 0; p != 8; ++p) {
+            unsigned tag = 3;
+            if (!fpu.empty[p]) {
+                uint64_t sig; uint16_t se; memcpy(&sig, fpu.st[p], 8); memcpy(&se, fpu.st[p] + 8, 2);
+                const unsigned e = se & 0x7fffu;
+                tag = e == 0x7fffu ? 2u : e == 0 ? (sig ? 2u : 1u) : ((sig >> 63) ? 0u : 2u);  // NaN, infinity, denormal and unnormal are special
+            }
+            tw = uint16_t(tw | (tag << (2 * p)));
+        }
+        return tw;
+    }
+    void x87_env_pack(uint8_t* b) const {
+        memset(b, 0, 28);
+        const uint16_t words[3] = {fpu.cw, fpu.status(), x87_tag_word()};
+        for (unsigned i = 0; i != 3; ++i) { b[4 * i] = uint8_t(words[i]); b[4 * i + 1] = uint8_t(words[i] >> 8); }
+    }
+    void x87_env_load(const uint8_t* b) {
+        const uint16_t sw = uint16_t(b[4] | b[5] << 8), tw = uint16_t(b[8] | b[9] << 8);
+        fpu.cw = uint16_t(b[0] | b[1] << 8);
+        fpu.sw = uint16_t(sw & ~0x3800u); fpu.top = (sw >> 11) & 7;
+        for (unsigned p = 0; p != 8; ++p) fpu.empty[p] = ((tw >> (2 * p)) & 3) == 3;
+    }
+    void x87_fnstenv(uint32_t ea) {
+        uint8_t b[28]; x87_span(ea, sizeof b, PROT_W); x87_env_pack(b);
+        for (unsigned i = 0; i != sizeof b; ++i) mem.w8(ea + i, b[i]);
+        fpu.cw = uint16_t(fpu.cw | 0x3fu);  // the instruction then masks every exception
+    }
+    void x87_fldenv(uint32_t ea) {
+        uint8_t b[28]; for (unsigned i = 0; i != sizeof b; ++i) b[i] = mem.r8(ea + i);
+        x87_env_load(b);
+    }
+    void x87_fnsave(uint32_t ea) {
+        uint8_t b[108]; x87_span(ea, sizeof b, PROT_W); x87_env_pack(b);
+        for (unsigned i = 0; i != 8; ++i) memcpy(b + 28 + 10 * i, fpu.st[fpu.idx(int(i))], 10);
+        for (unsigned i = 0; i != sizeof b; ++i) mem.w8(ea + i, b[i]);
+        fpu.init();
+    }
+    void x87_frstor(uint32_t ea) {
+        uint8_t b[108]; for (unsigned i = 0; i != sizeof b; ++i) b[i] = mem.r8(ea + i);
+        x87_env_load(b);
+        for (unsigned i = 0; i != 8; ++i) memcpy(fpu.st[fpu.idx(int(i))], b + 28 + 10 * i, 10);
+    }
     // fcomi/fucomi set the integer flags from the x87 condition bits:
     // ZF=C3 (equal), PF=C2 (unordered), CF=C0 (less).
     void x87_flags() {
@@ -2245,6 +2322,7 @@ struct Cpu {
     // ModRM/SIB/displacement decode for a ModRM byte already fetched (x87).
     Rm modrm_ea(uint8_t m) {
         unsigned mod = m >> 6, rm = m & 7;
+        if (addr16) return {false, 0, 0, ea16(mod, rm)};
         uint32_t ea = 0;
         if (rm == 4) {
             uint8_t sib = fetch(); unsigned sc = sib >> 6, idx = (sib >> 3) & 7, base = sib & 7;

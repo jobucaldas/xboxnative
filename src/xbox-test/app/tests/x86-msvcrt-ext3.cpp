@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the third batch of msvcrt.dll extension routes (x86_msvcrt_ext3.h): all 55 exports must be
-// bound (53 routes with their calling convention and argument count, 2 data cells), registration must be idempotent
+// Offline contract test for the third batch of msvcrt.dll extension routes (x86_msvcrt_ext3.h): all 56 exports must be
+// bound (54 routes with their calling convention and argument count, 2 data cells), registration must be idempotent
 // and leave a bound name alone, then every route is driven through the registry with its guest-memory edge cases.
 // File routes run against a small in-memory host (Host::file_call and Host::destructive_file_guard fakes) so that guard
 // decisions and host errors can be forced. The throw and bsearch routes run real guest code.
@@ -35,7 +35,7 @@ constexpr Conv C = Conv::Cdecl, S = Conv::Stdcall;
 static const Expected expected_routes[] = {
     {"??0exception@@QAE@ABQBD@Z", S, 1}, {"??0exception@@QAE@ABV0@@Z", S, 1}, {"??1exception@@UAE@XZ", S, 0},
     {"??1type_info@@UAE@XZ", S, 0}, {"??4exception@@QAEAAV0@ABV0@@Z", S, 1}, {"?what@exception@@UBEPBDXZ", S, 0},
-    {"_CxxThrowException", S, 2},
+    {"_CxxThrowException", S, 2}, {"_EH_prolog", C, 0},
     {"_CIcosh", C, 0}, {"_CIsinh", C, 0}, {"_CItanh", C, 0},
     {"_waccess", C, 2}, {"_wchdir", C, 1}, {"_wchmod", C, 2}, {"_wcreat", C, 2}, {"_wfindfirst", C, 2},
     {"_wfindnext", C, 2}, {"_wfreopen", C, 3}, {"_wfullpath", C, 3}, {"_wmkdir", C, 1}, {"_wopen", C, 3},
@@ -395,7 +395,7 @@ static std::string last_guard(Env& e) { return e.fs.guard_log.empty() ? std::str
 static void test_registration() {
     Env fresh_env;
     Env& e = fresh_env;
-    CHECK(sizeof expected_routes / sizeof expected_routes[0] == 53 && sizeof expected_data / sizeof expected_data[0] == 2);
+    CHECK(sizeof expected_routes / sizeof expected_routes[0] == 54 && sizeof expected_data / sizeof expected_data[0] == 2);
     std::set<std::string> names;
     for (const Expected& x : expected_routes) {
         CHECK(names.insert(x.name).second);
@@ -407,10 +407,10 @@ static void test_registration() {
         CHECK(it->second.dll == "msvcrt.dll" && it->second.name == x.name);
     }
     for (const char* x : expected_data) { CHECK(names.insert(x).second); CHECK(e.reg.data.count({"msvcrt.dll", Registry::key_sym(x)}) == 1); }
-    CHECK(names.size() == 55);
+    CHECK(names.size() == 56);
     const size_t routes = e.reg.map.size(), data = e.reg.data.size();
     const ext3::Report second = ext3::register_routes(*e.guest);
-    CHECK(second.added == 0 && second.skipped == 55);
+    CHECK(second.added == 0 && second.skipped == 56);
     CHECK(e.reg.map.size() == routes && e.reg.data.size() == data);
     register_msvcrt_ext3_routes(*e.guest);
     CHECK(e.reg.map.size() == routes && e.reg.data.size() == data);
@@ -431,13 +431,13 @@ static void test_registration() {
     Guest g(mem, host, reg);
     g.cur_teb = 0x1000;
     const ext3::Report all = ext3::register_routes(g);
-    CHECK(all.added == 55 && all.skipped == 0);
+    CHECK(all.added == 56 && all.skipped == 0);
     reg.map.clear();
     reg.data.clear();
     reg.add("msvcrt.dll", "wcscmp", Conv::Cdecl, 2, [](Cpu&) -> uint32_t { return 0x77u; });
     reg.add_data("msvcrt.dll", "_winmajor", 0x1234u);
     const ext3::Report first = ext3::register_routes(g);
-    CHECK(first.added == 53 && first.skipped == 2);
+    CHECK(first.added == 54 && first.skipped == 2);
     CHECK(reg.data.at({"msvcrt.dll", "_winmajor"}) == 0x1234u);
     Cpu cpu(mem, table);
     cpu.reg[ESP] = kStack;

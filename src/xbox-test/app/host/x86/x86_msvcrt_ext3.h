@@ -517,6 +517,26 @@ inline uint32_t throw_route(Cpu& c) {
                 "unhandled C++ exception (_CxxThrowException): no FS:[0] handler or top-level filter handled it");
 }
 
+// _EH_prolog is the register-passing VC6 prolog: EAX holds the handler, EBP the caller's frame and the return address
+// sits at [ESP]. It builds the {prev SEH, handler, -1, saved EBP} frame under the return address, links it at FS:[0],
+// makes EBP the frame and returns to the caller with ESP at the new SEH record.
+inline uint32_t eh_prolog_route(Cpu& c) {
+    const uint32_t e = c.reg[ESP];
+    if (e < 12u) throw Fault(FaultKind::AccessViolation, c.eip, e - 12u, "_EH_prolog stack underflow");
+    c.grow_stack(e - 12u, 16u);
+    if (!c.mem.range_accessible(e - 12u, 16u, PROT_W))
+        throw Fault(FaultKind::AccessViolation, c.eip, e - 12u, "_EH_prolog: the stack below the return address is not writable");
+    const uint32_t ret = c.mem.r32(e), prev_seh = c.mem.r32(c.fs_base);
+    c.mem.w32(e, c.reg[EBP]);
+    c.mem.w32(e - 4u, 0xFFFFFFFFu);
+    c.mem.w32(e - 8u, c.reg[EAX]);
+    c.mem.w32(e - 12u, prev_seh);
+    c.mem.w32(c.fs_base, e - 12u);
+    c.reg[EBP] = e; c.reg[ESP] = e - 12u; c.reg[EAX] = ret; c.eip = ret;
+    c.host_transfer_requested = true;
+    return ret;
+}
+
 // ---- locale and time ----
 
 constexpr const char* kDayAbbr[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
@@ -972,6 +992,7 @@ inline Report register_routes(Guest& g) {
     });
     member("?what@exception@@UBEPBDXZ", 0, [&g, local](Cpu& c) -> uint32_t { return what_of(g, *local, c.reg[ECX]); });
     add("_CxxThrowException", Conv::Stdcall, 2, [](Cpu& c) -> uint32_t { return throw_route(c); });
+    route("_EH_prolog", 0, [](Cpu& c) -> uint32_t { return eh_prolog_route(c); });
 
     // x87 hyperbolic intrinsics (3)
     route("_CIcosh", 0, [](Cpu& c) -> uint32_t { return ci_unary(c, [](double v) { return std::cosh(v); }); });

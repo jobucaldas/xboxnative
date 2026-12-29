@@ -116,7 +116,8 @@ struct GuestHeap {
     // else already mapped (a DLL at its preferred base, say) are skipped, so the arena may be non-contiguous.
     uint32_t limit = 0x38000000u;
     uint64_t mapped_bytes = 0, max_mapped = 0x30000000ull;
-    struct Block { uint32_t addr, size; bool free; };
+    // `size` is the 8-byte aligned arena block; `req_size` is the unrounded size the caller asked for.
+    struct Block { uint32_t addr, size; bool free; uint32_t req_size = 0; };
     std::vector<Block> blocks;
     GuestHeap(Memory& m, uint32_t at) : mem(m), base(at) {}
     void map_upto(uint32_t end) {
@@ -156,6 +157,7 @@ struct GuestHeap {
     }
     uint32_t alloc(uint32_t n) {
         if (n > 0x7ffffff0u) throw std::runtime_error("PE32 heap allocation exceeds limit");
+        const uint32_t req = n;
         if (!n) n = 1;
         n = (n + 7u) & ~7u;
         for (size_t i = 0; i < blocks.size(); ++i) {
@@ -165,6 +167,7 @@ struct GuestHeap {
                 blocks[i].size = n; blocks[i].free = false;
                 blocks.insert(blocks.begin() + long(i) + 1, Block{a + n, sz - n, true});
             } else blocks[i].free = false;
+            blocks[i].req_size = req;
             return a;
         }
         if (!top) top = mapped_end = base;
@@ -172,16 +175,26 @@ struct GuestHeap {
         if (!room_to(uint64_t(top) + n)) skip_to_free_range(n);
         map_upto(top + n);
         uint32_t a = top;
-        blocks.push_back(Block{a, n, false});
+        blocks.push_back(Block{a, n, false, req});
         top = a + n;
         return a;
     }
     uint32_t try_alloc(uint32_t n) {
         try { return alloc(n); } catch (const std::exception&) { return 0; }
     }
+    // The aligned block size: nonzero for every live block, 0 for an address that is not one. Callers use it as the liveness test.
     uint32_t size_of(uint32_t addr) const {
         for (const Block& b : blocks) if (!b.free && b.addr == addr) return b.size;
         return 0;
+    }
+    // The size the caller asked for (0 for a 0-byte block or an address that is not live).
+    uint32_t requested_size_of(uint32_t addr) const {
+        for (const Block& b : blocks) if (!b.free && b.addr == addr) return b.req_size;
+        return 0;
+    }
+    bool live(uint32_t addr) const {
+        for (const Block& b : blocks) if (!b.free && b.addr == addr) return true;
+        return false;
     }
     void release(uint32_t addr) {
         for (size_t i = 0; i < blocks.size(); ++i) {
@@ -197,15 +210,56 @@ struct GuestHeap {
             return;
         }
     }
-    uint32_t realloc(uint32_t addr, uint32_t n) {
-        uint32_t old = size_of(addr);
+    void zero_range(uint32_t from, uint32_t to) {
+        const uint8_t zeros[256]{};
+        while (from < to) { const uint32_t chunk = std::min<uint32_t>(to - from, uint32_t(sizeof zeros)); mem.write_bytes(from, zeros, chunk); from += chunk; }
+    }
+    // Moves the block; HEAP_ZERO_MEMORY clears [old requested size, new requested size) so slack bytes never leak.
+    uint32_t realloc(uint32_t addr, uint32_t n, bool zero = false) {
+        uint32_t old = requested_size_of(addr);
         uint32_t p = alloc(n);
         if (old) mem.write_bytes(p, mem.read_bytes(addr, old < n ? old : n).data(), old < n ? old : n);
+        if (zero && n > old) zero_range(p + old, p + n);
         if (addr) release(addr);
         return p;
     }
-    uint32_t try_realloc(uint32_t addr, uint32_t n) {
-        try { return realloc(addr, n); } catch (const std::exception&) { return 0; }
+    // HEAP_REALLOC_IN_PLACE_ONLY: grows into an adjacent free block or the arena top, or shrinks, and otherwise returns 0
+    // with the block untouched.
+    uint32_t realloc_in_place(uint32_t addr, uint32_t n, bool zero) {
+        if (n > 0x7ffffff0u) return 0;
+        const uint32_t need = ((n ? n : 1u) + 7u) & ~7u;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            if (blocks[i].free || blocks[i].addr != addr) continue;
+            const uint32_t old_req = blocks[i].req_size;
+            uint32_t total = blocks[i].size;
+            if (need > total) {
+                size_t last = i; uint32_t end = addr + total;
+                if (i + 1 < blocks.size() && blocks[i + 1].free && blocks[i + 1].addr == end) { last = i + 1; end += blocks[i + 1].size; }
+                if (uint64_t(addr) + need > end) {
+                    const uint64_t want_end = uint64_t(addr) + need;
+                    if (last + 1 != blocks.size() || end != top || want_end > limit || !room_to(want_end)) return 0;
+                    map_upto(uint32_t(want_end)); top = uint32_t(want_end); end = top;
+                }
+                if (last != i) blocks.erase(blocks.begin() + long(last));
+                total = end - addr;
+                blocks[i].size = total;
+            }
+            if (total >= need + 16) {
+                blocks[i].size = need;
+                uint32_t rest = total - need;
+                if (i + 1 < blocks.size() && blocks[i + 1].free && blocks[i + 1].addr == addr + total) { rest += blocks[i + 1].size; blocks.erase(blocks.begin() + long(i) + 1); }
+                blocks.insert(blocks.begin() + long(i) + 1, Block{addr + need, rest, true});
+            }
+            blocks[i].req_size = n;
+            if (zero && n > old_req) zero_range(addr + old_req, addr + n);
+            return addr;
+        }
+        return 0;
+    }
+    uint32_t try_realloc(uint32_t addr, uint32_t n, uint32_t flags = 0) {
+        const bool zero = (flags & 0x08u) != 0;
+        if (flags & 0x10u) return addr ? realloc_in_place(addr, n, zero) : 0;
+        try { return realloc(addr, n, zero); } catch (const std::exception&) { return 0; }
     }
 };
 
@@ -338,11 +392,14 @@ struct Guest {
     std::map<uint32_t, uint32_t> sections;  // handle -> size in bytes
     uint32_t section_serial = 0, section_top = 0x64000000u;
     // kernel32 file mappings. The contents live here between views (a file-backed mapping snapshots its file when it is
-    // created, so the guest may close the file handle afterwards). Guest pages are not aliased, so a mapping holds one
-    // view at a time. `view` is the live view's base; `file` is the guest file handle a writable view is written back to
-    // (0 for a pagefile mapping; a closed handle skips the write-back).
-    struct FileMapping { uint32_t size = 0, refs = 0, protect = 0, view = 0, file = 0; std::u16string name; std::vector<uint8_t> data; };
-    struct FileView { uint32_t id = 0, size = 0, offset = 0; bool copy = false, write = false; };
+    // created, so the guest may close the file handle afterwards). A mapping owns one run of guest pages, `view`, taken by
+    // its first view; later shared views over a range that run covers are aliases into it and share its pages. `views` counts
+    // the live views and the pages go away with the last one. `file` is the guest file handle a writable view is written
+    // back to (0 for a pagefile mapping; a closed handle skips the write-back).
+    struct FileMapping { uint32_t size = 0, refs = 0, protect = 0, view = 0, file = 0, views = 0; std::u16string name; std::vector<uint8_t> data; };
+    // `base` is the address of the mapping's page run; `live` counts the views at exactly this address (the base entry
+    // stays at 0 while aliases still use its pages).
+    struct FileView { uint32_t id = 0, size = 0, offset = 0; bool copy = false, write = false; uint32_t live = 1, base = 0; };
     std::map<uint32_t, uint32_t> mapping_handles;     // guest handle -> mapping id
     std::map<uint32_t, FileMapping> mappings;
     std::map<std::u16string, uint32_t> mapping_names;
@@ -360,9 +417,38 @@ struct Guest {
     // going (Bugbot 4559267305). ExitProcess/do_exit ends the process.
     struct ThreadExit {};
     // A worker body parked by park_unsatisfiable_worker: unwound to run_pending_threads
-    // like ExitThread, but it never finished, so no exit code is recorded for it.
+    // like ExitThread, but it never finished, so no exit code is recorded for it. A worker that suspends itself with
+    // SuspendThread is parked the same way: this runner has one host thread, so the body cannot sit suspended while the main
+    // thread continues, and it is unwound for good.
     struct ThreadPark {};
     bool in_thread_body = false;
+    // The running worker body's thread handle (0 on the main thread) and the handles of workers parked by SuspendThread.
+    // ResumeThread clears the marker and reports the prior suspend count (1); the unwound body is not re-entered.
+    uint32_t current_worker_handle = 0;
+    std::set<uint32_t> parked_threads;
+    // User-mode APCs queued for the running thread, run in order by an alertable wait. A completion routine takes
+    // (error, bytes, OVERLAPPED*), a QueueUserAPC routine takes (param).
+    struct Apc { uint32_t routine, argc, args[3]; };
+    static constexpr size_t kMaxQueuedApcs = 4096;
+    std::vector<Apc> apcs;
+    bool queue_apc(uint32_t routine, std::initializer_list<uint32_t> args) {
+        if (apcs.size() >= kMaxQueuedApcs || args.size() > 3) return false;
+        Apc a{routine, uint32_t(args.size()), {0, 0, 0}};
+        std::copy(args.begin(), args.end(), a.args);
+        apcs.push_back(a);
+        return true;
+    }
+    // Runs the queued APCs; true when any ran (the wait then ends with WAIT_IO_COMPLETION). The pass is bounded, so a routine
+    // that queues itself again cannot hold the wait forever.
+    bool drain_apcs(Cpu& c) {
+        if (apcs.empty()) return false;
+        for (size_t n = 0; n < kMaxQueuedApcs && !apcs.empty(); ++n) {
+            const Apc a = apcs.front(); apcs.erase(apcs.begin());
+            if (a.argc == 1) c.call(a.routine, {a.args[0]});
+            else c.call(a.routine, {a.args[0], a.args[1], a.args[2]});
+        }
+        return true;
+    }
     // Consecutive timed-out non-zero finite waits of the running worker body. A daemon loop such as
     // `while (running) SleepConditionVariableSRW(cv, srw, timeout);` can never be satisfied while its
     // creator waits, so the body is parked once the streak reaches kMaxWorkerIdleWaits. Any acquisition
@@ -721,7 +807,20 @@ struct Guest {
         if(c.arg(2)||(offset&0xffffu)||offset>=m.size){set_last_error(87);return 0;}
         const uint32_t size=c.arg(4)?c.arg(4):m.size-offset;
         if(uint64_t(offset)+size>m.size){set_last_error(87);return 0;}
-        if(m.view) throw Fault(FaultKind::Unsupported,c.eip,c.eip,"MapViewOfFile: a second view of one mapping would need shared pages");
+        if(m.view) {
+            // A second view aliases the pages of the first: only a shared view over a range the first covers can.
+            FileView& first=file_views[m.view];
+            if(copy||first.copy||base||offset<first.offset||uint64_t(offset)+size>uint64_t(first.offset)+first.size)
+                throw Fault(FaultKind::Unsupported,c.eip,c.eip,"MapViewOfFile: a second view of one mapping needs shared pages over a range the first view covers");
+            const uint32_t alias=m.view+(offset-first.offset);
+            const uint8_t was=mem.protect_of(m.view); uint8_t now=uint8_t(was|PROT_R|(write?PROT_W:0)|(exec?PROT_X:0));
+            if(now!=was) { mem.protect(m.view,first.size,now); if((now&PROT_X)&&!(was&PROT_X)&&invalidate_dbt) invalidate_dbt(m.view,first.size); }
+            if(write) first.write=true;
+            auto it=file_views.find(alias);
+            if(it==file_views.end()) file_views[alias]=FileView{id,size,offset,false,write,1,m.view};
+            else { ++it->second.live; it->second.size=std::max(it->second.size,size); it->second.write=it->second.write||write; }
+            ++m.views; set_last_error(0); return alias;
+        }
         const uint64_t span=(uint64_t(size)+0xffffu)&~uint64_t(0xffff);
         uint32_t at=base;
         if(base){ if((base&0xffffu)||!mem.free_range(base,size)){set_last_error(487);return 0;} }
@@ -741,7 +840,7 @@ struct Guest {
         if(!m.data.empty()) mem.write_bytes(at,m.data.data()+offset,size);  // a file-backed mapping zero-fills past EOF
         if(exec) { mem.protect(at,size,uint8_t(PROT_R|PROT_X|((write||copy)?PROT_W:0))); if(invalidate_dbt) invalidate_dbt(at,size); }
         else if(!write&&!copy) mem.protect(at,size,PROT_R);
-        m.view=at; file_views[at]=FileView{id,size,offset,copy,write}; set_last_error(0); return at;
+        m.view=at; m.views=1; file_views[at]=FileView{id,size,offset,copy,write,1,at}; set_last_error(0); return at;
     }
     // Compares [from, from+len) of a shared writable view with the mapping's copy and writes only the modified runs, to the
     // copy and, while the file handle is still open, to the file. Bytes the guest did not touch are never written, so a
@@ -762,13 +861,25 @@ struct Guest {
         }
         return ok;
     }
-    // A shared view writes its modified bytes back; a copy-on-write view does not.
+    // The live view whose base is `at`, or end(): a base left with no views (only aliases still use its pages) is not one.
+    std::map<uint32_t, FileView>::iterator live_view(uint32_t at) {
+        auto it=file_views.find(at); return it!=file_views.end()&&it->second.live?it:file_views.end();
+    }
+    // A shared view writes its modified bytes back; a copy-on-write view does not. The pages are released with the mapping's
+    // last live view, whichever of the aliases that is.
     void unmap_view(uint32_t at) {
-        const FileView v=file_views[at]; FileMapping& m=mappings[v.id];
+        auto it=live_view(at); if(it==file_views.end()) return;
+        const FileView v=it->second; FileMapping& m=mappings[v.id];
         flush_view(at,v,at,v.size);
-        if(invalidate_dbt) invalidate_dbt(at,v.size);
-        mem.unmap(at,v.size); m.view=0; file_views.erase(at); drop_mapping(v.id);
-        file_view_hint=std::min(file_view_hint,at);
+        --it->second.live; --m.views;
+        if(m.views) { if(!it->second.live&&v.base!=at) file_views.erase(it); return; }
+        const FileView first=file_views[m.view];
+        flush_view(m.view,first,m.view,first.size);
+        if(invalidate_dbt) invalidate_dbt(m.view,first.size);
+        mem.unmap(m.view,first.size);
+        for(auto i=file_views.begin();i!=file_views.end();) i=i->second.id==v.id?file_views.erase(i):std::next(i);
+        m.view=0; drop_mapping(v.id);
+        file_view_hint=std::min(file_view_hint,first.base);
     }
     uint32_t add_file_handle(uint64_t native, bool writable=false) { uint32_t h=0x50000000u+(++file_serial); file_handles[h]=native; if(writable)writable_file_handles.insert(h); return h; }
     bool call_file(Host::FileCall& call) { if(!host.file_call){call.error=120;return false;} host.file_call(call); return call.succeeded; }
@@ -1208,15 +1319,18 @@ struct Guest {
     struct ThreadScope {
         Guest& g; Cpu& c;
         uint32_t main_teb, main_fs, main_stack_teb_limit; uint64_t main_limit; bool main_in_body; uint32_t main_idle_waits;
-        ThreadScope(Guest& gg, Cpu& cc, uint32_t teb, uint64_t budget)
-            : g(gg), c(cc), main_teb(gg.cur_teb), main_fs(cc.fs_base), main_stack_teb_limit(cc.mem.stack_teb_limit), main_limit(cc.limit), main_in_body(gg.in_thread_body), main_idle_waits(gg.worker_idle_waits) {
+        uint32_t main_worker_handle; std::vector<Apc> main_apcs;
+        ThreadScope(Guest& gg, Cpu& cc, uint32_t teb, uint64_t budget, uint32_t handle = 0)
+            : g(gg), c(cc), main_teb(gg.cur_teb), main_fs(cc.fs_base), main_stack_teb_limit(cc.mem.stack_teb_limit), main_limit(cc.limit), main_in_body(gg.in_thread_body), main_idle_waits(gg.worker_idle_waits),
+              main_worker_handle(gg.current_worker_handle), main_apcs(std::move(gg.apcs)) {
+            g.apcs.clear(); g.current_worker_handle = handle;
             g.cur_teb = teb; c.fs_base = teb; c.mem.stack_teb_limit = teb + 0x08; g.in_thread_body = true; g.worker_idle_waits = 0;
             // Each body gets `budget` instructions per run. The interpreter is
             // single-threaded, so a body that never returns (a worker that waits on
             // the main thread) must fail the run by name instead of hanging the host.
             if (c.executed + budget < c.limit) c.limit = c.executed + budget;
         }
-        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; }
+        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
     };
     // Thread-library notifications exclude the executable, which has no DllMain
     // entry in dll_order. DisableThreadLibraryCalls suppresses only DllMain
@@ -1247,6 +1361,10 @@ struct Guest {
     // the caller keeps its own wait.
     void park_unsatisfiable_worker(const char* what, bool repeated_timeout = false) {
         if (!in_thread_body) return;
+        if (!std::strcmp(what, "SuspendThread")) {
+            emit(2, "x86: worker suspended itself in single-threaded cooperative mode; parked so main thread can continue\n");
+            throw ThreadPark{};
+        }
         emit(2, std::string("x86: worker thread parked in ") + what +
                 (repeated_timeout ? ": repeated timed waits cannot be satisfied while its creator waits; the thread body is abandoned\n"
                                   : ": an INFINITE wait cannot be satisfied while its creator waits; the thread body is abandoned\n"));
@@ -1262,7 +1380,7 @@ struct Guest {
             auto id = thread_ids.find(std::get<0>(t));
             ThreadTeb th = map_thread_teb(c, id != thread_ids.end() ? id->second : 0);
             ThreadTebMapping mapping{c.mem, th};
-            ThreadScope scope(*this, c, th.base, kThreadBudget);
+            ThreadScope scope(*this, c, th.base, kThreadBudget, std::get<0>(t));
             uint32_t saved_regs[8]; std::memcpy(saved_regs, c.reg, sizeof saved_regs);
             uint32_t saved_eip = c.eip, code = 0;
             bool parked = false;
@@ -2264,6 +2382,7 @@ inline void register_steam2_routes(Guest& g);  // x86_steam2_routes.h
 inline void register_wave12_routes(Guest& g);  // x86_wave12_routes.h
 inline void register_wave13_routes(Guest& g);  // x86_wave13_routes.h
 inline void register_donor_deps_routes(Guest& g);  // x86_donor_deps_routes.h
+inline void register_wave14_routes(Guest& g);  // x86_wave14_routes.h
 
 inline void Guest::register_all() {
     reg.map.clear();
@@ -2273,6 +2392,7 @@ inline void Guest::register_all() {
         return sync_wait_multiple(c, count, handles, wait_all, timeout, allow_empty);
     };
     host.park_worker_fn = [this](const char* what) { park_unsatisfiable_worker(what); };
+    host.drain_apcs_fn = [this](Cpu& c) { return drain_apcs(c); };
     host.sync_validate_handles_fn = [this](Cpu& c, uint32_t count, uint32_t handles, bool wait_all) {
         return sync_wait_multiple(c, count, handles, wait_all, 0, true, true);
     };
@@ -3267,8 +3387,12 @@ inline void Guest::register_all() {
         run_pending_threads(c); c.wait_heartbeat(timeout); if(timeout) sleep_until(deadline); run_pending_threads(c); return 0;  // the second run fires timers due during the sleep
     };
     reg.add("kernel32.dll", "Sleep", Conv::Stdcall, 1, guest_sleep);
-    reg.add("kernel32.dll", "SleepEx", Conv::Stdcall, 2, [guest_sleep](Cpu& c) -> uint32_t {
-        guest_sleep(c); return 0; });  // 0: not an alertable wakeup
+    // An alertable wait runs the queued APCs and ends with WAIT_IO_COMPLETION (0xC0); 0 is a plain wakeup.
+    reg.add("kernel32.dll", "SleepEx", Conv::Stdcall, 2, [this,guest_sleep](Cpu& c) -> uint32_t {
+        const bool alertable = c.arg(1) != 0;
+        if (alertable && drain_apcs(c)) return 0xC0u;
+        guest_sleep(c);
+        return alertable && drain_apcs(c) ? 0xC0u : 0u; });
     // Threads: the surface runs one guest thread per CPU, so a thread body
     // cannot run inside CreateThread — mcfgthread's creator->thread handshake
     // (__MCF_event_await_change on the new thread's `ready` flag) spins forever
@@ -3323,7 +3447,10 @@ inline void Guest::register_all() {
         uint32_t result=sync_wait(c,h,remaining_timeout(deadline,timeout));if(result==0xffffffffu)set_last_error(6);return result; });
     reg.add("kernel32.dll", "WaitForSingleObjectEx", Conv::Stdcall, 3, [this,wait_self](Cpu& c) -> uint32_t {
         uint32_t h=c.arg(0), timeout=c.arg(1); auto deadline=timeout==0xffffffffu?Clock::time_point{}:Clock::now()+std::chrono::milliseconds(timeout);
+        const bool alertable=c.arg(2)!=0;
+        if(alertable&&drain_apcs(c))return 0xC0u;
         run_pending_threads(c);
+        if(alertable&&drain_apcs(c))return 0xC0u;
         if(thread_ids.count(h)||thread_exit_codes.count(h))return 0;
         if(h==0xFFFFFFFFu||process_handles.count(h))return wait_self(c,timeout,deadline);
         if(!sync_handles.count(h)){set_last_error(6);return 0xffffffffu;}
@@ -3333,7 +3460,8 @@ inline void Guest::register_all() {
     };
     reg.add("kernel32.dll", "WaitForMultipleObjects", Conv::Stdcall, 4, [wait_multiple](Cpu& c) -> uint32_t {
         return wait_multiple(c,c.arg(3),c.arg(2)!=0); });
-    reg.add("kernel32.dll", "WaitForMultipleObjectsEx", Conv::Stdcall, 5, [wait_multiple](Cpu& c) -> uint32_t {
+    reg.add("kernel32.dll", "WaitForMultipleObjectsEx", Conv::Stdcall, 5, [this,wait_multiple](Cpu& c) -> uint32_t {
+        if(c.arg(4)!=0){ if(drain_apcs(c))return 0xC0u; run_pending_threads(c); if(drain_apcs(c))return 0xC0u; }
         return wait_multiple(c,c.arg(3),c.arg(2)!=0); });
     reg.add("kernel32.dll", "GetExitCodeThread", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         // A poll is a yield point: pending bodies run before the code is read.
@@ -3344,7 +3472,9 @@ inline void Guest::register_all() {
         // answer for a running thread, used only for a handle with no body run).
         if (c.arg(1)) mem.w32(c.arg(1), thread_exit_codes.count(c.arg(0)) ? thread_exit_codes[c.arg(0)] : 259u);
         return 1; });
-    reg.add("kernel32.dll", "ResumeThread", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 0; });  // was not suspended
+    // A worker that suspended itself was unwound and parked (see ThreadPark); ResumeThread clears that marker and reports the
+    // prior suspend count, 1, once. The body is not re-entered. Any other thread was not suspended.
+    reg.add("kernel32.dll", "ResumeThread", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return parked_threads.erase(c.arg(0)) ? 1u : 0u; });
     // The identifier of a thread this surface created. Any other handle (the
     // GetCurrentThread pseudo handle) answers the running thread's own id.
     reg.add("kernel32.dll", "GetThreadId", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
@@ -4059,18 +4189,18 @@ inline void Guest::register_all() {
         uint32_t h = 0x50000001u + heap_serial++; heap_handles[h] = 0; return h; });
     reg.add("kernel32.dll", "HeapDestroy", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { heap_handles.erase(c.arg(0)); return 1; });
     reg.add("kernel32.dll", "HeapAlloc", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
-        uint32_t n = c.arg(2); if (!n) n = 1;
+        uint32_t n = c.arg(2);
         uint32_t p = heap.try_alloc(n);
         if (!p) { set_last_error(8); return 0; }
-        if (c.arg(1) & 8) { auto z = std::vector<uint8_t>(n, 0); mem.write_bytes(p, z.data(), n); }  // HEAP_ZERO_MEMORY
+        if (c.arg(1) & 8) heap.zero_range(p, p + n);  // HEAP_ZERO_MEMORY
         return p; });
     reg.add("kernel32.dll", "HeapFree", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { heap.release(c.arg(2)); return 1; });
     reg.add("kernel32.dll", "HeapReAlloc", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
-        uint32_t p = heap.try_realloc(c.arg(2), c.arg(3)); if (!p) set_last_error(8); return p; });
-    reg.add("kernel32.dll", "HeapSize", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return heap.size_of(c.arg(2)); });
+        uint32_t p = heap.try_realloc(c.arg(2), c.arg(3), c.arg(1)); if (!p) set_last_error(8); return p; });
+    reg.add("kernel32.dll", "HeapSize", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return heap.requested_size_of(c.arg(2)); });
     // Guest heap keeps no walkable block list: a NULL block validates the heap, an address must be a live allocation.
     reg.add("kernel32.dll", "HeapValidate", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
-        if (!c.arg(2) || heap.size_of(c.arg(2))) return 1;
+        if (!c.arg(2) || heap.live(c.arg(2))) return 1;
         set_last_error(487); return 0; });
     reg.add("kernel32.dll", "HeapWalk", Conv::Stdcall, 2, [this](Cpu&) -> uint32_t { set_last_error(120); return 0; });
     reg.add("kernel32.dll", "HeapCompact", Conv::Stdcall, 2, [this](Cpu&) -> uint32_t { set_last_error(120); return 0; });
@@ -4799,16 +4929,21 @@ inline void Guest::register_all() {
     // no-op unmap semantics as NtUnmapViewOfSection and fails with ERROR_INVALID_ADDRESS for any other address.
     reg.add("kernel32.dll", "UnmapViewOfFile", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         const uint32_t addr = c.arg(0);
-        if (file_views.count(addr)) { unmap_view(addr); set_last_error(0); return 1; }
-        if (addr >= 0x64000000u && addr < section_top) { set_last_error(0); return 1; }
+        if (live_view(addr) != file_views.end()) { unmap_view(addr); set_last_error(0); return 1; }
+        // An address inside a file mapping's pages that is no live view, or pages already freed, was unmapped before.
+        bool stale = mem.free_range(addr, 1);
+        for (auto& [at, v] : file_views) if (v.base == at && addr >= at && addr - at < v.size) stale = true;
+        if (!stale && addr >= 0x64000000u && addr < section_top) { set_last_error(0); return 1; }
         set_last_error(487); return 0; });
     // FlushViewOfFile(base, bytes): writes the dirty bytes of a shared writable view back to its file; bytes 0 means to the end of the view.
     reg.add("kernel32.dll", "FlushViewOfFile", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
         const uint32_t addr = c.arg(0), bytes = c.arg(1);
         for (auto& [at, v] : file_views) {
-            if (addr < at || addr - at >= v.size) continue;
-            const uint32_t len = bytes && bytes < v.size - (addr - at) ? bytes : v.size - (addr - at);
-            if (!flush_view(at, v, addr, len)) return 0;
+            if (!v.live || addr < at || addr - at >= v.size) continue;
+            // An alias flushes through the view that owns its pages, which carries any write upgrade.
+            const uint32_t base = v.base, room = file_views[base].size - (addr - base);
+            const uint32_t len = bytes ? std::min(bytes, room) : std::min(v.size - (addr - at), room);
+            if (!flush_view(base, file_views[base], addr, len)) return 0;
             set_last_error(0); return 1;
         }
         set_last_error(487); return 0; });
@@ -6177,7 +6312,7 @@ inline void Guest::register_all() {
         if (base_out) mem.w32(base_out, a);
         if (view_size_out) mem.w32(view_size_out, s->second);
         return 0; });
-    reg.add("ntdll.dll", "NtUnmapViewOfSection", Conv::Stdcall, 2, [](Cpu&) -> uint32_t { return 0; });
+    reg.add("ntdll.dll", "NtUnmapViewOfSection", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t { unmap_view(c.arg(1)); return 0; });
     reg.add("ntdll.dll", "NtQuerySystemTime", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         if (c.arg(0)) { mem.w32(c.arg(0), 0x00A8B800u); mem.w32(c.arg(0) + 4, 0x01DC0000u); } return 0; });
     reg.add("ntdll.dll", "NtQueryInformationFile", Conv::Stdcall, 5, [](Cpu&) -> uint32_t { return 0xC0000008u; });  // invalid handle
@@ -6541,6 +6676,7 @@ inline void Guest::register_all() {
     register_wave12_routes(*this);
     register_wave13_routes(*this);
     register_donor_deps_routes(*this);
+    register_wave14_routes(*this);
     register_ddraw_routes(*this);  // overrides wave5/wave9 ddraw.dll stubs with the minimal COM query shim
 }
 
@@ -6568,6 +6704,7 @@ inline void Guest::register_all() {
 #endif
 #include "x86_wave13_routes.h"
 #include "x86_donor_deps_routes.h"
+#include "x86_wave14_routes.h"
 #include "x86_ddraw.h"
 #ifndef X86_DELAY_EXT3_INCLUDE
 #include "x86_msvcrt_ext3.h"

@@ -641,7 +641,9 @@ int main() {
         CHECK(call("TerminateThread", {th, 88}) == 0 && err() == 6 && g.thread_exit_codes[th] == 77);
         CHECK(call("QueueUserAPC", {0, 0xFFFFFFFEu, 0}) == 0 && err() == 87);
         CHECK(call("QueueUserAPC", {0x00401234u, 0x1234, 0}) == 0 && err() == 6);
-        CHECK(call("QueueUserAPC", {0x00401234u, 0xFFFFFFFEu, 0}) == 0 && err() == 120);
+        CHECK(call("QueueUserAPC", {0x00401234u, th, 0}) == 0 && err() == 120);  // another thread has no queue here
+        CHECK(call("QueueUserAPC", {0x00401234u, 0xFFFFFFFEu, 0}) == 1 && g.apcs.size() == 1);  // the running thread's queue
+        g.apcs.clear();
     }
 
     // 12. Honest failures for unsupported OS operations
@@ -700,7 +702,7 @@ int main() {
         CHECK(call("ReadFileEx", {fh, out, 16, out, 0}) == 0 && err() == 120);
         CHECK(call("WriteFileEx", {0x1234, out, 16, out, 0}) == 0 && err() == 6);
         CHECK(call("WriteFileEx", {Host::H_STDOUT, out, 16, 0, 0}) == 0 && err() == 87);
-        CHECK(call("WriteFileEx", {fh, out, 16, out, 0}) == 0 && err() == 120);
+        CHECK(call("WriteFileEx", {fh, out, 16, out, 0}) == 0 && err() == 5);  // opened without write access
         CHECK(call("SetFileInformationByHandle", {0x1234, 0, out, 8}) == 0 && err() == 6);
         CHECK(call("SetFileInformationByHandle", {fh, 0, 0, 8}) == 0 && err() == 87);
         CHECK(call("SetFileInformationByHandle", {fh, 0, out, 8}) == 0 && err() == 120);

@@ -57,7 +57,7 @@ static const std::set<std::string> kMsvcrtOnly = {
     "??0exception@@qae@abqbd@z", "??0exception@@qae@abv0@@z", "??1exception@@uae@xz",
     "??1type_info@@uae@xz", "??4exception@@qaeaav0@abv0@@z", "?what@exception@@ubepbdxz",
     "__crtcomparestringa", "__crtlcmapstringa", "_cicosh", "_cisinh", "_citanh",
-    "_cxxthrowexception", "_fpclass", "_getdays", "_getmonths", "_gettnames", "_kbhit",
+    "_cxxthrowexception", "_eh_prolog", "_fpclass", "_getdays", "_getmonths", "_gettnames", "_kbhit",
     "_mbsspn", "_open_osfhandle", "_pipe", "_stricoll", "_strftime", "_waccess", "_wchdir", "_wchmod",
     "_wcreat", "_wfindfirst", "_wfindnext", "_wfreopen", "_wfullpath", "_wmkdir", "_wopen",
     "_wputenv", "_wremove", "_wrmdir", "_wspawnv", "_wspawnve", "_wspawnvp", "_wspawnvpe",

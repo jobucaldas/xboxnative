@@ -665,8 +665,7 @@ inline uint32_t malloc_free(Guest& g, Cpu& c) {
 
 // (SIZE_T)-1 for a block this allocator does not own.
 inline uint32_t malloc_get_size(Guest& g, Cpu& c) {
-    const uint32_t size = g.heap.size_of(c.arg(1));
-    return size ? size : 0xffffffffu;
+    return g.heap.live(c.arg(1)) ? g.heap.requested_size_of(c.arg(1)) : 0xffffffffu;
 }
 
 inline uint32_t malloc_did_alloc(Guest& g, Cpu& c) { return g.heap.size_of(c.arg(1)) ? 1u : 0u; }

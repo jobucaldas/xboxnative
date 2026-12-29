@@ -164,7 +164,9 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         // The 32-bit guest's D3D11 calls take the 64-bit route: the system d3d11 device
         // (createDevice), adopted by the CoreWindow factory, and a chain built through
         // that factory's HWND path, which Play redirects to the app's CoreWindow.
+        if(bindings.create_device||bindings.create_device_and_swapchain)
         host.d3d11_create=[create=bindings.create_device,create_chain=bindings.create_device_and_swapchain](x86::D3D11CreateArgs& a)->uint32_t {
+            if(a.swapchain_desc?!create_chain:!create)return uint32_t(E_NOTIMPL);
             ID3D11Device* device=nullptr; ID3D11DeviceContext* context=nullptr; IDXGISwapChain* chain=nullptr;
             D3D_FEATURE_LEVEL level=D3D_FEATURE_LEVEL_9_1;
             const D3D_FEATURE_LEVEL* levels=reinterpret_cast<const D3D_FEATURE_LEVEL*>(a.levels.data());
@@ -178,6 +180,7 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         };
         // dxgi.dll!CreateDXGIFactory/1: Play's validated factory, so a swapchain the guest makes with IDXGIFactory::CreateSwapChain
         // is redirected to the app's CoreWindow, and the adapters it enumerates are the wrappers createDevice unwraps.
+        if(bindings.dxgi_factory!=nullptr)
         host.dxgi_create_factory=[factory=bindings.dxgi_factory](const void* iid,void** out,bool)->uint32_t{return uint32_t(factory(*static_cast<const IID*>(iid),out));};
         using GetDc=HDC(WINAPI*)(HWND);using ReleaseDc=int(WINAPI*)(HWND,HDC);using GetClientRect=BOOL(WINAPI*)(HWND,RECT*);using MapWindowPoint=BOOL(WINAPI*)(HWND,POINT*);
         auto client_to_screen=records?reinterpret_cast<MapWindowPoint>(GetProcAddress(records,"ClientToScreen")):nullptr;
@@ -258,6 +261,10 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
             else if(q.name=="GetCursorPos"){using Fn=BOOL(WINAPI*)(POINT*);POINT v{};if(p){BOOL ok=reinterpret_cast<Fn>(p)(&v);bytes(&v,sizeof(v));q.result=ok;q.supported=true;}}
             else if(q.name=="IsWindowVisible"||q.name=="IsIconic"||q.name=="SetForegroundWindow"||q.name=="IsWindow"||q.name=="IsWindowEnabled"){using Fn=BOOL(WINAPI*)(HWND);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0]));}
             else if(q.name=="GetParent"){using Fn=HWND(WINAPI*)(HWND);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0]));}
+            else if(q.name=="GetWindowLongA"||q.name=="GetWindowLongW"){using Fn=LONG(WINAPI*)(HWND,int);auto f=p?p:(records?GetProcAddress(records,"GetWindowLongW"):nullptr);if(f)result(reinterpret_cast<Fn>(f)((HWND)q.args[0],int(q.args[1])));}
+            else if(q.name=="SetWindowLongA"||q.name=="SetWindowLongW"){using Fn=LONG(WINAPI*)(HWND,int,LONG);auto f=p?p:(records?GetProcAddress(records,"SetWindowLongW"):nullptr);
+                // GWLP_WNDPROC (-4) and GWLP_USERDATA (-21) hold guest values the guest side keeps itself: never hand one to a host window.
+                if(f&&int(q.args[1])!=-4&&int(q.args[1])!=-21)result(reinterpret_cast<Fn>(f)((HWND)q.args[0],int(q.args[1]),LONG(q.args[2])));}
             else if(q.name=="AllowSetForegroundWindow"){using Fn=BOOL(WINAPI*)(DWORD);if(p)result(reinterpret_cast<Fn>(p)(DWORD(q.args[0])));}
             else if(q.name=="GetForegroundWindow"||q.name=="GetFocus"||q.name=="GetActiveWindow"){using Fn=HWND(WINAPI*)();if(p)result(reinterpret_cast<Fn>(p)());}
             else if(q.name=="SetFocus"){using Fn=HWND(WINAPI*)(HWND);if(p)result(reinterpret_cast<Fn>(p)((HWND)q.args[0]));}

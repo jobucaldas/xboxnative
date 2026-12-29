@@ -1267,6 +1267,7 @@ static bool x86_mesa_map() {
 // and remain behind the launch-time ownership gate.
 static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& exe) {
     char line[512];
+    mlp::log=lp_sink; wxl::logger=lp_sink;
     regb::init(g_dir,lp_sink); // guest registry (PlayerPrefs) for the PE32 route too: LocalState\registry.sqlite
     steam_install_vdf::seed_from_game_root(c.root,lp_sink);
     x86::set_steam_client_registry(0,"");x86::clear_staged_module_paths();
