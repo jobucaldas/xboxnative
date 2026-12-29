@@ -479,8 +479,13 @@ struct Cpu {
     }
     // Host -> guest call (callbacks: WndProc, qsort comparator, TLS callbacks, DllMain...). Re-entrant.
     // Callee-saved registers and ESP are restored; EAX is the result either calling convention.
-    uint32_t call(uint32_t fn, std::initializer_list<uint32_t> args) {
+    uint32_t call(uint32_t fn, std::initializer_list<uint32_t> args) { return call_args(fn, args.begin(), args.size()); }
+    // The same call with the arguments in a buffer. `edx_out`, when given, receives EDX as the callee left it
+    // (the high half of a 64-bit return), set to 0 when the process has already exited.
+    uint32_t call_args(uint32_t fn, const uint32_t* args, size_t argc, uint32_t* edx_out = nullptr) {
+        if (edx_out) *edx_out = 0;
         if (exited) return 0;
+        if (argc && !args) throw Fault(FaultKind::Unsupported, eip, fn, "null call_args buffer");
         if (depth >= 64) throw Fault(FaultKind::Unsupported, eip, fn, "guest callback nesting too deep");
         uint32_t saved_eip = eip, saved_esp = reg[ESP], keep[8]; memcpy(keep, reg, sizeof keep);
         // The x86 ABI hands every callee DF clear. It is cleared on entry and the pre-call DF is not restored afterwards;
@@ -492,10 +497,11 @@ struct Cpu {
             Cpu& c; int64_t saved; bool on;
             ~GuestTime() { if (on) c.watch.host_call_ns.store(saved); }
         } guest_time{*this, trace_fault_context ? watch.host_call_ns.exchange(0) : 0, trace_fault_context};
-        for (auto it = args.end(); it != args.begin();) push(*--it);
-        push(thunks.sentinel()); eip = fn; ++depth; call_entry_esps.push_back(saved_esp);
+        for (size_t i = argc; i-- > 0;) push(args[i]);
+        push(thunks.sentinel()); eip = fn; call_entry_esps.push_back(saved_esp); ++depth;
         try { run(thunks.sentinel()); } catch (...) { --depth; call_entry_esps.pop_back(); throw; }
         --depth; call_entry_esps.pop_back(); uint32_t r = reg[EAX];
+        if (edx_out) *edx_out = reg[EDX];
         for (int i : {EBX, EBP, ESI, EDI}) reg[i] = keep[i];
         reg[ESP] = saved_esp; eip = saved_eip; reg[ECX] = keep[ECX]; reg[EDX] = keep[EDX];
         return r;
