@@ -77,6 +77,9 @@ inline constexpr struct { const char* dll; const char* symbol; } allowed[] = {
         {"ntdll.dll", "NtQuerySystemInformation"},
         {"ntdll.dll", "NtQueryVirtualMemory"},
         {"ntdll.dll", "NtGetNextThread"},
+        // Read-only directory listing on an existing handle. It adds no path reach past
+        // NtOpenFile and the kernel32 file routes; the OS checks access on the handle.
+        {"ntdll.dll", "NtQueryDirectoryFile"},
         {"wininet.dll", "InternetOpenA"},
         {"wininet.dll", "InternetConnectA"},
         {"wininet.dll", "InternetCrackUrlA"},

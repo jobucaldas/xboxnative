@@ -992,7 +992,7 @@ inline PlayResult run_image(const std::vector<uint8_t>& file, const std::string&
             r.fault = cpu.fault_text(fault); r.fault_eip = fault.eip;
             if (trace_fault_context && (fault.kind == FaultKind::AccessViolation || fault.kind == FaultKind::ExecuteViolation)) {
                 std::string stack = cpu.stack_context();
-                if (!stack.empty()) r.fault += "; stack: " + stack;
+                if (!stack.empty() && r.fault.find("; stack: ") == std::string::npos) r.fault += "; stack: " + stack;
             }
             switch (fault.kind) {
             case FaultKind::AccessViolation: r.fault_kind = "AccessViolation"; break;

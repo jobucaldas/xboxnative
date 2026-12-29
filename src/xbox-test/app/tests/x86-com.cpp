@@ -215,14 +215,41 @@ int main() {
         code6.push_back(0xB8); code6.insert(code6.end(), pv.begin(), pv.end());
         code6.push_back(0x8B); code6.insert(code6.end(), {0x08});
         code6.push_back(0xFF); code6.insert(code6.end(), {0x51, 4});
+        const uint32_t stale_ret = Machine::CODE + uint32_t(code6.size());   // the instruction after the call
         code6.push_back(0xF4);
         m.write_code(Machine::CODE, code6);
+        // The fault carries the slot's stub and the guest return address, labelled
+        // by format_eip; the first-chance line carries the same text as its detail.
+        std::vector<std::string> stale_diag;
+        m.cpu.format_eip = [](uint32_t a) { char b[32]; snprintf(b, sizeof b, "testmod+0x%x", a - Machine::CODE); return std::string(b); };
+        m.cpu.diag = [&](const std::string& s) { stale_diag.push_back(s); };
+        m.cpu.trace_fault_context = true;
         bool stale = false;
+        uint32_t stale_eip = 0;
+        std::string stale_what;
         try { m.mem.protect(Machine::CODE, 4096, PROT_R | PROT_X); m.cpu.eip = Machine::CODE;
               m.cpu.reg[ESP] = Machine::STACK + 4096 - 64; m.cpu.exited = false; m.cpu.depth = 0; m.cpu.run(0); }
-        catch (const Fault& f) { stale = f.kind == FaultKind::AccessViolation && std::string(f.what()).find("released or foreign proxy") != std::string::npos; }
+        catch (const Fault& f) {
+            stale = f.kind == FaultKind::AccessViolation && std::string(f.what()).find("released or foreign proxy") != std::string::npos;
+            stale_eip = f.eip; stale_what = f.what();
+        }
         m.mem.protect(Machine::CODE, 4096, PROT_R | PROT_W);
+        m.cpu.trace_fault_context = false; m.cpu.diag = nullptr; m.cpu.format_eip = nullptr;
         EXPECT(stale, "stale proxy call faults by name");
+        const uint32_t stale_stub = m.mem.r32(vtable + 4);   // slot 1 (AddRef) of the released proxy
+        EXPECT(stale_stub != 0 && stale_eip == stale_stub, "stale fault carries the stub address (eip=0x%08x stub=0x%08x)", stale_eip, stale_stub);
+        EXPECT(stale_what.find("COM: IMock#1: use of a released or foreign proxy") != std::string::npos,
+               "stale fault names IMock#1 (got: %s)", stale_what.c_str());
+        char caller[96];
+        snprintf(caller, sizeof caller, "(caller 0x%08x testmod+0x%x)", stale_ret, stale_ret - Machine::CODE);
+        EXPECT(stale_what.find(caller) != std::string::npos, "stale fault names the caller with its label (got: %s)", stale_what.c_str());
+        char eip_text[32];
+        snprintf(eip_text, sizeof eip_text, "eip=0x%08X", stale_stub);
+        bool diag_seen = false;
+        for (const auto& s : stale_diag)
+            if (s.find("PE32 first-chance exception code=0xC0000005") != std::string::npos &&
+                s.find(eip_text) != std::string::npos && s.find(" detail=COM: IMock#1: use of a released") != std::string::npos) diag_seen = true;
+        EXPECT(diag_seen, "stale call logs a first-chance line with the stub eip and the fault as detail");
     }
 
     printf(failures ? "X86-COM FAIL: %d failure(s)\n" : "X86-COM PASS: vtable stubs, stdcall pops, struct translator, guest callback, refcounts, fault-by-name, stale-proxy fault\n", failures);
@@ -277,6 +304,38 @@ int main() {
         try { com2.create(cpu2, "IMock", &c, [&] { c.addref(); }, [&] { c.release(); }); }
         catch (const std::exception&) { refused = true; }
         EXPECT(refused, "create after teardown is refused");
+    }
+
+    // ---- a vtable slot called after the space was torn down names the slot and caller ----
+    {
+        static constexpr uint32_t CODE_T = 0x40000, STACK_T = 0x50000;
+        int host = 0;   // declared before the ComSpace members: outlives com2
+        Memory mem2; ThunkTable thunks2; ComSpace com2; Cpu cpu2{mem2, thunks2};
+        thunks2.base = 0x7FF40000;
+        map_thunk_page(mem2, thunks2);
+        mem2.map(CODE_T, 4096, PROT_R | PROT_W);
+        mem2.map(STACK_T, 4096, PROT_R | PROT_W);
+        com2.interface_("IMock", 8);
+        uint32_t proxy = com2.create(cpu2, "IMock", &host, nullptr, nullptr);
+        const uint32_t stub = cpu2.mem.r32(cpu2.mem.r32(proxy) + 3 * 4);   // slot 3 of the built vtable
+        com2.destroy_all();
+        Asm a; a.com_call(proxy, 3, {0});
+        const uint32_t ret = CODE_T + uint32_t(a.c.size());   // the instruction after the call
+        a.hlt();
+        mem2.write_bytes(CODE_T, a.c.data(), uint32_t(a.c.size()));
+        mem2.protect(CODE_T, 4096, PROT_R | PROT_X);
+        cpu2.eip = CODE_T; cpu2.reg[ESP] = STACK_T + 4096 - 64; cpu2.exited = false; cpu2.depth = 0;
+        bool torn_fault = false;
+        uint32_t torn_eip = 0;
+        std::string torn_what;
+        try { cpu2.run(0); }
+        catch (const Fault& f) { torn_fault = f.kind == FaultKind::AccessViolation; torn_eip = f.eip; torn_what = f.what(); }
+        EXPECT(torn_fault && torn_eip != 0 && torn_eip == stub, "torn-down call faults at the stub (eip=0x%08x stub=0x%08x)", torn_eip, stub);
+        EXPECT(torn_what.find("COM: IMock#3: the space was torn down") != std::string::npos,
+               "torn-down fault names IMock#3 (got: %s)", torn_what.c_str());
+        char caller[64];
+        snprintf(caller, sizeof caller, "(caller 0x%08x)", ret);
+        EXPECT(torn_what.find(caller) != std::string::npos, "torn-down fault names the caller (got: %s)", torn_what.c_str());
     }
 
     // ---- churn: 100000 create/destroy cycles over two interfaces ----

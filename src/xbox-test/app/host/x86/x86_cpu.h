@@ -19,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include "x86_dbt.h"
@@ -164,7 +165,7 @@ struct Cpu {
     }
     // First-chance: the exception before any handler runs. Access violations add the access and address.
     // An MSVC C++ throw (0xE06D7363) adds the thrown type and the callers, see throw_context.
-    void trace_first_chance(uint32_t code, uint32_t exception_eip, uint32_t nparams, const uint32_t* params) {
+    void trace_first_chance(uint32_t code, uint32_t exception_eip, uint32_t nparams, const uint32_t* params, std::string_view detail = {}) {
         if (!diag_admit(exception_budget)) return;
         char b[200];
         if (code == 0xC0000005u && nparams >= 2)
@@ -172,6 +173,10 @@ struct Cpu {
         else
             snprintf(b, sizeof b, "PE32 first-chance exception code=0x%08X eip=0x%08X", code, exception_eip);
         std::string line = b;
+        if (code == 0xC0000005u && !detail.empty()) {
+            line += " detail=";
+            line.append(detail.data(), std::min<size_t>(detail.size(), 200));
+        }
         if (code == 0xE06D7363u && nparams >= 3 && params[0] == 0x19930520u) line += throw_context(params[1], params[2]);
         diag(line);
     }
@@ -509,9 +514,9 @@ struct Cpu {
     // or unwound to a recovery IP, or the filter continued): registers/EIP are then the new
     // guest state. Returns false when nothing handled it. caller_esp is the ESP the CONTEXT
     // resumes with, exception_eip both ExceptionAddress and the resume EIP.
-    bool dispatch_exception(uint32_t code, uint32_t flags, uint32_t exception_eip, uint32_t nparams, const uint32_t* params, uint32_t caller_esp) {
+    bool dispatch_exception(uint32_t code, uint32_t flags, uint32_t exception_eip, uint32_t nparams, const uint32_t* params, uint32_t caller_esp, std::string_view detail = {}) {
         seh_walked = 0; seh_last_handler = 0;
-        trace_first_chance(code, exception_eip, nparams, params);
+        trace_first_chance(code, exception_eip, nparams, params, detail);
         if (!fs_base) return false;
         if (seh_frames.size() >= 16) throw Fault(FaultKind::Unsupported, exception_eip, code, "SEH dispatch nesting limit exceeded (16 active dispatches) for exception " + hex32(code));
         const uint32_t saved_esp = reg[ESP], scratch = (saved_esp - 1024 - 864) & ~15u;
@@ -584,7 +589,7 @@ struct Cpu {
     bool dispatch_seh(const Fault& fault) {
         uint32_t code, params[2] = {fault.write ? 1u : 0u, fault.addr};
         switch (fault.kind) {  // never InstructionLimit or unresolved imports; Unsupported only with a status
-            case FaultKind::AccessViolation: return dispatch_exception(0xC0000005u, 0, fault.eip, 2, params, reg[ESP]);
+            case FaultKind::AccessViolation: return dispatch_exception(0xC0000005u, 0, fault.eip, 2, params, reg[ESP], fault.what());
             case FaultKind::DivideError: code = 0xC0000094u; break;
             case FaultKind::InvalidOpcode: code = 0xC000001Du; break;
             case FaultKind::Breakpoint: return dispatch_exception(0x80000003u, 0, fault.eip, 0, params, reg[ESP]);
