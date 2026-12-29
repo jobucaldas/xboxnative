@@ -781,7 +781,7 @@ struct Cpu {
                         state_xmm_live = true;
                     }
                     state.eip = eip; state.eflags = eflags; state.memory = mem.base(); state.fpu = fpu;
-                    state.mxcsr = mxcsr; state.mxcsr_mask = mxcsr_mask;
+                    state.mxcsr = mxcsr;
                 } else if (block_ptr->uses_xmm && !state_xmm_live) {
                     std::memcpy(state.xmm, xmm.r, sizeof state.xmm);
                     state_xmm_live = true;

@@ -138,9 +138,8 @@ struct RuntimeState {
     Fpu fpu;
     uint32_t fallback_eip = 0xffffffffu;
     uint32_t exit_eip = 0xffffffffu;
-    uint32_t fs_base = 0; // added to FS:-prefixed effective addresses; the fields after it were added later so the offsets above stay fixed
+    uint32_t fs_base = 0; // added to FS:-prefixed effective addresses; the field after it was added later so the offsets above stay fixed
     uint32_t mxcsr = 0x1f80; // the guest MXCSR as LDMXCSR and STMXCSR move it: every bit kept, as Cpu::mxcsr keeps it
-    uint32_t mxcsr_mask = 0xffff; // Cpu::mxcsr_mask, the MXCSR_MASK an FXSAVE reports
 };
 static_assert(offsetof(RuntimeState, eip) == 32, "DBT state layout");
 static_assert(offsetof(RuntimeState, eflags) == 36, "DBT state layout");
@@ -666,13 +665,13 @@ inline void runtime_emit_align16_check(Emitter& out, uint32_t guest_eip, uint8_t
     out.patch32(aligned, int32_t(out.bytes.size() - (aligned + 4))); out.b(0x9d);
 }
 // A block's SSE runs on the host's own MXCSR, which the guest never sets, while the interpreter runs a conversion under the guest's. A conversion whose result
-// depends on the rounding mode, flush-to-zero or denormals-are-zero (RC, FTZ and DAZ in the state's MXCSR: 0xE040) is handed to the interpreter when any of
-// them is set, so it runs under that MXCSR, and the block carries on natively otherwise. R13 is scratch and every flag is kept; R11 is only
-// overwritten on the way out.
-inline void runtime_emit_mxcsr_controls_guard(Emitter& out, uint32_t guest_eip, uint8_t state_slot, std::vector<size_t>& fallback_jumps) {
+// depends on some of the rounding mode (RC, bits 13 and 14), flush-to-zero (FTZ, bit 15) and denormals-are-zero (DAZ, bit 6) takes those bits as `controls`:
+// it is handed to the interpreter when any of them is set in the state's MXCSR, so it runs under that MXCSR, and the block carries on natively otherwise.
+// R13 is scratch and every flag is kept; R11 is only overwritten on the way out.
+inline void runtime_emit_mxcsr_controls_guard(Emitter& out, uint32_t guest_eip, uint8_t state_slot, std::vector<size_t>& fallback_jumps, uint32_t controls) {
     runtime_mov_reg_mem64(out, 13, 4, state_slot);                                                  // r13 = State*
     out.b(0x9C);                                                                                    // pushfq
-    out.rex(0, 0, 13); out.b(0xF7); out.modrm(2, 0, 13); out.d(uint32_t(offsetof(RuntimeState, mxcsr))); out.d(0xE040u);  // test dword [r13 + mxcsr], RC | FTZ | DAZ
+    out.rex(0, 0, 13); out.b(0xF7); out.modrm(2, 0, 13); out.d(uint32_t(offsetof(RuntimeState, mxcsr))); out.d(controls);  // test dword [r13 + mxcsr], controls
     const size_t default_controls = runtime_jcc(out, 0x84);                                         // jz
     out.b(0x9D); runtime_mov_imm(out, 11, guest_eip);
     runtime_store_reg_mem32(out, 13, uint32_t(offsetof(RuntimeState, fallback_eip)), 11);
@@ -1809,8 +1808,9 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 }
                 if ((op2 == 0x70 || op2 == 0x72 || op2 == 0x73) && memory)
                     throw std::runtime_error("unsupported DBT SSE memory form");
-                // CVTPS2DQ rounds by the guest's MXCSR in the interpreter; a block's own conversion would use the host's.
-                if (prefix == 0x66 && op2 == 0x5B) runtime_emit_mxcsr_controls_guard(out, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
+                // CVTPS2DQ rounds by the guest's MXCSR in the interpreter, and flush-to-zero and denormals-are-zero change its input and result; a block's own
+                // conversion would use the host's.
+                if (prefix == 0x66 && op2 == 0x5B) runtime_emit_mxcsr_controls_guard(out, guest_pc + uint32_t(begin), state_slot, fallback_jumps, 0xE040u);
                 if (op2 == 0x52) {
                     // RSQRTSS: the interpreter computes 1.0f / sqrtf(x) (x86_cpu.h sse_arith), not the host's 12-bit approximation, and leaves
                     // lanes 1-3. So: the root into the low lane (sqrtss keeps lanes 1-3), parked in the frame's free dword at [rsp + 36], 1.0f
@@ -1978,8 +1978,9 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                     if (op2 != 0x10 && op2 != 0x11 && op2 != 0x5A) check_align16(a);
                     check_memory(!runtime_fixed_absolute(a), memory_write, size); mark_memory(memory_write, size);
                 }
-                // CVTDQ2PS rounds by the guest's MXCSR in the interpreter; a block's own conversion would use the host's.
-                if (op2 == 0x5B) runtime_emit_mxcsr_controls_guard(out, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
+                // CVTDQ2PS rounds by the guest's RC in the interpreter, where a block's own conversion would use the host's. Integers have no denormal input or
+                // result, so FTZ and DAZ do not matter here.
+                if (op2 == 0x5B) runtime_emit_mxcsr_controls_guard(out, guest_pc + uint32_t(begin), state_slot, fallback_jumps, 0x6000u);
                 runtime_sse(out, 0, op2, uint8_t((m >> 3) & 7), uint8_t(m & 7), memory);
                 if (op2 == 0xc6) out.b(runtime_u8(guest, p));
                 if (memory && memory_write) {
