@@ -1346,6 +1346,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
          regb::RegDeleteValueW, regb::RegDeleteKeyW, regb::RegEnumKeyExW, regb::RegEnumValueW},
         regb::RegCloseKey, play_runtime::createDevice, play_runtime::createDeviceAndSwapChain,
         play_graphics::factory, LoadPackagedLibrary, x86_mesa_map, play_runtime::openglExport,
+        regb::begin_batch, regb::end_batch,
     };
     auto r=x86_host::run_game(path,c.cwd,cmdline,exeDir,packageDir,providerDir,
                              steamProvider,steamstub,traceFaultContext,dbtRequested,bindings,lp_sink,tee,loaded,

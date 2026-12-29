@@ -137,10 +137,11 @@ int main() {
         const uint32_t hres = call("kernel32.dll", "FindResourceA", {h, 1, 10});
         CHECK(hres != 0);
         CHECK(call("kernel32.dll", "FindResourceA", {base, 1, 10}) == hres);  // the masked base answers the same
-        CHECK(call("kernel32.dll", "LoadResource", {h, hres}) == hres);
+        const uint32_t loaded = call("kernel32.dll", "LoadResource", {h, hres});
         CHECK(call("kernel32.dll", "SizeofResource", {h, hres}) == 12);
         const uint32_t data = call("kernel32.dll", "LockResource", {hres});
         CHECK(data && mem.read_cstr(data) == "datafile-ok");
+        CHECK(loaded == data && call("kernel32.dll", "LockResource", {loaded}) == data);  // LoadResource answers the data address, as Windows does
         const uint32_t name_buf = 0x2d000;
         CHECK(call("kernel32.dll", "GetModuleFileNameA", {h, name_buf, 260}) == 14 && mem.read_cstr(name_buf) == "C:\\app\\res.dll");
         CHECK(call("kernel32.dll", "FreeLibrary", {h}) == 1);

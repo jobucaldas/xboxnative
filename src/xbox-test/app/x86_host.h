@@ -44,6 +44,8 @@ struct Bindings {
     HMODULE (WINAPI *load_packaged)(LPCWSTR, DWORD);
     bool (*map_mesa)();
     uintptr_t (*gl_export)(const char*);
+    bool (*begin_registry_batch)();
+    bool (*end_registry_batch)(bool commit);
 };
 
 using Output = std::function<void(const std::string&)>;

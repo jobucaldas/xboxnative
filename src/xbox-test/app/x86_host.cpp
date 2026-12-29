@@ -129,6 +129,15 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
             case x86::Host::RegistryCall::Kind::Close: q.status=close(key);break;
             }
         };
+        if(bindings.begin_registry_batch&&bindings.end_registry_batch)
+        host.registry_batch=[begin=bindings.begin_registry_batch,end=bindings.end_registry_batch](x86::Host::RegistryBatch op)->bool {
+            switch(op) {
+            case x86::Host::RegistryBatch::Begin: return begin();
+            case x86::Host::RegistryBatch::Commit: return end(true);
+            case x86::Host::RegistryBatch::Rollback: return end(false);
+            }
+            return false;
+        };
         host.random_bytes=[](uint8_t* data,uint32_t size) { return BCryptGenRandom(nullptr,data,size,BCRYPT_USE_SYSTEM_PREFERRED_RNG)>=0; };
         static HMODULE records=bindings.load_packaged(L"uwph-u32c.dll",0);
         static HMODULE d3d9=bindings.load_packaged(L"runtime\\d3d9.dll",0);

@@ -327,6 +327,11 @@ struct Host {
     std::function<NlsResponse(const NlsRequest&)> nls_call;
     std::function<void(FileCall&)> file_call;     // Play's native kernel32 file layer
     std::function<void(RegistryCall&)> registry_call; // Play's persistent guest registry
+    // Groups the registry writes between Begin and Commit or Rollback into one transaction (nests by depth). Each call
+    // returns false when the batch could not open or did not commit, and every Begin is matched by a Commit or Rollback
+    // even when it returned false. Unset: writes are applied one at a time.
+    enum class RegistryBatch { Begin, Commit, Rollback };
+    std::function<bool(RegistryBatch)> registry_batch;
     std::function<bool(uint8_t*, uint32_t)> random_bytes;
     std::function<bool(const char*, const std::u16string&)> destructive_file_guard;
     std::function<void(SocketCall&)> socket_call;

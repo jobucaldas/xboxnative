@@ -29,6 +29,10 @@ inline std::map<std::wstring,Key> keys;          // lowercase full path "hkcu\so
 inline std::map<uintptr_t,std::wstring> handles;  // fake handle -> lowercase full path
 inline uintptr_t next_handle=0x5ED00004;
 inline bool loaded=false;
+inline int batch_depth=0;                      // begin_batch nesting; while > 0 every mutation joins one outer transaction
+inline bool batch_open=false;                  // the outermost BEGIN IMMEDIATE succeeded
+inline bool batch_failed=false;                // a write failed, a nested batch rolled back, or BEGIN failed: the batch cannot commit
+inline std::map<std::wstring,Key> batch_keys;  // `keys` as the outermost begin_batch saw it, restored when the batch rolls back
 inline void (*logger)(const char*)=nullptr;
 static void note(const char* m) { if(logger) logger(m); }
 
@@ -80,11 +84,13 @@ static const char* SCHEMA=
     "type INTEGER,"               // REG_* type
     "data BLOB,"                  // raw value bytes exactly as stored by the guest
     "PRIMARY KEY(key_lc,val_lc,is_val)) WITHOUT ROWID;";
+// Inside begin_batch/end_batch a Txn joins the batch transaction instead of opening its own: commit() leaves the
+// COMMIT to end_batch, and a Txn that goes out of scope uncommitted (a failed write) poisons the batch.
 struct Txn {
-    bool open=false;
-    Txn() { if(db_ok) open=sql("BEGIN IMMEDIATE"); }
-    bool commit() { if(!open) return false; open=false; if(sql("COMMIT")) return true; sql("ROLLBACK"); return false; }
-    ~Txn() { if(open) sql("ROLLBACK"); }
+    bool open=false, joined=false, done=false;
+    Txn() { if(batch_depth>0) { joined=true; open=batch_open; } else if(db_ok) open=sql("BEGIN IMMEDIATE"); }
+    bool commit() { if(!open) return false; if(joined) { done=true; return true; } open=false; if(sql("COMMIT")) return true; sql("ROLLBACK"); return false; }
+    ~Txn() { if(joined) { if(!done) batch_failed=true; } else if(open) sql("ROLLBACK"); }
 };
 static bool put_key_row(const std::wstring& lk,const std::wstring& path) {
     sqlite3_stmt* st=nullptr;
@@ -113,12 +119,12 @@ static bool db_put_value(const std::wstring& lk,const Key& k,const Value& v) {
     return t.commit();
 }
 static bool db_del_value(const std::wstring& lk,const std::wstring& lname) {
-    if(!db_ok) return false; sqlite3_stmt* st=nullptr;
-    if(sqlite3_prepare_v2(db,"DELETE FROM reg WHERE key_lc=?1 AND val_lc=?2 AND is_val=1",-1,&st,nullptr)!=SQLITE_OK) { note("REGB db: delete prepare failed"); return false; }
+    if(!db_ok || (batch_depth>0 && !batch_open)) return false; sqlite3_stmt* st=nullptr;
+    if(sqlite3_prepare_v2(db,"DELETE FROM reg WHERE key_lc=?1 AND val_lc=?2 AND is_val=1",-1,&st,nullptr)!=SQLITE_OK) { note("REGB db: delete prepare failed"); if(batch_depth>0) batch_failed=true; return false; }
     std::string a=utf8(lk), b=utf8(lname);
     sqlite3_bind_text(st,1,a.data(),(int)a.size(),SQLITE_TRANSIENT); sqlite3_bind_text(st,2,b.data(),(int)b.size(),SQLITE_TRANSIENT);
     bool ok=sqlite3_step(st)==SQLITE_DONE;
-    if(!ok) note("REGB db: delete failed"); sqlite3_finalize(st);   // single statement = implicit transaction
+    if(!ok) { note("REGB db: delete failed"); if(batch_depth>0) batch_failed=true; } sqlite3_finalize(st);   // single statement = implicit transaction (or part of the batch)
     return ok;
 }
 static bool db_del_key(const std::wstring& lk) {
@@ -259,6 +265,7 @@ static void load_file() { loaded=true; keys.clear(); open_db(); if(db_ok) { impo
 // Call before any guest runs. dir = LocalState folder.
 static void init(const std::wstring& dir, void (*log)(const char*)) {
     std::lock_guard<std::mutex> g(lock); file=dir+L"\\registry.json"; dbfile=dir+L"\\registry.sqlite"; logger=log; loaded=false; handles.clear();
+    batch_depth=0; batch_open=false; batch_failed=false; batch_keys.clear();   // closing the connection below drops any open batch transaction
     if(db) { sqlite3_close_v2(db); db=nullptr; } db_ok=false;   // a re-init (tests) reopens and reloads from disk
 }
 static void ensure() { if(!loaded) load_file(); }
@@ -276,6 +283,36 @@ static std::wstring display_base(const std::wstring& lowerbase) { // original-ca
 }
 static bool is_root(const std::wstring& l) { return l==L"hkcr"||l==L"hkcu"||l==L"hklm"||l==L"hku"; }
 static bool exists(const std::wstring& l) { return is_root(l) || keys.count(l); }
+// Batch: every Reg* mutation between begin_batch and the matching end_batch is ONE transaction, so a registration that
+// writes thousands of keys costs one fsync and is all-or-nothing. Batches nest by depth: only the outermost begin opens
+// the transaction and only the outermost end commits. A nested end_batch(false) cannot undo part of the outer batch, so it
+// poisons it and the outermost end rolls everything back. Rolling back restores `keys` to its state at the outermost begin
+// and drops handles that point at keys the batch created. Returns false when the batch could not open (begin_batch) or
+// did not commit (end_batch); an unbalanced end_batch also returns false and changes nothing.
+static bool begin_batch() {
+    std::lock_guard<std::mutex> g(lock); ensure();
+    if(batch_depth==0) {
+        batch_keys=keys; batch_failed=false;
+        batch_open=db_ok && sql("BEGIN IMMEDIATE");
+        if(!batch_open) batch_failed=true;
+    }
+    ++batch_depth;
+    return !batch_failed;
+}
+static bool end_batch(bool commit=true) {
+    std::lock_guard<std::mutex> g(lock);
+    if(batch_depth<=0) return false;
+    if(!commit) batch_failed=true;
+    if(--batch_depth>0) return !batch_failed;
+    bool ok=batch_open && !batch_failed;
+    if(batch_open) { if(ok) ok=sql("COMMIT"); if(!ok) sql("ROLLBACK"); }
+    if(!ok) {
+        keys=std::move(batch_keys);
+        for(auto it=handles.begin();it!=handles.end();) it=exists(it->second)?std::next(it):handles.erase(it);
+    }
+    batch_keys.clear(); batch_open=false; batch_failed=false;
+    return ok;
+}
 static LONG split(LPCWSTR sub,std::wstring& out) { // validates and normalizes a subkey ("" ok)
     out.clear(); if(!sub) return 0;
     std::wstring s=sub; if(!s.empty() && s[0]==L'\\') return ERROR_BAD_PATHNAME;
