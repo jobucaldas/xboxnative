@@ -5399,14 +5399,16 @@ inline void Guest::register_all() {
     // guest pointers are decoded here, and no synthetic success is returned off-Play.
     reg.add("kernel32.dll", "CreateFileA", Conv::Stdcall, 7, [this,guard_file,narrow_path](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0xffffffffu;}Host::FileCall q{Host::FileCall::Kind::CreateA}; q.path_a=str(c.arg(0));
-        q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5);
+        // FILE_FLAG_OVERLAPPED and FILE_FLAG_NO_BUFFERING stay in the guest: the host file layer is synchronous.
+        q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5)&~0x60000000u;
         const uint32_t writes=0x40000000u|0x10000000u|0x02000000u|0x00000002u|0x00000004u|0x00000010u|0x00000100u|0x00010000u;
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileA",narrow_path(q.path_a)))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}
         if(!call_file(q)||q.value==UINT64_MAX){set_last_error(q.error?q.error:120);return 0xffffffffu;}set_last_error(q.error);return add_file_handle(q.value,(q.args[0]&0x52000006u)!=0); });
     reg.add("kernel32.dll", "CreateFileW", Conv::Stdcall, 7, [this,guard_file](Cpu& c) -> uint32_t {
         if(!c.arg(0)){set_last_error(87);return 0xffffffffu;}Host::FileCall q{Host::FileCall::Kind::CreateW}; q.path_w=wstr(c.arg(0));
-        q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5);
+        // FILE_FLAG_OVERLAPPED and FILE_FLAG_NO_BUFFERING stay in the guest: the host file layer is synchronous.
+        q.args[0]=c.arg(1);q.args[1]=c.arg(2);q.args[2]=c.arg(4);q.args[3]=c.arg(5)&~0x60000000u;
         const uint32_t writes=0x40000000u|0x10000000u|0x02000000u|0x00000002u|0x00000004u|0x00000010u|0x00000100u|0x00010000u;
         if(((q.args[0]&writes)||q.args[2]==2||q.args[2]==5||(q.args[3]&0x04000000u))&&!guard_file("CreateFileW",q.path_w))return 0xffffffffu;
         if(c.arg(6)){auto it=file_handles.find(c.arg(6));if(it==file_handles.end()){set_last_error(6);return 0xffffffffu;}q.template_handle=it->second;}

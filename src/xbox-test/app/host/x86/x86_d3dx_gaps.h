@@ -307,6 +307,35 @@ inline void register_d3dx_gaps(Guest& g) {
         return uint32_t(count);
     });
 
+    // Glyph widths are fixed at 8 pixels with no side bearings. Ranges are checked as 64-bit sums before any write:
+    // out holds cgi entries of `stride` bytes, and pgi, when given, is read as cgi WORD glyph indices.
+    auto glyph_buffers_ok = [&g](uint32_t cgi, uint32_t pgi, uint32_t out, uint32_t stride) -> bool {
+        const uint64_t out_len = uint64_t(cgi) * stride;
+        if (out_len && (uint64_t(out) + out_len > (1ull << 32) || !g.mem.range_accessible(out, uint32_t(out_len), PROT_W))) return false;
+        const uint64_t gi_len = uint64_t(cgi) * 2;
+        if (pgi && gi_len && (uint64_t(pgi) + gi_len > (1ull << 32) || !g.mem.range_accessible(pgi, uint32_t(gi_len), PROT_R))) return false;
+        return true;
+    };
+    // gdi32.dll!GetCharABCWidthsI(HDC, UINT, UINT, LPWORD, LPABC)
+    g.reg.add("gdi32.dll", "GetCharABCWidthsI", Conv::Stdcall, 5, [&g, glyph_buffers_ok](Cpu& c) -> uint32_t {
+        const uint32_t hdc = c.arg(0), cgi = c.arg(2), pgi = c.arg(3), out = c.arg(4);
+        if (!hdc || !out || !glyph_buffers_ok(cgi, pgi, out, 12)) return 0u;
+        for (uint32_t i = 0; i < cgi; ++i) {
+            g.mem.w32(out + 12u * i, 0u);      // abcA
+            g.mem.w32(out + 12u * i + 4, 8u);  // abcB
+            g.mem.w32(out + 12u * i + 8, 0u);  // abcC
+        }
+        return 1u;
+    });
+
+    // gdi32.dll!GetCharWidthI(HDC, UINT, UINT, LPWORD, LPINT)
+    g.reg.add("gdi32.dll", "GetCharWidthI", Conv::Stdcall, 5, [&g, glyph_buffers_ok](Cpu& c) -> uint32_t {
+        const uint32_t hdc = c.arg(0), cgi = c.arg(2), pgi = c.arg(3), out = c.arg(4);
+        if (!hdc || !out || !glyph_buffers_ok(cgi, pgi, out, 4)) return 0u;
+        for (uint32_t i = 0; i < cgi; ++i) g.mem.w32(out + 4u * i, 8u);
+        return 1u;
+    });
+
     // gdi32.dll!GetCharacterPlacementW(HDC, LPCWSTR, int, int, LPGCP_RESULTSW, DWORD)
     g.reg.add("gdi32.dll", "GetCharacterPlacementW", Conv::Stdcall, 6, [&g](Cpu& c) -> uint32_t {
         uint32_t hdc = c.arg(0), text = c.arg(1), results = c.arg(4);

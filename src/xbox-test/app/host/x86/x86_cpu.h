@@ -17,6 +17,7 @@
 #include <functional>
 #include <immintrin.h>
 #include <map>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -240,7 +241,10 @@ struct Cpu {
         std::atomic<const char*> phase{"load"};
         std::atomic<int64_t> heartbeat_ns{0};  // steady clock of the last emitted heartbeat (0 = none yet)
         std::atomic<int64_t> host_call_ns{0};  // steady clock when the innermost host call began (0 = none)
-    } watch;
+    };
+    // Shared so a Pe32Watchdog worker can co-own the snapshot past this Cpu; `watch` keeps existing callers unchanged.
+    std::shared_ptr<WatchSnapshot> watch_box = std::make_shared<WatchSnapshot>();
+    WatchSnapshot& watch = *watch_box;
     static int64_t steady_ns(std::chrono::steady_clock::time_point t) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
     }

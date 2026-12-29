@@ -203,6 +203,26 @@ static void test_fault_stack_gate(bool trace) {
     else EXPECT(r.fault.find("; stack:") == std::string::npos, "untraced fault line has a stack dump: %s", r.fault.c_str());
 }
 
+// The snapshot shows a host call that began 10 s ago, which the 20 ms stall rule reports on its first poll. A cancelled
+// watchdog exits quietly; the control run without cancellation reports the same snapshot.
+static void test_watchdog_cancelled() {
+    auto snap = std::make_shared<Cpu::WatchSnapshot>();
+    snap->host_call_ns.store(Cpu::steady_ns(std::chrono::steady_clock::now() - std::chrono::seconds(10)));
+    std::vector<std::string> lines;
+    {
+        Pe32Watchdog w(snap, [&](const std::string& s) { lines.push_back(s); }, std::chrono::milliseconds(20),
+                       std::chrono::milliseconds(5), [] { return true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT(lines.empty(), "cancelled watchdog reported %zu line(s)", lines.size());
+    {
+        Pe32Watchdog w(snap, [&](const std::string& s) { lines.push_back(s); }, std::chrono::milliseconds(20),
+                       std::chrono::milliseconds(5), [] { return false; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+    EXPECT(!lines.empty() && lines[0].rfind("PE32 watchdog: ", 0) == 0, "control watchdog did not report the long host call");
+}
+
 int main() {
     test_periodic_heartbeat();
     test_trace_off_is_silent();
@@ -214,6 +234,7 @@ int main() {
     test_block_stops_at_4gib();
     test_fault_stack_gate(true);
     test_fault_stack_gate(false);
+    test_watchdog_cancelled();
     if (failures) { printf("X86-HEARTBEAT FAIL: %d check(s)\n", failures); return 1; }
     printf("X86-HEARTBEAT PASS: PE32 dllmains and entry milestones fire with tracing on and off; the periodic heartbeat fires past 1<<20 instructions with phase, counters and last_import; trace off stays silent; waits of 500 ms or more emit one rate-limited heartbeat\n");
     return 0;
