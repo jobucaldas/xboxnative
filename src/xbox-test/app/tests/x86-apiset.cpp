@@ -115,6 +115,8 @@ int main(int argc, char** argv) {
     CHECK(apiset::donor_module("kernel32.dll") == "kernel32.dll");
     CHECK(is_x86_runtime_dll("msvcp140.dll") && is_x86_runtime_dll("VCRUNTIME140.DLL") && is_x86_runtime_dll("version.dll"));
     CHECK(!is_x86_runtime_dll("vcruntime140_1.dll") && !is_x86_runtime_dll("kernel32.dll"));
+    CHECK(is_x86_runtime_dll("cabinet.dll") && is_x86_runtime_dll("CABINET.DLL"));
+    CHECK(is_app_local_dll_blocked("cabinet.dll"));
 
     // 2. Registry against the header table.
     Memory mem; ThunkTable table; Host host; Registry reg;
