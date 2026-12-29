@@ -119,7 +119,8 @@ static void test_write_file() {
 
     // Argument checks.
     reset();
-    EXPECT(r.call("kernel32.dll", "WriteFile", {rw, text, 5, written, 0x3200}) == 0 && r.error() == 87 && files.write_sizes.empty(), "overlapped is refused");
+    EXPECT(r.call("kernel32.dll", "WriteFile", {rw, text, 5, written, 0x50000}) == 0 && r.error() == 87 && files.write_sizes.empty(), "read-only overlapped is refused");
+    EXPECT(r.call("kernel32.dll", "WriteFile", {rw, text, 5, written, 0x90000000u}) == 0 && r.error() == 87 && files.write_sizes.empty(), "unmapped overlapped is refused");
     EXPECT(r.call("kernel32.dll", "WriteFile", {0x4242, text, 5, written, 0}) == 0 && r.error() == 6, "bad handle (err %u)", r.error());
     EXPECT(r.call("kernel32.dll", "WriteFile", {rw, 0x90000000u, 5, written, 0}) == 0 && r.error() == 87 && files.write_sizes.empty(), "unreadable buffer");
     EXPECT(r.call("kernel32.dll", "WriteFile", {rw, 0xfffffff0u, 0x100, written, 0}) == 0 && r.error() == 87, "buffer past 4 GiB");
