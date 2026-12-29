@@ -1220,7 +1220,7 @@ struct Guest {
     // with DLL_THREAD_ATTACH before the body and DLL_THREAD_DETACH after it, on
     // the thread's own TEB; the TEB and block are freed when the thread ends.
     // The main thread's TEB is restored afterwards.
-    static constexpr uint64_t kThreadBudget = 100ull * 1000 * 1000;  // instructions per thread body run
+    static constexpr uint64_t kThreadBudget = 300ull * 1000 * 1000;  // instructions per thread body run
     static constexpr uint32_t kThreadRegionBase = 0x7E000000u;      // thread TEBs: above the DLL and section arenas
     struct ThreadTeb { uint32_t base, size; };
     struct ThreadTebMapping {
@@ -3389,7 +3389,12 @@ inline void Guest::register_all() {
     // part of the caller's interval while it runs (Bugbot 4561794148).
     auto guest_sleep = [this](Cpu& c) -> uint32_t {
         uint32_t timeout=c.arg(0); auto deadline=Clock::now()+std::chrono::milliseconds(timeout);
-        run_pending_threads(c); c.wait_heartbeat(timeout); if(timeout) sleep_until(deadline); run_pending_threads(c); return 0;  // the second run fires timers due during the sleep
+        run_pending_threads(c); c.wait_heartbeat(timeout);
+        // A worker body never sleeps on the host clock: a polling worker counts toward the idle streak and parks like sync_wait.
+        if(timeout&&!in_thread_body) sleep_until(deadline);
+        run_pending_threads(c);  // the second run fires timers due during the sleep
+        if(in_thread_body&&timeout&&++worker_idle_waits>=kMaxWorkerIdleWaits) park_unsatisfiable_worker("Sleep",true);
+        return 0;
     };
     reg.add("kernel32.dll", "Sleep", Conv::Stdcall, 1, guest_sleep);
     // An alertable wait runs the queued APCs and ends with WAIT_IO_COMPLETION (0xC0); 0 is a plain wakeup.
@@ -4373,10 +4378,28 @@ inline void Guest::register_all() {
             while (end < region_end && mem.mapped(uint32_t(end)) == mem.mapped(a) && (!mem.mapped(a) || mem.protect_of(uint32_t(end)) == pr)) end += 0x1000u;
             size = uint32_t(end - base);
         }
+        // The process stack is one MEM_PRIVATE reservation [stack_reserve_base, stack_top): committed pages, the guard page
+        // and the still-reserved pages below it. Callers derive the stack floor from AllocationBase.
+        const uint32_t stack_stop = mem.stack_top ? mem.stack_top : (mem.stack_reserve_base ? STACK_TOP : 0u);
+        const bool in_stack = region == virtual_alloc.end() && mem.stack_reserve_base != 0 && a >= mem.stack_reserve_base && a < stack_stop;
+        if (in_stack) {
+            allocation_base = mem.stack_reserve_base; alloc_protect = 0x04u;  // PAGE_READWRITE
+            uint64_t end = uint64_t(base) + 0x1000u;
+            if (mem.mapped(a)) {
+                state = 0x1000u;  // MEM_COMMIT
+                while (end < stack_stop && mem.mapped(uint32_t(end)) && mem.protect_of(uint32_t(end)) == pr) end += 0x1000u;
+            } else if (mem.stack_guard != 0 && base == mem.stack_guard) {
+                state = 0x1000u; win = 0x104u;  // MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD
+            } else {
+                state = 0x2000u; win = 0;  // MEM_RESERVE
+                while (end < stack_stop && !mem.mapped(uint32_t(end)) && !(mem.stack_guard != 0 && end == mem.stack_guard)) end += 0x1000u;
+            }
+            size = uint32_t(end - base);
+        }
         // A mapped page of the running executable, a loaded guest DLL or an OS module image reports MEM_IMAGE with
         // the image base as AllocationBase; the region runs over the following pages of the same image and protection.
         uint32_t type = 0x20000u;  // MEM_PRIVATE
-        if (region == virtual_alloc.end() && mem.mapped(a)) {
+        if (region == virtual_alloc.end() && !in_stack && mem.mapped(a)) {
             uint32_t img_base = 0; uint64_t img_end = 0;
             if (image_base != 0 && a >= image_base && a - image_base < (image_size ? image_size : 0x1000000u)) {
                 img_base = image_base; img_end = uint64_t(image_base) + (image_size ? image_size : 0x1000000u);

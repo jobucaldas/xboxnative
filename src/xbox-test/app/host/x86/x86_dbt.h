@@ -1773,7 +1773,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
             if (state_slot < 128) { out.modrm(1, 11, 4); out.b(0x24); out.b(state_slot); }
             else { out.modrm(2, 11, 4); out.b(0x24); out.d(state_slot); }
             for (unsigned i = 0; i != 8; ++i) runtime_store_reg_mem(out, 11, i * 4, runtime_reg(i));
-            out.b(0x9C); out.b(0x58); out.b(0x25); out.d(0x00000CD7); runtime_store_reg_mem(out, 11, 36, 0);
+            out.b(0x9C); out.b(0x58); out.b(0x25); out.d(0x00200CD7); runtime_store_reg_mem(out, 11, 36, 0);
             out.b(0xFC);  // cld: C++ runtime_x87 expects DF clear; guest flags reload right after call RAX
             out.rex(11, 0, 7, true); out.b(0x89); out.modrm(3, 11, 7);
             uint64_t encoded = 0; for (size_t i = 0; i != len; ++i) encoded |= uint64_t(guest[begin + i]) << (i * 8);
@@ -2045,13 +2045,13 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
                 out.b(0x9C); out.b(0x41); out.b(0x5B); out.b(0x41); out.b(0x81); out.b(0xE3); out.d(~uint32_t(0x10)); out.b(0x41); out.b(0x53); out.b(0x9D);
             }
         } else if (op == 0x9C) {
-            // PUSHFD pushes (EFLAGS & 0xCD7) | 2: the modeled guest flags (CF, PF, AF, ZF, SF, DF, OF) and bit 1, the same mask the interpreter
+            // PUSHFD pushes (EFLAGS & 0x200CD7) | 2: the modeled guest flags (CF, PF, AF, ZF, SF, DF, OF, ID) and bit 1, the same mask the interpreter
             // applies and the block epilogue stores. The host's IF and system bits are not the guest's. The stack slot is checked first, so a fault leaves ESP alone. The masking changes the flags,
             // so R14 keeps the originals and puts them back before the store.
             runtime_emit_guest_stack_check(out, prot, true, -4, guest_pc + uint32_t(begin), state_slot, fallback_jumps);
             out.b(0x9C); out.b(0x41); out.b(0x5D);                                      // pushfq; pop r13
             runtime_mov_reg_reg(out, 14, 13);                                           // mov r14, r13
-            runtime_and_imm32(out, 13, 0xCD7u);
+            runtime_and_imm32(out, 13, 0x00200CD7u);
             out.rex(0, 0, 13); out.b(0x81); out.modrm(3, 1, 13); out.d(2);              // or r13d, 2
             out.b(0x41); out.b(0x56); out.b(0x9D);                                      // push r14; popfq
             runtime_emit_guest_stack_adjust(out, true); runtime_emit_guest_stack_address(out);
@@ -2397,7 +2397,7 @@ inline std::vector<uint8_t> runtime_translate(const std::vector<uint8_t>& guest,
     for (unsigned i = 0; i != 8; ++i) runtime_store_reg_mem(out, 11, i * 4, runtime_reg(i));
     for (unsigned i = 0; i != 8; ++i)
         if (xmm_mask & (1u << i)) runtime_store_xmm_mem(out, 11, 48 + i * 16, uint8_t(i));
-    out.b(0x9C); out.b(0x58); out.b(0x25); out.d(0x00000CD7); runtime_store_reg_mem(out, 11, 36, 0);
+    out.b(0x9C); out.b(0x58); out.b(0x25); out.d(0x00200CD7); runtime_store_reg_mem(out, 11, 36, 0);
     out.b(0xFC); out.b(0x8B); out.b(0x44); out.b(0x24); out.b(eip_slot); runtime_store_reg_mem(out, 11, 32, 0);
     if (xmm_mask & 0x40) runtime_load_xmm_mem(out, 6, 4, 0);
     if (xmm_mask & 0x80) runtime_load_xmm_mem(out, 7, 4, 16);

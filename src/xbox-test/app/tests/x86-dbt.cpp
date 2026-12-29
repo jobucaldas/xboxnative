@@ -5178,12 +5178,12 @@ static void wave14_pushfd_differential() {
         else if (n % 3 == 2) { code.push_back(0x9C); code.push_back(0x5B); }  // a second pushfd and a pop ebx
         code.push_back(0xF4);
         prepare_pages(translated, data, prot); prepare_pages(interpreted, data, prot);
-        const uint32_t flags = 2u | (uint32_t(rng()) & FLAG_MASK) | ((n & 2) ? 0x200u : 0u);  // IF is not a modeled flag: neither side may push it
+        const uint32_t flags = 2u | (uint32_t(rng()) & (FLAG_MASK | ID)) | ((n & 2) ? 0x200u : 0u);  // IF is not a modeled flag: neither side may push it; ID is
         const Wave14Run r = wave14_run("PUSHFD", translated, interpreted, code, regs, flags, prot, bad ? 0 : 1, false, true);
         if (r.run.translated_faulted) { ++faults; if (translated.cpu.reg[ESP] != regs[ESP]) throw std::runtime_error("a faulting PUSHFD moved ESP"); }
         else if (!bad) {
             uint32_t pushed = translated.memory.r32(regs[ESP] - 4);
-            if (pushed != ((flags & 0xCD7u) | 2u)) throw std::runtime_error("PUSHFD pushed " + std::to_string(pushed) + " for flags " + std::to_string(flags));
+            if (pushed != ((flags & 0x00200CD7u) | 2u)) throw std::runtime_error("PUSHFD pushed " + std::to_string(pushed) + " for flags " + std::to_string(flags));
         }
         ++cases;
     }

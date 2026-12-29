@@ -25,7 +25,7 @@
 #include "x86_mem.h"
 namespace x86 {
 enum Reg { EAX, ECX, EDX, EBX, ESP, EBP, ESI, EDI };
-enum Flag : uint32_t { CF = 1, PF = 4, AF = 0x10, ZF = 0x40, SF = 0x80, DF = 0x400, OF = 0x800 };
+enum Flag : uint32_t { CF = 1, PF = 4, AF = 0x10, ZF = 0x40, SF = 0x80, DF = 0x400, OF = 0x800, ID = 0x200000 };
 enum class Conv { Stdcall, Cdecl };
 struct Cpu;
 struct Thunk {
@@ -1006,10 +1006,11 @@ struct Cpu {
         case 0x6C: case 0x6D: case 0x6E: case 0x6F: privileged("ins/outs");
         case 0x9B: return;  // fwait: the interpreter is synchronous
         case 0x9C: {  // pushfd/pushfw
-            uint32_t v = (eflags & 0x0cd7u) | 2u; if (n == 2) push16(uint16_t(v)); else push(v); return; }
+            uint32_t v = (eflags & 0x00200cd7u) | 2u; if (n == 2) push16(uint16_t(v)); else push(v); return; }
         case 0x9D: {  // popfd/popfw
             uint32_t v = n == 2 ? pop16() : pop();
-            eflags = (eflags & ~0x0cd5u) | (v & 0x0cd5u) | 2u; return; }
+            const uint32_t mask = n == 2 ? 0x0cd5u : 0x00200cd5u;  // popfw leaves EFLAGS.ID alone
+            eflags = (eflags & ~mask) | (v & mask) | 2u; return; }
         case 0x9E: {  // sahf
             uint32_t ah = (reg[EAX] >> 8) & 0xff;
             eflags = (eflags & ~0xd5u) | (ah & 0xd5u) | 2u; return; }

@@ -103,12 +103,12 @@ struct Memory {
             throw std::runtime_error("x86 memory: unable to decommit guest pages");
 #endif
     }
-    uint32_t stack_reserve_base = 0, stack_limit = 0, stack_guard = 0, stack_teb_limit = 0;
+    uint32_t stack_reserve_base = 0, stack_limit = 0, stack_guard = 0, stack_teb_limit = 0, stack_top = 0;
     // 32-bit Windows OptIn DEP: an image without IMAGE_DLLCHARACTERISTICS_NX_COMPAT
     // may execute any readable page. Off by default so W^X stays strict.
     bool dep_optin_off = false;
-    void configure_stack(uint32_t reserve_base, uint32_t committed_limit, uint32_t teb_limit) {
-        stack_reserve_base=reserve_base;stack_limit=committed_limit;stack_teb_limit=teb_limit;
+    void configure_stack(uint32_t reserve_base, uint32_t committed_limit, uint32_t teb_limit, uint32_t top = 0) {
+        stack_reserve_base=reserve_base;stack_limit=committed_limit;stack_teb_limit=teb_limit;stack_top=top;
         stack_guard=committed_limit>reserve_base?committed_limit-PAGE:0;
     }
     [[noreturn]] void fail(FaultKind k, uint32_t a, const char* what, bool write = false) const {

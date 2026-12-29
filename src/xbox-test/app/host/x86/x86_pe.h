@@ -166,7 +166,7 @@ inline Image load_pe32(Memory& mem, ThunkTable& table, const Registry& reg, cons
         uint32_t name = u32(pe.bytes, d + 12);
         if (!name) break;
         std::string dll = pe.string(name); for (auto& c : dll) if (c >= 'A' && c <= 'Z') c += 32;
-        size_t src = u32(pe.bytes, d), dst = u32(pe.bytes, d + 16); const bool snapshot = !src; if (!src) src = dst;
+        size_t src = u32(pe.bytes, d), dst = u32(pe.bytes, d + 16); const bool snapshot = !src || src == dst; if (!src) src = dst;
         for (unsigned j = 0;; ++j) {
             uint32_t t = u32(pe.bytes, src + size_t(j) * 4); if (!t) break;
             if (snapshot) img.unbound_thunks[uint32_t(dst + size_t(j) * 4)] = t;  // the bind below overwrites this slot
@@ -662,7 +662,7 @@ inline Dll load_dll(Memory& mem, ThunkTable& table, const Registry& reg, const s
         // (the IAT is data a guest must not write, as Windows maps it).
         // With OriginalFirstThunk == 0 the names lived in FirstThunk, which load_pe32
         // already overwrote with thunk stubs: read them from its snapshot instead.
-        size_t src = u32(flat, d), dst = u32(flat, d + 16); const bool snapshot = !src; if (!src) src = dst;
+        size_t src = u32(flat, d), dst = u32(flat, d + 16); const bool snapshot = !src || src == dst; if (!src) src = dst;
         for (unsigned j = 0;; ++j) {
             uint32_t t;
             if (snapshot) { auto o = img.unbound_thunks.find(uint32_t(dst + size_t(j) * 4)); t = o == img.unbound_thunks.end() ? 0 : o->second; }
@@ -772,7 +772,7 @@ inline void init_process(Memory& mem, Cpu& cpu, const Image& img, uint32_t pid =
     const uint32_t stack_limit=STACK_TOP-commit,stack_reserve_base=STACK_TOP-reserve;
     mem.map(stack_limit,commit,PROT_R|PROT_W);
     mem.map(TEB_ADDR, 4096, PROT_R | PROT_W); mem.map(PEB_ADDR, 4096, PROT_R | PROT_W);
-    mem.configure_stack(stack_reserve_base,stack_limit,TEB_ADDR+0x08);
+    mem.configure_stack(stack_reserve_base,stack_limit,TEB_ADDR+0x08,STACK_TOP);
     mem.w32(TEB_ADDR + 0x00, 0xFFFFFFFFu);        // ExceptionList (empty chain)
     mem.w32(TEB_ADDR + 0x04, STACK_TOP);          // StackBase
     mem.w32(TEB_ADDR + 0x08, stack_limit);       // StackLimit (lowest committed stack page)
