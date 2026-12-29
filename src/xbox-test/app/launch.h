@@ -1252,6 +1252,10 @@ static bool x86_mesa_map() {
     static const bool ok=[]{
         const std::wstring package=launch_package_dir();
         if(package.empty()){lp_sink("x86 GL: launcher path unavailable; Mesa not mapped");return false;}
+        // Mesa imports version.dll from the Wine donor: probe and wire it before mapping, as lp_run_managed() does.
+        // Mesa's static version.dll import needs donor_resolve only; the by-name donor bridge is not set, as in the opengl fixture.
+        if(!donor_pe::probe(lp_sink)){lp_sink("x86 GL: Wine donor behavior gate failed; Mesa not mapped");return false;}
+        mlp::donor_resolve=donor_pe::exported;
         const bool mapped=play_runtime::map_opengl_runtime(package,lp_sink)!=nullptr;
         lp_sink(mapped?"x86 GL: Mesa mapped through Play's loader":"x86 GL: Play loader could not map runtime\\opengl32.dll (or another guest already owns it); GL calls report gaps");
         return mapped;

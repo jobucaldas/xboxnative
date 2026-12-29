@@ -104,7 +104,8 @@ class SourceLayoutTest(unittest.TestCase):
         workflow = (ROOT / '.github/workflows/ci.yml').read_text()
         self.assertEqual(set(re.findall(r'^  ([\w-]+):$', workflow.split('\njobs:\n', 1)[1], re.M)),
                          {'offline-checks', 'registry-persistence', 'strict-imports', 'guest-pe-inspection',
-                          'd3d10-shim', 'd3d9-shim', 'diag-fixtures', 'x86-core', 'u32c-gate',
+                          'd3d10-shim', 'd3d9-shim', 'diag-fixtures', 'x86-core', 'x86-routes-1',
+                          'x86-routes-2', 'x86-routes-3', 'u32c-gate',
                           'launcher-uwp-compile', 'wine-diag-suites'})
         paths = re.findall(r'\bsrc/(?:xbox-test|tools)/[\w./*-]+', workflow)
         self.assertTrue(paths)

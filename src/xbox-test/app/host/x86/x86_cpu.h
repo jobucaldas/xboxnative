@@ -272,6 +272,15 @@ struct Cpu {
     }
     std::array<uint32_t, 12> recent_eip{};
     unsigned recent_next = 0, recent_count = 0;
+    // Records a guest PC for fault context. A PC equal to the newest entry is not recorded again, so a block
+    // that falls back to step() at its own start PC appears once.
+    void record_recent_eip(uint32_t pc) {
+        if (!trace_fault_context) return;
+        if (recent_count && recent_eip[(recent_next + recent_eip.size() - 1) % recent_eip.size()] == pc) return;
+        recent_eip[recent_next] = pc;
+        recent_next = unsigned((recent_next + 1) % recent_eip.size());
+        recent_count = std::min<unsigned>(recent_count + 1, unsigned(recent_eip.size()));
+    }
     std::string fault_context() const {
         std::string s;
         for (unsigned i = 0; i < recent_count; ++i) {
@@ -557,7 +566,7 @@ struct Cpu {
         uint32_t fault_eip = dbt::recover_host_fault(host_fault);
         std::memcpy(reg, state.reg, sizeof reg);
         if (xmm_live) std::memcpy(xmm.r, state.xmm, sizeof xmm.r);
-        fpu = state.fpu; eip = fault_eip; eflags = state.eflags;
+        fpu = state.fpu; eip = fault_eip; eflags = state.eflags; mxcsr = state.mxcsr;  // an LDMXCSR before the faulting instruction has taken effect, the faulting one has not
         mem.fault_eip = fault_eip;
         uint32_t fault_addr = state.memory && host_fault.fault_address >= reinterpret_cast<uintptr_t>(state.memory)
             ? uint32_t(host_fault.fault_address - reinterpret_cast<uintptr_t>(state.memory))
@@ -574,7 +583,7 @@ struct Cpu {
         uint32_t fault_eip = dbt::recover_host_fault(host_fault);
         std::memcpy(reg, state.reg, sizeof reg);
         if (xmm_live) std::memcpy(xmm.r, state.xmm, sizeof xmm.r);
-        fpu = state.fpu; eip = fault_eip; eflags = state.eflags;
+        fpu = state.fpu; eip = fault_eip; eflags = state.eflags; mxcsr = state.mxcsr;
         mem.fault_eip = fault_eip;
         uint32_t fault_addr = state.memory && host_fault.fault_address >= reinterpret_cast<uintptr_t>(state.memory)
             ? uint32_t(host_fault.fault_address - reinterpret_cast<uintptr_t>(state.memory))
@@ -591,7 +600,7 @@ struct Cpu {
         auto sync_state = [&] {
             std::memcpy(reg, state.reg, sizeof reg);
             if (state_xmm_live) std::memcpy(xmm.r, state.xmm, sizeof xmm.r);
-            fpu = state.fpu; state_live = false; state_xmm_live = false;
+            fpu = state.fpu; mxcsr = state.mxcsr; state_live = false; state_xmm_live = false;
         };
         while (!exited && eip != stop) {
             if (trace_fault_context && executed >= next_heartbeat_insns) { next_heartbeat_insns = executed + (1ull << 20); heartbeat_due(); }
@@ -781,14 +790,16 @@ struct Cpu {
                         state_xmm_live = true;
                     }
                     state.eip = eip; state.eflags = eflags; state.memory = mem.base(); state.fpu = fpu;
+                    state.mxcsr = mxcsr;
                 } else if (block_ptr->uses_xmm && !state_xmm_live) {
                     std::memcpy(state.xmm, xmm.r, sizeof state.xmm);
                     state_xmm_live = true;
                 }
+                record_recent_eip(eip);
                 uint32_t next = block_ptr->may_fault ? execute_dbt_block(block_ptr, state, state_xmm_live) : block_ptr->code->operator()(state);
                 const uint32_t fallback_eip = state.fallback_eip;
                 const uint32_t exit_eip = state.exit_eip;
-                eip = next; eflags = state.eflags;
+                eip = next; eflags = state.eflags; mxcsr = state.mxcsr;
                 if (block_ptr->uses_xmm) state_xmm_live = true;
                 ++translated_blocks;
                 if (fallback_eip != 0xffffffffu) {
@@ -945,11 +956,7 @@ struct Cpu {
 
     void step() {
         if (++executed > limit) throw Fault(FaultKind::InstructionLimit, eip, 0, "instruction limit exceeded");
-        if (trace_fault_context) {
-            recent_eip[recent_next] = eip;
-            recent_next = (recent_next + 1) % recent_eip.size();
-            recent_count = std::min<unsigned>(recent_count + 1, recent_eip.size());
-        }
+        record_recent_eip(eip);
         if (const Thunk* t = thunks.at(eip)) { host_call(*t); return; }
         if (eip >= thunks.base && eip < thunks.base + thunks.span()) { mem.fault_eip = eip; throw Fault(FaultKind::BadThunk, eip, eip, "execution inside thunk page off a stub boundary"); }
         start = eip; seg = 0; osz = 4; rep = 0; lock = false; p66 = false; addr16 = false; mem.fault_eip = eip;
