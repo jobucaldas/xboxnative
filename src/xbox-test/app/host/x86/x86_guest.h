@@ -530,6 +530,7 @@ struct Guest {
     uint32_t thread_exit_code = 0;
     std::map<uint32_t, uint32_t> thread_exit_codes;  // handle -> exit code
     std::map<uint32_t, uint32_t> thread_ids;         // handle -> thread identifier
+    std::map<uint32_t, uint32_t> thread_stack_sizes; // handle -> dwStackSize the creator asked for (0: default)
     enum class SyncKind { Event, Mutex, Semaphore };
     struct SyncObject { SyncKind kind; std::u16string name; uint32_t refs = 0, owner = 0, recursion = 0, count = 0, maximum = 0; uintptr_t native_event = 0; bool manual = false, signaled = false, abandoned = false; };
     std::map<uint32_t, uint32_t> sync_handles;        // guest handle -> object id
@@ -1305,7 +1306,38 @@ struct Guest {
         ~ThreadTebMapping() { if (active) mem.unmap(teb.base, teb.size); }
         void release() { if (active) { mem.unmap(teb.base, teb.size); active = false; } }
     };
-    ThreadTeb map_thread_teb(Cpu& c, uint32_t tid) {
+    // Each worker runs on a stack of its own, as Windows gives every thread one:
+    // [base, top) in its own window below D3D9_GUEST_BASE (0x7D000000), with an unmapped page below it so an overflow
+    // faults instead of writing into a neighbour. dwStackSize == 0 uses the executable's PE stack reserve
+    // (defaulting to 1 MiB when no PE stack is configured), and every request is clamped to [256 KiB, 2 MiB]
+    // and rounded up to a page.
+    static constexpr uint32_t kThreadStackRegionBase = 0x78000000u, kThreadStackRegionEnd = 0x7D000000u;
+    static constexpr uint32_t kThreadStackStep = 0x10000u, kThreadStackMin = 0x40000u;
+    static constexpr uint32_t kThreadStackDefault = 0x100000u, kThreadStackMax = 0x200000u;
+    uint32_t default_thread_stack_size = 0;
+    struct ThreadStack { uint32_t base, size; uint32_t top() const { return base + size; } };
+    struct ThreadStackMapping {
+        Memory& mem;
+        ThreadStack stack;
+        ~ThreadStackMapping() { mem.unmap(stack.base, stack.size); }
+    };
+    uint32_t thread_stack_size(uint32_t requested) const {
+        const uint32_t fallback = default_thread_stack_size ? default_thread_stack_size : kThreadStackDefault;
+        const uint32_t want = requested == 0 ? fallback : requested;
+        const uint32_t clamped = std::min(std::max(want, kThreadStackMin), kThreadStackMax);
+        return (clamped + Memory::PAGE - 1) & ~(Memory::PAGE - 1);  // clamped first, so the rounding cannot wrap
+    }
+    ThreadStack map_thread_stack(Cpu& c, uint32_t requested) {
+        const uint32_t size = thread_stack_size(requested);
+        uint32_t base = kThreadStackRegionBase;
+        while (!c.mem.free_range(base - Memory::PAGE, size + Memory::PAGE)) {  // the guard page must be free too
+            base += kThreadStackStep;
+            if (uint64_t(base) + size > kThreadStackRegionEnd) throw std::runtime_error("no address space for a worker stack");
+        }
+        c.mem.map(base, size, PROT_R | PROT_W);
+        return ThreadStack{base, size};
+    }
+    ThreadTeb map_thread_teb(Cpu& c, uint32_t tid, uint32_t stack_base, uint32_t stack_top) {
         size_t count = tls_images.size();
         uint64_t tls_bytes = 0;
         if (count) {
@@ -1330,8 +1362,8 @@ struct Guest {
         c.mem.map(base, size, PROT_R | PROT_W);
         uint32_t main = cur_teb;
         c.mem.w32(base + 0x00, 0xFFFFFFFFu);                    // ExceptionList: empty chain
-        c.mem.w32(base + 0x04, c.mem.r32(main + 0x04));         // StackBase: the process stack
-        c.mem.w32(base + 0x08, c.mem.r32(main + 0x08));         // StackLimit
+        c.mem.w32(base + 0x04, stack_top);                      // StackBase: this worker's stack
+        c.mem.w32(base + 0x08, stack_base);                     // StackLimit
         c.mem.w32(base + 0x18, base);                           // Self
         c.mem.w32(base + 0x20, c.mem.r32(main + 0x20));         // ClientId.UniqueProcess
         c.mem.w32(base + 0x24, tid);                            // ClientId.UniqueThread
@@ -1396,20 +1428,31 @@ struct Guest {
         uint32_t main_teb, main_fs, main_stack_teb_limit; uint64_t main_limit; bool main_in_body; uint32_t main_idle_waits;
         uint32_t main_sleep_polls; uint64_t main_last_sleep_insn; uint32_t main_slept_ms;
         uint32_t main_worker_handle; std::vector<Apc> main_apcs;
-        ThreadScope(Guest& gg, Cpu& cc, uint32_t teb, uint64_t budget, uint32_t handle = 0)
+        uint32_t main_stack_reserve_base, main_stack_limit, main_stack_guard, main_stack_top;
+        ThreadScope(Guest& gg, Cpu& cc, uint32_t teb, ThreadStack stk, uint64_t budget, uint32_t handle = 0)
             : g(gg), c(cc), main_teb(gg.cur_teb), main_fs(cc.fs_base), main_stack_teb_limit(cc.mem.stack_teb_limit), main_limit(cc.limit), main_in_body(gg.in_thread_body), main_idle_waits(gg.worker_idle_waits),
               main_sleep_polls(gg.worker_sleep_polls), main_last_sleep_insn(gg.worker_last_sleep_insn),
               main_slept_ms(gg.worker_slept_ms),
-              main_worker_handle(gg.current_worker_handle), main_apcs(std::move(gg.apcs)) {
+              main_worker_handle(gg.current_worker_handle), main_apcs(std::move(gg.apcs)),
+              main_stack_reserve_base(cc.mem.stack_reserve_base), main_stack_limit(cc.mem.stack_limit),
+              main_stack_guard(cc.mem.stack_guard), main_stack_top(cc.mem.stack_top) {
             g.apcs.clear(); g.current_worker_handle = handle;
             g.cur_teb = teb; c.fs_base = teb; c.mem.stack_teb_limit = teb + 0x08; g.in_thread_body = true; g.worker_idle_waits = 0;
+            // The worker's stack descriptors replace the main thread's: VirtualQuery reports its own MEM_PRIVATE
+            // region, and stack_guard stays 0 so a worker can never grow (or trip) the main thread's guard page.
+            c.mem.stack_reserve_base = stk.base; c.mem.stack_limit = stk.base; c.mem.stack_guard = 0; c.mem.stack_top = stk.top();
             g.worker_sleep_polls = 0; g.worker_last_sleep_insn = 0; g.worker_slept_ms = 0;
             // Each body gets `budget` instructions per run. The interpreter is
             // single-threaded, so a body that never returns (a worker that waits on
             // the main thread) must fail the run by name instead of hanging the host.
             if (c.executed + budget < c.limit) c.limit = c.executed + budget;
         }
-        ~ThreadScope() { g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.mem.w32(main_teb + 0x08, c.mem.stack_limit); c.limit = main_limit; g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.worker_sleep_polls = main_sleep_polls; g.worker_last_sleep_insn = main_last_sleep_insn; g.worker_slept_ms = main_slept_ms; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
+        ~ThreadScope() {
+            g.cur_teb = main_teb; c.fs_base = main_fs; c.mem.stack_teb_limit = main_stack_teb_limit; c.limit = main_limit;
+            c.mem.stack_reserve_base = main_stack_reserve_base; c.mem.stack_limit = main_stack_limit;
+            c.mem.stack_guard = main_stack_guard; c.mem.stack_top = main_stack_top;
+            if (main_teb && main_stack_limit) c.mem.w32(main_teb + 0x08, main_stack_limit);
+            g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.worker_sleep_polls = main_sleep_polls; g.worker_last_sleep_insn = main_last_sleep_insn; g.worker_slept_ms = main_slept_ms; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs); }
     };
     // Thread-library notifications exclude the executable, which has no DllMain
     // entry in dll_order. DisableThreadLibraryCalls suppresses only DllMain
@@ -1451,18 +1494,30 @@ struct Guest {
     }
     // Order per thread: TLS callbacks and DllMain DLL_THREAD_ATTACH, the body,
     // then reverse-order DllMain and TLS DLL_THREAD_DETACH on the same TEB. The
-    // TEB and all blocks in its mapping are unmapped after notifications.
+    // worker's stack, its TEB and all blocks in its mapping are unmapped after notifications.
     void run_pending_threads(Cpu& c) {
+        if (!in_thread_body && !default_thread_stack_size && c.mem.stack_top > c.mem.stack_reserve_base)
+            default_thread_stack_size = c.mem.stack_top - c.mem.stack_reserve_base;
         fire_due_pool(c); run_pool_work(c);
         while (!pending_threads.empty()) {
             auto t = pending_threads.front(); pending_threads.erase(pending_threads.begin());
-            auto id = thread_ids.find(std::get<0>(t));
-            ThreadTeb th = map_thread_teb(c, id != thread_ids.end() ? id->second : 0);
+            const uint32_t handle = std::get<0>(t);
+            auto id = thread_ids.find(handle);
+            const uint32_t tid = id != thread_ids.end() ? id->second : 0;
+            auto requested = thread_stack_sizes.find(handle);
+            const uint32_t requested_stack = requested != thread_stack_sizes.end() ? requested->second : 0u;
+            if (requested != thread_stack_sizes.end()) thread_stack_sizes.erase(requested);
+            ThreadStack stack = map_thread_stack(c, requested_stack);
+            ThreadStackMapping stack_mapping{c.mem, stack};
+            ThreadTeb th = map_thread_teb(c, tid, stack.base, stack.top());
             ThreadTebMapping mapping{c.mem, th};
-            ThreadScope scope(*this, c, th.base, kThreadBudget, std::get<0>(t));
+            ThreadScope scope(*this, c, th.base, stack, kThreadBudget, handle);
             uint32_t saved_regs[8]; std::memcpy(saved_regs, c.reg, sizeof saved_regs);
             uint32_t saved_eip = c.eip, code = 0;
             const uint32_t saved_eflags = c.eflags;  // a worker never leaks DF or other flags into the caller
+            // The worker runs on its own stack, so the creator's frames below its ESP are never written.
+            const uint32_t worker_esp = stack.top() - 16u;
+            c.reg[ESP] = worker_esp;
             bool parked = false;
             try {
                 tls_callbacks_call(c, 2);  // DLL_THREAD_ATTACH
@@ -1471,15 +1526,13 @@ struct Guest {
                 c.eflags = saved_eflags;
             }
             catch (const ThreadExit&) {
-                // Drop the body's frames: restore the scheduler's registers so
-                // the wait that started the body returns to its caller. The
-                // body's exit code is what ExitThread was given (MSDN ExitThread).
-                std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip; c.eflags = saved_eflags;
+                // Drop the body's frames. The body's exit code is what ExitThread was given (MSDN ExitThread).
+                c.reg[ESP] = worker_esp;
                 code = thread_exit_code;
             }
             catch (const ThreadPark&) {
-                // Parked: restore the scheduler's registers so the creator's wait continues.
-                std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip; c.eflags = saved_eflags;
+                // Parked: the body's frames are dropped; the creator's registers come back after the detach notifications.
+                c.reg[ESP] = worker_esp;
                 parked = true;
             }
             catch (...) {
@@ -1496,16 +1549,17 @@ struct Guest {
             // live thread. Its handle still counts as signaled (thread_ids), so WaitForSingleObject returns
             // WAIT_OBJECT_0 and a shutdown join cannot hang on a body that will never finish.
             if (!parked) thread_exit_codes[std::get<0>(t)] = code;
-            // DLL_THREAD_DETACH on the thread's own TEB, before its memory goes.
-            std::memcpy(saved_regs, c.reg, sizeof saved_regs); saved_eip = c.eip;
+            // DLL_THREAD_DETACH on the thread's own stack and TEB, before their memory goes.
+            c.reg[ESP] = worker_esp;
             try {
                 dll_thread_mains(c, 3);
                 tls_callbacks_call(c, 3);
             }
-            catch (const ThreadExit&) { std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip; }
-            c.eflags = saved_eflags;
-            abandon_mutexes(id != thread_ids.end() ? id->second : 0);
-            mapping.release();
+            catch (const ThreadExit&) {}
+            catch (const ThreadPark&) {}
+            // The creator's registers come back once, while the worker's stack and TEB are still mapped.
+            std::memcpy(c.reg, saved_regs, sizeof saved_regs); c.eip = saved_eip; c.eflags = saved_eflags;
+            abandon_mutexes(tid);
         }
         run_pool_work(c);
     }
@@ -3510,24 +3564,25 @@ inline void Guest::register_all() {
     // the guest's first blocking wait (keyed event / single object), with the
     // TEB TLS slots and SEH chain saved and restored around it: a real thread
     // has its own, and the synchronous model shares one TEB.
-    auto queue_guest_thread = [this](uint32_t start, uint32_t param, uint32_t thread_id_ptr) -> uint32_t {
+    auto queue_guest_thread = [this](uint32_t stack_size, uint32_t start, uint32_t param, uint32_t thread_id_ptr) -> uint32_t {
         uint32_t handle = 0x60000000u + ++thread_serial;
         // lpThreadId receives the thread identifier (MSDN CreateThread; a DWORD
         // that identifies the thread while it lives). It must be nonzero and
         // unique among threads, and GetThreadId answers the same value.
         uint32_t id = 0x2000u + 4u * thread_serial;
         thread_ids[handle] = id;
+        thread_stack_sizes[handle] = stack_size;
         pending_threads.push_back({handle, start, param});
         if (thread_id_ptr) mem.w32(thread_id_ptr, id);
         return handle;
     };
     reg.add("kernel32.dll", "CreateThread", Conv::Stdcall, 6, [queue_guest_thread](Cpu& c) -> uint32_t {
-        return queue_guest_thread(c.arg(2), c.arg(3), c.arg(5));
+        return queue_guest_thread(c.arg(1), c.arg(2), c.arg(3), c.arg(5));
     });
     // The MSVCRT entry point has the same cooperative worker semantics as
     // CreateThread, but uses the cdecl CRT calling convention.
     reg.add("msvcrt.dll", "_beginthreadex", Conv::Cdecl, 6, [queue_guest_thread](Cpu& c) -> uint32_t {
-        return queue_guest_thread(c.arg(2), c.arg(3), c.arg(5));
+        return queue_guest_thread(c.arg(1), c.arg(2), c.arg(3), c.arg(5));
     });
     // ExitThread ends only the calling thread (winbase.h: "Ends the calling
     // thread"): a body that calls it is unwound to run_pending_threads (the
