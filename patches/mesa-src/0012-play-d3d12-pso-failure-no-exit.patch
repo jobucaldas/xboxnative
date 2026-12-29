@@ -1,20 +1,28 @@
 --- a/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp
 +++ b/src/gallium/drivers/d3d12/d3d12_pipeline_state.cpp
-@@ -418,7 +418,7 @@
+@@ -38,6 +38,7 @@
+ #endif
+ 
+ #include "util/hash_table.h"
++#include "util/log.h"
+ #include "util/set.h"
+ #include "util/u_memory.h"
+ #include "util/u_prim.h"
+@@ -418,7 +419,7 @@
  
        if (FAILED(hr = screen->dev->CreatePipelineState(&pso_stream_desc,
                                                         IID_PPV_ARGS(&ret)))) {
 -         std::_Exit(hr);
-+         debug_printf("D3D12: CreatePipelineState failed: 0x%08x\n", (unsigned)hr);
++         mesa_loge("D3D12: CreatePipelineState failed: 0x%08x\n", (unsigned)hr);
           return NULL;
        }
     } 
-@@ -426,7 +426,7 @@
+@@ -426,7 +427,7 @@
        D3D12_GRAPHICS_PIPELINE_STATE_DESC v0desc = pso_desc.GraphicsDescV0();
        if (FAILED(hr = screen->dev->CreateGraphicsPipelineState(&v0desc,
                                                                 IID_PPV_ARGS(&ret)))) {
 -         std::_Exit(hr);
-+         debug_printf("D3D12: CreateGraphicsPipelineState failed: 0x%08x\n", (unsigned)hr);
++         mesa_loge("D3D12: CreateGraphicsPipelineState failed: 0x%08x\n", (unsigned)hr);
           return NULL;
        }
     }

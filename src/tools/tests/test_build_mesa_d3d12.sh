@@ -20,8 +20,9 @@ for opt in -Dzlib=disabled; do echo "$txt" | grep -qF -- "$opt" || { echo "FAIL 
 echo "$txt" | grep -qF '0012-play-d3d12-pso-failure-no-exit.patch' || { echo "FAIL d3d12 recipe omits PSO failure patch"; exit 1; }
 p=patches/mesa-src/0012-play-d3d12-pso-failure-no-exit.patch
 grep -Eq '^- *std::_Exit\(hr\);' $p || { echo "FAIL 0012 does not remove std::_Exit(hr)"; exit 1; }
-grep -Eq '^\+ *debug_printf\("D3D12: CreatePipelineState failed: ' $p || { echo "FAIL 0012 omits CreatePipelineState log"; exit 1; }
-grep -Eq '^\+ *debug_printf\("D3D12: CreateGraphicsPipelineState failed: ' $p || { echo "FAIL 0012 omits CreateGraphicsPipelineState log"; exit 1; }
+grep -Eq '^\+#include "util/log\.h"' $p || { echo "FAIL 0012 omits util/log.h include"; exit 1; }
+grep -Eq '^\+ *mesa_loge\("D3D12: CreatePipelineState failed: ' $p || { echo "FAIL 0012 omits CreatePipelineState log"; exit 1; }
+grep -Eq '^\+ *mesa_loge\("D3D12: CreateGraphicsPipelineState failed: ' $p || { echo "FAIL 0012 omits CreateGraphicsPipelineState log"; exit 1; }
 grep -Eq '^\+ *if \(!ctx->current_gfx_pso\) \{' $p || { echo "FAIL 0012 omits current_gfx_pso null check"; exit 1; }
 grep -Eq '^\+ *pipe_resource_reference\(&index_buffer, NULL\);' $p || { echo "FAIL 0012 does not release index_buffer"; exit 1; }
 grep -Eq '^\+ *pipe_resource_reference\(&patched_indirect.buffer, NULL\);' $p || { echo "FAIL 0012 does not release patched_indirect.buffer"; exit 1; }
