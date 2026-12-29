@@ -999,20 +999,29 @@ struct Guest {
         if(o.kind==SyncKind::Event&&o.native_event&&native_event_backend_active()){
             // A worker's INFINITE wait gets one bounded slice for host producers (native events, dsound
             // completions); only a timeout there parks the body, so the creator is never blocked by it.
+            // The main thread's INFINITE wait is sliced too: between slices cooperative workers are pumped, and a
+            // wait that no host producer and no cooperative work wakes within main_infinite_wait_cap_ms faults.
             const bool park=in_thread_body&&timeout==0xffffffffu;
-            const uint32_t wait_ms=in_thread_body?std::min<uint32_t>(timeout,Host::WORKER_PARK_SLICE_MS):timeout;
-            if(!host.native_events.wait_multiple&&host.dsound_wait){
-                uint32_t waited=host.dsound_wait(c,h,wait_ms);
-                if(waited!=Host::DSOUND_WAIT_UNHANDLED){
-                    if(waited==0u){o.signaled=o.manual;return wait_acquired(0u);}
-                    if(waited==258u){if(park)park_unsatisfiable_worker("WaitForSingleObject");return wait_timed_out(timeout,"WaitForSingleObject");}
-                    return 0xffffffffu;
+            const bool sliced=main_wait_sliced(timeout);
+            auto idle_since=Clock::now();
+            for(;;){
+                auto cur=sync_handles.find(h);  // a pumped worker may have closed the handle
+                if(cur==sync_handles.end()||!sync_objects.count(cur->second))return 0xffffffffu;
+                auto& ev=sync_objects[cur->second];
+                const uint32_t wait_ms=in_thread_body?std::min<uint32_t>(timeout,Host::WORKER_PARK_SLICE_MS):sliced?kMainWaitSliceMs:timeout;
+                uint32_t waited=258u;
+                bool handled=false;
+                if(!host.native_events.wait_multiple&&host.dsound_wait){
+                    waited=host.dsound_wait(c,h,wait_ms);
+                    handled=waited!=Host::DSOUND_WAIT_UNHANDLED;
                 }
+                if(!handled)waited=native_event_wait_multiple(&ev.native_event,1,false,wait_ms);
+                if(waited==0u){ev.signaled=ev.manual;return wait_acquired(0u);}
+                if(waited!=258u)return 0xffffffffu;
+                if(park)park_unsatisfiable_worker("WaitForSingleObject");
+                if(!sliced)return wait_timed_out(timeout,"WaitForSingleObject");
+                if(!main_wait_slice_done(c,idle_since))throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h)+" (no host wake within "+std::to_string(main_infinite_wait_cap_ms)+" ms)");
             }
-            uint32_t waited=native_event_wait_multiple(&o.native_event,1,false,wait_ms);
-            if(waited==0u){o.signaled=o.manual;return wait_acquired(0u);}
-            if(waited==258u){if(park)park_unsatisfiable_worker("WaitForSingleObject");return wait_timed_out(timeout,"WaitForSingleObject");}
-            return 0xffffffffu;
         }
         if(o.kind==SyncKind::Event&&o.signaled){if(!o.manual)o.signaled=false;return wait_acquired(0u);}
         if(o.kind==SyncKind::Semaphore&&o.count){--o.count;return wait_acquired(0u);}
@@ -1020,6 +1029,25 @@ struct Guest {
         if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForSingleObject");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h));}
         if(timeout&&!in_thread_body) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));  // a worker body never sleeps on a guest-only wait
         return wait_timed_out(timeout,"WaitForSingleObject");
+    }
+    // The main thread's INFINITE native-backed wait is sliced into kMainWaitSliceMs host waits. Between slices the
+    // cooperative workers are pumped (the yield point where resumable workers run) and the heartbeat is refreshed, so
+    // a legitimate host producer (audio callback, device thread) keeps the wait alive. A wait that no producer wakes
+    // and no cooperative work progresses for main_infinite_wait_cap_ms can never be satisfied: it faults like a
+    // guest-only unsignaled INFINITE wait instead of hanging inside the host call.
+    static constexpr uint32_t kMainWaitSliceMs = 50u;
+    uint32_t main_infinite_wait_cap_ms = 3000u;
+    uint64_t coop_work_serial = 0;  // bumped for every worker body or pool callback run
+    bool main_wait_sliced(uint32_t timeout) const { return !in_thread_body && timeout == 0xffffffffu; }
+    // After an idle slice: pumps workers, then reports whether the wait may continue (false once the cap expired).
+    bool main_wait_slice_done(Cpu& c, Clock::time_point& idle_since) {
+        const uint64_t before = coop_work_serial;
+        run_pending_threads(c);
+        const auto now = Clock::now();
+        if (coop_work_serial != before) idle_since = now;
+        else if (now - idle_since >= std::chrono::milliseconds(main_infinite_wait_cap_ms)) return false;
+        c.wait_heartbeat(0xffffffffu);
+        return true;
     }
     // A satisfied wait ends the running worker body's idle streak (see worker_idle_waits).
     uint32_t wait_acquired(uint32_t r) { if(in_thread_body){worker_idle_waits=0;worker_sleep_polls=0;} return r; }
@@ -1108,8 +1136,14 @@ struct Guest {
         }
 
         if(!wait_all){
+            const bool sliced=main_wait_sliced(timeout);
+            auto idle_since=Clock::now();
+            for(;;){
             // In-order scan stops at the lowest-index ready object so no later
-            // auto-reset event (guest or native) is ever polled or consumed.
+            // auto-reset event (guest or native) is ever polled or consumed. A sliced main-thread wait
+            // rescans after each pump, so an object a pumped worker signaled is seen in index order.
+            for(uint32_t i=0;i<count;++i)
+                if(!entries[i].is_thread&&!entries[i].is_process&&!sync_objects.count(entries[i].object_id)){set_last_error(6);return 0xffffffffu;}  // closed by a pumped worker
             for(uint32_t i=0;i<count;++i){
                 if(entries[i].native_event){
                     uint32_t waited=native_event_wait_multiple(&entries[i].native_event,1,false,0);
@@ -1149,7 +1183,7 @@ struct Guest {
             uint32_t rem=remaining_timeout(deadline,timeout);
             if(!rem)return wait_timed_out(timeout,"WaitForMultipleObjects");
             const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slice for host producers; park only on its timeout
-            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,in_thread_body?std::min<uint32_t>(rem,Host::WORKER_PARK_SLICE_MS):rem);
+            uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,in_thread_body?std::min<uint32_t>(rem,Host::WORKER_PARK_SLICE_MS):sliced?kMainWaitSliceMs:rem);
             if(waited<native_count){
                 uint32_t guest_idx=native_to_guest[waited];
                 if(native_is_aux[waited]&&host.dsound_aux_process){
@@ -1160,10 +1194,17 @@ struct Guest {
                 o.signaled=o.manual;
                 return wait_acquired(guest_idx);
             }
-            if(waited==258u){if(park)park_unsatisfiable_worker("WaitForMultipleObjects");return wait_timed_out(timeout,"WaitForMultipleObjects");}
+            if(waited==258u){
+                if(park)park_unsatisfiable_worker("WaitForMultipleObjects");
+                if(!sliced)return wait_timed_out(timeout,"WaitForMultipleObjects");
+                if(!main_wait_slice_done(c,idle_since))throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait (no host wake within "+std::to_string(main_infinite_wait_cap_ms)+" ms)");
+                continue;
+            }
             set_last_error(6);
             return 0xffffffffu;
+            }
         }
+
 
         // wait_all == true: atomic-acquire semantics.
         // Check every guest-only object first without consuming anything; if any
@@ -1195,8 +1236,25 @@ struct Guest {
         if(native_count){
             uint32_t waited=258u;
             const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slices for host producers; park only after an idle one
+            const bool sliced=main_wait_sliced(timeout);
+            auto idle_since=Clock::now();
+            const char* const unsignaled="WaitForMultipleObjects: unsignaled infinite wait";
+            // After a pump nothing is acquired yet: a pumped worker may have closed an object or consumed a guest-only
+            // one, which fails the wait here exactly as the up-front checks do, before any native event is touched.
+            auto idle_slice_continues=[&]{
+                if(!main_wait_slice_done(c,idle_since))throw Fault(FaultKind::Unsupported,c.eip,c.eip,std::string(unsignaled)+" (no host wake within "+std::to_string(main_infinite_wait_cap_ms)+" ms)");
+                for(uint32_t i=0;i<count;++i)
+                    if(!entries[i].is_thread&&!entries[i].is_process&&!sync_objects.count(entries[i].object_id))return false;
+                for(uint32_t i=0;i<count;++i)
+                    if(!entries[i].native_event&&!guest_ready(entries[i]))throw Fault(FaultKind::Unsupported,c.eip,c.eip,unsignaled);
+                return true;
+            };
             if(!aux_count){
-                waited=native_event_wait_multiple(native_handles,native_count,true,in_thread_body?std::min<uint32_t>(remaining_timeout(deadline,timeout),Host::WORKER_PARK_SLICE_MS):remaining_timeout(deadline,timeout));
+                for(;;){
+                    waited=native_event_wait_multiple(native_handles,native_count,true,in_thread_body?std::min<uint32_t>(remaining_timeout(deadline,timeout),Host::WORKER_PARK_SLICE_MS):sliced?kMainWaitSliceMs:remaining_timeout(deadline,timeout));
+                    if(waited!=258u||!sliced)break;
+                    if(!idle_slice_continues()){set_last_error(6);return 0xffffffffu;}
+                }
             } else {
                 bool idle_slice=false;  // the last aux slice saw no completion
                 for(;;){
@@ -1211,9 +1269,13 @@ struct Guest {
                     if(aux_w<aux_count&&host.dsound_aux_process){
                         host.dsound_aux_process(c,entries[aux_entries[aux_w]].handle);  // completes the wait's native event
                         idle_slice=false;
+                        idle_since=Clock::now();
                     }
                     else if(aux_w!=258u){waited=0xffffffffu;break;}
-                    else idle_slice=true;
+                    else{
+                        idle_slice=true;
+                        if(sliced&&!idle_slice_continues()){set_last_error(6);return 0xffffffffu;}
+                    }
                 }
             }
             if(waited==258u){if(park)park_unsatisfiable_worker("WaitForMultipleObjects");return wait_timed_out(timeout,"WaitForMultipleObjects");}
@@ -1500,7 +1562,7 @@ struct Guest {
             default_thread_stack_size = c.mem.stack_top - c.mem.stack_reserve_base;
         fire_due_pool(c); run_pool_work(c);
         while (!pending_threads.empty()) {
-            auto t = pending_threads.front(); pending_threads.erase(pending_threads.begin());
+            auto t = pending_threads.front(); pending_threads.erase(pending_threads.begin()); ++coop_work_serial;
             const uint32_t handle = std::get<0>(t);
             auto id = thread_ids.find(handle);
             const uint32_t tid = id != thread_ids.end() ? id->second : 0;
@@ -1584,7 +1646,7 @@ struct Guest {
     }
     void run_pool_work(Cpu& c) {
         while (!pool_queue.empty()) {
-            uint32_t run = pool_queue.front(); pool_queue.erase(pool_queue.begin());
+            uint32_t run = pool_queue.front(); pool_queue.erase(pool_queue.begin()); ++coop_work_serial;
             uint32_t owner = pool_runs[run].owner, result = pool_runs[run].result;
             PoolObject o = pool_objects[owner];
             // Callback signatures: (instance, context, object) for work and timers;
