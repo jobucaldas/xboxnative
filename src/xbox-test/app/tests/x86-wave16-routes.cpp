@@ -132,7 +132,7 @@ constexpr uint32_t kWrap = 0xFFFFFFF0u;
 constexpr uint32_t kReadOnly = 0x50000u;
 constexpr uint32_t kHdcKnown = 0x1234u, kHdcMissing = 0x9999u;
 constexpr uint32_t kWindowKnown = 0x2222u, kWindowMissing = 0x9999u;
-constexpr uint32_t kErrAccessDenied = 5u, kErrInvalidHandle = 6u, kErrNotEnoughMemory = 8u;
+constexpr uint32_t kErrFileNotFound = 2u, kErrAccessDenied = 5u, kErrInvalidHandle = 6u, kErrNotEnoughMemory = 8u;
 constexpr uint32_t kErrInvalidParameter = 87u, kErrCallNotImplemented = 120u, kErrInsufficientBuffer = 122u;
 constexpr uint32_t kErrMoreData = 234u, kErrNoAccess = 998u, kErrUnknownRevision = 1305u;
 constexpr uint32_t kErrInvalidSecurityDescr = 1338u, kErrInvalidWindow = 1400u, kErrInvalidPrinterName = 1801u;
@@ -333,7 +333,7 @@ int main() {
         const Outcome get2 = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {add1.ret, out_w, 32u});
         CHECK(get2.ret == 13u && get2.err == 0u && read_wide_n(r, out_w, 13u) == u"MixedCaseAtom");
 
-        // Wave 8 GlobalGetAtomNameA now forwards through our GlobalGetAtomNameW.
+        // GlobalGetAtomNameA forwards through GlobalGetAtomNameW once bound.
         fill(r, out_a, 64u, 0xAAu);
         const Outcome get_a = invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {add1.ret, out_a, 32u});
         CHECK(get_a.ret == 13u && get_a.err == 0u && r.mem.read_cstr(out_a) == "MixedCaseAtom");
@@ -371,6 +371,31 @@ int main() {
         CHECK(ia.ret == 3u && ia.err == 0u && r.mem.read_cstr(out_a) == "#42");
         CHECK(invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {0u, out_w, 16u}).err == kErrInvalidHandle);
         CHECK(invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {0xC123u, out_w, 16u}).err == kErrInvalidHandle);
+    }
+
+    // ---- GlobalAddAtomA / GlobalAddAtomW colliding ID fails closed without returning the wrong string ----
+    {
+        Rig r;
+        r.guest.register_all();
+        register_wave16_routes(r.guest);
+        register_wave16_routes(r.guest);  // repeat registration must not double-wrap GlobalAddAtomA
+        const uint32_t out_w = buf(r, 64u), out_a = buf(r, 64u);
+        const Outcome id_a = invoke(r, "kernel32.dll", "GlobalAddAtomA", {put_ansi(r, "AnsiOnly")});
+        const Outcome id_w1 = invoke(r, "kernel32.dll", "GlobalAddAtomW", {put_wide(r, u"WideOnly")});
+        const Outcome id_w2 = invoke(r, "kernel32.dll", "GlobalAddAtomW", {put_wide(r, u"WideSecond")});
+        CHECK(id_a.ret == 0xC000u && id_w1.ret == id_a.ret);
+        CHECK(id_w2.ret >= 0xC000u && id_w2.ret != id_a.ret);
+        const Outcome gw_bad = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_a.ret, out_w, 32u});
+        const Outcome ga_bad = invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {id_a.ret, out_a, 32u});
+        CHECK(gw_bad.ret == 0u && gw_bad.err == kErrFileNotFound);
+        CHECK(ga_bad.ret == 0u && ga_bad.err == kErrFileNotFound);
+        const Outcome gw_ok = invoke(r, "kernel32.dll", "GlobalGetAtomNameW", {id_w2.ret, out_w, 32u});
+        CHECK(gw_ok.ret == 10u && gw_ok.err == 0u && read_wide_n(r, out_w, 10u) == u"WideSecond");
+        const Outcome ga_ok = invoke(r, "kernel32.dll", "GlobalGetAtomNameA", {id_w2.ret, out_a, 32u});
+        CHECK(ga_ok.ret == 10u && ga_ok.err == 0u && r.mem.read_cstr(out_a) == "WideSecond");
+        // GlobalAddAtomA integer rejection is preserved by the observer wrapper.
+        const Outcome int_a = invoke(r, "kernel32.dll", "GlobalAddAtomA", {42u});
+        CHECK(int_a.ret == 0u && int_a.err == kErrInvalidParameter);
     }
 
     // ---- PathSkipRootA ----
@@ -497,12 +522,14 @@ int main() {
         CHECK(invoke(r, "gdi32.dll", "GetLayout", {hdc}).ret == 1u);
         CHECK(invoke(r, "gdi32.dll", "SetLayout", {hdc, 9u}).ret == 1u);
         CHECK(invoke(r, "gdi32.dll", "GetLayout", {hdc}).ret == 9u);
-        Outcome bad = invoke(r, "gdi32.dll", "SetLayout", {hdc, 0x10u});
-        CHECK(bad.ret == kGdiError && bad.err == kErrInvalidParameter);
-        bad = invoke(r, "gdi32.dll", "SetLayout", {hdc, 0xFFFFFFFFu});
-        CHECK(bad.ret == kGdiError && bad.err == kErrInvalidParameter);
-        CHECK(invoke(r, "gdi32.dll", "GetLayout", {hdc}).ret == 9u);
-        CHECK(invoke(r, "gdi32.dll", "SetLayout", {hdc, 0u}).ret == 9u);
+        CHECK(invoke(r, "gdi32.dll", "SetLayout", {hdc, 8u}).ret == 9u);
+        CHECK(invoke(r, "gdi32.dll", "GetLayout", {hdc}).ret == 8u);
+        for (uint32_t invalid : {2u, 4u, 0x10u, 0xFFFFFFFFu}) {
+            const Outcome bad = invoke(r, "gdi32.dll", "SetLayout", {hdc, invalid});
+            CHECK(bad.ret == kGdiError && bad.err == kErrInvalidParameter);
+        }
+        CHECK(invoke(r, "gdi32.dll", "GetLayout", {hdc}).ret == 8u);
+        CHECK(invoke(r, "gdi32.dll", "SetLayout", {hdc, 0u}).ret == 8u);
         CHECK(invoke(r, "gdi32.dll", "GetLayout", {kHdcMissing}).ret == kGdiError);
         CHECK(invoke(r, "gdi32.dll", "GetLayout", {0u}).err == kErrInvalidHandle);
         CHECK(invoke(r, "gdi32.dll", "SetLayout", {kHdcMissing, 1u}).err == kErrInvalidHandle);
@@ -553,6 +580,12 @@ int main() {
         r.mem.w32(present, 1u);
         o = invoke(r, "advapi32.dll", "GetSecurityDescriptorSacl", {sd, present, 0u, 0u});
         CHECK(o.ret == 1u && o.err == 0u && r.mem.r32(present) == 0u);
+        r.mem.w32(present, 1u);
+        r.mem.w32(sacl_out, 0xAAAAAAAAu);
+        r.mem.w32(defaulted, 0xAAAAAAAAu);
+        o = invoke(r, "advapi32.dll", "GetSecurityDescriptorSacl", {sd, present, sacl_out, defaulted});
+        CHECK(o.ret == 1u && o.err == 0u && r.mem.r32(present) == 0u && r.mem.r32(sacl_out) == 0u &&
+              r.mem.r32(defaulted) == 0u);
 
         // Absolute SD with SE_SACL_PRESENT and SE_SACL_DEFAULTED.
         r.mem.w(sd + 2u, 0x0030u, 2u);
@@ -639,11 +672,12 @@ int main() {
         CHECK(ce.ret == kCharExtraError && ce.err == kErrInvalidHandle);
     }
 
-    // ---- GdipDrawImageI and GdipGetImagePixelFormat (with wave6_media and blank) ----
+    // ---- GdipDrawImageI and GdipGetImagePixelFormat (bound GDI+ backend and blank registry) ----
     {
         Rig r;
         r.guest.register_all();
         register_wave16_routes(r.guest);
+        map_read_only(r);
         const uint32_t src_out = buf(r, 4u), dst_out = buf(r, 4u), gfx_out = buf(r, 4u), fmt_out = buf(r, 4u), px = buf(r, 4u);
         CHECK(invoke(r, "gdiplus.dll", "GdipCreateBitmapFromScan0", {2u, 2u, 8u, kPixelFormat32bppArgb, 0u, src_out}).ret == kGdipOk);
         CHECK(invoke(r, "gdiplus.dll", "GdipCreateBitmapFromScan0", {4u, 4u, 16u, kPixelFormat32bppArgb, 0u, dst_out}).ret == kGdipOk);
@@ -654,16 +688,22 @@ int main() {
         CHECK(invoke(r, "gdiplus.dll", "GdipDrawImageI", {gfx, src, 1u, 1u}).ret == kGdipOk);
         CHECK(invoke(r, "gdiplus.dll", "GdipBitmapGetPixel", {dst, 1u, 1u, px}).ret == kGdipOk);
         CHECK(r.mem.r32(px) == 0xFF112233u);
-        CHECK(invoke(r, "gdiplus.dll", "GdipGetImagePixelFormat", {src, fmt_out}).ret == kGdipOk);
-        CHECK(r.mem.r32(fmt_out) == kPixelFormat32bppArgb);
+        fill(r, fmt_out, 4u, 0xAAu);
+        CHECK(invoke(r, "gdiplus.dll", "GdipGetImagePixelFormat", {src, fmt_out}).ret == kGdipNotImplemented);
+        CHECK(r.mem.r32(fmt_out) == 0u);
         CHECK(invoke(r, "gdiplus.dll", "GdipGetImagePixelFormat", {0x1234u, fmt_out}).ret == kGdipInvalidParameter);
+        CHECK(invoke(r, "gdiplus.dll", "GdipGetImagePixelFormat", {src, 0u}).ret == kGdipInvalidParameter);
+        CHECK(invoke(r, "gdiplus.dll", "GdipGetImagePixelFormat", {src, kReadOnly}).ret == kGdipInvalidParameter);
+        CHECK(r.mem.r32(kReadOnly) == 0xAAAAAAAAu);
         CHECK(invoke(r, "gdiplus.dll", "GdipDrawImageI", {0u, src, 0u, 0u}).ret == kGdipInvalidParameter);
 
         Rig b;
         register_wave16_routes(b.guest);
         const uint32_t bfmt = buf(b, 4u);
+        fill(b, bfmt, 4u, 0xAAu);
         CHECK(invoke(b, "gdiplus.dll", "GdipDrawImageI", {1u, 2u, 0u, 0u}).ret == kGdipNotImplemented);
         CHECK(invoke(b, "gdiplus.dll", "GdipGetImagePixelFormat", {1u, bfmt}).ret == kGdipNotImplemented);
+        CHECK(b.mem.r32(bfmt) == 0u);
     }
 
     // ---- SHGetDiskFreeSpaceExW, DefFrameProcW, FlashWindow, CopyStgMedium ----
@@ -815,10 +855,21 @@ int main() {
             {"winhttp.dll", "WinHttpSetOption", {0u, 0u, 0u, 0u}, 0u, kErrCallNotImplemented},
             // winmm.dll
             {"winmm.dll", "joyGetThreshold", {0u, kReadOnly}, kJoyErrParms, 0u},
+            {"winmm.dll", "joyGetThreshold", {16u, buf(r, 4u)}, kJoyErrParms, 0u},
+            {"winmm.dll", "joyGetThreshold", {0xFFFFFFFFu, buf(r, 4u)}, kJoyErrParms, 0u},
             {"winmm.dll", "joyReleaseCapture", {0u}, kJoyErrUnplugged, 0u},
+            {"winmm.dll", "joyReleaseCapture", {15u}, kJoyErrUnplugged, 0u},
+            {"winmm.dll", "joyReleaseCapture", {16u}, kJoyErrParms, 0u},
+            {"winmm.dll", "joyReleaseCapture", {0xFFFFFFFFu}, kJoyErrParms, 0u},
             {"winmm.dll", "joySetCapture", {kWindowMissing, 0u, 0u, 0u}, kJoyErrParms, 0u},
             {"winmm.dll", "joySetCapture", {kWindowKnown, 0u, 0u, 0u}, kJoyErrUnplugged, 0u},
+            {"winmm.dll", "joySetCapture", {kWindowKnown, 15u, 0u, 0u}, kJoyErrUnplugged, 0u},
+            {"winmm.dll", "joySetCapture", {kWindowKnown, 16u, 0u, 0u}, kJoyErrParms, 0u},
+            {"winmm.dll", "joySetCapture", {kWindowKnown, 0xFFFFFFFFu, 0u, 0u}, kJoyErrParms, 0u},
             {"winmm.dll", "joySetThreshold", {0u, 1u}, kJoyErrUnplugged, 0u},
+            {"winmm.dll", "joySetThreshold", {15u, 1u}, kJoyErrUnplugged, 0u},
+            {"winmm.dll", "joySetThreshold", {16u, 1u}, kJoyErrParms, 0u},
+            {"winmm.dll", "joySetThreshold", {0xFFFFFFFFu, 1u}, kJoyErrParms, 0u},
             {"winmm.dll", "mixerGetDevCapsA", {0u, 0u, 0u}, kMmsysInvalParam, 0u},
             {"winmm.dll", "mixerGetDevCapsA", {0u, buf(r, 48u), 48u}, kMmsysBadDeviceId, 0u},
             {"winmm.dll", "mixerGetID", {0u, kReadOnly, 0u}, kMmsysInvalParam, 0u},
@@ -843,7 +894,7 @@ int main() {
             {"shell32.dll", "SHGetDesktopFolder", zeros(1), 0u, 4u, kHrNotImplemented, 0u},
             {"user32.dll", "DdeClientTransaction", zeros(8), 7u, 4u, 0u, 0u},
             {"user32.dll", "DdeInitializeW", zeros(4), 0u, 4u, kDmlerrSysError, 0u},
-            {"winmm.dll", "joyGetThreshold", zeros(2), 1u, 4u, kJoyErrUnplugged, 0u},
+            {"winmm.dll", "joyGetThreshold", {15u, 0u}, 1u, 4u, kJoyErrUnplugged, 0u},
             {"winmm.dll", "mixerGetID", zeros(3), 1u, 4u, kMmsysBadDeviceId, 0u},
             {"winmm.dll", "mixerGetID", make_args(3, 2, 0x80000000u), 1u, 4u, kMmsysInvalHandle, 0u},
             {"winspool.drv", "OpenPrinterA", zeros(3), 1u, 4u, 0u, kErrInvalidPrinterName},
@@ -873,7 +924,11 @@ int main() {
         CHECK(invoke(r, "shell32.dll", "ShellExecuteExW", {kReadOnly}).err == kErrAccessDenied);
         CHECK(r.mem.r32(kReadOnly) == 0xAAAAAAAAu);
 
-        // Read-only and wrap-around outputs stay untouched.
+        // Read-only, wrap-around and rejected outputs stay untouched.
+        const uint32_t joy_out = buf(r, 4u);
+        fill(r, joy_out, 4u, 0xAAu);
+        CHECK(invoke(r, "winmm.dll", "joyGetThreshold", {16u, joy_out}).ret == kJoyErrParms);
+        CHECK(r.mem.r32(joy_out) == 0xAAAAAAAAu);
         CHECK(invoke(r, "advapi32.dll", "ConvertStringSecurityDescriptorToSecurityDescriptorW", {0u, 0u, kReadOnly, kWrap}).err == kErrCallNotImplemented);
         CHECK(r.mem.r32(kReadOnly) == 0xAAAAAAAAu);
         CHECK(invoke(r, "crypt32.dll", "CryptVerifyMessageSignature", make_args(7, 6, kReadOnly)).err == kErrCallNotImplemented);

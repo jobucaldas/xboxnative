@@ -10,9 +10,10 @@
 //    GetTextExtentPointW (forwards to GetTextExtentPoint32W, with a local fallback when unbound), and
 //    GlobalGetAtomNameW (mirrors GlobalAddAtomW and GlobalDeleteAtom when bound beforehand).
 //  - Forwards to bound routes after validating arguments: CreatePenIndirect, CreateBitmapIndirect, SetPixelV,
-//    GdipDrawImageI, GdipGetImagePixelFormat, SHGetDiskFreeSpaceExW and DefFrameProcW (NULL MDI client only).
+//    GdipDrawImageI, SHGetDiskFreeSpaceExW and DefFrameProcW (NULL MDI client only).
 //  - Answers from fixed host state: GetTextCharacterExtra returns 0 for a known DC, FlashWindow returns 0 for a known
-//    window, DDEML reports uninitialized/error codes, HID reports invalid handles or preparsed data, winmm reports
+//    window, GdipGetImagePixelFormat validates live bitmaps via GdipGetImageWidth before returning NotImplemented,
+//    DDEML reports uninitialized/error codes, HID reports invalid handles or preparsed data, winmm reports
 //    unplugged joystick or missing mixer devices, and winspool.drv reports invalid printer name or handle.
 //  - Fails closed with the Win32, HRESULT, SSPI, GDI+ or NTSTATUS code for its surface and validates every guest
 //    pointer before use (rejecting NULL, unmapped, read-only, truncated and >4 GiB wrap-around ranges).
@@ -32,27 +33,32 @@
 //  - CopyStgMedium: arg(1) (STGMEDIUM, 12 bytes) once source readability and destination writability pass.
 //  - DdeInitializeW: arg(0) (pidInst, 4 bytes) when ulRes is 0 and pidInst is writable.
 //  - DdeClientTransaction: arg(7) (pdwResult, 4 bytes).
-//  - joyGetThreshold: arg(1) (4 bytes) when writable.
+//  - joyGetThreshold: arg(1) (4 bytes) when uJoyID < 16 and writable.
 //  - mixerGetID: arg(1) (4 bytes) when writable.
 //  - OpenPrinterA: arg(1) (4 bytes) when writable.
 //  - ShellExecuteExW: writes hInstApp = 5 and hProcess = 0 only when cbSize >= 60 and the struct is writable.
 //
 // Intentional divergences from Wine:
-//  - GlobalGetAtomNameW mirrors GlobalAddAtomW and GlobalDeleteAtom registered before register_wave16_routes().
-//    Atoms added via GlobalAddAtomA (which keeps a separate table) or before register_wave16_routes() are invisible
-//    to it. Wine shares one global atom table across A and W calls. An atom of 0 or an unknown string atom fails
-//    with ERROR_INVALID_HANDLE; a size <= 0 fails with ERROR_MORE_DATA without writing.
+//  - GlobalGetAtomNameW mirrors GlobalAddAtomW and GlobalDeleteAtom and observes GlobalAddAtomA when bound before
+//    register_wave16_routes(). Every string atom ID returned by GlobalAddAtomA (0xC000..0xFFFF) is recorded, and
+//    GlobalGetAtomNameW fails closed with 0 and ERROR_FILE_NOT_FOUND for those IDs so colliding or A-table IDs never
+//    return the wrong string. Atoms added before register_wave16_routes() are not in the mirror. Wine shares one
+//    global atom table across A and W calls. An atom of 0 or an unknown string atom fails with ERROR_INVALID_HANDLE;
+//    a size <= 0 returns 0 with ERROR_MORE_DATA without writing. On truncation (0 < nSize <= name.size()), it writes
+//    nSize - 1 characters plus NUL and returns nSize - 1 with ERROR_MORE_DATA (Wine/Windows leave ERROR_SUCCESS).
 //  - PathSkipRootA handles drive roots ("C:\", "C:"), single-backslash root ("\"), and UNC "\\server\share[\...]"
 //    bounded to 260 bytes. Malformed UNC prefixes, empty server or share, relative paths and bad pointers return NULL.
 //  - CharToOemW converts UTF-16 to CP437 using the same static mapping and best-fit fallbacks as CharToOemA and
 //    CharToOemBuffW, rather than the active host OEM code page. Source and destination may overlap (in-place works).
-//  - GetLayout and SetLayout accept layout flag bits 0x0F (LAYOUT_RTL and LAYOUT_BITMAPORIENTATIONPRESERVED plus
-//    reserved low bits rejected outside 0x0F), cap custom entries at 4096 live DCs, and reclaim entries for deleted
-//    DCs only when the cap is hit. Exceeding 4096 live entries returns GDI_ERROR with ERROR_NOT_ENOUGH_MEMORY.
+//  - GetLayout and SetLayout accept only LAYOUT_RTL (0x01) and LAYOUT_BITMAPORIENTATIONPRESERVED (0x08) (mask 0x09),
+//    rejecting all other bits with GDI_ERROR and ERROR_INVALID_PARAMETER. Custom entries are capped at 4096 live DCs,
+//    reclaiming deleted DCs only when the cap is hit; exceeding 4096 live entries returns GDI_ERROR with
+//    ERROR_NOT_ENOUGH_MEMORY.
 //  - GetTextExtentPointW checks DC membership in gdi_dcs and forwards to GetTextExtentPoint32W, falling back to the
 //    same fixed-cell font math when unbound.
-//  - GetSecurityDescriptorSacl validates full 20-byte readability before reading fields, checks revision 1, allows
-//    NULL pSacl and lpbSaclDefaulted when SE_SACL_PRESENT is clear, and rejects self-relative wrap-around with
+//  - GetSecurityDescriptorSacl validates full 20-byte readability before reading fields, checks revision 1, writes
+//    *lpbSaclPresent = 0 and explicitly zeroes *pSacl and *lpbSaclDefaulted when non-NULL and writable if
+//    SE_SACL_PRESENT is clear (NULL pointers remain allowed), and rejects self-relative wrap-around with
 //    ERROR_INVALID_SECURITY_DESCR without partially updating outputs.
 //  - InitializeAcl accepts revisions 2..4, aligns nAclLength down to a multiple of 4, checks full writability for the
 //    aligned length, and rejects lengths < 8 with ERROR_INSUFFICIENT_BUFFER and > 0xFFFF with ERROR_INVALID_PARAMETER.
@@ -61,7 +67,10 @@
 //  - GetTextCharacterExtra always returns 0 for a known DC because SetTextCharacterExtra fails closed.
 //  - CopyStgMedium supports only TYMED_NULL with NULL pUnkForRelease (returning S_OK and zeroing dest) and returns
 //    E_NOTIMPL for all other media types after zeroing dest.
-//  - GdipGetImagePixelFormat reports PixelFormat32bppARGB (0x0026200A) when GdipGetImageWidth confirms a live bitmap.
+//  - GdipGetImagePixelFormat zeroes *format when writable, validates live bitmap handles via GdipGetImageWidth when
+//    bound, and fails closed with NotImplemented (6).
+//  - joyGetThreshold, joySetThreshold, joySetCapture and joyReleaseCapture reject uJoyID >= 16 with JOYERR_PARMS (165)
+//    before returning JOYERR_UNPLUGGED (167).
 //  - CertVerifyTimeValidity fails closed with -1 (0xFFFFFFFF) and ERROR_CALL_NOT_IMPLEMENTED rather than 0, because
 //    0 denotes a time-valid certificate in Win32.
 //  - DdeInitializeW fails closed with DMLERR_SYS_ERROR (0x400F) or DMLERR_INVALIDPARAMETER (0x4006), never 0.
@@ -77,6 +86,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -86,20 +96,20 @@ namespace x86 {
 namespace wave16 {
 
 // Win32, HRESULT, SSPI, GDI, GDI+, NTSTATUS, DDEML and MMRESULT codes.
-constexpr uint32_t kErrSuccess = 0u, kErrAccessDenied = 5u, kErrInvalidHandle = 6u, kErrNotEnoughMemory = 8u;
+constexpr uint32_t kErrSuccess = 0u, kErrFileNotFound = 2u, kErrAccessDenied = 5u, kErrInvalidHandle = 6u;
+constexpr uint32_t kErrNotEnoughMemory = 8u;
 constexpr uint32_t kErrInvalidParameter = 87u, kErrCallNotImplemented = 120u, kErrInsufficientBuffer = 122u;
 constexpr uint32_t kErrMoreData = 234u, kErrNoAccess = 998u, kErrUnknownRevision = 1305u;
 constexpr uint32_t kErrInvalidSecurityDescr = 1338u, kErrInvalidWindowHandle = 1400u, kErrInvalidPrinterName = 1801u;
 constexpr uint32_t kHrOk = 0u, kHrNotImplemented = 0x80004001u, kHrPointer = 0x80004003u;
 constexpr uint32_t kHrHandle = 0x80070006u, kHrInvalidArg = 0x80070057u, kSecUnsupportedFunction = 0x80090302u;
 constexpr uint32_t kGdiError = 0xFFFFFFFFu, kClrInvalid = 0xFFFFFFFFu, kCharExtraError = 0x80000000u;
-constexpr uint32_t kLayoutLtr = 0u, kLayoutMask = 0x0Fu;
+constexpr uint32_t kLayoutLtr = 0u, kLayoutMask = 0x09u;
 constexpr uint32_t kGdipOk = 0u, kGdipInvalidParameter = 2u, kGdipOutOfMemory = 3u, kGdipNotImplemented = 6u;
-constexpr uint32_t kPixelFormat32bppArgb = 0x0026200Au;
 constexpr uint32_t kHidStatusInvalidPreparsedData = 0xC0110001u;
 constexpr uint32_t kDmlerrDllNotInitialized = 0x4003u, kDmlerrInvalidParameter = 0x4006u, kDmlerrSysError = 0x400Fu;
 constexpr uint32_t kMmsysBadDeviceId = 2u, kMmsysInvalHandle = 5u, kMmsysInvalParam = 11u;
-constexpr uint32_t kJoyErrParms = 165u, kJoyErrUnplugged = 167u, kMixerObjectfHandle = 0x80000000u;
+constexpr uint32_t kJoyErrParms = 165u, kJoyErrUnplugged = 167u, kMaxJoyId = 16u, kMixerObjectfHandle = 0x80000000u;
 
 // Structure sizes, flags and limits (x86 layout).
 constexpr uint32_t kFail = 0xFFFFFFFFu, kTrue = 1u, kFalse = 0u, kPointerBytes = 4u, kMaxDcStates = 4096u;
@@ -254,6 +264,7 @@ struct GlobalAtomEntry {
 
 struct GlobalAtomMirror {
     std::map<uint16_t, GlobalAtomEntry> entries;
+    std::set<uint16_t> ansi_ids;
 };
 
 // ---- advapi32.dll ----
@@ -267,6 +278,8 @@ inline uint32_t get_security_descriptor_sacl(Guest& g, Cpu& c) {
     const uint32_t control = g.mem.r(addr_add(sd, 2u), 2u);
     if ((control & kSeSaclPresent) == 0u) {
         g.mem.w32(present, 0u);
+        zero_bytes(g.mem, sacl_out, kPointerBytes);
+        zero_bytes(g.mem, defaulted_out, kPointerBytes);
         return kTrue;
     }
     if (!writable(g.mem, sacl_out, kPointerBytes) || !writable(g.mem, defaulted_out, kPointerBytes)) {
@@ -475,8 +488,7 @@ inline uint32_t gdip_get_image_pixel_format(Guest& g, Cpu& c) {
     const auto ret = call_route(g, c, "gdiplus.dll", "GdipGetImageWidth", {img, scratch.addr});
     if (!ret) return kGdipNotImplemented;
     if (*ret != kGdipOk) return *ret;
-    g.mem.w32(out, kPixelFormat32bppArgb);
-    return kGdipOk;
+    return kGdipNotImplemented;
 }
 
 // ---- kernel32.dll: GlobalGetAtomNameW ----
@@ -499,6 +511,7 @@ inline uint32_t global_get_atom_name_w(Guest& g, Cpu& c, const GlobalAtomMirror&
     if (id <= kIntAtomMax) {
         name = format_int_atom(id);
     } else {
+        if (mirror.ansi_ids.count(id) != 0) return fail(g, kErrFileNotFound, 0u);
         const auto it = mirror.entries.find(id);
         if (it == mirror.entries.end()) return fail(g, kErrInvalidHandle, 0u);
         name = it->second.name;
@@ -720,7 +733,7 @@ inline uint32_t winhttp_set_option(Guest& g, Cpu& c) {
 
 inline uint32_t joy_get_threshold(Guest& g, Cpu& c) {
     const uint32_t out = c.arg(1u);
-    if (!writable(g.mem, out, kPointerBytes)) return kJoyErrParms;
+    if (c.arg(0u) >= kMaxJoyId || !writable(g.mem, out, kPointerBytes)) return kJoyErrParms;
     g.mem.w32(out, 0u);
     return kJoyErrUnplugged;
 }
@@ -912,9 +925,19 @@ inline void register_wave16_routes(Guest& g) {
     bind_route(g, Conv::Stdcall, "hid.dll", "HidP_SetUsageValueArray", 9u,
                constant(wave16::kHidStatusInvalidPreparsedData));
 
-    // kernel32.dll (1): wrap GlobalAddAtomW and GlobalDeleteAtom only when binding GlobalGetAtomNameW.
+    // kernel32.dll (1): wrap GlobalAddAtomW, GlobalAddAtomA and GlobalDeleteAtom only when binding GlobalGetAtomNameW.
     if (!wave16::bound(g, "kernel32.dll", "GlobalGetAtomNameW")) {
         auto atoms = std::make_shared<wave16::GlobalAtomMirror>();
+        if (auto add_a_it = g.reg.map.find({"kernel32.dll", Registry::key_sym("GlobalAddAtomA")});
+            add_a_it != g.reg.map.end()) {
+            add_a_it->second.fn = [atoms, inner = add_a_it->second.fn](Cpu& c) -> uint32_t {
+                const uint32_t atom = inner(c);
+                if (atom >= wave16::kStringAtomFirst && atom <= wave16::kStringAtomLast) {
+                    atoms->ansi_ids.insert(static_cast<uint16_t>(atom));
+                }
+                return atom;
+            };
+        }
         if (auto add_it = g.reg.map.find({"kernel32.dll", Registry::key_sym("GlobalAddAtomW")});
             add_it != g.reg.map.end()) {
             add_it->second.fn = [&g, atoms, inner = add_it->second.fn](Cpu& c) -> uint32_t {
@@ -1034,11 +1057,16 @@ inline void register_wave16_routes(Guest& g) {
     // winmm.dll (6)
     bind_route(g, Conv::Stdcall, "winmm.dll", "joyGetThreshold", 2u,
                [&g](Cpu& c) -> uint32_t { return wave16::joy_get_threshold(g, c); });
-    bind_route(g, Conv::Stdcall, "winmm.dll", "joyReleaseCapture", 1u, constant(wave16::kJoyErrUnplugged));
-    bind_route(g, Conv::Stdcall, "winmm.dll", "joySetCapture", 4u, [&g](Cpu& c) -> uint32_t {
-        return wave16::window_known(g, c.arg(0u)) ? wave16::kJoyErrUnplugged : wave16::kJoyErrParms;
+    bind_route(g, Conv::Stdcall, "winmm.dll", "joyReleaseCapture", 1u, [](Cpu& c) -> uint32_t {
+        return c.arg(0u) >= wave16::kMaxJoyId ? wave16::kJoyErrParms : wave16::kJoyErrUnplugged;
     });
-    bind_route(g, Conv::Stdcall, "winmm.dll", "joySetThreshold", 2u, constant(wave16::kJoyErrUnplugged));
+    bind_route(g, Conv::Stdcall, "winmm.dll", "joySetCapture", 4u, [&g](Cpu& c) -> uint32_t {
+        return (c.arg(1u) >= wave16::kMaxJoyId || !wave16::window_known(g, c.arg(0u))) ? wave16::kJoyErrParms
+                                                                                       : wave16::kJoyErrUnplugged;
+    });
+    bind_route(g, Conv::Stdcall, "winmm.dll", "joySetThreshold", 2u, [](Cpu& c) -> uint32_t {
+        return c.arg(0u) >= wave16::kMaxJoyId ? wave16::kJoyErrParms : wave16::kJoyErrUnplugged;
+    });
     bind_route(g, Conv::Stdcall, "winmm.dll", "mixerGetDevCapsA", 3u,
                [&g](Cpu& c) -> uint32_t { return wave16::mixer_get_dev_caps_a(g, c); });
     bind_route(g, Conv::Stdcall, "winmm.dll", "mixerGetID", 3u,
