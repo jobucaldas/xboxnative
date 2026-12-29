@@ -38,6 +38,7 @@
 #include "x86_dinput8.h"
 #include "x86_castle_and_sys.h"
 #include "x86_d3d9.h"
+#include "x86_d3d8.h"
 #include "x86_d3d11.h"
 #include "x86_dsound.h"
 #include "x86_x3daudio.h"
@@ -3083,6 +3084,7 @@ inline void Guest::register_all() {
     register_dinput8(reg, host);
     register_gl(reg, host);
     register_d3d9(reg, host);
+    register_d3d8(reg, host);
     register_d3d11(reg, host);
     host.dsound_event=[this](uint32_t token)->uintptr_t {
         auto handle=sync_handles.find(token);if(handle==sync_handles.end())return 0;
