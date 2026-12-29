@@ -3,12 +3,18 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <initializer_list>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 using namespace mono_pinvoke_x86;
@@ -440,6 +446,83 @@ void test_activation() {
     CHECK(rec.calls.size() == 1);
 }
 
+// A thunk call blocked inside the backend on a worker thread. deactivate() or destruction on this thread must wait
+// until the call returns, and a call that starts after that is refused. ASan and UBSan watch the teardown.
+void drain_in_flight_call(bool explicit_deactivate) {
+    std::mutex gate_mutex;
+    std::condition_variable gate;
+    bool entered = false;
+    bool released = false;
+    std::atomic<bool> call_finished{false};
+    std::atomic<int> backend_calls{0};
+    ThunkPool::Backend backend;
+    backend.call = [&](uint32_t, CallConv, const uint32_t*, size_t, uint32_t& eax, uint32_t& edx, std::string&) {
+        ++backend_calls;
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        entered = true;
+        gate.notify_all();
+        gate.wait(lock, [&] { return released; });
+        lock.unlock();
+        eax = 42;
+        edx = 0;
+        call_finished = true;
+        return true;
+    };
+    auto pool = std::make_unique<ThunkPool>(std::move(backend));
+    CHECK(pool->activate());
+    const ThunkFn fn = pool->bind("testlib.dll", "Block", 0x9000, make_sig(RetKind::I32, {}));
+    CHECK(fn != nullptr);
+    if (!fn) return;
+
+    uint64_t worker_result = 0;
+    std::thread worker([&] { worker_result = call(fn); });
+    {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        gate.wait(lock, [&] { return entered; });
+    }
+    // The call is in flight and stays blocked until this thread has started waiting on it.
+    std::thread releaser([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        {
+            std::lock_guard<std::mutex> lock(gate_mutex);
+            released = true;
+        }
+        gate.notify_all();
+    });
+    if (explicit_deactivate) {
+        pool->deactivate();
+        CHECK(call_finished.load());  // returned only after the in-flight call did
+        CHECK(call(fn) == 0);         // refused now
+        CHECK(backend_calls.load() == 1);
+    }
+    pool.reset();                     // destruction drains too, and the pool is gone while its thunk is still held
+    CHECK(call_finished.load());
+    releaser.join();
+    worker.join();
+    CHECK(worker_result == 42);
+    CHECK(call(fn) == 0);
+    CHECK(backend_calls.load() == 1);
+}
+
+void test_deactivate_drains_in_flight_call() {
+    drain_in_flight_call(true);
+    drain_in_flight_call(false);
+}
+
+void test_deactivate_inside_thunk_refused() {
+    Recorder rec;
+    ThunkPool pool(rec.backend());
+    CHECK(pool.activate());
+    ThunkFn fn = pool.bind("testlib.dll", "Self", 0x9100, make_sig(RetKind::I32, {}));
+    CHECK(fn != nullptr);
+    rec.on_call = [&] { pool.deactivate(); };  // would wait on itself
+    static_cast<void>(call(fn));
+    CHECK(rec.count_logs("refusing to deactivate during a thunk call") == 1);
+    rec.on_call = nullptr;
+    static_cast<void>(call(fn));
+    CHECK(rec.calls.size() == 2);  // still active
+}
+
 void test_missing_backend_call() {
     ThunkPool::Backend empty;
     ThunkPool pool(empty);
@@ -621,6 +704,8 @@ int main() {
     test_activation();
     test_activation_refuses_switch();
     test_stale_thunk_refused();
+    test_deactivate_drains_in_flight_call();
+    test_deactivate_inside_thunk_refused();
     test_missing_backend_call();
 
     if (failures != 0) {

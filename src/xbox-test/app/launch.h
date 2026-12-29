@@ -1266,6 +1266,54 @@ static bool x86_host_exiting() {
     auto s=play_runtime::state;
     return s&&s->finished.load(std::memory_order_acquire);
 }
+// The launcher state the x86 host serves to a guest. The PE32 route and the managed route's x86 bridge share it.
+static x86_host::Bindings lp_x86_bindings() {
+    return x86_host::Bindings{
+        {regb::RegOpenKeyExA, regb::RegCreateKeyExA, regb::RegQueryValueExA, regb::RegSetValueExA,
+         regb::RegDeleteValueA, regb::RegDeleteKeyA, regb::RegEnumKeyExA, regb::RegEnumValueA},
+        {regb::RegOpenKeyExW, regb::RegCreateKeyExW, regb::RegQueryValueExW, regb::RegSetValueExW,
+         regb::RegDeleteValueW, regb::RegDeleteKeyW, regb::RegEnumKeyExW, regb::RegEnumValueW},
+        regb::RegCloseKey, play_runtime::createDevice, play_runtime::createDeviceAndSwapChain,
+        play_graphics::factory, LoadPackagedLibrary, x86_mesa_map, play_runtime::openglExport,
+        regb::begin_batch, regb::end_batch, x86_host_exiting,
+    };
+}
+// The destructive-file policy of an x86 guest: the launcher's state and the install stay protected, the staged
+// provider, the game and the user's Local and LocalLow folders are writable. `allow` borrows `policy`.
+struct LpX86Guard {
+    std::unique_ptr<x86_file_guard::Policy> policy;
+    x86_host::FileGuard allow;
+};
+static LpX86Guard lp_x86_file_guard(const LpCtx& c,const std::wstring& exeDir,const std::wstring& providerDir,const std::wstring& packageDir) {
+    auto toU16=[](const std::wstring& s){return std::u16string(s.begin(),s.end());};
+    static const GUID localLow={0xA520A1A4,0x1780,0x4FF6,{0xBD,0x18,0x16,0x73,0x43,0xC5,0xAF,0x16}};
+    static const GUID local={0xF1B32785,0x6FBA,0x4FCF,{0x9D,0x55,0x7B,0x8E,0x7F,0x15,0x70,0x91}};
+    using Known=HRESULT(WINAPI*)(const GUID&,DWORD,HANDLE,PWSTR*);
+    static HMODULE shell=LoadLibraryExW(L"shell32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    auto known=shell?(Known)GetProcAddress(shell,"SHGetKnownFolderPath"):nullptr;
+    const auto stateRoot=x86_file_guard::normalize(toU16(g_dir),{});
+    std::vector<std::u16string> protectedRoots{toU16(g_dir),toU16(c.installRoot),toU16(packageDir)};
+    std::vector<std::u16string> allowedRoots{toU16(providerDir)};
+    auto gameRoot=x86_file_guard::normalize(toU16(c.root),{});
+    if(gameRoot!=stateRoot)allowedRoots.push_back(std::move(gameRoot));
+    for(const auto& folder:{std::pair<const char*,const GUID*>{"Local",&local},{"LocalLow",&localLow}}) {
+        PWSTR path=nullptr;const bool found=known&&SUCCEEDED(known(*folder.second,0,nullptr,&path))&&path;
+        if(found) {
+            std::wstring resolved(path);CoTaskMemFree(path);
+            lp_sink((std::string("x86 file guard: known folder ")+folder.first+"="+play_runtime::narrow(resolved)).c_str());
+            auto normalized=x86_file_guard::normalize(toU16(resolved),{});
+            if(normalized!=stateRoot&&x86_file_guard::inside(normalized,stateRoot))allowedRoots.push_back(std::move(normalized));
+        } else lp_sink((std::string("x86 file guard: known folder ")+folder.first+" unavailable").c_str());
+    }
+    LpX86Guard guard;
+    guard.policy=std::make_unique<x86_file_guard::Policy>(protectedRoots,allowedRoots,toU16(c.cwd.empty()?exeDir:c.cwd),[](const std::string& message){lp_sink(message.c_str());});
+    guard.allow=[policy=guard.policy.get(),toU16](const char* operation,const std::u16string& guestPath){
+        wchar_t current[32768]{};DWORD n=GetCurrentDirectoryW(32768,current);
+        if(!n||n>=32768)return false;
+        return policy->allow(operation,guestPath,toU16(std::wstring(current,n)));
+    };
+    return guard;
+}
 // A 32-bit (PE32) guest: the in-process x86 interpreter (host/x86) runs the
 // executable with the guest OS surface serving its imports. This is a separate
 // path from the 64-bit loader on purpose: the guest never shares the launcher's
@@ -1322,36 +1370,8 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
     const std::wstring packageDir=launch_package_dir();
     bool traceFaultContext=GetFileAttributesW((g_dir+L"\\x86trace.txt").c_str())!=INVALID_FILE_ATTRIBUTES;
     const bool dbtRequested=GetFileAttributesW((g_dir+L"\\x86dbt.txt").c_str())!=INVALID_FILE_ATTRIBUTES;
-    auto toU16=[](const std::wstring& s){return std::u16string(s.begin(),s.end());};
-    static const GUID localLow={0xA520A1A4,0x1780,0x4FF6,{0xBD,0x18,0x16,0x73,0x43,0xC5,0xAF,0x16}};
-    static const GUID local={0xF1B32785,0x6FBA,0x4FCF,{0x9D,0x55,0x7B,0x8E,0x7F,0x15,0x70,0x91}};
-    using Known=HRESULT(WINAPI*)(const GUID&,DWORD,HANDLE,PWSTR*);
-    static HMODULE shell=LoadLibraryExW(L"shell32.dll",nullptr,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    auto known=shell?(Known)GetProcAddress(shell,"SHGetKnownFolderPath"):nullptr;
-    const auto stateRoot=x86_file_guard::normalize(toU16(g_dir),{});
-    std::vector<std::u16string> protectedRoots{toU16(g_dir),toU16(c.installRoot),toU16(packageDir)};
-    std::vector<std::u16string> allowedRoots{toU16(providerDir)};
-    auto gameRoot=x86_file_guard::normalize(toU16(c.root),{});
-    if(gameRoot!=stateRoot)allowedRoots.push_back(std::move(gameRoot));
-    for(const auto& folder:{std::pair<const char*,const GUID*>{"Local",&local},{"LocalLow",&localLow}}) {
-        PWSTR path=nullptr;const bool found=known&&SUCCEEDED(known(*folder.second,0,nullptr,&path))&&path;
-        if(found) {
-            std::wstring resolved(path);CoTaskMemFree(path);
-            lp_sink((std::string("x86 file guard: known folder ")+folder.first+"="+play_runtime::narrow(resolved)).c_str());
-            auto normalized=x86_file_guard::normalize(toU16(resolved),{});
-            if(normalized!=stateRoot&&x86_file_guard::inside(normalized,stateRoot))allowedRoots.push_back(std::move(normalized));
-        } else lp_sink((std::string("x86 file guard: known folder ")+folder.first+" unavailable").c_str());
-    }
-    x86_file_guard::Policy fileGuard(protectedRoots,allowedRoots,toU16(c.cwd.empty()?exeDir:c.cwd),[](const std::string& message){lp_sink(message.c_str());});
-    const x86_host::Bindings bindings{
-        {regb::RegOpenKeyExA, regb::RegCreateKeyExA, regb::RegQueryValueExA, regb::RegSetValueExA,
-         regb::RegDeleteValueA, regb::RegDeleteKeyA, regb::RegEnumKeyExA, regb::RegEnumValueA},
-        {regb::RegOpenKeyExW, regb::RegCreateKeyExW, regb::RegQueryValueExW, regb::RegSetValueExW,
-         regb::RegDeleteValueW, regb::RegDeleteKeyW, regb::RegEnumKeyExW, regb::RegEnumValueW},
-        regb::RegCloseKey, play_runtime::createDevice, play_runtime::createDeviceAndSwapChain,
-        play_graphics::factory, LoadPackagedLibrary, x86_mesa_map, play_runtime::openglExport,
-        regb::begin_batch, regb::end_batch, x86_host_exiting,
-    };
+    auto fileGuard=lp_x86_file_guard(c,exeDir,providerDir,packageDir);
+    const x86_host::Bindings bindings=lp_x86_bindings();
     auto r=x86_host::run_game(path,c.cwd,cmdline,exeDir,packageDir,providerDir,
                              steamProvider,steamstub,traceFaultContext,dbtRequested,bindings,lp_sink,tee,loaded,
                              [&](const x86::PlayResult& mapped) {
@@ -1359,11 +1379,7 @@ static void lp_run_pe32(LpCtx& c,const std::wstring& path,const std::wstring& ex
         for(const auto& item:mapped.gap_imports)
             imports.record(std::get<0>(item),std::get<1>(item),std::get<2>(item));
         for(const auto& line:imports.report(play_runtime::narrow(exe),"x86").lines) lp_sink(line.c_str());
-    },[&fileGuard,toU16](const char* operation,const std::u16string& guestPath){
-        wchar_t current[32768]{};DWORD n=GetCurrentDirectoryW(32768,current);
-        if(!n||n>=32768)return false;
-        return fileGuard.allow(operation,guestPath,toU16(std::wstring(current,n)));
-    });
+    },fileGuard.allow);
     snprintf(line,sizeof line,"x86 dbt: %s reason=%s",r.dbt_enabled?"on":"off",r.dbt_reason.empty()?"unavailable":r.dbt_reason.c_str());lp_sink(line);
     snprintf(line,sizeof line,"x86 dbt: translated=%llu interpreted=%llu blocks",(unsigned long long)r.translated_blocks,(unsigned long long)r.interpreted_blocks);lp_sink(line);
     if(traceFaultContext&&steamstub_wrapped(path)) {
@@ -1407,11 +1423,65 @@ static void lp_run_managed(LpCtx& c,const std::wstring& path,const std::wstring&
     mlp::donor_resolve=donor_pe::exported;
     auto mono=play_runtime::map_managed_runtime(package,monoPath,path,c.args,c.cwd,lp_sink);
     if(!mono){c.failName="Mono: Play loader could not map mono-2.0-sgen.dll";return;}
+    // A managed game may P/Invoke 32-bit DLLs shipped beside it. Those run in an x86 session that starts on the first
+    // such import, with the same Steam provider staging as the PE32 route. A game with none never starts a session.
+    // None of the staging below happens for a game with no 32-bit DLL beside it: no registry, Steam, cloud or guard work.
+    const auto slash=path.find_last_of(L"\\/");
+    const std::wstring exeDir=slash==std::wstring::npos?std::wstring():path.substr(0,slash);
+    const bool x86Natives=x86_host::has_app_local_pe32_dll(exeDir);
+    const bool steamstub=x86Natives&&steamstub_wrapped(path);
+    bool steamProvider=false,offdeviceProvider=false;
+    std::wstring providerDir=provider_dir(c.appid);
+    if(x86Natives) {
+        regb::init(g_dir,lp_sink); // lazy: the guest registry opens on the first x86 guest call
+        x86_host::clear_steam_staging();
+        steamProvider=stage_steam_provider_x86(c.appid,path,c.root);
+#ifdef PLAY_RUNNER_OFFDEVICE_X86_STEAM
+        if(!steamProvider&&play_runner_stage_x86_provider(c.appid,steamstub,providerDir)) {
+            steamProvider=true;
+            offdeviceProvider=true;
+        }
+#endif
+        if(steamProvider) {
+            steam_install_vdf::seed_from_game_root(c.root,lp_sink);
+            if(!offdeviceProvider) {
+                try{cloud_sync(c.appid,c.root,false,0);}catch(...){lp_sink("STEAM cloud download: exception");}
+                try{achievements_sync(c.appid,false);}catch(...){lp_sink("STEAM achievements: exception");}
+            }
+        }
+    }
+    LpX86Guard fileGuard;
+    if(x86Natives)fileGuard=lp_x86_file_guard(c,exeDir,providerDir,package);
+    x86_host::ManagedBridgeConfig bridgeConfig;
+    bridgeConfig.exe_path=path;bridgeConfig.exe_dir=exeDir;bridgeConfig.package_dir=package;bridgeConfig.provider_dir=providerDir;
+    bridgeConfig.steam_provider=steamProvider;bridgeConfig.steamstub=steamstub;
+    bridgeConfig.trace=GetFileAttributesW((g_dir+L"\\x86trace.txt").c_str())!=INVALID_FILE_ATTRIBUTES;
+    bridgeConfig.dbt=GetFileAttributesW((g_dir+L"\\x86dbt.txt").c_str())!=INVALID_FILE_ATTRIBUTES;
+    bridgeConfig.bindings=lp_x86_bindings();
+    bridgeConfig.log=lp_sink;
+    bridgeConfig.tee=[name=play_runtime::narrow(exe)](const std::string& s) {
+        for(const std::string& row:launch_helpers::split_tee_lines(s)) {
+            char b[512];snprintf(b,sizeof b,"PE32 OUT %s: %s",name.c_str(),row.c_str());lp_sink(b);
+        }
+    };
+    bridgeConfig.file_guard=fileGuard.allow;
+    x86_host::ManagedPInvokeBridge bridge(bridgeConfig); // after fileGuard, so the session is gone before the policy it borrows
     auto r=mono_host::run(runtime,assembly,args,[&]{
         g_launch.loaderStarted=now_s();g_launch.pe32Executed=true;
         lp_publish(c.gen,c.appid,"Mono loaded managed assembly",false,1,1,"running",false);
     },[mono](const char* name){return (void*)play_runtime::managed_export(mono,name);},
-        [](const char* library,const char* symbol){return play_runtime::managed_pinvoke(library,symbol);});
+        [&bridge](const char* library,const char* symbol)->void* {
+            if(void* routed=play_runtime::managed_pinvoke(library,symbol))return routed;
+            return bridge.resolve(library,symbol);
+        },
+        [&bridge](void* loaded,const std::function<void*(const char*)>& symbol){bridge.on_assembly_loaded(loaded,symbol);},
+        [&bridge,x86Natives]{bridge.shutdown();if(x86Natives)x86_host::clear_steam_staging();});
+    bridge.shutdown(); // on_cleanup does not run when Mono never initialised
+    if(steamProvider&&!offdeviceProvider) {
+        try{cloud_sync(c.appid,c.root,true,0);}catch(...){lp_sink("STEAM cloud upload: exception");}
+        try{achievements_sync(c.appid,true);}catch(...){lp_sink("STEAM achievements: upload exception");}
+    }
+    if(x86Natives)x86_host::clear_steam_staging();
     c.mapped=r.loaded?1:0;
     if(r.executed){g_launch.pe32Finished=true;g_launch.pe32ExitCode=uint32_t(r.exit_code);}
     c.ok=r.executed&&r.exit_code==0;

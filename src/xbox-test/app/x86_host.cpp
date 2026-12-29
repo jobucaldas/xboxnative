@@ -7,6 +7,15 @@
 #endif
 #include "x86_host.h"
 #include "host/x86/x86_play.h"
+#if defined(_WIN32)
+#include "host/mono_implmap.h"
+#include "host/mono_pinvoke_probe.h"
+#include "host/x86/x86_library.h"
+#include "host/x86/x86_steam.h"
+#include <map>
+#include <mutex>
+#include <set>
+#endif
 
 namespace x86_host {
 struct ImportRoutes::Impl {
@@ -37,31 +46,30 @@ bool ImportRoutes::is_donor(const std::string& dll) {
 }
 
 #if defined(_WIN32)
-x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, const std::string& cmdline,
-                         const std::wstring& exe_dir, const std::wstring& package_dir, const std::wstring& provider_dir,
-                         bool steam_provider, bool steamstub, bool trace, bool dbt,
-                         const Bindings& bindings, void (*log)(const char*), const Output& tee,
-                         const Observer& loaded, const Observer& imports, const FileGuard& file_guard) {
-    char line[512];
-    auto readPe32Dll=[](const std::wstring& p) {
-        std::vector<uint8_t> bytes;
-        FILE* f=_wfopen(p.c_str(),L"rb"); if(!f)return bytes;
-        _fseeki64(f,0,SEEK_END); long long n=_ftelli64(f); rewind(f);
-        if(n>0&&n<=128ll*1024*1024) { bytes.resize(size_t(n)); if(fread(bytes.data(),1,bytes.size(),f)!=bytes.size())bytes.clear(); }
-        fclose(f); return bytes;
+namespace {
+std::vector<uint8_t> read_pe32_dll(const std::wstring& p) {
+    std::vector<uint8_t> bytes;
+    FILE* f=_wfopen(p.c_str(),L"rb"); if(!f)return bytes;
+    _fseeki64(f,0,SEEK_END); long long n=_ftelli64(f); rewind(f);
+    if(n>0&&n<=128ll*1024*1024) { bytes.resize(size_t(n)); if(fread(bytes.data(),1,bytes.size(),f)!=bytes.size())bytes.clear(); }
+    fclose(f); return bytes;
+}
+// The DLL source of a PE32 guest. It holds copies of what it reads, so a library session can keep it past the caller's arguments.
+x86::DllSource make_dll_source(const std::wstring& exe_dir, const std::wstring& package_dir, const std::wstring& provider_dir,
+                               bool steam_provider, bool steamstub, void (*log)(const char*)) {
+    auto gameDlls=[exe_dir](const std::string& name) {
+        std::wstring leaf(name.begin(),name.end()); return read_pe32_dll(exe_dir+L"\\"+leaf);
     };
-    auto gameDlls=[&](const std::string& name) {
-        std::wstring leaf(name.begin(),name.end()); return readPe32Dll(exe_dir+L"\\"+leaf);
-    };
-    auto runtimeDlls=[&](const std::string& name) {
+    auto runtimeDlls=[package_dir](const std::string& name) {
         if(package_dir.empty())return std::vector<uint8_t>{};
-        std::wstring leaf(name.begin(),name.end()); return readPe32Dll(package_dir+L"\\runtime\\x86\\"+leaf);
+        std::wstring leaf(name.begin(),name.end()); return read_pe32_dll(package_dir+L"\\runtime\\x86\\"+leaf);
     };
-    auto donorOrigin=[&](const std::string& name,const char* origin) {
-        snprintf(line,sizeof line,"x86 donor: %s from %s",name.c_str(),origin); log(line);
+    auto donorOrigin=[log](const std::string& name,const char* origin) {
+        char line[512];
+        snprintf(line,sizeof line,"x86 donor: %s from %s",name.c_str(),origin); if(log)log(line);
     };
     x86::DllSource vcSource=x86::make_vc110_vc120_source(gameDlls,runtimeDlls,donorOrigin);
-    x86::DllSource siblingSource=[&](const std::string& name) {
+    x86::DllSource siblingSource=[exe_dir,donorOrigin](const std::string& name) {
         const std::string rel=x86::app_local_dll_path(name);
         if(rel.empty())return std::vector<uint8_t>{};
         // Confine to the app root: no component of the path (a bare name is one component) may be a reparse point.
@@ -73,7 +81,7 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
             if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&attributes)||(attributes.dwFileAttributes&FILE_ATTRIBUTE_REPARSE_POINT))
                 return std::vector<uint8_t>{};
         }
-        auto bytes=readPe32Dll(path);
+        auto bytes=read_pe32_dll(path);
         if(!bytes.empty()) donorOrigin(rel.c_str(),"game dir");
         return bytes;
     };
@@ -82,12 +90,14 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         return bytes.empty()?siblingSource(name):bytes;
     };
     x86::DllSource d3dxSource=x86::make_d3dx9_source(gameDlls,runtimeDlls,baseSource,donorOrigin);
-    auto stagedSteam=[&](const std::string& name) {
+    auto stagedSteam=[provider_dir](const std::string& name) {
         const std::wstring p=provider_dir+L"\\"+std::wstring(name.begin(),name.end());
-        return readPe32Dll(p);
+        return read_pe32_dll(p);
     };
-    x86::DllSource dllSource=x86::make_steam_dll_source(gameDlls,stagedSteam,d3dxSource,steam_provider,steamstub);
-    x86::DllLoadObserver donorGaps=[&](const std::string& dll,const std::vector<std::string>& unresolved) {
+    return x86::make_steam_dll_source(gameDlls,stagedSteam,d3dxSource,steam_provider,steamstub);
+}
+x86::DllLoadObserver make_donor_gaps(void (*log)(const char*)) {
+    return [log](const std::string& dll,const std::vector<std::string>& unresolved) {
         if(!x86::is_x86_runtime_dll(dll)&&!x86::is_d3dx9_donor_dll(dll))return;
         std::string kernel,other; unsigned kernelCount=0,otherCount=0,kernelMore=0,otherMore=0;
         for(const auto& item:unresolved) {
@@ -105,7 +115,9 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
         if(summary.size()>480)summary.resize(480);
         log(summary.c_str());
     };
-    auto configure=[&bindings,&exe_dir,log](x86::Host& host) {
+}
+// The host surface a PE32 guest reaches (registry, windows, D3D, GL, input), served by the launcher's own state.
+void configure_host(x86::Host& host,const Bindings& bindings,const std::wstring& exe_dir,void (*log)(const char*)) {
         if(log)host.diag=[log](const std::string& line){log(line.c_str());};
         // UTF-8, as the guest-side path matching and utf8_to_utf16 expect; a char(c & 0xff) cast would corrupt non-ASCII directories.
         const int utf8Bytes=WideCharToMultiByte(CP_UTF8,0,exe_dir.c_str(),int(exe_dir.size()),nullptr,0,nullptr,nullptr);
@@ -575,7 +587,234 @@ x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, cons
             }
             }
         };
-    };
+}
+
+std::string to_utf8(const std::wstring& text) {
+    if(text.empty())return {};
+    const int bytes=WideCharToMultiByte(CP_UTF8,0,text.c_str(),int(text.size()),nullptr,0,nullptr,nullptr);
+    if(bytes<=0)return {};
+    std::string out(size_t(bytes),'\0');
+    WideCharToMultiByte(CP_UTF8,0,text.c_str(),int(text.size()),out.data(),bytes,nullptr,nullptr);
+    return out;
+}
+
+// A DLL the x86 session may load for a managed game: one the app-local policy allows (or the game's own steam_api.dll),
+// a regular file directly in exe_dir with no reparse point, and a native PE32 image for i386. Anything else (x64,
+// managed, system, missing) stays with Mono.
+bool is_app_local_pe32(const std::wstring& exe_dir,const std::string& key) {
+    if(!mono_pinvoke_probe::is_bridgeable_dll_key(key,!x86::app_local_dll_path(key).empty()))return false;
+    for(char c:key)if(static_cast<unsigned char>(c)<0x20||static_cast<unsigned char>(c)>=0x80)return false;
+    const std::wstring path=exe_dir+L"\\"+std::wstring(key.begin(),key.end());
+    WIN32_FILE_ATTRIBUTE_DATA attributes{};
+    if(!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&attributes))return false;
+    if(attributes.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY))return false;
+    FILE* f=nullptr;
+    if(_wfopen_s(&f,path.c_str(),L"rb")!=0||!f)return false;
+    std::vector<uint8_t> head(64*1024);
+    const size_t got=fread(head.data(),1,head.size(),f);
+    fclose(f);
+    return mono_pinvoke_probe::is_native_pe32_i386(head.data(),got);
+}
+} // namespace
+
+bool has_app_local_pe32_dll(const std::wstring& exe_dir) {
+    if(exe_dir.empty())return false;
+    WIN32_FIND_DATAW found{};
+    HANDLE find=FindFirstFileExW((exe_dir+L"\\*.dll").c_str(),FindExInfoBasic,&found,FindExSearchNameMatch,nullptr,0);
+    if(find==INVALID_HANDLE_VALUE)return false;
+    bool any=false;
+    do {
+        if(found.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT))continue;
+        std::string key;
+        for(const wchar_t* p=found.cFileName;*p;++p) {
+            if(*p<0x20||*p>=0x80){key.clear();break;}
+            key+=static_cast<char>(*p>=L'A'&&*p<=L'Z'?*p+(L'a'-L'A'):*p);
+        }
+        any=!key.empty()&&is_app_local_pe32(exe_dir,key);
+    } while(!any&&FindNextFileW(find,&found));
+    FindClose(find);
+    return any;
+}
+
+struct ManagedPInvokeBridge::Impl {
+    ManagedBridgeConfig config;
+    std::mutex mutex;
+    mono_implmap::SignatureCatalog catalog;
+    mono_implmap::MetadataApi api{};
+    bool api_ready=false,session_failed=false,stopped=false;
+    // The pool calls into the session, so it is declared after it and destroyed first.
+    std::unique_ptr<x86::LibrarySession> session;
+    std::unique_ptr<mono_pinvoke_x86::ThunkPool> pool;
+    std::map<std::string,uint32_t> bases;
+    std::set<std::string> noted,skipped; // skipped: keys already found not to be native PE32 files, so repeats cost no file I/O
+
+    explicit Impl(const ManagedBridgeConfig& c):config(c) {}
+    void say(const std::string& text) const { if(config.log)config.log(text.c_str()); }
+    void note_once(const std::string& text) { if(noted.insert(text).second)say(text); }
+
+    // Starts the x86 session and its thunk pool on the first request. Callers hold the mutex.
+    bool start_session() {
+        if(session)return true;
+        if(session_failed||stopped)return false;
+        if(!config.bindings.load_packaged) {
+            session_failed=true;
+            say("mono pinvoke x86: launcher bindings unavailable; wrong-arch P/Invoke is off");
+            return false;
+        }
+        x86::LibraryOptions options;
+        const size_t slash=config.exe_path.find_last_of(L"\\/");
+        options.exe_name=to_utf8(slash==std::wstring::npos?config.exe_path:config.exe_path.substr(slash+1));
+        options.dll_source=make_dll_source(config.exe_dir,config.package_dir,config.provider_dir,config.steam_provider,config.steamstub,config.log);
+        options.tee=config.tee;
+        options.configure_host=[bindings=config.bindings,exe_dir=config.exe_dir,log=config.log](x86::Host& host){configure_host(host,bindings,exe_dir,log);};
+        options.destructive_file_guard=config.file_guard;
+        options.dbt_requested=config.dbt;
+        options.trace_fault_context=config.trace;
+        auto created=std::make_unique<x86::LibrarySession>(options);
+        if(!created->ready()||created->broken()) {
+            say("mono pinvoke x86: library session failed to start: "+created->last_error());
+            created->shutdown();
+            session_failed=true;
+            return false;
+        }
+        auto made=std::make_unique<mono_pinvoke_x86::ThunkPool>(mono_pinvoke_probe::make_library_backend(*created,
+            [log=config.log](const std::string& text){if(log)log(text.c_str());}));
+        if(!made->activate()) {
+            created->shutdown();
+            session_failed=true;
+            return false;
+        }
+        session=std::move(created);
+        pool=std::move(made);
+        return true;
+    }
+
+    // The guest base of an app-local PE32 DLL, loading it on first use. 0 means Mono's own loader should handle it.
+    uint32_t load(const std::string& key) {
+        const auto known=bases.find(key);
+        if(known!=bases.end())return known->second;
+        if(skipped.count(key))return 0;
+        if(!is_app_local_pe32(config.exe_dir,key)) {
+            skipped.insert(key);
+            return 0;
+        }
+        if(!start_session())return 0;
+        const uint32_t base=session->load_dll(key);
+        if(!base) {
+            note_once("mono pinvoke x86: "+key+" could not be loaded by the x86 session");
+            return 0;
+        }
+        bases[key]=base;
+        char text[96];
+        snprintf(text,sizeof text," -> x86 session base 0x%08x",base);
+        say("mono pinvoke: "+key+text);
+        return base;
+    }
+
+    void stop() noexcept {
+        try {
+            mono_pinvoke_x86::ThunkPool* active_pool=nullptr;
+            x86::LibrarySession* active_session=nullptr;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stopped=true;
+                active_pool=pool.get();
+                active_session=session.get();
+            }
+            // Thunks stop first, so no late managed call reaches a session that is shutting down.
+            if(active_pool)active_pool->deactivate();
+            if(active_session)active_session->shutdown();
+        } catch(...) {}
+    }
+};
+
+ManagedPInvokeBridge::ManagedPInvokeBridge(const ManagedBridgeConfig& config):impl_(std::make_unique<Impl>(config)) {}
+ManagedPInvokeBridge::~ManagedPInvokeBridge() { shutdown(); }
+
+void ManagedPInvokeBridge::shutdown() noexcept { if(impl_)impl_->stop(); }
+
+void ManagedPInvokeBridge::on_assembly_loaded(void* assembly,const std::function<void*(const char*)>& symbol) {
+    try {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        Impl& s=*impl_;
+        if(s.stopped)return;
+        mono_implmap::MetadataApi api;
+        if(!mono_implmap::bind_metadata_api(symbol,api)) {
+            s.say("mono pinvoke x86: Mono metadata API is incomplete; wrong-arch P/Invoke is off");
+            return;
+        }
+        s.api=api;
+        s.api_ready=true;
+        size_t added=s.catalog.collect_assembly(api,assembly);
+        added+=s.catalog.collect_loaded_assemblies(api);
+        if(added)s.say("mono pinvoke x86: "+std::to_string(added)+" P/Invoke declaration(s) collected");
+    } catch(...) {}
+}
+
+void* ManagedPInvokeBridge::resolve(const char* library,const char* symbol) {
+    try {
+        if(!library)return nullptr;
+        const std::string key=mono_implmap::normalize_module_key(library);
+        if(key.empty())return nullptr;
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        Impl& s=*impl_;
+        if(s.stopped)return nullptr;
+        const uint32_t base=s.load(key);
+        if(!base)return nullptr;
+        if(!symbol)return reinterpret_cast<void*>(uintptr_t(base));
+        const std::string name(symbol);
+        const uint32_t proc=s.session->get_proc_address(base,name);
+        if(!proc) {
+            s.note_once("mono pinvoke x86: "+key+"!"+name+" export not found");
+            return nullptr;
+        }
+        const mono_implmap::SignatureEntry* entry=s.catalog.find(key,name);
+        if(!entry&&s.api_ready) {
+            // A managed assembly that loaded after the entry assembly may be the one that declares the import.
+            s.catalog.collect_loaded_assemblies(s.api);
+            entry=s.catalog.find(key,name);
+        }
+        if(!entry||!entry->ok) {
+            s.note_once("mono pinvoke x86: "+key+"!"+name+" unsupported signature ("+
+                        (entry?entry->reason:std::string("no P/Invoke declaration found"))+")");
+            return nullptr;
+        }
+        size_t slot=0;
+        const auto thunk=s.pool->bind(key,name,proc,entry->sig,&slot);
+        if(!thunk)return nullptr;
+        s.say("mono pinvoke: "+key+"!"+name+" -> x86 bridge slot "+std::to_string(slot));
+        return reinterpret_cast<void*>(thunk);
+    } catch(...) {
+        return nullptr;
+    }
+}
+
+void clear_steam_staging() {
+    x86::set_steam_client_registry(0,"");
+    x86::clear_staged_module_paths();
+}
+
+bool stage_provider_modules(const std::wstring& provider_dir,bool steamstub,uint32_t account,uint32_t appid) {
+    const std::wstring primary=provider_dir+(steamstub?L"\\steamclient.dll":L"\\steam_api.dll");
+    if(GetFileAttributesW(primary.c_str())==INVALID_FILE_ATTRIBUTES)return false;
+    // A staged steamclient.dll is served and answers ActiveProcess, with or without a .bind section.
+    const std::wstring client=provider_dir+L"\\steamclient.dll";
+    if(GetFileAttributesW(client.c_str())!=INVALID_FILE_ATTRIBUTES) {
+        x86::set_staged_module_path("steamclient.dll",to_utf8(client));
+        x86::set_steam_client_registry(account,to_utf8(client),appid);
+    }
+    x86::set_staged_module_path(steamstub?"steamclient.dll":"steam_api.dll",to_utf8(primary));
+    return true;
+}
+
+x86::PlayResult run_game(const std::wstring& path, const std::wstring& cwd, const std::string& cmdline,
+                         const std::wstring& exe_dir, const std::wstring& package_dir, const std::wstring& provider_dir,
+                         bool steam_provider, bool steamstub, bool trace, bool dbt,
+                         const Bindings& bindings, void (*log)(const char*), const Output& tee,
+                         const Observer& loaded, const Observer& imports, const FileGuard& file_guard) {
+    x86::DllSource dllSource=make_dll_source(exe_dir,package_dir,provider_dir,steam_provider,steamstub,log);
+    x86::DllLoadObserver donorGaps=make_donor_gaps(log);
+    auto configure=[&bindings,&exe_dir,log](x86::Host& host) { configure_host(host,bindings,exe_dir,log); };
     return x86::run(path,cwd,cmdline,tee,loaded,x86::kGuestRunCap,dllSource,trace,imports,donorGaps,configure,file_guard,dbt);
 }
 
