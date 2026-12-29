@@ -637,6 +637,15 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wndproc.sh
       - name: "x86 Wine .spec thunk signatures, typed binders and mismatch rejection"
         run: bash src/xbox-test/app/tests/x86-spec-thunks.sh
+  x86-routes-1:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install i686 cross compiler
+        timeout-minutes: 30
+        uses: ./.github/actions/apt-install
+        with:
+          packages: gcc-mingw-w64-i686 g++-mingw-w64-i686 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine wine64 mono-devel llvm lld
       - name: "x86 owned-game ws2_32, wsock32, oleaut32, kernel32, user32 and shell route contracts"
         run: bash src/xbox-test/app/tests/x86-owned-routes.sh
       - name: "x86 dsound ordinal table and d3d9 D3DPERF route contracts"
@@ -697,6 +706,15 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wave11b-runtime.sh
       - name: "x86 wave 12 runtime fixes (worker idle waits, legacy MMX, wide process enumeration, D3D9 trace sinks)"
         run: bash src/xbox-test/app/tests/x86-wave12-runtime-mmx.sh
+  x86-routes-2:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install i686 cross compiler
+        timeout-minutes: 30
+        uses: ./.github/actions/apt-install
+        with:
+          packages: gcc-mingw-w64-i686 g++-mingw-w64-i686 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine wine64 mono-devel llvm lld
       - name: "x86 Win32 extension route contracts"
         run: bash src/xbox-test/app/tests/x86-wave5-routes.sh
       - name: "x86 msvcrt secondary extension route contracts"
@@ -739,6 +757,15 @@ jobs:
         run: bash src/xbox-test/app/tests/x86-wave13b-runtime.sh
       - name: "x86 XAudio2 2.0-2.7 COM stand-in"
         run: bash src/xbox-test/app/tests/x86-xaudio2.sh
+  x86-routes-3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: install i686 cross compiler
+        timeout-minutes: 30
+        uses: ./.github/actions/apt-install
+        with:
+          packages: gcc-mingw-w64-i686 g++-mingw-w64-i686 gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine wine64 mono-devel llvm lld
       - name: "x86 Wine donor dependency route contracts"
         run: bash src/xbox-test/app/tests/x86-donor-deps-routes.sh
       - name: "x86 Win32 wave 14 route contracts"
