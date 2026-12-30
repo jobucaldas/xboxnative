@@ -958,15 +958,11 @@ inline bool d3d8_iid_is(const GUID& iid, std::initializer_list<const GUID*> acce
     return false;
 }
 
-// Copies a locked box back to the host (unless it was locked read only), unlocks and forgets it.
+// Copies a locked box back to the host (unless it was locked read only), unlocks and recycles its guest copy.
 template<class Unlock> inline uint32_t d3d8_unlock(Host& h, Cpu& c, uint32_t guest, uint32_t key, Unlock unlock) {
-    const auto it = h.d3d9_locks.find({guest, key});
-    if (it != h.d3d9_locks.end() && std::get<0>(it->second) && std::get<1>(it->second)) {
-        const auto bytes = c.mem.read_bytes(std::get<2>(it->second), std::get<1>(it->second));
-        std::memcpy(std::get<0>(it->second), bytes.data(), bytes.size());
-    }
+    d3d9_write_back_lock(h, c, guest, key);
     const HRESULT hr = unlock();
-    h.d3d9_locks.erase({guest, key});
+    d3d9_drop_lock(h, guest, key);
     return uint32_t(hr);
 }
 // Locks a volume (or a box of one) and gives the guest a copy in the lock arena, as the D3D9 surface lock does.
@@ -990,10 +986,7 @@ template<class Lock, class Unlock> inline uint32_t d3d8_lock_box(Host& h, Cpu& c
     d3d9_format_block(desc.Format, edge, bytes);
     const uint64_t total = d3d8_box_lock_bytes(edge, bytes, width, height, depth, x.RowPitch, x.SlicePitch);
     if (!x.pBits || !total || total > D3D9_GUEST_SIZE) { unlock(); return uint32_t(D3DERR_INVALIDCALL); }
-    const uint32_t size = uint32_t(total), at = d3d9_guest_buffer(h, c, size);
-    c.mem.write_bytes(at, x.pBits, size);
-    const bool read_only = (flags & D3DLOCK_READONLY) != 0;
-    h.d3d9_locks[{guest, key}] = {read_only ? nullptr : x.pBits, read_only ? 0u : size, at};
+    const uint32_t at = d3d9_track_lock(h, c, guest, key, x.pBits, uint32_t(total), (flags & D3DLOCK_READONLY) != 0);
     const D3dLockedBox guest_box{int32_t(x.RowPitch), int32_t(x.SlicePitch), at};
     c.mem.write_bytes(out_addr, &guest_box, sizeof guest_box);
     return uint32_t(hr);
@@ -1932,6 +1925,10 @@ inline void register_d3d8_com(ComSpace& s, Host& h) {
         if (answer.hr == 0u || answer.hr == kD3d8ErrMoreData) c.mem.w32(c.arg(3), answer.size);
         return answer.hr;
     });
+
+    for (const char* iface : {"IDirect3DSurface8", "IDirect3DTexture8", "IDirect3DCubeTexture8", "IDirect3DVolumeTexture8",
+                              "IDirect3DVolume8", "IDirect3DVertexBuffer8", "IDirect3DIndexBuffer8"})
+        method(iface, 2, [&h](Proxy& p, Cpu& c) { return d3d9_release_lockable(h, p, c); });
 
     for (const char* iface : {"IDirect3D8", "IDirect3DDevice8", "IDirect3DSurface8", "IDirect3DTexture8", "IDirect3DCubeTexture8",
                               "IDirect3DVolumeTexture8", "IDirect3DVolume8", "IDirect3DVertexBuffer8", "IDirect3DIndexBuffer8",
