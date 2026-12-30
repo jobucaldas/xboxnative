@@ -2,8 +2,10 @@
 // Portable contract test for the D3D8 bridge: guest layouts, the D3D9 to D3D8 conversions, the render state
 // translation, the resource layouts, the sampler state split, the per-device state and the vtable arity tables.
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <map>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -397,6 +399,427 @@ void copy_rects() {
     CHECK(!x86::d3d8_copy_rows(target.data(), 16, blocks.data(), 16, 4, 8, {{1, 0, 5, 4}, 0, 0}));  // misaligned
     CHECK(!x86::d3d8_copy_rows(target.data(), 16, blocks.data(), 16, 4, 8, {{0, 0, 4, 4}, 0, 2}));  // misaligned destination
 }
+
+// ---- Phase 8C: vertex and pixel shaders over a mock host D3D9 device ----
+// Host objects count themselves, so a test can show every reference the bridge took was given back.
+template<int Tag> struct MockObject {
+    static int& live_count() { static int n = 0; return n; }
+    int refs = 1;
+    MockObject() { ++live_count(); }
+    void AddRef() { ++refs; }
+    void Release() { if (--refs == 0) { --live_count(); delete this; } }
+};
+using MockDecl = MockObject<0>;
+using MockVertexShader = MockObject<1>;
+using MockPixelShader = MockObject<2>;
+using ShaderState = x86::D3d8DeviceState<int, MockDecl, MockVertexShader, MockPixelShader>;
+
+struct MockHost {
+    std::vector<std::string> log;
+    MockDecl* decl = nullptr;
+    MockVertexShader* vs = nullptr;
+    MockPixelShader* ps = nullptr;
+    uint32_t fvf = 0;
+    std::vector<x86::D3dVertexElement9> elements;
+    std::vector<uint32_t> vs_tokens, ps_tokens;
+    float constants[256 * 4] = {};
+    bool fail_vertex_shader = false, fail_pixel_shader = false;
+
+    MockHost() = default;
+    MockHost(const MockHost&) = delete;
+    MockHost& operator=(const MockHost&) = delete;
+    ~MockHost() {
+        if (decl) decl->Release();
+        if (vs) vs->Release();
+        if (ps) ps->Release();
+    }
+    template<class T> static void rebind(T*& slot, T* object) {
+        if (object) object->AddRef();
+        if (slot) slot->Release();
+        slot = object;
+    }
+    template<class T> static void hand_out(T* slot, T*& out) { out = slot; if (out) out->AddRef(); }
+
+    int32_t create_vertex_declaration(const x86::D3dVertexElement9* list, MockDecl*& out) {
+        log.push_back("CreateVertexDeclaration");
+        elements.clear();
+        for (const x86::D3dVertexElement9* e = list;; ++e) { elements.push_back(*e); if (e->stream == 0xFFu) break; }
+        out = new MockDecl;
+        return 0;
+    }
+    int32_t create_vertex_shader(const uint32_t* tokens, MockVertexShader*& out) {
+        log.push_back("CreateVertexShader");
+        if (fail_vertex_shader) return int32_t(x86::kD3d8ErrInvalidCall);
+        vs_tokens.clear();
+        for (const uint32_t* t = tokens;; ++t) { vs_tokens.push_back(*t); if (*t == 0x0000FFFFu) break; }
+        out = new MockVertexShader;
+        return 0;
+    }
+    int32_t create_pixel_shader(const uint32_t* tokens, MockPixelShader*& out) {
+        log.push_back("CreatePixelShader");
+        if (fail_pixel_shader) return int32_t(x86::kD3d8ErrInvalidCall);
+        ps_tokens.clear();
+        for (const uint32_t* t = tokens;; ++t) { ps_tokens.push_back(*t); if (*t == 0x0000FFFFu) break; }
+        out = new MockPixelShader;
+        return 0;
+    }
+    int32_t set_vertex_declaration(MockDecl* object) { log.push_back("SetVertexDeclaration"); rebind(decl, object); return 0; }
+    int32_t set_vertex_shader(MockVertexShader* object) { log.push_back(object ? "SetVertexShader" : "SetVertexShader(NULL)"); rebind(vs, object); return 0; }
+    int32_t set_pixel_shader(MockPixelShader* object) { log.push_back(object ? "SetPixelShader" : "SetPixelShader(NULL)"); rebind(ps, object); return 0; }
+    int32_t set_fvf(uint32_t value) {  // D3D9 derives a declaration from the FVF
+        log.push_back("SetFVF");
+        fvf = value;
+        rebind(decl, static_cast<MockDecl*>(nullptr));
+        return 0;
+    }
+    int32_t set_vertex_constants(uint32_t reg, const float* data, uint32_t count) {
+        log.push_back("SetVertexShaderConstantF");
+        for (uint32_t i = 0; i < count * 4u; ++i) constants[reg * 4u + i] = data[i];
+        return 0;
+    }
+    int32_t get_vertex_declaration(MockDecl*& out) { hand_out(decl, out); return 0; }
+    int32_t get_vertex_shader(MockVertexShader*& out) { hand_out(vs, out); return 0; }
+    int32_t get_pixel_shader(MockPixelShader*& out) { hand_out(ps, out); return 0; }
+    int32_t get_fvf(uint32_t& out) { out = fvf; return 0; }
+};
+
+template<class Tokens> auto fetch_from(const Tokens& tokens) {
+    return [&tokens](uint32_t index, uint32_t& token) { if (index >= tokens.size()) return false; token = tokens[index]; return true; };
+}
+uint32_t float_bits(float value) { uint32_t bits = 0; std::memcpy(&bits, &value, sizeof bits); return bits; }
+constexpr uint32_t vsd_stream(uint32_t n) { return 0x20000000u | n; }
+constexpr uint32_t vsd_reg(uint32_t reg, uint32_t type) { return 0x40000000u | (type << 16) | reg; }
+constexpr uint32_t vsd_skip(uint32_t dwords) { return 0x40000000u | 0x10000000u | (dwords << 16); }
+constexpr uint32_t vsd_const(uint32_t address, uint32_t count) { return 0x80000000u | (count << 25) | address; }
+constexpr uint32_t kVsdEnd = 0xFFFFFFFFu;
+// D3DVSDE_ registers and D3DVSDT_ types.
+constexpr uint32_t kPosition = 0, kBlendWeight = 1, kNormal = 3, kDiffuse = 5, kTex0 = 7;
+constexpr uint32_t kFloat1 = 0, kFloat2 = 1, kFloat3 = 2, kD3dColor = 4;
+
+bool same_element(const x86::D3dVertexElement9& e, unsigned stream, unsigned offset, unsigned type, unsigned usage, unsigned index) {
+    return e.stream == stream && e.offset == offset && e.type == type && e.method == 0 && e.usage == usage && e.usage_index == index;
+}
+
+// Two streams, a skip and an inline constant block: the declaration the tests below share.
+const std::vector<uint32_t> kDeclaration = {
+    vsd_stream(0), vsd_reg(kPosition, kFloat3), vsd_reg(kNormal, kFloat3), vsd_skip(1), vsd_reg(kDiffuse, kD3dColor),
+    vsd_stream(1), vsd_reg(kBlendWeight, kFloat1), vsd_reg(kTex0, kFloat2),
+    vsd_const(4, 2), float_bits(1.f), float_bits(2.f), float_bits(3.f), float_bits(4.f),
+    float_bits(5.f), float_bits(6.f), float_bits(7.f), float_bits(8.f), kVsdEnd};
+// vs_1_1: mov oPos, v0
+const std::vector<uint32_t> kVertexFunction = {0xFFFE0101u, 0x00000001u, 0xC00F0000u, 0x90E40000u, 0x0000FFFFu};
+// ps_1_1: mov r0, c0
+const std::vector<uint32_t> kPixelFunction = {0xFFFF0101u, 0x00000001u, 0x800F0000u, 0xA0E40000u, 0x0000FFFFu};
+
+void declaration_translation() {
+    x86::D3d8Declaration d;
+    CHECK(x86::d3d8_parse_declaration(fetch_from(kDeclaration), d));
+    CHECK(d.tokens == kDeclaration);
+    CHECK(d.elements.size() == 6);
+    if (d.elements.size() == 6) {
+        CHECK(same_element(d.elements[0], 0, 0, 2, 0, 0));    // POSITION float3
+        CHECK(same_element(d.elements[1], 0, 12, 2, 3, 0));   // NORMAL float3
+        CHECK(same_element(d.elements[2], 0, 28, 4, 10, 0));  // COLOR0 D3DCOLOR after a one DWORD skip
+        CHECK(same_element(d.elements[3], 1, 0, 0, 1, 0));    // BLENDWEIGHT float1 on stream 1
+        CHECK(same_element(d.elements[4], 1, 4, 1, 5, 0));    // TEXCOORD0 float2
+        CHECK(d.elements[5].stream == 0xFFu && d.elements[5].type == 17u);  // D3DDECL_END
+    }
+    CHECK(d.inputs.size() == 5 && d.inputs[0].reg == 0 && d.inputs[4].reg == 7);
+    CHECK(d.constants.size() == 1 && d.constants[0].address == 4 && d.constants[0].data.size() == 8 && d.constants[0].data[0] == 1.f && d.constants[0].data[7] == 8.f);
+
+    // Every D3DVSDE register maps to its D3D9 semantic.
+    const unsigned expect[17][2] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {10, 0}, {10, 1}, {5, 0}, {5, 1}, {5, 2}, {5, 3}, {5, 4}, {5, 5}, {5, 6}, {5, 7}, {0, 1}, {3, 1}};
+    for (uint32_t reg = 0; reg < 17; ++reg) {
+        uint8_t usage = 99, index = 99;
+        CHECK(x86::d3d8_input_usage(reg, usage, index) && usage == expect[reg][0] && index == expect[reg][1]);
+    }
+    uint8_t usage = 0, index = 0;
+    CHECK(!x86::d3d8_input_usage(17, usage, index));
+
+    // Types that are not vertex buffer data: a tessellator stream, NOPs, EXT payloads and a skip outside any stream's data.
+    const std::vector<uint32_t> tess = {0u, vsd_stream(0), vsd_reg(kPosition, kFloat3), vsd_stream(1u) | 0x10000000u, vsd_reg(kNormal, kFloat3), 0x60000000u,
+        0xA0000000u | (2u << 24), 0x11111111u, 0x22222222u, kVsdEnd};
+    CHECK(x86::d3d8_parse_declaration(fetch_from(tess), d));
+    CHECK(d.elements.size() == 2 && same_element(d.elements[0], 0, 0, 2, 0, 0));
+
+    // Malformed declarations.
+    auto bad = [&](std::vector<uint32_t> tokens) { return !x86::d3d8_parse_declaration(fetch_from(tokens), d); };
+    CHECK(bad({}));
+    CHECK(bad({vsd_stream(0), vsd_reg(kPosition, kFloat3)}));                       // no END
+    CHECK(bad({vsd_stream(0), vsd_reg(kPosition, 9), kVsdEnd}));                    // unknown type
+    CHECK(bad({vsd_stream(0), vsd_reg(17, kFloat3), kVsdEnd}));                     // unknown register
+    CHECK(bad({vsd_stream(0), vsd_const(4, 2), 0, 0, 0, 0, kVsdEnd}));              // truncated constants
+    {
+        std::vector<uint32_t> top{vsd_const(127, 15)};  // the address field is 7 bits, the count 4: the largest block still fits c0..c255
+        top.insert(top.end(), 60, 0u);
+        top.push_back(kVsdEnd);
+        CHECK(!bad(top) && d.constants.size() == 1 && d.constants[0].address == 127 && d.constants[0].data.size() == 60);
+    }
+    CHECK(bad({0xC0000000u, kVsdEnd}));                                              // reserved token type
+    CHECK(bad({0xFFFFFFFEu}));                                                       // type 7 other than END
+    std::vector<uint32_t> many{vsd_stream(0)};
+    for (int i = 0; i < 64; ++i) many.push_back(vsd_reg(kPosition, kFloat1));
+    many.push_back(kVsdEnd);
+    CHECK(bad(many));                                                                // more elements than D3D9 holds
+    many.erase(many.begin() + 1, many.begin() + 2);
+    CHECK(!bad(many));                                                               // 63 elements fit
+}
+
+void bytecode_conversion() {
+    x86::D3d8Declaration d;
+    CHECK(x86::d3d8_parse_declaration(fetch_from(kDeclaration), d));
+    std::vector<uint32_t> function;
+    CHECK(x86::d3d8_scan_function(fetch_from(kVertexFunction), false, function) && function == kVertexFunction);
+    // One dcl per input register, ascending, between the version and the first instruction.
+    const std::vector<uint32_t> converted = x86::d3d8_vertex_function_to_d3d9(function, d);
+    const std::vector<uint32_t> expect = {
+        0xFFFE0101u,
+        0x0000001Fu, 0x80000000u | 0u, 0x900F0000u | 0u,                // dcl_position v0
+        0x0000001Fu, 0x80000000u | 1u, 0x900F0000u | 1u,                // dcl_blendweight v1
+        0x0000001Fu, 0x80000000u | 3u, 0x900F0000u | 3u,                // dcl_normal v3
+        0x0000001Fu, 0x80000000u | 10u, 0x900F0000u | 5u,               // dcl_color v5
+        0x0000001Fu, 0x80000000u | 5u, 0x900F0000u | 7u,                // dcl_texcoord v7
+        0x00000001u, 0xC00F0000u, 0x90E40000u, 0x0000FFFFu};
+    CHECK(converted == expect);
+
+    // The walker takes comments and DEF payloads for data, not for the end token.
+    std::vector<uint32_t> out;
+    const std::vector<uint32_t> comment = {0xFFFE0101u, 0x0001FFFEu, 0x0000FFFFu, 0x0000FFFFu};
+    CHECK(x86::d3d8_scan_function(fetch_from(comment), false, out) && out == comment);
+    const std::vector<uint32_t> def = {0xFFFE0101u, 0x00000051u, 0xA00F0000u, 0x0000FFFFu, 0x0000FFFFu, 0x0000FFFFu, 0x0000FFFFu, 0x00000001u, 0xC00F0000u, 0x90E40000u, 0x0000FFFFu};
+    CHECK(x86::d3d8_scan_function(fetch_from(def), false, out) && out == def);
+    // Tokens after the end are not part of the shader.
+    std::vector<uint32_t> trailing = kVertexFunction;
+    trailing.push_back(0x12345678u);
+    CHECK(x86::d3d8_scan_function(fetch_from(trailing), false, out) && out == kVertexFunction);
+
+    auto rejected = [&](std::vector<uint32_t> tokens, bool pixel) { return !x86::d3d8_scan_function(fetch_from(tokens), pixel, out); };
+    CHECK(rejected({}, false));
+    CHECK(rejected(kPixelFunction, false));                                              // a pixel shader is not a vertex shader
+    CHECK(rejected(kVertexFunction, true));
+    CHECK(rejected({0xFFFE0200u, 0x0000FFFFu}, false));                                  // vs_2_0 is D3D9
+    CHECK(rejected({0xFFFE0102u, 0x0000FFFFu}, false));                                  // there is no vs_1_2
+    CHECK(rejected({0xFFFF0200u, 0x0000FFFFu}, true));
+    CHECK(rejected({0xFFFF0105u, 0x0000FFFFu}, true));
+    CHECK(rejected({0xFFFE0101u, 0x00000001u, 0xC00F0000u}, false));                     // truncated operands
+    CHECK(rejected({0xFFFE0101u, 0x00000001u, 0xC00F0000u, 0x90E40000u}, false));        // no end token
+    CHECK(rejected({0xFFFE0101u, 0x0000007Fu, 0x0000FFFFu}, false));                     // unknown opcode
+    CHECK(rejected({0xFFFE0101u, 0x00000040u, 0xB00F0000u, 0x0000FFFFu}, false));        // texcoord is pixel only
+    CHECK(!rejected({0xFFFF0104u, 0x00000042u, 0x800F0000u, 0xB0E40000u, 0x0000FFFFu}, true));  // ps_1_4 texld takes two operands
+    CHECK(!rejected({0xFFFF0101u, 0x00000042u, 0xB00F0000u, 0x0000FFFFu}, true));        // ps_1_1 tex takes one
+}
+
+void helper_contracts() {
+    CHECK(x86::d3d8_constant_range_ok(0, 256, 256) && x86::d3d8_constant_range_ok(255, 1, 256) && x86::d3d8_constant_range_ok(256, 0, 256));
+    CHECK(!x86::d3d8_constant_range_ok(255, 2, 256) && !x86::d3d8_constant_range_ok(257, 0, 256) && !x86::d3d8_constant_range_ok(0, 257, 256));
+    CHECK(!x86::d3d8_constant_range_ok(0xFFFFFFFFu, 2, 256) && !x86::d3d8_constant_range_ok(0, 0xFFFFFFFFu, 256));
+    CHECK(x86::d3d8_constant_range_ok(7, 1, 8) && !x86::d3d8_constant_range_ok(7, 2, 8));
+
+    x86::D3d8BlobAnswer a = x86::d3d8_blob_answer(20, false, 0);  // no buffer: the size query
+    CHECK(a.hr == 0 && a.size == 20 && !a.copy);
+    a = x86::d3d8_blob_answer(20, true, 19);
+    CHECK(a.hr == x86::kD3d8ErrMoreData && a.size == 20 && !a.copy);
+    a = x86::d3d8_blob_answer(20, true, 20);
+    CHECK(a.hr == 0 && a.size == 20 && a.copy);
+    a = x86::d3d8_blob_answer(0, true, 0);
+    CHECK(a.hr == 0 && a.size == 0 && a.copy);
+}
+
+void vertex_shader_lifecycle() {
+    {
+        ShaderState state;
+        MockHost host;
+        x86::D3d8Declaration d;
+        CHECK(x86::d3d8_parse_declaration(fetch_from(kDeclaration), d));
+        std::vector<uint32_t> function;
+        CHECK(x86::d3d8_scan_function(fetch_from(kVertexFunction), false, function));
+
+        uint32_t handle = 0;
+        CHECK(x86::d3d8_create_vertex_shader(state, host, d, &function, 0, handle) == 0);
+        CHECK(handle > 0xF0000000u && !x86::d3d8_is_fvf_handle(handle));
+        CHECK(host.elements.size() == 6 && same_element(host.elements[2], 0, 28, 4, 10, 0));
+        CHECK(host.vs_tokens == x86::d3d8_vertex_function_to_d3d9(function, d));
+        CHECK(host.log.size() == 2 && host.log[0] == "CreateVertexDeclaration" && host.log[1] == "CreateVertexShader");
+        CHECK(MockDecl::live_count() == 1 && MockVertexShader::live_count() == 1);
+        // Creating binds nothing and loads no constants.
+        CHECK(host.vs == nullptr && host.constants[16] == 0.f);
+
+        // SetVertexShader binds the declaration and shader, then loads the declaration's constants.
+        host.log.clear();
+        CHECK(x86::d3d8_set_vertex_shader(state, host, handle) == 0);
+        CHECK(host.log == std::vector<std::string>({"SetVertexDeclaration", "SetVertexShader", "SetVertexShaderConstantF"}));
+        CHECK(host.vs != nullptr && host.decl != nullptr);
+        CHECK(host.constants[16] == 1.f && host.constants[19] == 4.f && host.constants[20] == 5.f && host.constants[23] == 8.f && host.constants[24] == 0.f);
+        uint32_t current = 0;
+        CHECK(x86::d3d8_get_vertex_shader(state, host, current) == 0 && current == handle);
+        CHECK(MockVertexShader::live_count() == 1 && host.vs->refs == 2);  // the Get gave its reference back
+
+        // Back to an FVF: the host leaves programmable shading before it takes the FVF.
+        host.log.clear();
+        CHECK(x86::d3d8_set_vertex_shader(state, host, 0x112u) == 0);
+        CHECK(host.log == std::vector<std::string>({"SetVertexShader(NULL)", "SetFVF"}));
+        CHECK(host.vs == nullptr && host.fvf == 0x112u);
+        CHECK(x86::d3d8_get_vertex_shader(state, host, current) == 0 && current == 0x112u);
+        host.log.clear();
+        CHECK(x86::d3d8_set_vertex_shader(state, host, 0) == 0);
+        CHECK(host.log == std::vector<std::string>({"SetVertexShader(NULL)", "SetFVF"}) && host.fvf == 0);
+        CHECK(x86::d3d8_get_vertex_shader(state, host, current) == 0 && current == 0);
+
+        // Deleting the current shader unbinds it first; every host reference is gone.
+        CHECK(x86::d3d8_set_vertex_shader(state, host, handle) == 0);
+        CHECK(x86::d3d8_delete_vertex_shader(state, host, handle) == 0);
+        CHECK(host.vs == nullptr && MockVertexShader::live_count() == 0 && MockDecl::live_count() == 0);
+        CHECK(x86::d3d8_get_vertex_shader(state, host, current) == 0 && current == 0);
+
+        // Use after delete.
+        CHECK(x86::d3d8_set_vertex_shader(state, host, handle) == x86::kD3d8ErrInvalidCall);
+        CHECK(x86::d3d8_delete_vertex_shader(state, host, handle) == x86::kD3d8ErrInvalidCall);
+        CHECK(state.find_vertex_shader(handle) == nullptr);
+        // An unknown handle above the FVF range is not an FVF.
+        CHECK(x86::d3d8_set_vertex_shader(state, host, 0xF0001234u) == x86::kD3d8ErrInvalidCall);
+
+        // Handles are not reused.
+        uint32_t second = 0, third = 0;
+        CHECK(x86::d3d8_create_vertex_shader(state, host, d, &function, 0, second) == 0);
+        CHECK(x86::d3d8_create_vertex_shader(state, host, d, &function, 0, third) == 0);
+        CHECK(second != handle && third != second && third > 0xF0000000u);
+
+        // A declaration only handle (no function) is fixed function: it binds the declaration and no shader.
+        uint32_t fixed = 0;
+        CHECK(x86::d3d8_create_vertex_shader(state, host, d, nullptr, 0, fixed) == 0);
+        CHECK(MockVertexShader::live_count() == 2 && MockDecl::live_count() == 3);
+        host.log.clear();
+        CHECK(x86::d3d8_set_vertex_shader(state, host, fixed) == 0);
+        CHECK(host.vs == nullptr && host.decl != nullptr);
+        CHECK(host.log == std::vector<std::string>({"SetVertexDeclaration", "SetVertexShader(NULL)", "SetVertexShaderConstantF"}));
+        CHECK(x86::d3d8_get_vertex_shader(state, host, current) == 0 && current == fixed);
+        CHECK(state.find_vertex_shader(fixed)->function.empty() && state.find_vertex_shader(fixed)->declaration == kDeclaration);
+
+        // Switching between handles reports the one bound.
+        CHECK(x86::d3d8_set_vertex_shader(state, host, third) == 0);
+        CHECK(x86::d3d8_get_vertex_shader(state, host, current) == 0 && current == third);
+
+        // A host that refuses the shader leaves nothing behind and issues no handle.
+        host.fail_vertex_shader = true;
+        const int decls = MockDecl::live_count(), shaders = MockVertexShader::live_count();
+        uint32_t refused = 0;
+        CHECK(x86::d3d8_create_vertex_shader(state, host, d, &function, 0, refused) == x86::kD3d8ErrInvalidCall && refused == 0);
+        CHECK(MockDecl::live_count() == decls && MockVertexShader::live_count() == shaders);
+        // The shaders still alive here go with the state.
+    }
+    CHECK(MockDecl::live_count() == 0 && MockVertexShader::live_count() == 0);
+}
+
+void vertex_shader_blobs_and_constants() {
+    ShaderState state;
+    MockHost host;
+    x86::D3d8Declaration d;
+    CHECK(x86::d3d8_parse_declaration(fetch_from(kDeclaration), d));
+    uint32_t with = 0, without = 0;
+    CHECK(x86::d3d8_create_vertex_shader(state, host, d, &kVertexFunction, 0x1u, with) == 0);
+    CHECK(x86::d3d8_create_vertex_shader(state, host, d, nullptr, 0, without) == 0);
+    ShaderState::VertexShader* a = state.find_vertex_shader(with);
+    ShaderState::VertexShader* b = state.find_vertex_shader(without);
+    CHECK(a && b);
+    if (!a || !b) return;
+    CHECK(a->usage == 0x1u && a->declaration == kDeclaration && a->function == kVertexFunction);
+    // The size is a byte count and the guest gets back the tokens it supplied, not the D3D9 conversion.
+    CHECK(x86::d3d8_blob_answer(a->declaration.size() * 4u, false, 0).size == kDeclaration.size() * 4u);
+    CHECK(x86::d3d8_blob_answer(a->function.size() * 4u, false, 0).size == kVertexFunction.size() * 4u);
+    CHECK(x86::d3d8_blob_answer(a->function.size() * 4u, true, uint32_t(a->function.size() * 4u - 4u)).hr == x86::kD3d8ErrMoreData);
+    CHECK(x86::d3d8_blob_answer(b->function.size() * 4u, false, 0).size == 0);  // a declaration only handle has no function
+
+    // Constants go straight to the host in registers 0..255; each block is bounds checked first.
+    const float values[8] = {1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f};
+    CHECK(x86::d3d8_constant_range_ok(254, 2, x86::kD3d8VertexConstants));
+    CHECK(host.set_vertex_constants(254, values, 2) == 0 && host.constants[254 * 4] == 1.f && host.constants[255 * 4 + 3] == 8.f);
+    CHECK(!x86::d3d8_constant_range_ok(255, 2, x86::kD3d8VertexConstants));
+}
+
+void pixel_shader_lifecycle() {
+    {
+        ShaderState state;
+        MockHost host;
+        std::vector<uint32_t> function;
+        CHECK(x86::d3d8_scan_function(fetch_from(kPixelFunction), true, function) && function == kPixelFunction);
+
+        uint32_t handle = 0, current = 99;
+        CHECK(x86::d3d8_get_pixel_shader(state, host, current) == 0 && current == 0);  // none bound
+        CHECK(x86::d3d8_create_pixel_shader(state, host, function, handle) == 0 && handle != 0);
+        CHECK(host.ps_tokens == kPixelFunction && MockPixelShader::live_count() == 1);
+        CHECK(state.find_pixel_shader(handle)->function == kPixelFunction);
+        CHECK(host.ps == nullptr);
+
+        CHECK(x86::d3d8_set_pixel_shader(state, host, handle) == 0 && host.ps != nullptr);
+        CHECK(x86::d3d8_get_pixel_shader(state, host, current) == 0 && current == handle);
+        CHECK(host.ps->refs == 2);
+        CHECK(x86::d3d8_set_pixel_shader(state, host, 0) == 0 && host.ps == nullptr);
+        CHECK(host.log.back() == "SetPixelShader(NULL)");
+        CHECK(x86::d3d8_get_pixel_shader(state, host, current) == 0 && current == 0);
+        CHECK(x86::d3d8_set_pixel_shader(state, host, handle + 100) == x86::kD3d8ErrInvalidCall);
+
+        // Deleting the current shader clears the host binding and invalidates the handle.
+        CHECK(x86::d3d8_set_pixel_shader(state, host, handle) == 0);
+        CHECK(x86::d3d8_delete_pixel_shader(state, host, handle) == 0);
+        CHECK(host.ps == nullptr && MockPixelShader::live_count() == 0);
+        CHECK(x86::d3d8_set_pixel_shader(state, host, handle) == x86::kD3d8ErrInvalidCall);
+        CHECK(x86::d3d8_delete_pixel_shader(state, host, handle) == x86::kD3d8ErrInvalidCall);
+        CHECK(x86::d3d8_delete_pixel_shader(state, host, 0) == x86::kD3d8ErrInvalidCall);
+
+        // Deleting one that is not current leaves the binding alone; handles are not reused.
+        uint32_t a = 0, b = 0;
+        CHECK(x86::d3d8_create_pixel_shader(state, host, function, a) == 0 && x86::d3d8_create_pixel_shader(state, host, function, b) == 0);
+        CHECK(a != handle && b != a && a != 0 && b != 0);
+        CHECK(x86::d3d8_set_pixel_shader(state, host, a) == 0 && x86::d3d8_delete_pixel_shader(state, host, b) == 0);
+        CHECK(x86::d3d8_get_pixel_shader(state, host, current) == 0 && current == a);
+
+        // A refused shader issues no handle and leaks nothing.
+        host.fail_pixel_shader = true;
+        uint32_t refused = 0;
+        CHECK(x86::d3d8_create_pixel_shader(state, host, function, refused) == x86::kD3d8ErrInvalidCall && refused == 0 && MockPixelShader::live_count() == 1);
+        CHECK(state.pixel_shaders.size() == 1);
+    }
+    CHECK(MockPixelShader::live_count() == 0);
+}
+
+void shader_teardown_balance() {
+    {
+        MockHost host;
+        {
+            ShaderState state;
+            x86::D3d8Declaration d;
+            CHECK(x86::d3d8_parse_declaration(fetch_from(kDeclaration), d));
+            uint32_t v1 = 0, v2 = 0, p1 = 0, p2 = 0;
+            CHECK(x86::d3d8_create_vertex_shader(state, host, d, &kVertexFunction, 0, v1) == 0);
+            CHECK(x86::d3d8_create_vertex_shader(state, host, d, nullptr, 0, v2) == 0);
+            CHECK(x86::d3d8_create_pixel_shader(state, host, kPixelFunction, p1) == 0);
+            CHECK(x86::d3d8_create_pixel_shader(state, host, kPixelFunction, p2) == 0);
+            CHECK(x86::d3d8_set_vertex_shader(state, host, v1) == 0 && x86::d3d8_set_pixel_shader(state, host, p1) == 0);
+            CHECK(MockDecl::live_count() == 2 && MockVertexShader::live_count() == 1 && MockPixelShader::live_count() == 2);
+        }
+        // The device state released its references; only the host's own bindings are left, and they go with the host.
+        CHECK(MockDecl::live_count() == 1 && MockVertexShader::live_count() == 1 && MockPixelShader::live_count() == 1);
+    }
+    CHECK(MockDecl::live_count() == 0 && MockVertexShader::live_count() == 0 && MockPixelShader::live_count() == 0);
+
+    // clear_shaders releases everything and invalidates every handle.
+    MockHost host;
+    ShaderState state;
+    uint32_t v = 0, p = 0;
+    x86::D3d8Declaration d;
+    CHECK(x86::d3d8_parse_declaration(fetch_from(kDeclaration), d));
+    CHECK(x86::d3d8_create_vertex_shader(state, host, d, &kVertexFunction, 0, v) == 0 && x86::d3d8_create_pixel_shader(state, host, kPixelFunction, p) == 0);
+    state.clear_shaders();
+    CHECK(MockDecl::live_count() == 0 && MockVertexShader::live_count() == 0 && MockPixelShader::live_count() == 0);
+    CHECK(x86::d3d8_set_vertex_shader(state, host, v) == x86::kD3d8ErrInvalidCall && x86::d3d8_set_pixel_shader(state, host, p) == x86::kD3d8ErrInvalidCall);
+
+    // Reset ends a recording; shaders and blocks survive it.
+    ShaderState reset_state;
+    CHECK(reset_state.begin_recording() && reset_state.recording);
+    reset_state.reset();
+    CHECK(!reset_state.recording);
+    CHECK(reset_state.begin_recording());
+}
 }  // namespace
 
 int main() {
@@ -413,6 +836,13 @@ int main() {
     device_state();
     token_allocation_skips_taken();
     copy_rects();
+    declaration_translation();
+    bytecode_conversion();
+    helper_contracts();
+    vertex_shader_lifecycle();
+    vertex_shader_blobs_and_constants();
+    pixel_shader_lifecycle();
+    shader_teardown_balance();
     check_arities("IDirect3D8", kD3d8, x86::kD3d8Arities, std::size(x86::kD3d8Arities));
     check_arities("IDirect3DDevice8", kDevice, x86::kD3d8DeviceArities, std::size(x86::kD3d8DeviceArities));
     check_arities("IDirect3DSurface8", kSurface, x86::kD3d8SurfaceArities, std::size(x86::kD3d8SurfaceArities));

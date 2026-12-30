@@ -141,9 +141,11 @@ static void test_native_check(const std::vector<uint8_t>& real) {
     CHECK(pe32(pe_with_clr(0x2000, 0x48)) && clr(pe_with_clr(0x2000, 0x48)) && !native(pe_with_clr(0x2000, 0x48)));
     CHECK(native(pe_with_clr(0, 0)) && !clr(pe_with_clr(0, 0)));                // an empty CLR slot
     CHECK(native(pe_with_clr(0x2000, 0)) && native(pe_with_clr(0, 0x48)));
-    CHECK(native(pe_with_clr(0x2000, 0x48, 14)));                               // the table stops before the CLR slot
-    CHECK(native(pe_with_clr(0x2000, 0x48, 16, 0x60)));                         // an optional header too small to hold it
-    CHECK(native(pe_with_clr(0x2000, 0x48, 16, 0x00E0, 0x16F)));                // the slot is cut off by the buffer
+    CHECK(native(pe_with_clr(0x2000, 0x48, 14, 0x00E0, 0x100)) && !clr(pe_with_clr(0x2000, 0x48, 14, 0x00E0, 0x100)));  // the table stops before the CLR slot, buffer ends at NumberOfRvaAndSizes
+    CHECK(native(pe_with_clr(0x2000, 0x48, 16, 0x60)) && !clr(pe_with_clr(0x2000, 0x48, 16, 0x60)));                     // an optional header too small to hold it
+    CHECK(!native(pe_with_clr(0x2000, 0x48, 16, 0x00E0, 0x16F)) && !clr(pe_with_clr(0x2000, 0x48, 16, 0x00E0, 0x16F)));  // the slot is cut off by the buffer: fails closed
+    CHECK(!native(pe_buffer(0x80, 0x014C, 0xB0, 0x010B, 0x00E0)) && !clr(pe_buffer(0x80, 0x014C, 0xB0, 0x010B, 0x00E0)));  // NumberOfRvaAndSizes is cut off by the buffer
+    CHECK(clr(pe_with_clr(0x2000, 0x48, 16, 0x00E0, 0x178)) && !native(pe_with_clr(0x2000, 0x48, 16, 0x00E0, 0x178)));   // the CLR slot ends exactly at the buffer end
     CHECK(!clr(pe_buffer(0x80, 0x8664, 0x200)) && !native(pe_buffer(0x80, 0x8664, 0x200)));
     CHECK(!clr(std::vector<uint8_t>(10, 0)) && !native(std::vector<uint8_t>(10, 0)));
     CHECK(native(real) && !clr(real));                                          // the fixture is native

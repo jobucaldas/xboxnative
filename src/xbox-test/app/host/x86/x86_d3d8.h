@@ -258,28 +258,293 @@ inline bool d3d8_is_fvf_handle(uint32_t handle) { return handle <= 0xF0000000u; 
 // IDirect3DDevice8::GetInfo has no diagnostics to report: E_FAIL for the four defined ids, S_FALSE after them.
 inline uint32_t d3d8_get_info(uint32_t id) { return id < 4u ? 0x80004005u : 1u; }
 
+// ---- Vertex shader declarations and shader bytecode ----
+inline constexpr uint32_t kD3d8ErrInvalidCall = 0x8876086Cu;  // D3DERR_INVALIDCALL
+inline constexpr uint32_t kD3d8ErrMoreData = 0x88760867u;     // D3DERR_MOREDATA
+inline constexpr uint32_t kD3d8VertexConstants = 256u;
+inline constexpr uint32_t kD3d8PixelConstants = 8u;
+inline constexpr uint32_t kD3d8DeclMaxTokens = 4096u;
+inline constexpr uint32_t kD3d8ShaderMaxTokens = 65536u;
+inline constexpr uint32_t kD3d8DeclMaxElements = 63u;  // D3D9 allows 64 including D3DDECL_END
+
+// D3DVERTEXELEMENT9.
+struct D3dVertexElement9 { uint16_t stream, offset; uint8_t type, method, usage, usage_index; };
+static_assert(sizeof(D3dVertexElement9) == 8 && offsetof(D3dVertexElement9, type) == 4 && offsetof(D3dVertexElement9, usage) == 6, "D3DVERTEXELEMENT9");
+// A D3D8 input register and the D3D9 semantic it is declared with.
+struct D3d8Input { uint32_t reg; uint8_t usage, usage_index; };
+// A D3DVSD_CONST block: `data` holds four floats per register from `address`.
+struct D3d8ConstBlock { uint32_t address; std::vector<float> data; };
+struct D3d8Declaration {
+    std::vector<uint32_t> tokens;  // as the guest wrote them, up to and including D3DVSD_END
+    std::vector<D3dVertexElement9> elements;  // D3DDECL_END terminated
+    std::vector<D3d8Input> inputs;
+    std::vector<D3d8ConstBlock> constants;
+};
+
+// D3DVSDE_POSITION .. D3DVSDE_NORMAL2 as D3DDECLUSAGE (0 POSITION, 1 BLENDWEIGHT, 2 BLENDINDICES, 3 NORMAL, 4 PSIZE,
+// 5 TEXCOORD, 10 COLOR) and usage index. False for a register past D3DVSDE_NORMAL2.
+inline bool d3d8_input_usage(uint32_t reg, uint8_t& usage, uint8_t& index) {
+    static constexpr uint8_t table[17][2] = {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {4, 0}, {10, 0}, {10, 1},
+        {5, 0}, {5, 1}, {5, 2}, {5, 3}, {5, 4}, {5, 5}, {5, 6}, {5, 7}, {0, 1}, {3, 1}};
+    if (reg >= 17u) return false;
+    usage = table[reg][0];
+    index = table[reg][1];
+    return true;
+}
+// Parses a D3D8 declaration token stream. `fetch(index, token&)` supplies the tokens and answers false past the end of
+// the source. False for a stream without D3DVSD_END, a reserved token type, an unknown data type or register, a
+// truncated payload, or more elements than D3D9 holds. Tessellator streams describe no vertex buffer data, so they
+// translate to nothing.
+template<class Fetch> inline bool d3d8_parse_declaration(Fetch fetch, D3d8Declaration& out) {
+    out = {};
+    static constexpr uint8_t sizes[8] = {4, 8, 12, 16, 4, 4, 4, 8};  // D3DVSDT_FLOAT1 .. D3DVSDT_SHORT4, which D3DDECLTYPE shares
+    uint32_t offsets[16] = {};
+    uint32_t stream = 0;
+    bool tess = false;
+    auto take = [&](uint32_t index, uint32_t& token) {
+        if (index >= kD3d8DeclMaxTokens || !fetch(index, token)) return false;
+        out.tokens.push_back(token);
+        return true;
+    };
+    for (uint32_t i = 0;; ++i) {
+        uint32_t t = 0;
+        if (!take(i, t)) return false;
+        switch (t >> 29) {
+        case 0: case 3: break;  // D3DVSD_NOP, D3DVSD_TESSNORMAL and D3DVSD_TESSUV
+        case 1:
+            tess = (t & 0x10000000u) != 0;
+            stream = t & 0xFu;
+            break;
+        case 2:
+            if (t & 0x10000000u) {  // D3DVSD_SKIP counts DWORDs
+                if (!tess) offsets[stream] += ((t >> 16) & 0xFu) * 4u;
+                break;
+            }
+            if (tess) break;
+            {
+                const uint32_t reg = t & 0x1Fu, type = (t >> 16) & 0xFu;
+                D3d8Input input{reg, 0, 0};
+                if (type > 7u || !d3d8_input_usage(reg, input.usage, input.usage_index) || out.elements.size() >= kD3d8DeclMaxElements) return false;
+                out.elements.push_back({uint16_t(stream), uint16_t(offsets[stream]), uint8_t(type), 0, input.usage, input.usage_index});
+                out.inputs.push_back(input);
+                offsets[stream] += sizes[type];
+            }
+            break;
+        case 4: {
+            const uint32_t count = (t >> 25) & 0xFu, address = t & 0x7Fu;
+            if (address + count > kD3d8VertexConstants) return false;
+            D3d8ConstBlock block{address, std::vector<float>(count * 4u)};
+            for (uint32_t k = 0; k < count * 4u; ++k) {
+                uint32_t bits = 0;
+                if (!take(i + 1u + k, bits)) return false;
+                std::memcpy(&block.data[k], &bits, sizeof bits);
+            }
+            i += count * 4u;
+            if (count) out.constants.push_back(std::move(block));
+            break;
+        }
+        case 5: {  // D3DVSD_TOKEN_EXT carries an opaque payload
+            const uint32_t extra = (t >> 24) & 0x1Fu;
+            for (uint32_t k = 0; k < extra; ++k) {
+                uint32_t skipped = 0;
+                if (!take(i + 1u + k, skipped)) return false;
+            }
+            i += extra;
+            break;
+        }
+        case 7:
+            if (t != 0xFFFFFFFFu) return false;
+            out.elements.push_back({0xFFu, 0, 17u /* D3DDECLTYPE_UNUSED */, 0, 0, 0});
+            return true;
+        default: return false;  // type 6 is reserved
+        }
+    }
+}
+
+// The operand count of a 1.x instruction (the instruction length bits only exist from 2.0). False for an opcode the
+// version does not have.
+inline bool d3d8_instruction_params(uint32_t opcode, bool pixel, uint32_t minor, uint32_t& params) {
+    if (opcode <= 24u) {
+        static constexpr uint8_t table[25] = {0, 2, 3, 3, 4, 3, 2, 2, 3, 3, 3, 3, 3, 3, 2, 2, 2, 3, 4, 2, 3, 3, 3, 3, 3};
+        params = table[opcode];
+        return true;
+    }
+    switch (opcode) {
+    case 78: case 79: params = 2; return true;  // EXPP, LOGP
+    case 81: params = 5; return true;           // DEF: a register and four floats
+    default: break;
+    }
+    if (!pixel) return false;
+    switch (opcode) {
+    case 64: case 66: params = minor >= 4u ? 2u : 1u; return true;  // TEXCOORD, TEX: the 1.4 forms take a source too
+    case 65: case 87: params = 1; return true;                      // TEXKILL, TEXDEPTH
+    case 67: case 68: case 69: case 70: case 71: case 72: case 73: case 74: case 77: case 82: case 83: case 84: case 85: case 86:
+        params = 2; return true;
+    case 76: case 89: params = 3; return true;  // TEXM3x3SPEC, BEM
+    case 80: case 88: params = 4; return true;  // CND, CMP
+    default: return false;
+    }
+}
+// Reads one shader's token stream, up to and including the end token. Instructions are walked, so a comment or a DEF
+// constant that happens to hold 0x0000FFFF is not taken for the end. False for another shader type, a version D3D8
+// does not have (vs_1_0 and vs_1_1, ps_1_0 to ps_1_4), an unknown opcode, or a stream that ends early.
+template<class Fetch> inline bool d3d8_scan_function(Fetch fetch, bool pixel, std::vector<uint32_t>& out) {
+    out.clear();
+    uint32_t version = 0;
+    auto take = [&](uint32_t index, uint32_t& token) {
+        if (index >= kD3d8ShaderMaxTokens || !fetch(index, token)) return false;
+        out.push_back(token);
+        return true;
+    };
+    if (!take(0, version) || (version >> 16) != (pixel ? 0xFFFFu : 0xFFFEu) || ((version >> 8) & 0xFFu) != 1u) return false;
+    const uint32_t minor = version & 0xFFu;
+    if (minor > (pixel ? 4u : 1u)) return false;
+    for (uint32_t i = 1;;) {
+        uint32_t t = 0;
+        if (!take(i, t)) return false;
+        const uint32_t opcode = t & 0xFFFFu;
+        uint32_t extra = 0;
+        if (opcode == 0xFFFFu) return t == 0x0000FFFFu;
+        if (opcode == 0xFFFEu) extra = (t >> 16) & 0x7FFFu;  // a comment's length
+        else if (opcode == 0xFFFDu && pixel) extra = 0;      // PHASE
+        else if (!d3d8_instruction_params(opcode, pixel, minor, extra)) return false;
+        for (uint32_t k = 0; k < extra; ++k) {
+            uint32_t operand = 0;
+            if (!take(i + 1u + k, operand)) return false;
+        }
+        i += 1u + extra;
+    }
+}
+// D3D9 vs_1_x declares its inputs with dcl; D3D8 took them from the declaration. Rewrites a D3D8 vertex shader as
+// vs_1_1 with one dcl per declared input register, right after the version token.
+inline std::vector<uint32_t> d3d8_vertex_function_to_d3d9(const std::vector<uint32_t>& function, const D3d8Declaration& declaration) {
+    std::vector<D3d8Input> inputs = declaration.inputs;
+    std::sort(inputs.begin(), inputs.end(), [](const D3d8Input& a, const D3d8Input& b) { return a.reg < b.reg; });
+    std::vector<uint32_t> out{0xFFFE0101u};
+    uint32_t previous = 0xFFFFFFFFu;
+    for (const D3d8Input& input : inputs) {
+        if (input.reg == previous) continue;
+        previous = input.reg;
+        out.push_back(0x0000001Fu);                                                       // dcl
+        out.push_back(0x80000000u | input.usage | (uint32_t(input.usage_index) << 16));   // the semantic
+        out.push_back(0x900F0000u | input.reg);                                           // v#.xyzw
+    }
+    out.insert(out.end(), function.begin() + 1, function.end());
+    return out;
+}
+// A shader constant range within `limit` registers; `count` may be 0.
+inline bool d3d8_constant_range_ok(uint32_t reg, uint32_t count, uint32_t limit) { return count <= limit && reg <= limit - count; }
+
+// GetVertexShaderDeclaration, GetVertexShaderFunction and GetPixelShaderFunction share one reply: no buffer asks the
+// size, a buffer that is too small reports the size with D3DERR_MOREDATA, anything else copies.
+struct D3d8BlobAnswer { uint32_t hr; uint32_t size; bool copy; };
+inline D3d8BlobAnswer d3d8_blob_answer(std::size_t bytes, bool has_buffer, uint32_t capacity) {
+    const uint32_t size = uint32_t(bytes);
+    if (!has_buffer) return {0u, size, false};
+    if (capacity < size) return {kD3d8ErrMoreData, size, false};
+    return {0u, size, true};
+}
+
 // ---- Per-device state ----
+// An object type that holds nothing, for a device state that tracks no shaders.
+struct D3d8NoObject { void Release() {} };
+
 // D3D9 has no BaseVertexIndex device state (it is a DrawIndexedPrimitive argument) and no integer state block tokens,
-// so the D3D8 device keeps both. `Block` is the host state block, released through `release`.
-template<class Block> struct D3d8DeviceState {
+// so the D3D8 device keeps both. `Block` is the host state block, released through `release`. D3D8 shader handles are
+// DWORDs, so the device also keeps the host vertex declaration, vertex shader and pixel shader behind each handle.
+template<class Block, class Decl = D3d8NoObject, class VShader = D3d8NoObject, class PShader = D3d8NoObject> struct D3d8DeviceState {
+    using HostDecl = Decl;
+    using HostVertexShader = VShader;
+    using HostPixelShader = PShader;
     struct Entry { Block block{}; uint32_t base_vertex_index = 0; bool has_base = false; };
+    // A vertex shader handle. `shader` is null for a fixed function handle, one made without a function.
+    struct VertexShader {
+        std::vector<uint32_t> declaration, function;
+        std::vector<D3d8ConstBlock> constants;
+        Decl* decl = nullptr;
+        VShader* shader = nullptr;
+        uint32_t usage = 0;
+    };
+    struct PixelShader { std::vector<uint32_t> function; PShader* shader = nullptr; };
     std::function<void(Block&)> release;
     std::map<uint32_t, Entry> blocks;
+    std::map<uint32_t, VertexShader> vertex_shaders;
+    std::map<uint32_t, PixelShader> pixel_shaders;
     uint32_t base_vertex_index = 0;
     bool recording = false;
 
     D3d8DeviceState() = default;
     D3d8DeviceState(const D3d8DeviceState&) = delete;
     D3d8DeviceState& operator=(const D3d8DeviceState&) = delete;
-    ~D3d8DeviceState() { clear(); }
+    ~D3d8DeviceState() { clear(); clear_shaders(); }
+
+    // Vertex shader handles live above 0xF0000000 so they never collide with an FVF code (see d3d8_is_fvf_handle).
+    uint32_t add_vertex_shader(VertexShader shader) {
+        while (next_vertex_ <= 0xF0000000u || next_vertex_ == 0xFFFFFFFFu || vertex_shaders.count(next_vertex_)) {
+            if (next_vertex_ <= 0xF0000000u || next_vertex_ == 0xFFFFFFFFu) next_vertex_ = 0xF0000001u;
+            else ++next_vertex_;
+        }
+        const uint32_t handle = next_vertex_++;
+        vertex_shaders[handle] = std::move(shader);
+        return handle;
+    }
+    VertexShader* find_vertex_shader(uint32_t handle) {
+        const auto it = vertex_shaders.find(handle);
+        return it == vertex_shaders.end() ? nullptr : &it->second;
+    }
+    bool remove_vertex_shader(uint32_t handle) {
+        const auto it = vertex_shaders.find(handle);
+        if (it == vertex_shaders.end()) return false;
+        release_vertex(it->second);
+        vertex_shaders.erase(it);
+        return true;
+    }
+    // The handle behind a host object, 0 when the host's current object is not one of ours.
+    uint32_t vertex_handle_for_decl(const Decl* decl) const {
+        for (const auto& [handle, shader] : vertex_shaders) if (decl && shader.decl == decl) return handle;
+        return 0;
+    }
+    uint32_t vertex_handle_for_shader(const VShader* object) const {
+        for (const auto& [handle, shader] : vertex_shaders) if (object && shader.shader == object) return handle;
+        return 0;
+    }
+    uint32_t add_pixel_shader(PixelShader shader) {
+        while (next_pixel_ == 0u || pixel_shaders.count(next_pixel_)) ++next_pixel_;
+        const uint32_t handle = next_pixel_++;
+        pixel_shaders[handle] = std::move(shader);
+        return handle;
+    }
+    PixelShader* find_pixel_shader(uint32_t handle) {
+        const auto it = pixel_shaders.find(handle);
+        return it == pixel_shaders.end() ? nullptr : &it->second;
+    }
+    bool remove_pixel_shader(uint32_t handle) {
+        const auto it = pixel_shaders.find(handle);
+        if (it == pixel_shaders.end()) return false;
+        if (it->second.shader) it->second.shader->Release();
+        pixel_shaders.erase(it);
+        return true;
+    }
+    uint32_t pixel_handle_for_shader(const PShader* object) const {
+        for (const auto& [handle, shader] : pixel_shaders) if (object && shader.shader == object) return handle;
+        return 0;
+    }
+    // Releases every host shader object. The host device must still be alive.
+    void clear_shaders() {
+        for (auto& [handle, shader] : vertex_shaders) release_vertex(shader);
+        for (auto& [handle, shader] : pixel_shaders) if (shader.shader) shader.shader->Release();
+        vertex_shaders.clear();
+        pixel_shaders.clear();
+    }
 
     // SetIndices: while a block records, the index buffer goes into the block and the device keeps its own.
     void set_base_vertex_index(uint32_t base) {
         if (recording) { recorded_base_ = base; recorded_has_base_ = true; }
         else base_vertex_index = base;
     }
-    // Reset puts the device back to its default state: no index buffer, so base 0. Blocks survive.
-    void reset() { base_vertex_index = 0; }
+    // Reset puts the device back to its default state: no index buffer, so base 0, and no recording in progress (the host
+    // drops it). Blocks and shaders survive.
+    void reset() { base_vertex_index = 0; recording = false; }
     bool begin_recording() {
         if (recording) return false;
         recording = true; recorded_has_base_ = false; recorded_base_ = 0;
@@ -314,6 +579,12 @@ template<class Block> struct D3d8DeviceState {
     }
 
 private:
+    void release_vertex(VertexShader& shader) {
+        if (shader.shader) shader.shader->Release();
+        if (shader.decl) shader.decl->Release();
+        shader.shader = nullptr;
+        shader.decl = nullptr;
+    }
     uint32_t add(Block block, bool has_base, uint32_t base) {
         while (next_token_ == 0u || blocks.count(next_token_)) ++next_token_;
         const uint32_t token = next_token_++;
@@ -321,9 +592,114 @@ private:
         return token;
     }
     uint32_t next_token_ = 1u;
+    uint32_t next_vertex_ = 0xF0000001u;
+    uint32_t next_pixel_ = 1u;
     uint32_t recorded_base_ = 0;
     bool recorded_has_base_ = false;
 };
+
+// ---- Shader operations over a host device ----
+// `Host` is the host D3D9 device as these calls (HRESULTs as int32_t, negative for failure): create_vertex_declaration(
+// const D3dVertexElement9*, Decl*&), create_vertex_shader(const uint32_t*, VShader*&), create_pixel_shader(const
+// uint32_t*, PShader*&), set_vertex_declaration, set_vertex_shader, set_pixel_shader, set_fvf, set_vertex_constants(reg,
+// const float*, count), get_vertex_declaration(Decl*&), get_vertex_shader(VShader*&), get_pixel_shader(PShader*&)
+// (each Get hands out a reference) and get_fvf(uint32_t&).
+
+// CreateVertexShader over a parsed declaration. `function` is the scanned D3D8 bytecode, null for a fixed function handle.
+template<class State, class Host> inline uint32_t d3d8_create_vertex_shader(State& state, Host& host, const D3d8Declaration& declaration,
+                                                                           const std::vector<uint32_t>* function, uint32_t usage, uint32_t& handle) {
+    typename State::VertexShader shader;
+    int32_t hr = host.create_vertex_declaration(declaration.elements.data(), shader.decl);
+    if (hr < 0 || !shader.decl) return hr < 0 ? uint32_t(hr) : kD3d8ErrInvalidCall;
+    if (function) {
+        const std::vector<uint32_t> converted = d3d8_vertex_function_to_d3d9(*function, declaration);
+        hr = host.create_vertex_shader(converted.data(), shader.shader);
+        if (hr < 0 || !shader.shader) {
+            shader.decl->Release();
+            return hr < 0 ? uint32_t(hr) : kD3d8ErrInvalidCall;
+        }
+        shader.function = *function;
+    }
+    shader.declaration = declaration.tokens;
+    shader.constants = declaration.constants;
+    shader.usage = usage;
+    handle = state.add_vertex_shader(std::move(shader));
+    return 0u;
+}
+// SetVertexShader. An FVF code (or 0) leaves programmable shading; a handle binds its declaration and shader, then loads
+// the constants its declaration carried.
+template<class State, class Host> inline uint32_t d3d8_set_vertex_shader(State& state, Host& host, uint32_t handle) {
+    if (d3d8_is_fvf_handle(handle)) {
+        const int32_t hr = host.set_vertex_shader(nullptr);
+        return uint32_t(hr < 0 ? hr : host.set_fvf(handle));
+    }
+    typename State::VertexShader* shader = state.find_vertex_shader(handle);
+    if (!shader) return kD3d8ErrInvalidCall;
+    int32_t hr = host.set_vertex_declaration(shader->decl);
+    if (hr >= 0) hr = host.set_vertex_shader(shader->shader);
+    for (const D3d8ConstBlock& block : shader->constants) {
+        if (hr < 0) break;
+        hr = host.set_vertex_constants(block.address, block.data.data(), uint32_t(block.data.size() / 4u));
+    }
+    return uint32_t(hr);
+}
+// GetVertexShader: the handle whose objects the host has bound, else the host's FVF. Asking the host keeps this right
+// after a state block changed the binding behind the device's back.
+template<class State, class Host> inline uint32_t d3d8_get_vertex_shader(State& state, Host& host, uint32_t& handle) {
+    typename State::HostVertexShader* shader = nullptr;
+    int32_t hr = host.get_vertex_shader(shader);
+    if (hr < 0) return uint32_t(hr);
+    uint32_t found = 0;
+    if (shader) { found = state.vertex_handle_for_shader(shader); shader->Release(); }
+    if (!found) {
+        typename State::HostDecl* decl = nullptr;
+        hr = host.get_vertex_declaration(decl);
+        if (hr < 0) return uint32_t(hr);
+        if (decl) { found = state.vertex_handle_for_decl(decl); decl->Release(); }
+    }
+    if (found) { handle = found; return 0u; }
+    uint32_t fvf = 0;
+    hr = host.get_fvf(fvf);
+    if (hr >= 0) handle = fvf;
+    return uint32_t(hr);
+}
+// DeleteVertexShader. The handle stops being current first, as the host would otherwise keep drawing with it.
+template<class State, class Host> inline uint32_t d3d8_delete_vertex_shader(State& state, Host& host, uint32_t handle) {
+    if (!state.find_vertex_shader(handle)) return kD3d8ErrInvalidCall;
+    uint32_t current = 0;
+    if (d3d8_get_vertex_shader(state, host, current) == 0u && current == handle) d3d8_set_vertex_shader(state, host, 0u);
+    state.remove_vertex_shader(handle);
+    return 0u;
+}
+template<class State, class Host> inline uint32_t d3d8_create_pixel_shader(State& state, Host& host, const std::vector<uint32_t>& function, uint32_t& handle) {
+    typename State::PixelShader shader;
+    const int32_t hr = host.create_pixel_shader(function.data(), shader.shader);
+    if (hr < 0 || !shader.shader) return hr < 0 ? uint32_t(hr) : kD3d8ErrInvalidCall;
+    shader.function = function;
+    handle = state.add_pixel_shader(std::move(shader));
+    return 0u;
+}
+template<class State, class Host> inline uint32_t d3d8_set_pixel_shader(State& state, Host& host, uint32_t handle) {
+    if (!handle) return uint32_t(host.set_pixel_shader(nullptr));
+    typename State::PixelShader* shader = state.find_pixel_shader(handle);
+    return shader ? uint32_t(host.set_pixel_shader(shader->shader)) : kD3d8ErrInvalidCall;
+}
+// GetPixelShader: 0 when no shader of this device is bound.
+template<class State, class Host> inline uint32_t d3d8_get_pixel_shader(State& state, Host& host, uint32_t& handle) {
+    typename State::HostPixelShader* shader = nullptr;
+    const int32_t hr = host.get_pixel_shader(shader);
+    if (hr < 0) return uint32_t(hr);
+    handle = shader ? state.pixel_handle_for_shader(shader) : 0u;
+    if (shader) shader->Release();
+    return 0u;
+}
+template<class State, class Host> inline uint32_t d3d8_delete_pixel_shader(State& state, Host& host, uint32_t handle) {
+    if (!state.find_pixel_shader(handle)) return kD3d8ErrInvalidCall;
+    uint32_t current = 0;
+    if (d3d8_get_pixel_shader(state, host, current) == 0u && current == handle) host.set_pixel_shader(nullptr);
+    state.remove_pixel_shader(handle);
+    return 0u;
+}
 
 // ---- CopyRects ----
 struct D3d8CopyOp { D3d8Rect src; int32_t dst_x, dst_y; };
@@ -460,7 +836,29 @@ inline constexpr GUID D3D8_IID_CUBETEXTURE = {0x3EE5B968, 0x2ACA, 0x4C34, {0x8B,
 inline constexpr GUID D3D8_IID_VOLUMETEXTURE = {0x4B8AAAFA, 0x140F, 0x42BA, {0x91, 0x31, 0x59, 0x7E, 0xAF, 0xAA, 0x2E, 0xAD}};
 
 // The per-device D3D8 state (BaseVertexIndex, state block tokens) lives in ComSpace::host_state, keyed by the host device.
-using D3d8State = D3d8DeviceState<IDirect3DStateBlock9*>;
+using D3d8State = D3d8DeviceState<IDirect3DStateBlock9*, IDirect3DVertexDeclaration9, IDirect3DVertexShader9, IDirect3DPixelShader9>;
+static_assert(sizeof(D3DVERTEXELEMENT9) == sizeof(D3dVertexElement9) && offsetof(D3DVERTEXELEMENT9, Type) == offsetof(D3dVertexElement9, type) &&
+              offsetof(D3DVERTEXELEMENT9, Usage) == offsetof(D3dVertexElement9, usage), "host D3DVERTEXELEMENT9");
+static_assert(uint32_t(D3DERR_INVALIDCALL) == kD3d8ErrInvalidCall && uint32_t(D3DERR_MOREDATA) == kD3d8ErrMoreData, "host D3DERR codes");
+// The host device as the shader operations above call it.
+struct D3d8Host {
+    IDirect3DDevice9* device;
+    int32_t create_vertex_declaration(const D3dVertexElement9* elements, IDirect3DVertexDeclaration9*& out) {
+        out = nullptr;
+        return int32_t(device->CreateVertexDeclaration(reinterpret_cast<const D3DVERTEXELEMENT9*>(elements), &out));
+    }
+    int32_t create_vertex_shader(const uint32_t* tokens, IDirect3DVertexShader9*& out) { out = nullptr; return int32_t(device->CreateVertexShader(reinterpret_cast<const DWORD*>(tokens), &out)); }
+    int32_t create_pixel_shader(const uint32_t* tokens, IDirect3DPixelShader9*& out) { out = nullptr; return int32_t(device->CreatePixelShader(reinterpret_cast<const DWORD*>(tokens), &out)); }
+    int32_t set_vertex_declaration(IDirect3DVertexDeclaration9* decl) { return int32_t(device->SetVertexDeclaration(decl)); }
+    int32_t set_vertex_shader(IDirect3DVertexShader9* shader) { return int32_t(device->SetVertexShader(shader)); }
+    int32_t set_pixel_shader(IDirect3DPixelShader9* shader) { return int32_t(device->SetPixelShader(shader)); }
+    int32_t set_fvf(uint32_t fvf) { return int32_t(device->SetFVF(fvf)); }
+    int32_t set_vertex_constants(uint32_t reg, const float* data, uint32_t count) { return int32_t(device->SetVertexShaderConstantF(reg, data, count)); }
+    int32_t get_vertex_declaration(IDirect3DVertexDeclaration9*& out) { out = nullptr; return int32_t(device->GetVertexDeclaration(&out)); }
+    int32_t get_vertex_shader(IDirect3DVertexShader9*& out) { out = nullptr; return int32_t(device->GetVertexShader(&out)); }
+    int32_t get_pixel_shader(IDirect3DPixelShader9*& out) { out = nullptr; return int32_t(device->GetPixelShader(&out)); }
+    int32_t get_fvf(uint32_t& out) { DWORD fvf = 0; const HRESULT hr = device->GetFVF(&fvf); out = fvf; return int32_t(hr); }
+};
 inline D3d8State& d3d8_state(ComSpace& space, IDirect3DDevice9* device) {
     auto& entry = space.host_state[device];
     if (!entry) {
@@ -560,15 +958,11 @@ inline bool d3d8_iid_is(const GUID& iid, std::initializer_list<const GUID*> acce
     return false;
 }
 
-// Copies a locked box back to the host (unless it was locked read only), unlocks and forgets it.
+// Copies a locked box back to the host (unless it was locked read only), unlocks and recycles its guest copy.
 template<class Unlock> inline uint32_t d3d8_unlock(Host& h, Cpu& c, uint32_t guest, uint32_t key, Unlock unlock) {
-    const auto it = h.d3d9_locks.find({guest, key});
-    if (it != h.d3d9_locks.end() && std::get<0>(it->second) && std::get<1>(it->second)) {
-        const auto bytes = c.mem.read_bytes(std::get<2>(it->second), std::get<1>(it->second));
-        std::memcpy(std::get<0>(it->second), bytes.data(), bytes.size());
-    }
+    d3d9_write_back_lock(h, c, guest, key);
     const HRESULT hr = unlock();
-    h.d3d9_locks.erase({guest, key});
+    d3d9_drop_lock(h, guest, key);
     return uint32_t(hr);
 }
 // Locks a volume (or a box of one) and gives the guest a copy in the lock arena, as the D3D9 surface lock does.
@@ -592,10 +986,7 @@ template<class Lock, class Unlock> inline uint32_t d3d8_lock_box(Host& h, Cpu& c
     d3d9_format_block(desc.Format, edge, bytes);
     const uint64_t total = d3d8_box_lock_bytes(edge, bytes, width, height, depth, x.RowPitch, x.SlicePitch);
     if (!x.pBits || !total || total > D3D9_GUEST_SIZE) { unlock(); return uint32_t(D3DERR_INVALIDCALL); }
-    const uint32_t size = uint32_t(total), at = d3d9_guest_buffer(h, c, size);
-    c.mem.write_bytes(at, x.pBits, size);
-    const bool read_only = (flags & D3DLOCK_READONLY) != 0;
-    h.d3d9_locks[{guest, key}] = {read_only ? nullptr : x.pBits, read_only ? 0u : size, at};
+    const uint32_t at = d3d9_track_lock(h, c, guest, key, x.pBits, uint32_t(total), (flags & D3DLOCK_READONLY) != 0);
     const D3dLockedBox guest_box{int32_t(x.RowPitch), int32_t(x.SlicePitch), at};
     c.mem.write_bytes(out_addr, &guest_box, sizeof guest_box);
     return uint32_t(hr);
@@ -818,7 +1209,7 @@ inline void register_d3d8_com(ComSpace& s, Host& h) {
         if (!c.arg(1)) return invalid;
         D3DPRESENT_PARAMETERS pp = d3d8_host_present_parameters(h, c, c.arg(1));
         const HRESULT hr = dev(p)->Reset(&pp);
-        if (SUCCEEDED(hr)) d3d8_state(s, dev(p)).reset();  // the index buffer, and so its base, is gone
+        if (SUCCEEDED(hr)) d3d8_state(s, dev(p)).reset();  // the index buffer, and so its base, and any recording are gone
         d3d8_write_back_buffer(c, c.arg(1), pp);
         return uint32_t(hr);
     });
@@ -1384,21 +1775,71 @@ inline void register_d3d8_com(ComSpace& s, Host& h) {
         return uint32_t(dev(p)->ProcessVertices(c.arg(1), c.arg(2), c.arg(3), destination, nullptr, c.arg(5)));
     });
 
-    // Device: fixed function vertex shaders are FVF codes. Programmable shader handles are not bridged yet.
-    method("IDirect3DDevice8", 76, [dev, &h](Proxy& p, Cpu& c) -> uint32_t {
-        if (!d3d8_is_fvf_handle(c.arg(1))) {
-            if (h.tee) h.tee("x86 D3D8 gap: IDirect3DDevice8::SetVertexShader programmable handle");
-            return D3D9_E_NOTIMPL;
-        }
-        return uint32_t(dev(p)->SetFVF(c.arg(1)));
+    // Device: vertex shaders. A handle above 0xF0000000 is a shader of the per-device table; anything else is an FVF code.
+    auto guest_tokens = [](Cpu& c, uint32_t base) {
+        return [&c, base](uint32_t index, uint32_t& token) { token = c.mem.r32(base + index * 4u); return true; };
+    };
+    method("IDirect3DDevice8", 75, [dev, st, guest_tokens](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(3)) return invalid;
+        c.mem.w32(c.arg(3), 0);
+        D3d8Declaration declaration;
+        std::vector<uint32_t> function;
+        if (!d3d8_parse_declaration(guest_tokens(c, c.arg(1)), declaration)) return invalid;
+        const bool programmable = c.arg(2) != 0;
+        if (programmable && !d3d8_scan_function(guest_tokens(c, c.arg(2)), false, function)) return invalid;
+        D3d8Host host{dev(p)};
+        uint32_t handle = 0;
+        const uint32_t hr = d3d8_create_vertex_shader(st(p), host, declaration, programmable ? &function : nullptr, c.arg(4), handle);
+        if (!FAILED(HRESULT(hr))) c.mem.w32(c.arg(3), handle);
+        return hr;
     });
-    method("IDirect3DDevice8", 77, [dev](Proxy& p, Cpu& c) -> uint32_t {
+    method("IDirect3DDevice8", 76, [dev, st](Proxy& p, Cpu& c) -> uint32_t {
+        D3d8Host host{dev(p)};
+        return d3d8_set_vertex_shader(st(p), host, c.arg(1));
+    });
+    method("IDirect3DDevice8", 77, [dev, st](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1)) return invalid;
-        DWORD fvf = 0;
-        const HRESULT hr = dev(p)->GetFVF(&fvf);
-        if (SUCCEEDED(hr)) c.mem.w32(c.arg(1), fvf);
+        D3d8Host host{dev(p)};
+        uint32_t handle = 0;
+        const uint32_t hr = d3d8_get_vertex_shader(st(p), host, handle);
+        if (!FAILED(HRESULT(hr))) c.mem.w32(c.arg(1), handle);
+        return hr;
+    });
+    method("IDirect3DDevice8", 78, [dev, st](Proxy& p, Cpu& c) -> uint32_t {
+        D3d8Host host{dev(p)};
+        return d3d8_delete_vertex_shader(st(p), host, c.arg(1));
+    });
+    method("IDirect3DDevice8", 79, [dev](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t reg = c.arg(1), count = c.arg(3);
+        if (!d3d8_constant_range_ok(reg, count, kD3d8VertexConstants) || (count && !c.arg(2))) return invalid;
+        if (!count) return 0u;
+        const auto bytes = c.mem.read_bytes(c.arg(2), count * 16u);
+        std::vector<float> data(count * 4u);
+        std::memcpy(data.data(), bytes.data(), bytes.size());
+        return uint32_t(dev(p)->SetVertexShaderConstantF(reg, data.data(), count));
+    });
+    method("IDirect3DDevice8", 80, [dev](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t reg = c.arg(1), count = c.arg(3);
+        if (!d3d8_constant_range_ok(reg, count, kD3d8VertexConstants) || (count && !c.arg(2))) return invalid;
+        if (!count) return 0u;
+        std::vector<float> data(count * 4u);
+        const HRESULT hr = dev(p)->GetVertexShaderConstantF(reg, data.data(), count);
+        if (SUCCEEDED(hr)) c.mem.write_bytes(c.arg(2), data.data(), count * 16u);
         return uint32_t(hr);
     });
+    // GetVertexShaderDeclaration and GetVertexShaderFunction (slots 81 and 82): the tokens as the guest created them.
+    // A fixed function handle has no function, which answers size 0.
+    for (const unsigned slot : {81u, 82u})
+        method("IDirect3DDevice8", slot, [st, slot](Proxy& p, Cpu& c) -> uint32_t {
+            if (!c.arg(3)) return invalid;
+            D3d8State::VertexShader* shader = st(p).find_vertex_shader(c.arg(1));
+            if (!shader) return invalid;
+            const std::vector<uint32_t>& tokens = slot == 81u ? shader->declaration : shader->function;
+            const D3d8BlobAnswer answer = d3d8_blob_answer(tokens.size() * 4u, c.arg(2) != 0, c.mem.r32(c.arg(3)));
+            if (answer.copy && answer.size) c.mem.write_bytes(c.arg(2), tokens.data(), answer.size);
+            if (answer.hr == 0u || answer.hr == kD3d8ErrMoreData) c.mem.w32(c.arg(3), answer.size);
+            return answer.hr;
+        });
 
     // Device: streams and indices.
     method("IDirect3DDevice8", 83, [dev, &s](Proxy& p, Cpu& c) -> uint32_t {
@@ -1428,6 +1869,66 @@ inline void register_d3d8_com(ComSpace& s, Host& h) {
         if (SUCCEEDED(hr) && c.arg(2)) c.mem.w32(c.arg(2), st(p).base_vertex_index);
         return publish(c, c.arg(1), hr, "IDirect3DIndexBuffer8", indices);
     });
+
+    // Device: pixel shaders. Handle 0 is no shader; any other handle is an entry of the per-device table.
+    method("IDirect3DDevice8", 87, [dev, st, guest_tokens](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1) || !c.arg(2)) return invalid;
+        c.mem.w32(c.arg(2), 0);
+        std::vector<uint32_t> function;
+        if (!d3d8_scan_function(guest_tokens(c, c.arg(1)), true, function)) return invalid;
+        D3d8Host host{dev(p)};
+        uint32_t handle = 0;
+        const uint32_t hr = d3d8_create_pixel_shader(st(p), host, function, handle);
+        if (!FAILED(HRESULT(hr))) c.mem.w32(c.arg(2), handle);
+        return hr;
+    });
+    method("IDirect3DDevice8", 88, [dev, st](Proxy& p, Cpu& c) -> uint32_t {
+        D3d8Host host{dev(p)};
+        return d3d8_set_pixel_shader(st(p), host, c.arg(1));
+    });
+    method("IDirect3DDevice8", 89, [dev, st](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(1)) return invalid;
+        D3d8Host host{dev(p)};
+        uint32_t handle = 0;
+        const uint32_t hr = d3d8_get_pixel_shader(st(p), host, handle);
+        if (!FAILED(HRESULT(hr))) c.mem.w32(c.arg(1), handle);
+        return hr;
+    });
+    method("IDirect3DDevice8", 90, [dev, st](Proxy& p, Cpu& c) -> uint32_t {
+        D3d8Host host{dev(p)};
+        return d3d8_delete_pixel_shader(st(p), host, c.arg(1));
+    });
+    method("IDirect3DDevice8", 91, [dev](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t reg = c.arg(1), count = c.arg(3);
+        if (!d3d8_constant_range_ok(reg, count, kD3d8PixelConstants) || (count && !c.arg(2))) return invalid;
+        if (!count) return 0u;
+        const auto bytes = c.mem.read_bytes(c.arg(2), count * 16u);
+        std::vector<float> data(count * 4u);
+        std::memcpy(data.data(), bytes.data(), bytes.size());
+        return uint32_t(dev(p)->SetPixelShaderConstantF(reg, data.data(), count));
+    });
+    method("IDirect3DDevice8", 92, [dev](Proxy& p, Cpu& c) -> uint32_t {
+        const uint32_t reg = c.arg(1), count = c.arg(3);
+        if (!d3d8_constant_range_ok(reg, count, kD3d8PixelConstants) || (count && !c.arg(2))) return invalid;
+        if (!count) return 0u;
+        std::vector<float> data(count * 4u);
+        const HRESULT hr = dev(p)->GetPixelShaderConstantF(reg, data.data(), count);
+        if (SUCCEEDED(hr)) c.mem.write_bytes(c.arg(2), data.data(), count * 16u);
+        return uint32_t(hr);
+    });
+    method("IDirect3DDevice8", 93, [st](Proxy& p, Cpu& c) -> uint32_t {
+        if (!c.arg(3)) return invalid;
+        D3d8State::PixelShader* shader = st(p).find_pixel_shader(c.arg(1));
+        if (!shader) return invalid;
+        const D3d8BlobAnswer answer = d3d8_blob_answer(shader->function.size() * 4u, c.arg(2) != 0, c.mem.r32(c.arg(3)));
+        if (answer.copy && answer.size) c.mem.write_bytes(c.arg(2), shader->function.data(), answer.size);
+        if (answer.hr == 0u || answer.hr == kD3d8ErrMoreData) c.mem.w32(c.arg(3), answer.size);
+        return answer.hr;
+    });
+
+    for (const char* iface : {"IDirect3DSurface8", "IDirect3DTexture8", "IDirect3DCubeTexture8", "IDirect3DVolumeTexture8",
+                              "IDirect3DVolume8", "IDirect3DVertexBuffer8", "IDirect3DIndexBuffer8"})
+        method(iface, 2, [&h](Proxy& p, Cpu& c) { return d3d9_release_lockable(h, p, c); });
 
     for (const char* iface : {"IDirect3D8", "IDirect3DDevice8", "IDirect3DSurface8", "IDirect3DTexture8", "IDirect3DCubeTexture8",
                               "IDirect3DVolumeTexture8", "IDirect3DVolume8", "IDirect3DVertexBuffer8", "IDirect3DIndexBuffer8",

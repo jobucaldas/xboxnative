@@ -12,6 +12,8 @@
 #include <map>
 #include <set>
 #include <thread>
+#include <utility>
+#include <vector>
 #include "../../../uwph/user32/raw_input.h"
 #include "x86_pe.h"
 #include "x86_gl_generated.h"
@@ -890,7 +892,11 @@ struct Host {
     std::function<uint32_t(const void* iid, void** out, bool factory1)> dxgi_create_factory;
     ComSpace com;
     uint32_t d3d9_guest_top = 0x7D000000u;
-    std::map<std::pair<uint32_t, uint32_t>, std::tuple<void*, uint32_t, uint32_t>> d3d9_locks;
+    // An open Lock: Unlock copies `write_size` bytes (0 for a read-only lock) from `guest` back to `host`, then
+    // recycles the `alloc_size` bytes at `guest`.
+    struct D3d9Lock { void* host = nullptr; uint32_t write_size = 0; uint32_t guest = 0; uint32_t alloc_size = 0; };
+    std::map<std::pair<uint32_t, uint32_t>, D3d9Lock> d3d9_locks;   // {resource proxy, subresource}
+    std::vector<std::pair<uint32_t, uint32_t>> d3d9_guest_free;     // {address, bytes}: sorted, adjacent ranges merged
     int32_t vertex_size = 0, vertex_stride = 0;
     uint32_t vertex_type = 0;
     uint32_t unpack_alignment = 4, unpack_row_length = 0, unpack_skip_rows = 0, unpack_skip_pixels = 0;

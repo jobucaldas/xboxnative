@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Donor dependency routes (issue #575): 62 PE32 exports in 7 DLLs that donor runtimes import and that
-// Guest::register_all() does not bind: msvcrt.dll (14), advapi32.dll (1), ole32.dll (13), oleaut32.dll (9),
+// Donor dependency routes: 63 PE32 exports in 7 DLLs that donor runtimes import and that
+// Guest::register_all() does not bind: msvcrt.dll (14), advapi32.dll (1), ole32.dll (13), oleaut32.dll (10),
 // propsys.dll (2), rpcrt4.dll (21) and shlwapi.dll (2). register_donor_deps_routes() skips every name that is already
 // bound, so a second call changes nothing and a route bound earlier is kept.
 //
@@ -61,6 +61,7 @@ constexpr uint32_t kVtEmpty = 0u, kVtNull = 1u, kVtI2 = 2u, kVtI4 = 3u, kVtR4 = 
                    kVtBstr = 8u, kVtError = 10u, kVtBool = 11u, kVtI1 = 16u, kVtUi1 = 17u, kVtUi2 = 18u, kVtUi4 = 19u,
                    kVtI8 = 20u, kVtUi8 = 21u, kVtInt = 22u, kVtUint = 23u, kVtLpstr = 30u, kVtLpwstr = 31u,
                    kVtFiletime = 64u, kVtClsid = 72u;
+constexpr uint32_t kVtByref = 0x4000u, kVtVariant = 12u;
 
 // True when [p, p+n) lies below 4 GiB, is not null and is mapped with the protection `need`.
 inline bool span_ok(Memory& m, uint64_t p, uint64_t n, uint8_t need) {
@@ -438,6 +439,94 @@ inline uint32_t copy_variant(Guest& g, uint32_t dst, uint32_t src, bool prop) {
     return 0u;
 }
 
+// The VARIANT a VT_BYREF source names, read in full before anything is written, so the source may be the destination.
+struct ResolvedVariant {
+    uint32_t vt = 0;
+    uint32_t bstr = 0;
+    uint8_t scalar[8] = {};
+};
+
+// Byte size of the scalar a VT_BYREF base type points at, or 0 when the routes do not copy that type through a pointer.
+inline uint32_t byref_scalar_bytes(uint32_t base) {
+    switch (base) {
+    case kVtI1: case kVtUi1: return 1u;
+    case kVtI2: case kVtUi2: case kVtBool: return 2u;
+    case kVtI4: case kVtUi4: case kVtR4: case kVtError: case kVtInt: case kVtUint: return 4u;
+    case kVtI8: case kVtUi8: case kVtR8: case kVtCy: case kVtDate: return 8u;
+    default: return 0u;
+    }
+}
+
+// Reads the value a VT_BYREF | base variant points at into out. Guest memory is only read. On failure out is not set.
+inline uint32_t read_byref(Guest& g, uint32_t vt, uint32_t ptr, ResolvedVariant& out) {
+    Memory& m = g.mem;
+    const uint32_t base = vt & ~kVtByref;
+    if (base == kVtBstr) {
+        if (!readable(m, ptr, 4)) return kHrInvalidArg;
+        const uint32_t bstr = m.r32(ptr);
+        if (bstr) {
+            const uint32_t fail = dup_payload(g, kVtBstr, bstr, out.bstr);
+            if (fail) return fail;
+        }
+        out.vt = kVtBstr;
+        return 0u;
+    }
+    const uint32_t bytes = byref_scalar_bytes(base);
+    if (!bytes) return kHrNotImpl;
+    if (!readable(m, ptr, bytes)) return kHrInvalidArg;
+    const std::vector<uint8_t> value = m.read_bytes(ptr, bytes);
+    std::memcpy(out.scalar, value.data(), bytes);
+    out.vt = base;
+    return 0u;
+}
+
+// Writes a value read by read_byref over dst. The 16 bytes are cleared first, so the unused union bytes are zero.
+inline void store_resolved(Memory& m, uint32_t dst, const ResolvedVariant& v) {
+    zero_bytes(m, dst, 16);
+    m.w(dst, v.vt, 2);
+    if (v.vt == kVtBstr) m.w32(dst + 8, v.bstr);
+    else m.write_bytes(dst + 8, v.scalar, 8);
+}
+
+// Pointer hops allowed from a VT_BYREF | VT_VARIANT source to the VARIANT that is copied.
+constexpr uint32_t kMaxVariantIndirections = 8u;
+
+// VariantCopyInd on a VT_BYREF | VT_VARIANT source: follows the chain of such VARIANTs, then copies the first other VARIANT
+// reached. A chain longer than kMaxVariantIndirections, a null or unreadable link, or a cycle fails with E_INVALIDARG.
+inline uint32_t copy_through_variant_ref(Guest& g, uint32_t dst, uint32_t src) {
+    Memory& m = g.mem;
+    uint32_t target = m.r32(src + 8);
+    for (uint32_t hops = 1u;; ++hops) {
+        if (!readable(m, target, 16)) return kHrInvalidArg;
+        if (m.r(target, 2) != (kVtByref | kVtVariant)) break;
+        if (hops == kMaxVariantIndirections) return kHrInvalidArg;
+        target = m.r32(target + 8);
+    }
+    const uint32_t tvt = m.r(target, 2);
+    if (!(tvt & kVtByref)) return copy_variant(g, dst, target, false);
+    ResolvedVariant v;
+    const uint32_t fail = read_byref(g, tvt, m.r32(target + 8), v);
+    if (fail) return fail;
+    store_resolved(m, dst, v);
+    return 0u;
+}
+
+// VariantCopyInd: a VT_BYREF source is dereferenced and its value copied. Any other source takes the VariantCopy path.
+inline uint32_t variant_copy_ind(Guest& g, uint32_t dst, uint32_t src) {
+    Memory& m = g.mem;
+    const uint32_t vt = m.r(src, 2);
+    if (!(vt & kVtByref)) {
+        if (dst == src) return 0u;
+        return copy_variant(g, dst, src, false);
+    }
+    if (vt == (kVtByref | kVtVariant)) return copy_through_variant_ref(g, dst, src);
+    ResolvedVariant v;
+    const uint32_t fail = read_byref(g, vt, m.r32(src + 8), v);
+    if (fail) return fail;
+    store_resolved(m, dst, v);
+    return 0u;
+}
+
 // PropVariantChangeType: identity copy, VT_EMPTY, and conversions among the integer, BOOL and R8 scalars.
 inline uint32_t change_type(Guest& g, uint32_t dst, uint32_t src, uint32_t target) {
     Memory& m = g.mem;
@@ -657,7 +746,7 @@ inline bool check_printf_format(const Cpu& c, const std::string& fmt, std::strin
     return true;
 }
 
-// Registers the 62 donor dependency routes. Names already bound are skipped.
+// Registers the 63 donor dependency routes. Names already bound are skipped.
 inline void register_donor_deps_routes_impl(Guest& g) {
     struct State {
         uint32_t lc_handle = 0;
@@ -757,7 +846,7 @@ inline void register_donor_deps_routes_impl(Guest& g) {
         return copy_variant(g, dst, src, true);
     });
 
-    // oleaut32.dll (9)
+    // oleaut32.dll (10)
     bind_user_marshal(g, "oleaut32.dll", "BSTR");
     bind_user_marshal(g, "oleaut32.dll", "LPSAFEARRAY");
     bind_donor(g, "oleaut32.dll", "VariantCopy", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t {
@@ -766,6 +855,14 @@ inline void register_donor_deps_routes_impl(Guest& g) {
         if (dst == src) return 0u;
         return copy_variant(g, dst, src, false);
     });
+    bind_donor(g, "oleaut32.dll", "VariantCopyInd", Conv::Stdcall, 2, [&g](Cpu& c) -> uint32_t {
+        const uint32_t dst = c.arg(0), src = c.arg(1);
+        if (!writable(g.mem, dst, 16) || !readable(g.mem, src, 16)) return kHrInvalidArg;
+        return variant_copy_ind(g, dst, src);
+    });
+    if (g.reg.ordinals.count({std::string("oleaut32.dll"), static_cast<uint16_t>(11u)}) == 0u) {
+        g.reg.add_ordinal("oleaut32.dll", static_cast<uint16_t>(11u), "VariantCopyInd");
+    }
 
     // propsys.dll (2)
     bind_donor(g, "propsys.dll", "PropVariantChangeType", Conv::Stdcall, 4, [&g](Cpu& c) -> uint32_t {

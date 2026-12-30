@@ -422,12 +422,13 @@ struct Guest {
     // A worker body parked by park_unsatisfiable_worker: unwound to run_pending_threads
     // like ExitThread, but it never finished, so no exit code is recorded for it. park_blocked_worker throws it too
     // for a resumable park: the body is unwound off the host stack only, its guest context is kept (GuestThread). A worker that suspends itself with
-    // SuspendThread is parked the same way: this runner has one host thread, so the body cannot sit suspended while the main
-    // thread continues, and it is unwound for good.
+    // SuspendThread is parked the same way (resumably when allowed, otherwise unwound for good): this runner has one host
+    // thread, so the body cannot sit suspended while the main thread continues.
     struct ThreadPark {};
     bool in_thread_body = false;
     // The running worker body's thread handle (0 on the main thread) and the handles of workers parked by SuspendThread.
-    // ResumeThread clears the marker and reports the prior suspend count (1); the unwound body is not re-entered.
+    // ResumeThread clears the marker and reports the prior suspend count (1); a resumably parked body then runs on from its
+    // SuspendThread, which returns 0.
     uint32_t current_worker_handle = 0;
     std::set<uint32_t> parked_threads;
     // User-mode APCs queued for the running thread, run in order by an alertable wait. A completion routine takes
@@ -549,9 +550,35 @@ struct Guest {
     std::vector<uint32_t> pool_queue;
     uint32_t pool_serial = 0, pool_run_serial = 0;
     // Waiters on a key (a condition variable or an address) and the wakes not yet
-    // consumed by one of them: a wake with no waiter is lost, as on Windows.
+    // consumed by one of them: a wake with no waiter is lost, as on Windows. A resumably parked condition variable
+    // waiter counts in `waiters`, but a wake that reaches it is kept on its WaitDescriptor (`woken`), so `wakes` only
+    // holds those for waiters still on a host stack and a later waiter cannot take a parked waiter's wake.
     struct WakeQueue { uint32_t waiters = 0, wakes = 0; };
     std::map<uint32_t, WakeQueue> condition_queues, address_queues;
+    // What one resumably parked worker waits on (see "Resumable cooperative workers"); the re-executed stub reads its own
+    // arguments, this only decides when it runs again. Handles: WaitForSingleObject(Ex)/WaitForMultipleObjects(Ex) on
+    // `handles`. Sleep: Sleep/SleepEx, only its deadline ends it. Condvar: SleepConditionVariableSRW (`lock`, `shared`) or
+    // SleepConditionVariableCS (lock 0) on the variable `key`; the parked waiter stays counted in condition_queues[key], so
+    // a wake reaches it and is recorded in `woken`. Iocp: GetQueuedCompletionStatus on the port `key`. Suspend: a worker that suspended
+    // itself, until ResumeThread. A finite wait carries its absolute `deadline`.
+    enum class WaitKind : uint8_t { Handles, Sleep, Condvar, Iocp, Suspend };
+    struct WaitDescriptor {
+        uint32_t worker = 0; std::vector<uint32_t> handles; bool wait_all = false, has_native = false;
+        WaitKind kind = WaitKind::Handles; uint32_t key = 0, lock = 0; bool shared = false, woken = false;
+        std::optional<Clock::time_point> deadline;
+    };
+    static WaitDescriptor handle_wait(std::vector<uint32_t> handles, bool wait_all = false) {
+        WaitDescriptor d; d.handles = std::move(handles); d.wait_all = wait_all; return d;
+    }
+    // How a resumed stub completes without waiting again, taken once by the stub it was made for (take_resume_token):
+    // its wait timed out, its port was closed (abandoned), or the host already completed it (a condition variable wake
+    // with the lock taken again, a ResumeThread). `esp` is the stub's own ESP, so no other call can take it.
+    struct ResumeToken { WaitKind kind = WaitKind::Handles; bool timed_out = false, abandoned = false; uint32_t esp = 0; };
+    std::optional<ResumeToken> resume_token;
+    std::optional<ResumeToken> take_resume_token(const Cpu& c, WaitKind kind) {
+        if (!resume_token || resume_token->kind != kind || resume_token->esp != c.reg[ESP]) return std::nullopt;
+        return std::exchange(resume_token, std::nullopt);
+    }
     std::map<uint32_t, uint32_t> init_once_context;  // INIT_ONCE word -> context of its completed init
     std::map<uint32_t, uint64_t> file_handles;         // guest handle -> Play host HANDLE
     std::map<uint32_t, uint32_t> process_snapshots;     // CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS) handle -> next entry cursor
@@ -1021,7 +1048,7 @@ struct Guest {
                 if(waited==0u){ev.signaled=ev.manual;return wait_acquired(0u);}
                 if(waited!=258u)return 0xffffffffu;
                 if(park)park_blocked_worker(c,"WaitForSingleObject",{h},false);
-                if(!sliced)return wait_timed_out(timeout,"WaitForSingleObject");
+                if(!sliced)return wait_timed_out(timeout,"WaitForSingleObject",&c,handle_wait({h}));
                 if(!main_wait_slice_done(c,idle_since))throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h)+" (no host wake within "+std::to_string(main_infinite_wait_cap_ms)+" ms)");
             }
         }
@@ -1035,7 +1062,7 @@ struct Guest {
             throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForSingleObject: unsignaled infinite wait on handle "+std::to_string(h));
         }
         if(timeout&&!in_thread_body) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));  // a worker body never sleeps on a guest-only wait
-        return wait_timed_out(timeout,"WaitForSingleObject");
+        return wait_timed_out(timeout,"WaitForSingleObject",&c,handle_wait({h}));
     }
     // The main thread's INFINITE native-backed wait is sliced into kMainWaitSliceMs host waits. Between slices the
     // cooperative workers are pumped (the yield point where resumable workers run) and the heartbeat is refreshed, so
@@ -1062,8 +1089,14 @@ struct Guest {
     // toward the idle streak and parks the body once it reaches kMaxWorkerIdleWaits; a zero-timeout
     // poll and an INFINITE wait (parked by its caller) are not counted. A capped native-event slice counts
     // as one timed-out wait, so a native event the host never signals parks the body after about 100 ms.
-    uint32_t wait_timed_out(uint32_t timeout, const char* what) {
-        if(in_thread_body&&timeout!=0u&&timeout!=0xffffffffu&&++worker_idle_waits>=kMaxWorkerIdleWaits)park_unsatisfiable_worker(what,true);
+    // With the stub's CPU and its wait `park`, the body parks resumably when allowed: it runs on once the wait can complete
+    // or `timeout` ms pass (the stub then returns its timeout). Otherwise the body is abandoned, as before.
+    uint32_t wait_timed_out(uint32_t timeout, const char* what) { return wait_timed_out(timeout, what, nullptr, WaitDescriptor()); }
+    uint32_t wait_timed_out(uint32_t timeout, const char* what, const Cpu* c, WaitDescriptor park) {
+        if(in_thread_body&&timeout!=0u&&timeout!=0xffffffffu&&++worker_idle_waits>=kMaxWorkerIdleWaits){
+            if(c)park_timed_worker(*c,what,std::move(park),timeout);
+            park_unsatisfiable_worker(what,true);
+        }
         return 258u;
     }
     // validate_only checks the handle array (unknown handles, wait-all duplicates) and returns 0 or 0xffffffff,
@@ -1078,7 +1111,7 @@ struct Guest {
         if(!count){
             if(timeout==0xffffffffu){park_unsatisfiable_worker("WaitForMultipleObjects");throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");}
             if(!in_thread_body)sleep_until(deadline);
-            return wait_timed_out(timeout,"WaitForMultipleObjects");
+            return wait_timed_out(timeout,"WaitForMultipleObjects",&c,handle_wait({}));
         }
         struct WaitEntry {
             uint32_t handle = 0;
@@ -1213,10 +1246,10 @@ struct Guest {
                     return wait_timed_out(timeout,"WaitForMultipleObjects");
                 }
                 if(!in_thread_body)sleep_until(deadline);
-                return wait_timed_out(timeout,"WaitForMultipleObjects");
+                return wait_timed_out(timeout,"WaitForMultipleObjects",&c,handle_wait(waited_handles));
             }
             uint32_t rem=remaining_timeout(deadline,timeout);
-            if(!rem)return wait_timed_out(timeout,"WaitForMultipleObjects");
+            if(!rem)return wait_timed_out(timeout,"WaitForMultipleObjects",&c,handle_wait(waited_handles));
             const bool park=in_thread_body&&timeout==0xffffffffu;  // bounded slice for host producers; park only on its timeout
             uint32_t waited=native_event_wait_multiple(native_handles,native_count,false,in_thread_body?std::min<uint32_t>(rem,worker_slice_ms()):sliced?kMainWaitSliceMs:rem);
             if(waited<native_count){
@@ -1231,7 +1264,7 @@ struct Guest {
             }
             if(waited==258u){
                 if(park)park_blocked_worker(c,"WaitForMultipleObjects",waited_handles,false);
-                if(!sliced)return wait_timed_out(timeout,"WaitForMultipleObjects");
+                if(!sliced)return wait_timed_out(timeout,"WaitForMultipleObjects",&c,handle_wait(waited_handles));
                 if(!main_wait_slice_done(c,idle_since)){
                     const uint32_t stuck=parked_thread_entry();
                     if(stuck<count){abandon_parked_worker(c,entries[stuck].handle,"its creator joins it with an INFINITE wait nothing else can satisfy");idle_since=Clock::now();continue;}
@@ -1277,7 +1310,7 @@ struct Guest {
                 throw Fault(FaultKind::Unsupported,c.eip,c.eip,"WaitForMultipleObjects: unsignaled infinite wait");
             }
             if(!in_thread_body)sleep_until(deadline);
-            return wait_timed_out(timeout,"WaitForMultipleObjects");
+            return wait_timed_out(timeout,"WaitForMultipleObjects",&c,handle_wait(waited_handles,true));
         }
         uintptr_t native_handles[64]{};
         uint32_t native_entries[64]{};
@@ -1341,7 +1374,7 @@ struct Guest {
                     }
                 }
             }
-            if(waited==258u){if(park)park_blocked_worker(c,"WaitForMultipleObjects",waited_handles,true);return wait_timed_out(timeout,"WaitForMultipleObjects");}
+            if(waited==258u){if(park)park_blocked_worker(c,"WaitForMultipleObjects",waited_handles,true);return wait_timed_out(timeout,"WaitForMultipleObjects",&c,handle_wait(waited_handles,true));}
             if(waited>=native_count){set_last_error(6);return 0xffffffffu;}
             for(uint32_t k=0;k<native_count;++k){
                 auto& o=sync_objects[entries[native_entries[k]].object_id];
@@ -1558,7 +1591,7 @@ struct Guest {
         uint32_t main_sleep_polls; uint64_t main_last_sleep_insn; uint32_t main_slept_ms;
         uint32_t main_worker_handle; std::vector<Apc> main_apcs;
         uint32_t main_stack_reserve_base, main_stack_limit, main_stack_guard, main_stack_top;
-        unsigned main_body_depth; std::optional<uint32_t> main_resume_slice;
+        unsigned main_body_depth; std::optional<uint32_t> main_resume_slice; std::optional<ResumeToken> main_resume_token;
         std::vector<Cpu::ActiveSeh> main_seh_frames; std::vector<uint32_t> main_call_entry_esps;
         ThreadScope(Guest& gg, Cpu& cc, uint32_t teb, ThreadStack stk, uint64_t budget, uint32_t handle = 0)
             : g(gg), c(cc), main_teb(gg.cur_teb), main_fs(cc.fs_base), main_stack_teb_limit(cc.mem.stack_teb_limit), main_limit(cc.limit), main_in_body(gg.in_thread_body), main_idle_waits(gg.worker_idle_waits),
@@ -1568,6 +1601,7 @@ struct Guest {
               main_stack_reserve_base(cc.mem.stack_reserve_base), main_stack_limit(cc.mem.stack_limit),
               main_stack_guard(cc.mem.stack_guard), main_stack_top(cc.mem.stack_top),
               main_body_depth(gg.worker_body_depth), main_resume_slice(gg.resume_slice_once),
+              main_resume_token(std::exchange(gg.resume_token, std::nullopt)),
               main_seh_frames(std::move(cc.seh_frames)), main_call_entry_esps(std::move(cc.call_entry_esps)) {
             c.seh_frames.clear(); c.call_entry_esps.clear();
             g.worker_body_depth = kNoWorkerBody; g.resume_slice_once.reset();
@@ -1588,7 +1622,7 @@ struct Guest {
             c.mem.stack_guard = main_stack_guard; c.mem.stack_top = main_stack_top;
             if (main_teb && main_stack_limit) c.mem.w32(main_teb + 0x08, main_stack_limit);
             g.in_thread_body = main_in_body; g.worker_idle_waits = main_idle_waits; g.worker_sleep_polls = main_sleep_polls; g.worker_last_sleep_insn = main_last_sleep_insn; g.worker_slept_ms = main_slept_ms; g.current_worker_handle = main_worker_handle; g.apcs = std::move(main_apcs);
-            g.worker_body_depth = main_body_depth; g.resume_slice_once = main_resume_slice;
+            g.worker_body_depth = main_body_depth; g.resume_slice_once = main_resume_slice; g.resume_token = main_resume_token;
             c.seh_frames = std::move(main_seh_frames); c.call_entry_esps = std::move(main_call_entry_esps); }
     };
     // Thread-library notifications exclude the executable, which has no DllMain
@@ -1633,9 +1667,14 @@ struct Guest {
     // A worker body that blocks in an INFINITE WaitForSingleObject(Ex) or WaitForMultipleObjects(Ex) on events,
     // semaphores, mutexes or thread handles is parked with its context kept instead of abandoned: its stack and TEB
     // stay mapped, and the CPU state at the blocking stub (eip at the stub, ESP at its return address) is saved in a
-    // GuestThread. At each yield point of another thread (run_pending_threads: the creator's waits, Sleep, the message
-    // waits) a parked worker whose wait can now complete is resumed by re-executing that stub (Cpu::resume_call): the
-    // stub re-reads its arguments from the worker's stack and either completes, so the body continues, or parks again.
+    // GuestThread. The same holds for SleepConditionVariableSRW/CS, GetQueuedCompletionStatus on an empty port and a
+    // self-SuspendThread, and for a finite wait or Sleep poll loop that reached its idle threshold, which parks with its
+    // absolute deadline (see WaitDescriptor).
+    // At each yield point of another thread (run_pending_threads: the creator's waits, Sleep, the message
+    // waits) a parked worker whose wait can now complete (or whose deadline passed) is resumed by re-executing that stub
+    // (Cpu::resume_call): the stub re-reads its arguments from the worker's stack and either completes, so the body
+    // continues, or parks again. A wait the host completes for it (a condition variable wake, a timeout, ResumeThread)
+    // hands the stub a one-shot ResumeToken instead, so the re-executed stub only reports the outcome.
     // No host coroutine is involved: the resumed body runs nested on the host stack of the thread that yielded.
     // While parked the thread is alive: GetExitCodeThread answers STILL_ACTIVE, its handle is unsignaled, and neither
     // DLL_THREAD_DETACH nor mutex abandonment has happened. A park that is not resumable (see resumable_park_allowed)
@@ -1653,8 +1692,7 @@ struct Guest {
             std::memcpy(c.seg_reg, seg_reg, sizeof seg_reg); c.fpu = fpu; c.xmm = xmm;
         }
     };
-    // The objects one parked wait is blocked on: the re-executed stub reads its own arguments, this only decides when.
-    struct WaitDescriptor { uint32_t worker = 0; std::vector<uint32_t> handles; bool wait_all = false, has_native = false; };
+    // The wait a parked worker is blocked on is a WaitDescriptor (declared with condition_queues).
     struct GuestThread {
         uint32_t handle = 0, tid = 0;
         CpuContext cpu; uint32_t fs_base = 0;  // the state at the blocking stub; fs_base is the thread's own TEB
@@ -1712,35 +1750,68 @@ struct Guest {
     // Whether the running worker's blocking wait can park with its context kept. The body must be blocked directly in
     // the wait stub: no host->guest callback (WndProc, APC, DllMain, an SEH handler) between its call() frame and the
     // stub, whose C++ frames could not be resumed. Re-executing the stub must be safe, so only the plain wait entry
-    // points qualify, and the fixed sentinel the body's bottom frame returns to must exist.
+    // points qualify (each takes the resume token made for it, see ResumeToken), and the fixed sentinel the body's bottom
+    // frame returns to must exist.
     bool resumable_park_allowed(const Cpu& c) const {
         if (!in_thread_body || !current_worker_handle || worker_body_depth == kNoWorkerBody) return false;
         if (c.depth != worker_body_depth + 1 || !c.thunks.capacity || parked_workers.size() >= kMaxParkedThreads) return false;
         for (const auto& f : c.seh_frames) if (f.depth > worker_body_depth) return false;
         const Thunk* t = c.thunks.at(c.eip);
         if (!t) return false;
-        static const char* const allowed[] = {"waitforsingleobject", "waitforsingleobjectex", "waitformultipleobjects", "waitformultipleobjectsex"};
+        static const char* const allowed[] = {"waitforsingleobject", "waitforsingleobjectex", "waitformultipleobjects", "waitformultipleobjectsex",
+                                              "sleep", "sleepex", "sleepconditionvariablesrw", "sleepconditionvariablecs",
+                                              "getqueuedcompletionstatus", "suspendthread"};
         std::string name = t->name;
         for (char& ch : name) ch = char(std::tolower(static_cast<unsigned char>(ch)));
         return std::any_of(std::begin(allowed), std::end(allowed), [&](const char* a) { return name == a; });
+    }
+    // Whether every waited handle is a thread or a live sync object; notes a native-backed event in `has_native`.
+    bool handles_parkable(const std::vector<uint32_t>& handles, bool& has_native) const {
+        has_native = false;
+        for (uint32_t h : handles) {
+            if (is_thread_handle(h)) continue;
+            auto it = sync_handles.find(h);
+            auto o = it == sync_handles.end() ? sync_objects.end() : sync_objects.find(it->second);
+            if (o == sync_objects.end()) return false;
+            if (o->second.kind == SyncKind::Event && o->second.native_event && native_event_backend_active()) has_native = true;
+        }
+        return true;
+    }
+    static constexpr const char* kInfiniteParkNote =
+        "an INFINITE wait cannot be satisfied while its creator waits; the thread keeps its stack and resumes once the wait can complete";
+    // Parks the running worker on `d` with its context kept (the caller checked resumable_park_allowed); the park is
+    // reported once per worker.
+    [[noreturn]] void park_resumable(const char* what, WaitDescriptor d, const char* note) {
+        d.worker = current_worker_handle;
+        pending_park = std::move(d);
+        if (park_reported.insert(current_worker_handle).second)
+            emit(2, std::string("x86: worker thread parked in ") + what + ": " + note + "\n");
+        throw ThreadPark{};
     }
     // An INFINITE wait of a worker body that cannot complete now: parks the body resumably when allowed (see above),
     // otherwise abandons it (park_unsatisfiable_worker). Outside a body this returns and the caller keeps its own wait.
     void park_blocked_worker(const Cpu& c, const char* what, std::vector<uint32_t> handles, bool wait_all) {
         if (!in_thread_body) return;
-        bool objects_ok = !handles.empty(), has_native = false;
-        for (uint32_t h : handles) {
-            if (is_thread_handle(h)) continue;
-            auto it = sync_handles.find(h);
-            auto o = it == sync_handles.end() ? sync_objects.end() : sync_objects.find(it->second);
-            if (o == sync_objects.end()) { objects_ok = false; break; }
-            if (o->second.kind == SyncKind::Event && o->second.native_event && native_event_backend_active()) has_native = true;
-        }
-        if (!objects_ok || !resumable_park_allowed(c)) park_unsatisfiable_worker(what);
-        pending_park = WaitDescriptor{current_worker_handle, std::move(handles), wait_all, has_native};
-        if (park_reported.insert(current_worker_handle).second)
-            emit(2, std::string("x86: worker thread parked in ") + what +
-                    ": an INFINITE wait cannot be satisfied while its creator waits; the thread keeps its stack and resumes once the wait can complete\n");
+        WaitDescriptor d = handle_wait(std::move(handles), wait_all);
+        if (d.handles.empty() || !handles_parkable(d.handles, d.has_native) || !resumable_park_allowed(c)) park_unsatisfiable_worker(what);
+        park_resumable(what, std::move(d), kInfiniteParkNote);
+    }
+    // A worker's finite wait that reached its idle threshold (wait_timed_out, the Sleep poll limit, a condition variable
+    // or completion port wait): parks it resumably on `d` until the wait can complete or `timeout` ms pass. Returns when
+    // that is not allowed; the caller then abandons the body as before.
+    void park_timed_worker(const Cpu& c, const char* what, WaitDescriptor d, uint32_t timeout) {
+        if (!in_thread_body || !resumable_park_allowed(c)) return;
+        if (d.kind == WaitKind::Handles && !handles_parkable(d.handles, d.has_native)) return;
+        if (timeout != 0xffffffffu) d.deadline = Clock::now() + std::chrono::milliseconds(timeout);
+        park_resumable(what, std::move(d),
+                       "repeated timed waits cannot be satisfied while its creator waits; the thread keeps its stack and resumes once the wait can complete or its timeout elapses");
+    }
+    // A worker that suspends itself parks resumably when allowed, until ResumeThread clears its parked_threads marker.
+    void park_suspended_worker(const Cpu& c) {
+        if (!in_thread_body || !current_worker_handle || !resumable_park_allowed(c)) return;
+        emit(2, "x86: worker suspended itself in single-threaded cooperative mode; parked with its stack kept until ResumeThread\n");
+        WaitDescriptor d; d.kind = WaitKind::Suspend; d.worker = current_worker_handle;
+        pending_park = std::move(d);
         throw ThreadPark{};
     }
     enum class WaitReadiness { NotReady, Ready, Probe };
@@ -1768,9 +1839,30 @@ struct Guest {
         auto it = sync_handles.find(h);
         return it == sync_handles.end() || !sync_objects.count(it->second);
     }
-    // Any-mode: ready when one handle is. Wait-all: ready when all are (or one was closed); a probe when every
-    // guest-only object is ready and only native events remain.
-    WaitReadiness parked_readiness(const GuestThread& w) const {
+    // Whether a condition variable waiter could take its SRW lock back now (the CS variant has no lock to take).
+    bool condvar_lock_free(const WaitDescriptor& d) const {
+        if (d.kind != WaitKind::Condvar || !d.lock) return true;
+        auto it = srw_locks.find(d.lock);
+        return it == srw_locks.end() || (!it->second.writer && (d.shared || it->second.readers.empty()));
+    }
+    // Whether the parked wait's object side can complete, ignoring its deadline. Handles, any-mode: ready when one handle
+    // is. Wait-all: ready when all are (or one was closed); a probe when every guest-only object is ready and only native
+    // events remain. A condition variable: a wake is recorded and its lock is free. A completion port: a packet is queued
+    // or the port was closed. A self-suspended worker: ResumeThread cleared its marker. Sleep has only its deadline.
+    WaitReadiness object_readiness(const GuestThread& w) const {
+        switch (w.wait.kind) {
+            case WaitKind::Sleep: return WaitReadiness::NotReady;
+            case WaitKind::Suspend: return parked_threads.count(w.handle) ? WaitReadiness::NotReady : WaitReadiness::Ready;
+            case WaitKind::Iocp: {
+                auto it = iocp_ports.find(w.wait.key);
+                return it == iocp_ports.end() || !it->second.queue.empty() ? WaitReadiness::Ready : WaitReadiness::NotReady;
+            }
+            case WaitKind::Condvar: {
+                return w.wait.woken && condvar_lock_free(w.wait) ? WaitReadiness::Ready : WaitReadiness::NotReady;
+            }
+            case WaitKind::Handles: break;
+        }
+        if (w.wait.handles.empty()) return WaitReadiness::NotReady;
         bool probe = false, all = true;
         for (uint32_t h : w.wait.handles) {
             if (handle_closed(h)) return WaitReadiness::Ready;
@@ -1784,6 +1876,58 @@ struct Guest {
             return probe ? WaitReadiness::Probe : WaitReadiness::Ready;
         }
         return probe ? WaitReadiness::Probe : WaitReadiness::NotReady;
+    }
+    // A finite parked wait whose deadline passed times out; a condition variable waiter still needs its lock back first.
+    bool parked_timed_out(const GuestThread& w, Clock::time_point now) const {
+        return w.wait.deadline && now >= *w.wait.deadline && condvar_lock_free(w.wait);
+    }
+    WaitReadiness parked_readiness(const GuestThread& w) const {
+        const WaitReadiness r = object_readiness(w);
+        return r != WaitReadiness::Ready && parked_timed_out(w, Clock::now()) ? WaitReadiness::Ready : r;
+    }
+    // Some parked finite wait times out by `by`: the main thread's INFINITE wait keeps pumping for it (main_pump_wait).
+    bool timed_waiter_due_by(Clock::time_point by) const {
+        return std::any_of(parked_workers.begin(), parked_workers.end(),
+                           [by](const auto& w) { return w->wait.deadline && *w->wait.deadline <= by; });
+    }
+    // A parked condition variable waiter stays counted in its queue's waiters, so a wake reaches it (queue_wake); it leaves
+    // the queue when it is resumed, abandoned or terminated. An emptied queue is dropped.
+    void acquire_parked_wait(const WaitDescriptor& d) { if (d.kind == WaitKind::Condvar) ++condition_queues[d.key].waiters; }
+    void release_parked_wait(const WaitDescriptor& d) {
+        if (d.kind != WaitKind::Condvar) return;
+        auto q = condition_queues.find(d.key);
+        if (q == condition_queues.end()) return;
+        if (q->second.waiters) --q->second.waiters;
+        q->second.wakes = std::min(q->second.wakes, q->second.waiters - std::min(q->second.waiters, parked_condvar_waiters(d.key)));
+        if (!q->second.waiters && !q->second.wakes) condition_queues.erase(q);
+    }
+    uint32_t parked_condvar_waiters(uint32_t key) const {
+        return uint32_t(std::count_if(parked_workers.begin(), parked_workers.end(),
+                                      [key](const auto& w) { return w->wait.kind == WaitKind::Condvar && w->wait.key == key; }));
+    }
+    // Readies a parked worker for its resume: the resume token its re-executed stub takes, if any. A condition variable
+    // waiter leaves its queue (its wake, if any, was its own `woken`) and gets its SRW lock back, exclusive or shared, as its stub
+    // would have taken it, so the re-executed stub sees the lock held as on entry and returns at once.
+    std::optional<ResumeToken> prepare_resume(GuestThread& w, bool timed_out) {
+        const WaitDescriptor& d = w.wait;
+        ResumeToken t; t.kind = d.kind; t.timed_out = timed_out; t.esp = w.cpu.reg[ESP];
+        switch (d.kind) {
+            case WaitKind::Handles: return timed_out ? std::optional<ResumeToken>(t) : std::nullopt;
+            case WaitKind::Sleep: t.timed_out = true; return t;
+            case WaitKind::Suspend: return t;
+            case WaitKind::Iocp:
+                if (!iocp_ports.count(d.key)) { t.timed_out = false; t.abandoned = true; return t; }
+                return timed_out ? std::optional<ResumeToken>(t) : std::nullopt;
+            case WaitKind::Condvar:
+                release_parked_wait(d);
+                if (d.lock) {
+                    SrwObject& lock = srw_locks[d.lock];
+                    if (d.shared) ++lock.readers[w.tid]; else lock.writer = w.tid;
+                    mem.w32(d.lock, 1);
+                }
+                return t;
+        }
+        return std::nullopt;
     }
     bool native_waiters_parked() const {
         return std::any_of(parked_workers.begin(), parked_workers.end(),
@@ -1803,9 +1947,14 @@ struct Guest {
     // Runs one parked worker from its blocking stub until it parks again, finishes, or is abandoned (a park that is no
     // longer resumable). The resumed body runs nested on this host stack with its own TEB, stack, APC queue and
     // counters; the yielding thread's full CPU state (registers, flags, x87, SSE, MXCSR) comes back afterwards.
-    // Returns true when the worker made progress: it ran past its stub, or ended.
-    bool resume_worker(Cpu& c, std::unique_ptr<GuestThread> owned, std::optional<uint32_t> first_slice) {
+    // Returns true when the worker made progress: it ran past its stub, or ended. `token` (prepare_resume) is how the
+    // re-executed stub completes without waiting again. A resume after a timed-out wait that parks again counts as no
+    // cooperative progress, so a daemon loop of timed waits cannot keep the main thread's capped waits alive forever.
+    bool resume_worker(Cpu& c, std::unique_ptr<GuestThread> owned, std::optional<uint32_t> first_slice,
+                       std::optional<ResumeToken> token = std::nullopt) {
         GuestThread& w = *owned;
+        const bool timed_resume = token && token->timed_out;
+        const std::optional<Clock::time_point> prev_deadline = w.wait.deadline;
         struct Nest { unsigned& d; explicit Nest(unsigned& x) : d(x) { ++d; } ~Nest() { --d; } } nest{scheduler_depth};
         ThreadStackMapping stack_mapping{c.mem, w.stack};
         ThreadTebMapping teb_mapping{c.mem, w.teb};
@@ -1821,7 +1970,7 @@ struct Guest {
             worker_idle_waits = w.worker_idle_waits; worker_sleep_polls = w.worker_sleep_polls;
             worker_last_sleep_insn = w.worker_last_sleep_insn; worker_slept_ms = w.worker_slept_ms;
             w.cpu.load(c); c.fs_base = w.fs_base;
-            pending_park.reset(); resume_slice_once = first_slice;
+            pending_park.reset(); resume_slice_once = first_slice; resume_token = token;
             OwnInsns share(*this, c);
             try {
                 worker_body_depth = c.depth;
@@ -1848,7 +1997,7 @@ struct Guest {
                 }
                 throw;
             }
-            pending_park.reset();
+            pending_park.reset(); resume_token.reset();
             own = share.own();
             worker_body_depth = kNoWorkerBody;
             if (!reparked) {
@@ -1867,10 +2016,14 @@ struct Guest {
         if (reparked) {
             stack_mapping.active = false; teb_mapping.active = false;
             const bool progressed = own > 1;  // more than the re-executed stub itself
-            if (progressed) { w.fruitless_resumes = 0; ++coop_work_serial; }
+            // The same stub parked again (a probe, or a wake another thread took first): its timeout still runs from the
+            // first park, so repeated re-executions cannot postpone it.
+            if (!progressed && prev_deadline && w.wait.deadline) w.wait.deadline = std::min(*prev_deadline, *w.wait.deadline);
+            acquire_parked_wait(w.wait);
+            if (progressed) { w.fruitless_resumes = 0; if (!timed_resume) ++coop_work_serial; }
             else if (++w.fruitless_resumes >= kMaxFruitlessResumes) w.dormant = true;
             parked_workers.push_back(std::move(owned));
-            return progressed;
+            return progressed && !timed_resume;
         }
         worker_ended(w.handle, w.tid);
         return true;
@@ -1889,18 +2042,22 @@ struct Guest {
             auto it = find_parked(h);
             if (it == parked_workers.end() || (*it)->active_on_host_stack) continue;
             GuestThread& w = **it;
-            const WaitReadiness r = parked_readiness(w);
-            if (r == WaitReadiness::NotReady) continue;
             const auto now = Clock::now();
+            WaitReadiness r = object_readiness(w);
+            // A wait that can complete resumes normally; otherwise one whose deadline passed resumes timed out, even dormant.
+            const bool timed_out = r != WaitReadiness::Ready && parked_timed_out(w, now);
+            if (timed_out) r = WaitReadiness::Ready;
+            if (r == WaitReadiness::NotReady) continue;
             if (r == WaitReadiness::Probe) {
                 if (w.dormant && !probe_native) continue;
                 if (now - w.last_probe < std::chrono::milliseconds(kMainWaitSliceMs)) continue;
                 w.last_probe = now;
-            } else if (w.dormant) continue;
+            } else if (w.dormant && !timed_out) continue;
             std::unique_ptr<GuestThread> owned = std::move(*it);
             parked_workers.erase(it);
             const std::optional<uint32_t> slice = r == WaitReadiness::Probe ? std::optional<uint32_t>(0u) : std::nullopt;
-            progressed |= resume_worker(c, std::move(owned), slice);
+            std::optional<ResumeToken> token = prepare_resume(*owned, timed_out);
+            progressed |= resume_worker(c, std::move(owned), slice, token);
         }
         return progressed;
     }
@@ -1912,6 +2069,7 @@ struct Guest {
         if (it == parked_workers.end()) return;
         std::unique_ptr<GuestThread> w = std::move(*it);
         parked_workers.erase(it);
+        release_parked_wait(w->wait);
         {
             ThreadStackMapping stack_mapping{c.mem, w->stack};
             ThreadTebMapping teb_mapping{c.mem, w->teb};
@@ -1935,13 +2093,16 @@ struct Guest {
         if (it == parked_workers.end()) return false;
         std::unique_ptr<GuestThread> w = std::move(*it);
         parked_workers.erase(it);
+        release_parked_wait(w->wait);
+        parked_threads.erase(h);  // a terminated thread is no longer suspended
         { ThreadStackMapping stack_mapping{c.mem, w->stack}; ThreadTebMapping teb_mapping{c.mem, w->teb}; }
         worker_ended(w->handle, w->tid);
         return true;
     }
     // The main thread's INFINITE wait when nothing it waits on is ready: pumps the scheduler while workers make
-    // progress. When none does, parked native-event waiters still get probes (each at most once per kMainWaitSliceMs)
-    // for up to main_infinite_wait_cap_ms. Returns ready(); false means nothing can make it true.
+    // progress. When none does, parked native-event waiters still get probes (each at most once per kMainWaitSliceMs),
+    // and parked finite waits that time out within the cap get resumed, for up to main_infinite_wait_cap_ms. Returns
+    // ready(); false means nothing can make it true.
     bool main_pump_wait(Cpu& c, const std::function<bool()>& ready) {
         auto idle_since = Clock::now();
         for (;;) {
@@ -1952,7 +2113,8 @@ struct Guest {
             if (ready()) return true;
             const auto now = Clock::now();
             if (coop_work_serial != before) { idle_since = now; continue; }
-            if (!native_waiters_parked() || now - idle_since >= std::chrono::milliseconds(main_infinite_wait_cap_ms)) return false;
+            const auto cap_end = idle_since + std::chrono::milliseconds(main_infinite_wait_cap_ms);
+            if (now >= cap_end || (!native_waiters_parked() && !timed_waiter_due_by(cap_end))) return false;
             c.wait_heartbeat(0xffffffffu);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
@@ -1979,7 +2141,7 @@ struct Guest {
         if (in_thread_body) {
             if (!resumable_park_allowed(c)) return 0;
             if (timeout == 0xffffffffu) park_blocked_worker(c, "WaitForSingleObject", {h}, false);
-            return wait_timed_out(timeout, "WaitForSingleObject");
+            return wait_timed_out(timeout, "WaitForSingleObject", &c, handle_wait({h}));
         }
         if (timeout == 0xffffffffu) {
             if (!main_pump_wait(c, [&] { return !thread_alive(h); }))
@@ -2059,6 +2221,7 @@ struct Guest {
                     w.worker_last_sleep_insn = worker_last_sleep_insn; w.worker_slept_ms = worker_slept_ms;
                     w.body_depth = worker_body_depth; w.call_entry_esp = worker_esp;
                     w.wait = std::move(*pending_park);
+                    acquire_parked_wait(w.wait);
                 } else {
                     // Parked: the body's frames are dropped; the creator's registers come back after the detach notifications.
                     c.reg[ESP] = worker_esp;
@@ -2171,27 +2334,58 @@ struct Guest {
     // Blocks the single guest thread on a wait queue. The bodies run first, since
     // they are the only thing that can wake it; `done` (optional) ends the wait
     // without a wake. Returns false on timeout, and throws for an infinite wait
-    // that nothing can end.
-    bool queue_wait(Cpu& c, std::map<uint32_t, WakeQueue>& queues, uint32_t key, uint32_t timeout, const char* what, const std::function<bool()>& done) {
+    // that nothing can end. The main thread's infinite wait first pumps the parked workers, which may wake it. With
+    // `park` (a condition variable wait), a worker's wait that would otherwise abandon its body (an infinite one, or a
+    // finite one at the idle threshold) parks it resumably when allowed, still counted as a waiter (see
+    // acquire_parked_wait).
+    bool queue_wait(Cpu& c, std::map<uint32_t, WakeQueue>& queues, uint32_t key, uint32_t timeout, const char* what, const std::function<bool()>& done,
+                    const WaitDescriptor* park = nullptr) {
         Clock::time_point deadline{};
         if (timeout != 0xffffffffu) deadline = Clock::now() + std::chrono::milliseconds(timeout);
-        WakeQueue& q = queues[key];
+        WakeQueue& q = queues[key];  // never dropped while this waiter counts in it
         ++q.waiters;
         run_pending_threads(c);
         bool woken = done && done();
         if (!woken && q.wakes > 0) { --q.wakes; woken = true; }
-        if (!woken && timeout == 0xffffffffu) { --q.waiters; park_unsatisfiable_worker(what); throw Fault(FaultKind::Unsupported, c.eip, key, std::string(what) + ": unsignaled infinite wait"); }
+        if (!woken && timeout == 0xffffffffu) {
+            if (!in_thread_body && main_pump_wait(c, [&] { return (done && done()) || q.wakes > 0; })) {
+                if (!(done && done())) --q.wakes;
+                woken = true;
+            } else {
+                --q.waiters;
+                if (park && in_thread_body && resumable_park_allowed(c)) park_resumable(what, *park, kInfiniteParkNote);
+                park_unsatisfiable_worker(what);
+                throw Fault(FaultKind::Unsupported, c.eip, key, std::string(what) + ": unsignaled infinite wait");
+            }
+        }
         if (!woken && !in_thread_body) sleep_until(deadline);  // a worker body never sleeps on a guest-only wait
         --q.waiters;
         if (woken) { if (in_thread_body) worker_idle_waits = 0; return true; }
-        if (in_thread_body && timeout != 0u && timeout != 0xffffffffu && ++worker_idle_waits >= kMaxWorkerIdleWaits) park_unsatisfiable_worker(what, true);
+        if (in_thread_body && timeout != 0u && timeout != 0xffffffffu && ++worker_idle_waits >= kMaxWorkerIdleWaits) {
+            if (park) park_timed_worker(c, what, *park, timeout);
+            park_unsatisfiable_worker(what, true);
+        }
         return false;
     }
-    // A wake reaches only the waiters present now: with none, it is lost.
+    // A wake reaches only the waiters present now: with none, it is lost. A condition variable wake goes to the parked
+    // waiters first, oldest first, each marked `woken` (resume_parked runs it once its lock is free); the rest are
+    // counted in `wakes` for the waiters still on a host stack.
     void queue_wake(std::map<uint32_t, WakeQueue>& queues, uint32_t key, bool all) {
         auto it = queues.find(key);
-        if (it == queues.end() || it->second.waiters <= it->second.wakes) return;
-        it->second.wakes = all ? it->second.waiters : it->second.wakes + 1;
+        if (it == queues.end()) return;
+        uint32_t parked = 0;
+        if (&queues == &condition_queues) {
+            for (auto& w : parked_workers) {
+                if (w->wait.kind != WaitKind::Condvar || w->wait.key != key) continue;
+                ++parked;
+                if (w->wait.woken) continue;
+                w->wait.woken = true;
+                if (!all) return;
+            }
+        }
+        const uint32_t active = it->second.waiters - std::min(it->second.waiters, parked);
+        if (active <= it->second.wakes) return;
+        it->second.wakes = all ? active : it->second.wakes + 1;
     }
     // Guest DLL loading (stage 3). `run_dll_mains` runs each loaded DLL's
     // TLS callbacks and DllMain(DLL_PROCESS_ATTACH) in load order, like the
@@ -4069,7 +4263,9 @@ inline void Guest::register_all() {
     // Yield points of the cooperative scheduler: run pending bodies, then wait
     // for the remainder of the requested real-time interval. A worker can consume
     // part of the caller's interval while it runs (Bugbot 4561794148).
+    // A worker that keeps polling parks resumably when allowed, until its sleep's timeout passes (its Sleep then returns).
     auto guest_sleep = [this](Cpu& c) -> uint32_t {
+        if(take_resume_token(c,WaitKind::Sleep))return 0;
         uint32_t timeout=c.arg(0); auto deadline=Clock::now()+std::chrono::milliseconds(timeout);
         const bool probe_native=!in_thread_body&&timeout!=0;  // a main-thread sleep also probes parked native-event waiters
         run_pending_threads(c,probe_native); c.wait_heartbeat(timeout);
@@ -4088,7 +4284,11 @@ inline void Guest::register_all() {
         if(in_thread_body&&timeout){
             if(worker_sleep_polls>0&&c.executed-worker_last_sleep_insn>=kSleepProgressInsns) worker_sleep_polls=0;
             worker_last_sleep_insn=c.executed;
-            if(++worker_sleep_polls>=kMaxWorkerSleepPolls) park_unsatisfiable_worker("Sleep",true);
+            if(++worker_sleep_polls>=kMaxWorkerSleepPolls){
+                WaitDescriptor d; d.kind=WaitKind::Sleep;
+                park_timed_worker(c,"Sleep",std::move(d),timeout);
+                park_unsatisfiable_worker("Sleep",true);
+            }
         }
         return 0;
     };
@@ -4096,6 +4296,7 @@ inline void Guest::register_all() {
     // An alertable wait runs the queued APCs and ends with WAIT_IO_COMPLETION (0xC0); 0 is a plain wakeup.
     reg.add("kernel32.dll", "SleepEx", Conv::Stdcall, 2, [this,guest_sleep](Cpu& c) -> uint32_t {
         const bool alertable = c.arg(1) != 0;
+        if (take_resume_token(c, WaitKind::Sleep)) return alertable && drain_apcs(c) ? 0xC0u : 0u;
         if (alertable && drain_apcs(c)) return 0xC0u;
         guest_sleep(c);
         return alertable && drain_apcs(c) ? 0xC0u : 0u; });
@@ -4145,7 +4346,9 @@ inline void Guest::register_all() {
         c.wait_heartbeat(timeout);
         if(timeout)sleep_until(deadline);
         return 258u; };
+    // A resumed worker whose finite wait timed out while parked (a Handles resume token) gets WAIT_TIMEOUT at once.
     reg.add("kernel32.dll", "WaitForSingleObject", Conv::Stdcall, 2, [this,wait_self](Cpu& c) -> uint32_t {
+        if(take_resume_token(c,WaitKind::Handles))return 258u;
         uint32_t h=c.arg(0), timeout=c.arg(1); auto deadline=timeout==0xffffffffu?Clock::time_point{}:Clock::now()+std::chrono::milliseconds(timeout);
         run_pending_threads(c);
         if(is_thread_handle(h))return wait_thread_handle(c,h,timeout,deadline);
@@ -4155,6 +4358,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "WaitForSingleObjectEx", Conv::Stdcall, 3, [this,wait_self](Cpu& c) -> uint32_t {
         uint32_t h=c.arg(0), timeout=c.arg(1); auto deadline=timeout==0xffffffffu?Clock::time_point{}:Clock::now()+std::chrono::milliseconds(timeout);
         const bool alertable=c.arg(2)!=0;
+        if(take_resume_token(c,WaitKind::Handles))return alertable&&drain_apcs(c)?0xC0u:258u;
         if(alertable&&drain_apcs(c))return 0xC0u;
         run_pending_threads(c);
         if(alertable&&drain_apcs(c))return 0xC0u;
@@ -4165,9 +4369,11 @@ inline void Guest::register_all() {
     auto wait_multiple = [this](Cpu& c, uint32_t timeout, bool wait_all, bool allow_empty=false) -> uint32_t {
         return sync_wait_multiple(c,c.arg(0),c.arg(1),wait_all,timeout,allow_empty);
     };
-    reg.add("kernel32.dll", "WaitForMultipleObjects", Conv::Stdcall, 4, [wait_multiple](Cpu& c) -> uint32_t {
+    reg.add("kernel32.dll", "WaitForMultipleObjects", Conv::Stdcall, 4, [this,wait_multiple](Cpu& c) -> uint32_t {
+        if(take_resume_token(c,WaitKind::Handles))return 258u;
         return wait_multiple(c,c.arg(3),c.arg(2)!=0); });
     reg.add("kernel32.dll", "WaitForMultipleObjectsEx", Conv::Stdcall, 5, [this,wait_multiple](Cpu& c) -> uint32_t {
+        if(take_resume_token(c,WaitKind::Handles))return c.arg(4)!=0&&drain_apcs(c)?0xC0u:258u;
         if(c.arg(4)!=0){ if(drain_apcs(c))return 0xC0u; run_pending_threads(c); if(drain_apcs(c))return 0xC0u; }
         return wait_multiple(c,c.arg(3),c.arg(2)!=0); });
     reg.add("kernel32.dll", "GetExitCodeThread", Conv::Stdcall, 2, [this](Cpu& c) -> uint32_t {
@@ -4178,9 +4384,13 @@ inline void Guest::register_all() {
         // a thread still pending, parked (resumable) or abandoned answers.
         if (c.arg(1)) mem.w32(c.arg(1), thread_exit_codes.count(c.arg(0)) ? thread_exit_codes[c.arg(0)] : 259u);
         return 1; });
-    // A worker that suspended itself was unwound and parked (see ThreadPark); ResumeThread clears that marker and reports the
-    // prior suspend count, 1, once. The body is not re-entered. Any other thread was not suspended.
-    reg.add("kernel32.dll", "ResumeThread", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { return parked_threads.erase(c.arg(0)) ? 1u : 0u; });
+    // A worker that suspended itself was parked (see ThreadPark); ResumeThread clears that marker and reports the prior
+    // suspend count, 1, once. A resumably parked body becomes runnable and continues at the next yield point, its
+    // SuspendThread returning 0; one that was unwound for good is not re-entered. Any other thread was not suspended.
+    reg.add("kernel32.dll", "ResumeThread", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
+        if (!parked_threads.erase(c.arg(0))) return 0u;
+        wake_parked_waiters();
+        return 1u; });
     // The identifier of a thread this surface created. Any other handle (the
     // GetCurrentThread pseudo handle) answers the running thread's own id.
     reg.add("kernel32.dll", "GetThreadId", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
@@ -4199,16 +4409,29 @@ inline void Guest::register_all() {
             mem.w32(c.arg(3), h);
         }
         return 1; });
-    // Condition variables: single-threaded surface — init zero-fills, wakes are
-    // no-ops, and a sleep runs pending thread bodies then succeeds.
+    // Condition variables: init zero-fills; a wake reaches the waiters present now (queue_wake), including parked
+    // workers, which become runnable.
     reg.add("kernel32.dll", "InitializeConditionVariable", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         if (c.arg(0)) mem.w32(c.arg(0), 0);
         return 1; });
-    // A wake reaches only SleepConditionVariableSRW waiters (queue_wake); the CS sleep above has none to wake.
-    reg.add("kernel32.dll", "WakeConditionVariable", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { queue_wake(condition_queues, c.arg(0), false); return 0; });
-    reg.add("kernel32.dll", "WakeAllConditionVariable", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t { queue_wake(condition_queues, c.arg(0), true); return 0; });
+    reg.add("kernel32.dll", "WakeConditionVariable", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
+        queue_wake(condition_queues, c.arg(0), false); wake_parked_waiters(); return 0; });
+    reg.add("kernel32.dll", "WakeAllConditionVariable", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
+        queue_wake(condition_queues, c.arg(0), true); wake_parked_waiters(); return 0; });
+    // SleepConditionVariableCS(cv, cs, timeout). Critical sections are no-ops here, so the main thread (and a worker that
+    // cannot park resumably) only runs the pending bodies and reports a wake. A worker that can park waits on the variable
+    // like SleepConditionVariableSRW: a recorded wake ends it, an INFINITE wait (or repeated timed waits) parks it until a
+    // wake or its timeout, and a timeout returns 0 with ERROR_TIMEOUT.
     reg.add("kernel32.dll", "SleepConditionVariableCS", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t {
-        run_pending_threads(c); return 1; });  // nonzero: woken, not timed out
+        if (auto t = take_resume_token(c, WaitKind::Condvar)) {
+            if (t->timed_out) { set_last_error(1460); return 0; }
+            return 1;
+        }
+        if (!in_thread_body || !resumable_park_allowed(c)) { run_pending_threads(c); return 1; }  // nonzero: woken, not timed out
+        WaitDescriptor park; park.kind = WaitKind::Condvar; park.key = c.arg(0);
+        if (queue_wait(c, condition_queues, c.arg(0), c.arg(2), "SleepConditionVariableCS", nullptr, &park)) return 1;
+        set_last_error(1460);  // ERROR_TIMEOUT
+        return 0; });
     // Thread pool (threadpoolapiset.h): the objects are created here, their runs are
     // queued by Submit and by the timer and wait firing in fire_due_pool.
     reg.add("kernel32.dll", "CreateThreadpoolWork", Conv::Stdcall, 3, [this](Cpu& c) -> uint32_t { return create_pool(PoolKind::Work, c.arg(0), c.arg(1)); });
@@ -5195,9 +5418,16 @@ inline void Guest::register_all() {
     // SleepConditionVariableSRW(cv, lock, timeout, flags): the lock is released for the wait and taken
     // again after it, shared when CONDITION_VARIABLE_LOCKMODE_SHARED (1) is set. The bodies run while it
     // is released, so one can take the lock or wake the variable. Timeout returns 0 with ERROR_TIMEOUT.
+    // A worker parked here (queue_wait) stays a waiter with the lock released, as on Windows; it is resumed once a wake
+    // is recorded (or its timeout passed) and the lock is free, with the lock already taken back for it (prepare_resume),
+    // so the re-executed stub finds the lock held as on entry and only reports the outcome.
     reg.add("kernel32.dll", "SleepConditionVariableSRW", Conv::Stdcall, 4, [this](Cpu& c) -> uint32_t {
         const uint32_t cv = c.arg(0), lock = c.arg(1), timeout = c.arg(2), tid = mem.r32(c.fs_base + 0x24);
         const bool shared = (c.arg(3) & 1u) != 0;
+        if (auto t = take_resume_token(c, WaitKind::Condvar)) {
+            if (t->timed_out) { set_last_error(1460); return 0; }
+            return 1;
+        }
         auto held = srw_locks.find(lock);
         if (held == srw_locks.end()) throw Fault(FaultKind::Unsupported, c.eip, lock, "SleepConditionVariableSRW: the SRW lock is not held");
         if (shared) {
@@ -5209,7 +5439,8 @@ inline void Guest::register_all() {
             held->second.writer = 0;
         }
         if (!held->second.writer && held->second.readers.empty()) { mem.w32(lock, 0); srw_locks.erase(held); }
-        bool woken = queue_wait(c, condition_queues, cv, timeout, "SleepConditionVariableSRW", nullptr);
+        WaitDescriptor park; park.kind = WaitKind::Condvar; park.key = cv; park.lock = lock; park.shared = shared;
+        bool woken = queue_wait(c, condition_queues, cv, timeout, "SleepConditionVariableSRW", nullptr, &park);
         SrwObject& again = srw_locks[lock];
         if (again.writer || (!shared && !again.readers.empty())) throw Fault(FaultKind::Unsupported, c.eip, lock, "SleepConditionVariableSRW: SRW lock contention would block in the single-thread interpreter");
         if (shared) ++again.readers[tid]; else again.writer = tid;
@@ -6430,7 +6661,7 @@ inline void Guest::register_all() {
     reg.add("kernel32.dll", "FlushFileBuffers", Conv::Stdcall, 1, [](Cpu&) -> uint32_t { return 1; });
     reg.add("kernel32.dll", "CloseHandle", Conv::Stdcall, 1, [this](Cpu& c) -> uint32_t {
         auto it=file_handles.find(c.arg(0));if(it!=file_handles.end()){Host::FileCall q{Host::FileCall::Kind::Close};q.handle=it->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}file_handles.erase(it);writable_file_handles.erase(c.arg(0));return 1;}
-        if(iocp_ports.erase(c.arg(0))){set_last_error(0);return 1;}
+        if(iocp_ports.erase(c.arg(0))){wake_parked_waiters();set_last_error(0);return 1;}
         if(process_snapshots.erase(c.arg(0)))return 1;
         auto find=find_handles.find(c.arg(0));if(find!=find_handles.end()){Host::FileCall q{Host::FileCall::Kind::FindClose};q.handle=find->second;if(!call_file(q)){set_last_error(q.error?q.error:120);return 0;}find_handles.erase(find);return 1;}
         if(process_handles.erase(c.arg(0)))return 1;

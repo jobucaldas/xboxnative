@@ -196,6 +196,14 @@ inline bool d3d11_cpu_readable(ID3D11Resource* r) {
     else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) { D3D11_TEXTURE2D_DESC d{}; static_cast<ID3D11Texture2D*>(r)->GetDesc(&d); usage = d.Usage; access = d.CPUAccessFlags; }
     return usage == D3D11_USAGE_STAGING && (access & D3D11_CPU_ACCESS_READ);
 }
+// True for a staging resource the CPU may write but not read back. Only the dimensions Map can size are covered.
+inline bool d3d11_staging_write_only(ID3D11Resource* r) {
+    D3D11_RESOURCE_DIMENSION dim = D3D11_RESOURCE_DIMENSION_UNKNOWN; r->GetType(&dim);
+    D3D11_USAGE usage = D3D11_USAGE_DEFAULT; UINT access = 0;
+    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) { D3D11_BUFFER_DESC d{}; static_cast<ID3D11Buffer*>(r)->GetDesc(&d); usage = d.Usage; access = d.CPUAccessFlags; }
+    else if (dim == D3D11_RESOURCE_DIMENSION_TEXTURE2D) { D3D11_TEXTURE2D_DESC d{}; static_cast<ID3D11Texture2D*>(r)->GetDesc(&d); usage = d.Usage; access = d.CPUAccessFlags; }
+    return usage == D3D11_USAGE_STAGING && (access & D3D11_CPU_ACCESS_WRITE) && !(access & D3D11_CPU_ACCESS_READ);
+}
 // Guest bytes an UpdateSubresource reads: the whole subresource, or the box of it.
 // -1 is an invalid box, pitch or subresource; -2 an unsupported format; 0 is an empty box (a no-op in D3D11).
 inline int64_t d3d11_update_bytes(ID3D11Resource* r, uint32_t sub, const D3D11_BOX* box, uint32_t row_pitch) {
@@ -327,16 +335,23 @@ inline void d3d11_write_swapchain_desc(Cpu& c, uint32_t guest, const DXGI_SWAP_C
 // to map the same dynamic resource independently without colliding or cross-contaminating NO_OVERWRITE shadows.
 // The shadow is host RAM: what that context last wrote, so a WRITE or NO_OVERWRITE map seeds its scratch from it
 // (never reading the host's possibly write-combined memory) and Unmap copies back only the bytes that differ from it,
-// leaving earlier data and GPU-owned bytes alone.
+// leaving earlier data and GPU-owned bytes alone. The exception is the first WRITE map of a write-only staging
+// subresource nothing has written: its contents are undefined, so the whole zeroed scratch is copied back.
 struct D3d11MapState {
     struct Entry {
         uint32_t scratch = 0, capacity = 0, size = 0, mode = 0; void* host = nullptr; bool active = false;
         std::vector<uint8_t> shadow; bool shadow_valid = false;
+        bool full_writeback = false;                           // the active map has no shadow to diff against
     };
     using Key = std::tuple<void*, uint32_t, void*>;
     std::map<Key, Entry> entries;
     std::set<void*> hooked;                                    // resources whose proxy release drops their entries
     std::set<void*> hooked_contexts;                           // deferred contexts whose proxy release drops their entries
+    // {resource, subresource} pairs that hold contents: initial data, an update, a copy or an earlier write map.
+    static constexpr uint32_t kAllSubresources = ~0u;
+    std::set<std::pair<void*, uint32_t>> written;
+    void mark_written(void* resource, uint32_t sub = kAllSubresources) { written.insert({resource, sub}); }
+    bool is_written(void* resource, uint32_t sub) const { return written.count({resource, sub}) || written.count({resource, kAllSubresources}); }
     // {guest address, capacity} ranges no resource owns: sorted by address and never adjacent, because
     // give_back merges neighbours. Ranges are multiples of 16 bytes, like the bump window's alignment.
     std::vector<std::pair<uint32_t, uint32_t>> free_scratch;
@@ -373,6 +388,7 @@ struct D3d11MapState {
     // The guest no longer holds the resource: its scratch ranges go back to the free list.
     void drop(void* resource) {
         hooked.erase(resource);
+        for (auto it = written.lower_bound({resource, 0u}); it != written.end() && it->first == resource;) it = written.erase(it);
         for (auto it = entries.lower_bound({resource, 0u, nullptr}); it != entries.end() && std::get<0>(it->first) == resource; it = entries.erase(it))
             if (it->second.scratch) give_back(it->second.scratch, it->second.capacity);
     }
@@ -387,7 +403,8 @@ struct D3d11MapState {
         }
     }
     // The host copy changed behind the shadow (an update or a copy), so the shadow no longer says what is there.
-    void invalidate(void* resource) {
+    void invalidate(void* resource, uint32_t sub = kAllSubresources) {
+        mark_written(resource, sub);
         for (auto it = entries.lower_bound({resource, 0u, nullptr}); it != entries.end() && std::get<0>(it->first) == resource; ++it) it->second.shadow_valid = false;
     }
     // A deferred context finished recording its command list: subsequent maps start a new recording.
@@ -790,7 +807,9 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         if (c.arg(2)) { init = c.mem.read_bytes(c.mem.r32(c.arg(2)), desc.ByteWidth); sub.pSysMem = init.data(); }
         ID3D11Buffer* x = nullptr;
         HRESULT hr = d3d11_device(p)->CreateBuffer(&desc, c.arg(2) ? &sub : nullptr, c.arg(3) ? &x : nullptr);
-        return d3d11_out_resource(maps, s, c, c.arg(3), "ID3D11Buffer", hr, x);
+        const uint32_t result = d3d11_out_resource(maps, s, c, c.arg(3), "ID3D11Buffer", hr, x);
+        if (c.arg(2) && SUCCEEDED(hr) && x) maps->mark_written(x);
+        return result;
     });
     s.method("ID3D11Device", 4, 4, [&s, &h, maps](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1)) return uint32_t(E_POINTER);
@@ -829,7 +848,9 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         }
         ID3D11Texture2D* x = nullptr;
         HRESULT hr = d3d11_device(p)->CreateTexture2D(&desc, c.arg(2) ? subs.data() : nullptr, c.arg(3) ? &x : nullptr);
-        return d3d11_out_resource(maps, s, c, c.arg(3), "ID3D11Texture2D", hr, x);
+        const uint32_t result = d3d11_out_resource(maps, s, c, c.arg(3), "ID3D11Texture2D", hr, x);
+        if (c.arg(2) && SUCCEEDED(hr) && x) maps->mark_written(x);
+        return result;
     });
     s.method("ID3D11Device", 7, 4, [&s](Proxy& p, Cpu& c) -> uint32_t {
         D3D11_SHADER_RESOURCE_VIEW_DESC desc{}; D3D11_SHADER_RESOURCE_VIEW_DESC* dp = nullptr;
@@ -1130,6 +1151,8 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
     //                      copies back only the bytes the guest changed, so earlier data and bytes the GPU
     //                      may still read are untouched. With no shadow to seed from it is a named gap.
     //   WRITE              the same, and a staging resource the CPU can read is seeded from the host instead.
+    //                      A write-only staging subresource nothing has written yet is zeroed, and the whole
+    //                      scratch is copied back.
     // The scratch is one guest range per subresource, reused by every map. The guest's output struct is
     // probed before the host Map, and a failure after it unmaps again, so the host is never left mapped.
     s.method("ID3D11DeviceContext", 14, 6, [&s, &h, maps](Proxy& p, Cpu& c) -> uint32_t {
@@ -1142,11 +1165,12 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         D3d11MapState::Entry& e = maps->entries[{rp.host, sub, p.host}];
         if (e.active) return 0x887A0001u;   // DXGI_ERROR_INVALID_CALL: already mapped
         const bool diff = mode == D3D11_MAP_WRITE || mode == D3D11_MAP_WRITE_NO_OVERWRITE;
-        bool seed_from_host = false;
+        bool seed_from_host = false, full_writeback = false;
         if (mode == D3D11_MAP_WRITE_NO_OVERWRITE && !e.shadow_valid) return d3d11_unbridged(h, p, "Map WRITE_NO_OVERWRITE without a prior write to seed from");
         if (mode == D3D11_MAP_WRITE && !e.shadow_valid) {
-            if (!d3d11_cpu_readable(resource)) return d3d11_unbridged(h, p, "Map WRITE without a prior write to seed from");
-            seed_from_host = true;
+            if (d3d11_cpu_readable(resource)) seed_from_host = true;
+            else if (d3d11_staging_write_only(resource) && !maps->is_written(rp.host, sub)) full_writeback = true;
+            else return d3d11_unbridged(h, p, "Map WRITE without a prior write to seed from");
         }
         D3D11_MAPPED_SUBRESOURCE m{};
         HRESULT hr = d3d11_context(p)->Map(resource, sub, D3D11_MAP(mode), c.arg(4), &m);
@@ -1157,17 +1181,18 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
             if (diff && e.shadow_valid && e.shadow.size() != size) { d3d11_context(p)->Unmap(resource, sub); return d3d11_unbridged(h, p, "Map size changed since the last write"); }
             uint32_t at = maps->acquire(h, c, e, size);
             if (mode == D3D11_MAP_READ || mode == D3D11_MAP_READ_WRITE) c.mem.write_bytes(at, m.pData, size);
-            else if (mode == D3D11_MAP_WRITE_DISCARD) { std::vector<uint8_t> zeros(size); c.mem.write_bytes(at, zeros.data(), size); }
+            else if (mode == D3D11_MAP_WRITE_DISCARD || full_writeback) { std::vector<uint8_t> zeros(size); c.mem.write_bytes(at, zeros.data(), size); }
             else {
                 if (seed_from_host) { e.shadow.assign(static_cast<uint8_t*>(m.pData), static_cast<uint8_t*>(m.pData) + size); e.shadow_valid = true; }
                 c.mem.write_bytes(at, e.shadow.data(), size);
             }
             c.mem.w32(c.arg(5), at); c.mem.w32(c.arg(5) + 4, m.RowPitch); c.mem.w32(c.arg(5) + 8, m.DepthPitch);
-            e.active = true; e.host = m.pData; e.size = size; e.mode = mode;
-        } catch (...) { e.active = false; d3d11_context(p)->Unmap(resource, sub); throw; }
+            e.active = true; e.host = m.pData; e.size = size; e.mode = mode; e.full_writeback = full_writeback;
+        } catch (...) { e.active = false; e.full_writeback = false; d3d11_context(p)->Unmap(resource, sub); throw; }
         return uint32_t(hr);
     });
     // Unmap writes back through the mode's rule before the host Unmap; one with no active map is a no-op.
+    // A full_writeback map has no shadow, so all of its scratch goes back.
     s.method("ID3D11DeviceContext", 15, 3, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(1)) return 0;
         Proxy& rp = s.by_guest(c.arg(1));
@@ -1177,14 +1202,15 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         if (e.mode != D3D11_MAP_READ) {
             std::vector<uint8_t> bytes = c.mem.read_bytes(e.scratch, e.size);
             uint8_t* host = static_cast<uint8_t*>(e.host);
-            if (e.mode == D3D11_MAP_WRITE || e.mode == D3D11_MAP_WRITE_NO_OVERWRITE) {
+            if (!e.full_writeback && (e.mode == D3D11_MAP_WRITE || e.mode == D3D11_MAP_WRITE_NO_OVERWRITE)) {
                 for (size_t i = 0; i < bytes.size();) {
                     if (bytes[i] == e.shadow[i]) { ++i; continue; }
                     size_t j = i; while (j < bytes.size() && bytes[j] != e.shadow[j]) ++j;
                     memcpy(host + i, bytes.data() + i, j - i); i = j;
                 }
             } else memcpy(host, bytes.data(), bytes.size());
-            e.shadow = std::move(bytes); e.shadow_valid = true;
+            e.shadow = std::move(bytes); e.shadow_valid = true; e.full_writeback = false;
+            maps->mark_written(rp.host, c.arg(2));
         }
         e.active = false;
         d3d11_as<ID3D11DeviceContext>(p.host)->Unmap(d3d11_as<ID3D11Resource>(rp.host), c.arg(2));
@@ -1239,7 +1265,7 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         if (size == 0) return 0;
         std::vector<uint8_t> data = c.mem.read_bytes(c.arg(4), uint32_t(size));
         d3d11_context(p)->UpdateSubresource(dst, c.arg(2), region, data.data(), c.arg(5), c.arg(6));
-        maps->invalidate(s.by_guest(c.arg(1)).host); return 0;
+        maps->invalidate(s.by_guest(c.arg(1)).host, c.arg(2)); return 0;
     });
     s.method("ID3D11DeviceContext", 50, 3, [&s](Proxy& p, Cpu& c) -> uint32_t {
         if (!c.arg(2)) return uint32_t(E_POINTER);
@@ -1303,7 +1329,7 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         D3D11_BOX box{}; const D3D11_BOX* region = nullptr;
         if (c.arg(8)) { box = d3d9_read_struct<D3D11_BOX>(c, c.arg(8)); region = &box; }
         d3d11_context(p)->CopySubresourceRegion(dst, c.arg(2), c.arg(3), c.arg(4), c.arg(5), src, c.arg(7), region);
-        maps->invalidate(s.by_guest(c.arg(1)).host); return 0;
+        maps->invalidate(s.by_guest(c.arg(1)).host, c.arg(2)); return 0;
     });
     s.method("ID3D11DeviceContext", 47, 3, [&s, maps](Proxy& p, Cpu& c) -> uint32_t {
         ID3D11Resource* dst = d3d11_obj<ID3D11Resource>(s, c.arg(1));
@@ -1322,7 +1348,7 @@ inline void register_d3d11_com(ComSpace& s, Host& h) {
         ID3D11Resource* src = d3d11_obj<ID3D11Resource>(s, c.arg(3));
         if (!dst || !src) return uint32_t(E_POINTER);
         d3d11_context(p)->ResolveSubresource(dst, c.arg(2), src, c.arg(4), DXGI_FORMAT(c.arg(5)));
-        maps->invalidate(s.by_guest(c.arg(1)).host); return 0;
+        maps->invalidate(s.by_guest(c.arg(1)).host, c.arg(2)); return 0;
     });
     s.method("ID3D11DeviceContext", 110, 1, [](Proxy& p, Cpu&) -> uint32_t { d3d11_context(p)->ClearState(); return 0; });
     s.method("ID3D11DeviceContext", 111, 1, [](Proxy& p, Cpu&) -> uint32_t { d3d11_context(p)->Flush(); return 0; });

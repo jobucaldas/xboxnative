@@ -122,11 +122,17 @@ inline HRESULT dsound_qi(Proxy& proxy,Cpu& cpu) {
     if(!iface){static_cast<IUnknown*>(result)->Release();return E_NOINTERFACE;}
     cpu.mem.w32(out,dsound_wrap(*proxy.space,cpu,iface,static_cast<IUnknown*>(result)));return hr;
 }
-struct DSoundLock {void* first=nullptr;void* second=nullptr;DWORD first_bytes=0,second_bytes=0;uint32_t guest=0;};
-inline std::map<uint32_t,DSoundLock>& dsound_locks(){static std::map<uint32_t,DSoundLock> locks;return locks;}
+// An open buffer Lock: the host regions Unlock writes back to, and the one guest range that holds both copies.
+struct DSoundLock {void* first=nullptr;void* second=nullptr;DWORD first_bytes=0,second_bytes=0;uint32_t guest=0,alloc_size=0;};
 inline void register_dsound_com(ComSpace& s,Host& h) {
     s.interface_("IDirectSound8",12);s.interface_("IDirectSoundBuffer8",24);s.interface_("IDirectSoundNotify",4);s.interface_("IDirectSound3DListener",18);
     static_assert(sizeof(DS3DLISTENER)==64&&sizeof(D3DVECTOR)==12);
+    // Open locks by buffer proxy. They name ranges in this host's guest window, so they live with these marshallers.
+    auto locks=std::make_shared<std::map<uint32_t,DSoundLock>>();
+    auto drop_lock=[&h,locks](uint32_t guest){
+        auto it=locks->find(guest);if(it==locks->end())return;
+        d3d9_guest_free(h,it->second.guest,it->second.alloc_size);locks->erase(it);
+    };
     auto method=[&](const char* iface,unsigned slot,unsigned argc,Marshaller fn){s.method(iface,slot,argc,std::move(fn));};
     for(const char* iface:{"IDirectSound8","IDirectSoundBuffer8","IDirectSoundNotify","IDirectSound3DListener"})method(iface,0,3,[](Proxy& p,Cpu& c){return uint32_t(dsound_qi(p,c));});
     auto device_state=[](Proxy& p){return static_cast<DSoundDevice*>(p.host);};
@@ -164,11 +170,12 @@ inline void register_dsound_com(ComSpace& s,Host& h) {
     method("IDirectSoundBuffer8",5,4,[buffer](Proxy& p,Cpu& c)->uint32_t {DWORD written=0;DWORD cap=c.arg(2);if(cap&&!c.arg(1))return E_POINTER;WAVEFORMATEX fmt{};HRESULT hr=buffer(p)->GetFormat(cap?&fmt:nullptr,sizeof(fmt),c.arg(3)?&written:nullptr);if(SUCCEEDED(hr)){if(cap)c.mem.write_bytes(c.arg(1),&fmt,std::min<DWORD>(cap,sizeof(fmt)));if(c.arg(3))c.mem.w32(c.arg(3),written);}return uint32_t(hr);});
     for(unsigned slot=6;slot<=9;++slot)method("IDirectSoundBuffer8",slot,2,[buffer,slot](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;DWORD value=0;LONG long_value=0;HRESULT hr=E_NOTIMPL;if(slot==6){hr=buffer(p)->GetVolume(&long_value);value=DWORD(long_value);}else if(slot==7){hr=buffer(p)->GetPan(&long_value);value=DWORD(long_value);}else if(slot==8)hr=buffer(p)->GetFrequency(&value);else hr=buffer(p)->GetStatus(&value);if(SUCCEEDED(hr))c.mem.w32(c.arg(1),value);return uint32_t(hr);});
     method("IDirectSoundBuffer8",10,3,[buffer](Proxy& p,Cpu&)->uint32_t {return uint32_t(buffer(p)->Initialize(nullptr,nullptr));});
-    method("IDirectSoundBuffer8",11,8,[&h,buffer](Proxy& p,Cpu& c)->uint32_t {
+    method("IDirectSoundBuffer8",11,8,[&h,buffer,locks,drop_lock](Proxy& p,Cpu& c)->uint32_t {
         uint32_t out1=c.arg(3),outn1=c.arg(4),out2=c.arg(5),outn2=c.arg(6);if(!out1||!outn1||!out2||!outn2)return E_POINTER;
         void *first=nullptr,*second=nullptr;DWORD n1=0,n2=0;HRESULT hr=buffer(p)->Lock(c.arg(1),c.arg(2),&first,&n1,&second,&n2,c.arg(7));if(FAILED(hr))return uint32_t(hr);
-        uint32_t guest=d3d9_guest_buffer(h,c,n1+n2);if(n1)c.mem.write_bytes(guest,first,n1);if(n2)c.mem.write_bytes(guest+n1,second,n2);
-        dsound_locks()[p.guest]={first,second,n1,n2,guest};c.mem.w32(out1,guest);c.mem.w32(outn1,n1);c.mem.w32(out2,n2?guest+n1:0);c.mem.w32(outn2,n2);return uint32_t(hr);
+        drop_lock(p.guest);
+        uint32_t guest=d3d9_guest_alloc(h,c,n1+n2);if(n1)c.mem.write_bytes(guest,first,n1);if(n2)c.mem.write_bytes(guest+n1,second,n2);
+        (*locks)[p.guest]={first,second,n1,n2,guest,n1+n2};c.mem.w32(out1,guest);c.mem.w32(outn1,n1);c.mem.w32(out2,n2?guest+n1:0);c.mem.w32(outn2,n2);return uint32_t(hr);
     });
     method("IDirectSoundBuffer8",12,4,[buffer](Proxy& p,Cpu& c){return uint32_t(buffer(p)->Play(c.arg(1),c.arg(2),c.arg(3)));});
     method("IDirectSoundBuffer8",13,2,[buffer](Proxy& p,Cpu& c){return uint32_t(buffer(p)->SetCurrentPosition(c.arg(1)));});
@@ -177,7 +184,9 @@ inline void register_dsound_com(ComSpace& s,Host& h) {
     method("IDirectSoundBuffer8",16,2,[buffer](Proxy& p,Cpu& c){return uint32_t(buffer(p)->SetPan(LONG(c.arg(1))));});
     method("IDirectSoundBuffer8",17,2,[buffer](Proxy& p,Cpu& c){return uint32_t(buffer(p)->SetFrequency(c.arg(1)));});
     method("IDirectSoundBuffer8",18,1,[buffer](Proxy& p,Cpu& c){return uint32_t(buffer(p)->Stop());});
-    method("IDirectSoundBuffer8",19,5,[](Proxy& p,Cpu& c)->uint32_t {auto it=dsound_locks().find(p.guest);if(it==dsound_locks().end())return DSERR_INVALIDCALL;DSoundLock lock=it->second;uint32_t a=c.arg(1),n1=c.arg(2),b=c.arg(3),n2=c.arg(4);if(a!=lock.guest||n1!=lock.first_bytes||b!=(lock.second_bytes?lock.guest+lock.first_bytes:0)||n2!=lock.second_bytes)return DSERR_INVALIDPARAM;if(n1){auto data=c.mem.read_bytes(a,n1);memcpy(lock.first,data.data(),n1);}if(n2){auto data=c.mem.read_bytes(b,n2);memcpy(lock.second,data.data(),n2);}HRESULT hr=static_cast<IDirectSoundBuffer8*>(p.host)->Unlock(lock.first,n1,lock.second,n2);dsound_locks().erase(it);return uint32_t(hr);});
+    method("IDirectSoundBuffer8",19,5,[locks,drop_lock](Proxy& p,Cpu& c)->uint32_t {auto it=locks->find(p.guest);if(it==locks->end())return DSERR_INVALIDCALL;DSoundLock lock=it->second;uint32_t a=c.arg(1),n1=c.arg(2),b=c.arg(3),n2=c.arg(4);if(a!=lock.guest||n1!=lock.first_bytes||b!=(lock.second_bytes?lock.guest+lock.first_bytes:0)||n2!=lock.second_bytes)return DSERR_INVALIDPARAM;if(n1){auto data=c.mem.read_bytes(a,n1);memcpy(lock.first,data.data(),n1);}if(n2){auto data=c.mem.read_bytes(b,n2);memcpy(lock.second,data.data(),n2);}HRESULT hr=static_cast<IDirectSoundBuffer8*>(p.host)->Unlock(lock.first,n1,lock.second,n2);drop_lock(p.guest);return uint32_t(hr);});
+    // The last Release recycles a still-open lock before the proxy address can be reused.
+    method("IDirectSoundBuffer8",2,1,[drop_lock](Proxy& p,Cpu& c)->uint32_t {if(p.guest_refs==1)drop_lock(p.guest);return p.space->guest_release(p,c.eip);});
     method("IDirectSoundBuffer8",20,1,[buffer](Proxy& p,Cpu&){return uint32_t(buffer(p)->Restore());});
     method("IDirectSoundBuffer8",21,4,[](Proxy&,Cpu&){return uint32_t(DSERR_FXUNAVAILABLE);});
     method("IDirectSoundBuffer8",22,4,[](Proxy&,Cpu&){return uint32_t(DSERR_UNSUPPORTED);});
@@ -330,12 +339,12 @@ inline void register_dsound(Registry& r,Host& h) {
         static const char16_t description_w[]=u"Default DirectSound Device",module_w[]=u"dsound.dll";
         const uint32_t desc_size=wide?uint32_t(sizeof(description_w)):uint32_t(sizeof(description_a));
         const uint32_t mod_size=wide?uint32_t(sizeof(module_w)):uint32_t(sizeof(module_a));
-        uint32_t desc=d3d9_guest_buffer(h,c,desc_size),module=d3d9_guest_buffer(h,c,mod_size);
-        if(wide){c.mem.write_bytes(desc,description_w,desc_size);c.mem.write_bytes(module,module_w,mod_size);}
-        else {c.mem.write_bytes(desc,description_a,desc_size);c.mem.write_bytes(module,module_a,mod_size);}
         const GUID id={0xDEF00000,0x9C6D,0x47ED,{0xAA,0xF1,0x4D,0xDA,0x8F,0x2B,0x5C,0x03}};
-        uint32_t guid=d3d9_guest_buffer(h,c,sizeof(id));c.mem.write_bytes(guid,&id,sizeof(id));
-        c.call(callback,{guid,desc,module,context});return S_OK;
+        // The strings and the GUID are only lent to the callback; they are recycled when it returns or faults.
+        const D3d9GuestCopy desc(h,c,wide?static_cast<const void*>(description_w):description_a,desc_size);
+        const D3d9GuestCopy module(h,c,wide?static_cast<const void*>(module_w):module_a,mod_size);
+        const D3d9GuestCopy guid(h,c,&id,sizeof(id));
+        c.call(callback,{guid.at,desc.at,module.at,context});return S_OK;
     };
     r.add("dsound.dll","DirectSoundEnumerateA",Conv::Stdcall,2,[enumerate](Cpu& c){return enumerate(c,false);});
     r.add("dsound.dll","DirectSoundEnumerateW",Conv::Stdcall,2,[enumerate](Cpu& c){return enumerate(c,true);});

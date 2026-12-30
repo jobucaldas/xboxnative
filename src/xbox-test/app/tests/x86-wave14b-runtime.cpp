@@ -4,8 +4,8 @@
 //   (2) HeapReAlloc flags (HEAP_REALLOC_IN_PLACE_ONLY, HEAP_ZERO_MEMORY), HeapSize and HeapValidate;
 //   (3) ReadFileEx/WriteFileEx, QueueUserAPC and the alertable waits that run the queued APCs;
 //   (4) msvcrt.dll!_EH_prolog run through the interpreter;
-//   (5) SuspendThread on itself unwinds a worker body for good (single-threaded cooperative mode) so the main thread
-//       continues, and ResumeThread clears the parked marker and reports the prior count without re-entering the body.
+//   (5) SuspendThread on itself parks a worker body resumably (single-threaded cooperative mode) so the main thread
+//       continues, and ResumeThread clears the parked marker, reports the prior count and lets the body run on (#637).
 // Runs in-memory i686 code and thunks, so it needs no cross compiler. Built with ASan and UBSan by x86-wave14b-runtime.sh.
 #include <algorithm>
 #include <cctype>
@@ -95,7 +95,7 @@ struct Rig {
         return th.add(Thunk{dll, name, conv, argc, reg.map.at(key(dll, name)).fn});
     }
     // Guest routines: APC1 sums its parameter and counts calls, APC3 records (error, bytes, overlapped), APC_SELF queues itself
-    // again, WORKER_APC queues an APC for itself and sleeps alertably, the two WORKER_SUSPEND bodies suspend themselves (and are unwound for good), and
+    // again, WORKER_APC queues an APC for itself and sleeps alertably, the two WORKER_SUSPEND bodies suspend themselves (parked until ResumeThread), and
     // EH_MAIN runs _EH_prolog and keeps what it left in registers.
     void install_code() {
         t_queue_apc = stub("kernel32.dll", "QueueUserAPC", Conv::Stdcall, 3);
@@ -497,16 +497,25 @@ static void test_suspend() {
     r.mem.w32(C_OWN_HANDLE, b);
     EXPECT(r.k("SuspendThread", {a}) == 0xFFFFFFFFu && r.error() == 5, "another thread's handle from the main thread: error %u", r.error());
     r.k("SwitchToThread", {});
-    EXPECT(r.mem.r32(C_MARK_PSEUDO) == 0 && r.mem.r32(C_MARK_OWN) == 0, "a self-suspended body is unwound and never runs on");
+    EXPECT(r.mem.r32(C_MARK_PSEUDO) == 0 && r.mem.r32(C_MARK_OWN) == 0, "a self-suspended body does not run on while suspended");
     EXPECT(r.host.err.find("worker suspended itself in single-threaded cooperative mode") != std::string::npos && r.host.err.find("INFINITE") == std::string::npos,
            "park diagnostic names SuspendThread, not an INFINITE wait: %s", r.host.err.c_str());
     EXPECT(r.g.parked_threads.count(a) && r.g.parked_threads.count(b) && r.g.parked_threads.size() == 2, "both workers are parked");
+    EXPECT(r.g.find_parked(a) != r.g.parked_workers.end() && r.g.find_parked(b) != r.g.parked_workers.end(),
+           "both self-suspended workers keep their context (resumable park)");
     EXPECT(r.cpu.reg[ESP] == 0x2f000 && r.g.current_worker_handle == 0 && !r.g.in_thread_body, "the creator's state is restored");
-    // ResumeThread clears the marker and reports the prior suspend count; the unwound body does not run again.
+    // ResumeThread clears the marker and reports the prior suspend count; the body then runs on from its SuspendThread,
+    // which returns the prior count 0 (the body returns it), and the other worker stays suspended.
     EXPECT(r.k("ResumeThread", {a}) == 1 && r.k("ResumeThread", {a}) == 0, "ResumeThread of a parked worker: 1, then 0");
-    r.k("SwitchToThread", {});
-    EXPECT(r.mem.r32(C_MARK_PSEUDO) == 0 && r.mem.r32(C_MARK_OWN) == 0, "ResumeThread does not re-enter the unwound body");
+    EXPECT(r.k("SwitchToThread", {}) == 1, "the resumed worker ran");
+    EXPECT(r.mem.r32(C_MARK_PSEUDO) == 1 && r.mem.r32(C_MARK_OWN) == 0, "ResumeThread runs only the resumed body on");
+    EXPECT(r.g.thread_exit_codes.count(a) && r.g.thread_exit_codes[a] == 0 && r.g.find_parked(a) == r.g.parked_workers.end(),
+           "the resumed body finished; its SuspendThread returned 0");
+    EXPECT(r.cpu.reg[ESP] == 0x2f000 && r.g.current_worker_handle == 0 && !r.g.in_thread_body, "the creator's state is restored after the resume");
     EXPECT(r.k("ResumeThread", {b}) == 1 && r.k("ResumeThread", {b}) == 0, "ResumeThread by own handle: 1, then 0");
+    r.k("SwitchToThread", {});
+    EXPECT(r.mem.r32(C_MARK_OWN) == 1 && r.g.thread_exit_codes.count(b) && r.g.thread_exit_codes[b] == 0 && r.g.parked_workers.empty(),
+           "the worker suspended by its own handle runs on after ResumeThread");
     EXPECT(r.k("ResumeThread", {0x4242}) == 0, "ResumeThread of an unknown thread");
     EXPECT(r.k("SuspendThread", {SELF}) == 0xFFFFFFFFu && r.error() == 5, "main thread still cannot suspend itself: error %u", r.error());
 }

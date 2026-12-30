@@ -6,8 +6,10 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include "x86com.h"
+#include "x86_win32.h"
 namespace x86 {
 // PIX instrumentation exports. A release runtime answers without recording, as the console d3d9 shim does:
 // events and markers return 0, the repeat-frame query answers FALSE, and the status word is 0 (no profiler attached).
@@ -90,6 +92,107 @@ inline uint32_t d3d9_shader_bytes(Cpu& c, uint32_t address) {
     }
     throw Fault(FaultKind::Unsupported, c.eip, address, "D3D9 shader bytecode has no END token");
 }
+
+// The guest window for host data copied to the guest: locked resources, mapped subresources and callback strings.
+inline constexpr uint32_t D3D9_GUEST_BASE = 0x7D000000u;
+inline constexpr uint32_t D3D9_GUEST_SIZE = 0x01000000u;
+// Takes fresh bytes at the bump cursor, which only moves up.
+inline uint32_t d3d9_guest_buffer(Host& h, Cpu& c, uint32_t size) {
+    if (!size || size > D3D9_GUEST_SIZE) throw Fault(FaultKind::AccessViolation,c.eip,h.d3d9_guest_top,"D3D9 guest buffer size");
+    uint32_t address=(h.d3d9_guest_top+15u)&~15u;
+    uint64_t end=uint64_t(address)+size;
+    if(end>D3D9_GUEST_BASE+D3D9_GUEST_SIZE)throw Fault(FaultKind::AccessViolation,c.eip,address,"D3D9 guest buffer window exhausted");
+    uint32_t mapped=(uint32_t(end)+0xFFFu)&~0xFFFu;
+    uint32_t previous=(h.d3d9_guest_top+0xFFFu)&~0xFFFu;
+    if(mapped>previous)c.mem.map(previous,mapped-previous,PROT_R|PROT_W);
+    h.d3d9_guest_top=uint32_t(end);
+    return address;
+}
+// A range that d3d9_guest_free can take back: the smallest free range that fits, else the free range ending at the
+// bump cursor grown into the untouched window, else fresh window.
+inline uint32_t d3d9_guest_alloc(Host& h, Cpu& c, uint32_t size) {
+    if (!size || size > D3D9_GUEST_SIZE) throw Fault(FaultKind::AccessViolation, c.eip, h.d3d9_guest_top, "D3D9 guest buffer size");
+    const uint32_t need = (size + 15u) & ~15u;
+    auto& ranges = h.d3d9_guest_free;
+    auto best = ranges.end();
+    for (auto it = ranges.begin(); it != ranges.end(); ++it)
+        if (it->second >= need && (best == ranges.end() || it->second < best->second)) best = it;
+    if (best != ranges.end()) {
+        const uint32_t at = best->first;
+        if (best->second > need) *best = {at + need, best->second - need};
+        else ranges.erase(best);
+        return at;
+    }
+    if (!ranges.empty() && (h.d3d9_guest_top & 15u) == 0 && ranges.back().first + ranges.back().second == h.d3d9_guest_top) {
+        const uint32_t at = ranges.back().first;
+        d3d9_guest_buffer(h, c, need - ranges.back().second);   // may fault, so the range is popped afterwards
+        ranges.pop_back();
+        return at;
+    }
+    return d3d9_guest_buffer(h, c, need);
+}
+// Returns a d3d9_guest_alloc range. A range that is misaligned, outside the used window or already free is ignored.
+inline void d3d9_guest_free(Host& h, uint32_t addr, uint32_t size) {
+    if (!addr || !size || size > D3D9_GUEST_SIZE) return;
+    const uint32_t need = (size + 15u) & ~15u;
+    const uint64_t end = uint64_t(addr) + need;
+    if (addr < D3D9_GUEST_BASE || (addr & 15u) || end > ((uint64_t(h.d3d9_guest_top) + 15u) & ~uint64_t(15))) return;
+    auto& ranges = h.d3d9_guest_free;
+    const auto next = std::lower_bound(ranges.begin(), ranges.end(), std::make_pair(addr, 0u));
+    if (next != ranges.end() && end > next->first) return;
+    if (next != ranges.begin() && std::prev(next)->first + std::prev(next)->second > addr) return;
+    const bool joins_prev = next != ranges.begin() && std::prev(next)->first + std::prev(next)->second == addr;
+    const bool joins_next = next != ranges.end() && end == next->first;
+    if (joins_prev) {
+        std::prev(next)->second += need + (joins_next ? next->second : 0u);
+        if (joins_next) ranges.erase(next);
+    } else if (joins_next) *next = {addr, need + next->second};
+    else ranges.insert(next, {addr, need});
+}
+// Lends the guest a copy of host bytes for the lifetime of this object.
+struct D3d9GuestCopy {
+    Host& host;
+    uint32_t size, at;
+    D3d9GuestCopy(Host& h, Cpu& c, const void* data, uint32_t bytes) : host(h), size(bytes), at(d3d9_guest_alloc(h, c, bytes)) {
+        c.mem.write_bytes(at, data, bytes);
+    }
+    ~D3d9GuestCopy() { d3d9_guest_free(host, at, size); }
+    D3d9GuestCopy(const D3d9GuestCopy&) = delete;
+    D3d9GuestCopy& operator=(const D3d9GuestCopy&) = delete;
+};
+// Forgets the lock tracked for (resource proxy, subresource key) and recycles its guest range.
+inline void d3d9_drop_lock(Host& h, uint32_t guest, uint32_t key) {
+    const auto it = h.d3d9_locks.find({guest, key});
+    if (it == h.d3d9_locks.end()) return;
+    d3d9_guest_free(h, it->second.guest, it->second.alloc_size);
+    h.d3d9_locks.erase(it);
+}
+// Gives the guest a copy of `size` locked host bytes, replacing any lock already tracked under the key.
+inline uint32_t d3d9_track_lock(Host& h, Cpu& c, uint32_t guest, uint32_t key, void* bits, uint32_t size, bool read_only) {
+    d3d9_drop_lock(h, guest, key);
+    const uint32_t at = d3d9_guest_alloc(h, c, size);
+    c.mem.write_bytes(at, bits, size);
+    h.d3d9_locks[{guest, key}] = {read_only ? nullptr : bits, read_only ? 0u : size, at, size};
+    return at;
+}
+// Copies the guest's writes back to the host before Unlock; a read-only or unknown lock copies nothing.
+inline void d3d9_write_back_lock(Host& h, Cpu& c, uint32_t guest, uint32_t key) {
+    const auto it = h.d3d9_locks.find({guest, key});
+    if (it == h.d3d9_locks.end() || !it->second.host || !it->second.write_size) return;
+    const auto bytes = c.mem.read_bytes(it->second.guest, it->second.write_size);
+    std::memcpy(it->second.host, bytes.data(), bytes.size());
+}
+// Release (slot 2) of a lockable resource. The last one recycles its open locks before the proxy address can be reused.
+inline uint32_t d3d9_release_lockable(Host& h, Proxy& p, Cpu& c) {
+    if (p.guest_refs == 1) {
+        auto it = h.d3d9_locks.lower_bound({p.guest, 0u});
+        while (it != h.d3d9_locks.end() && it->first.first == p.guest) {
+            d3d9_guest_free(h, it->second.guest, it->second.alloc_size);
+            it = h.d3d9_locks.erase(it);
+        }
+    }
+    return p.space->guest_release(p, c.eip);
+}
 }
 #if defined(_WIN32)
 #include <windows.h>
@@ -100,8 +203,6 @@ inline uint32_t d3d9_shader_bytes(Cpu& c, uint32_t address) {
 #pragma pop_macro("WINAPI_FAMILY")
 namespace x86 {
 inline constexpr uint32_t D3D9_E_NOTIMPL = 0x80004001u;
-inline constexpr uint32_t D3D9_GUEST_BASE = 0x7D000000u;
-inline constexpr uint32_t D3D9_GUEST_SIZE = 0x01000000u;
 inline constexpr GUID D3D9_IID_TEXTURE = {0x85c31227,0x3de5,0x4f00,{0x9b,0x3a,0xf1,0x1a,0xc3,0x8c,0x18,0xb5}};
 inline constexpr GUID D3D9_IID_CUBETEXTURE = {0xfff32f81,0xd953,0x473a,{0x92,0x23,0x93,0xd6,0x52,0xab,0xa9,0x3f}};
 // Windows SDK d3d9types.h applies pack(4) only on x86/IA64, so x64 hosts
@@ -217,17 +318,6 @@ inline void d3d9_write_present_parameters(Cpu& c, uint32_t guest, const D3DPRESE
 }
 template<class T> inline T d3d9_read_struct(Cpu& c,uint32_t address) {
     auto bytes=c.mem.read_bytes(address,sizeof(T));T value{};memcpy(&value,bytes.data(),sizeof(T));return value;
-}
-inline uint32_t d3d9_guest_buffer(Host& h, Cpu& c, uint32_t size) {
-    if (!size || size > D3D9_GUEST_SIZE) throw Fault(FaultKind::AccessViolation,c.eip,h.d3d9_guest_top,"D3D9 guest buffer size");
-    uint32_t address=(h.d3d9_guest_top+15u)&~15u;
-    uint64_t end=uint64_t(address)+size;
-    if(end>D3D9_GUEST_BASE+D3D9_GUEST_SIZE)throw Fault(FaultKind::AccessViolation,c.eip,address,"D3D9 guest buffer window exhausted");
-    uint32_t mapped=(uint32_t(end)+0xFFFu)&~0xFFFu;
-    uint32_t previous=(h.d3d9_guest_top+0xFFFu)&~0xFFFu;
-    if(mapped>previous)c.mem.map(previous,mapped-previous,PROT_R|PROT_W);
-    h.d3d9_guest_top=uint32_t(end);
-    return address;
 }
 inline float d3d9_float_slot(Cpu& c,unsigned slot) {
     uint32_t bits=c.arg(slot);float value;memcpy(&value,&bits,sizeof(value));return value;
@@ -448,8 +538,8 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     register_resource("IDirect3DIndexBuffer9",[](IUnknown* object){return static_cast<IDirect3DResource9*>(static_cast<IDirect3DIndexBuffer9*>(object));});
     method("IDirect3DSurface9",11,3,[&s](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1)||!c.arg(2))return E_POINTER;GUID iid=d3d9_read_struct<GUID>(c,c.arg(1));void* raw=nullptr;HRESULT hr=static_cast<IDirect3DSurface9*>(p.host)->GetContainer(iid,&raw);IUnknown* x=static_cast<IUnknown*>(raw);if(SUCCEEDED(hr)&&IsEqualGUID(iid,D3D9_IID_TEXTURE))c.mem.w32(c.arg(2),d3d9_wrap(s,c,"IDirect3DTexture9",x));else if(SUCCEEDED(hr)&&IsEqualGUID(iid,D3D9_IID_CUBETEXTURE))c.mem.w32(c.arg(2),d3d9_wrap(s,c,"IDirect3DCubeTexture9",x));else {if(x)x->Release();c.mem.w32(c.arg(2),0);if(SUCCEEDED(hr))hr=E_NOINTERFACE;}return uint32_t(hr);});
     method("IDirect3DSurface9",12,2,[](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;D3DSURFACE_DESC x{};HRESULT hr=static_cast<IDirect3DSurface9*>(p.host)->GetDesc(&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(1),&x,sizeof(x));return uint32_t(hr);});
-    method("IDirect3DSurface9",13,4,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;RECT rect{};RECT* region=nullptr;if(c.arg(2)){rect=d3d9_read_struct<RECT>(c,c.arg(2));region=&rect;}D3DLOCKED_RECT x{};auto* surface=static_cast<IDirect3DSurface9*>(p.host);HRESULT hr=surface->LockRect(&x,region,c.arg(3));if(SUCCEEDED(hr)){D3DSURFACE_DESC desc{};if(FAILED(surface->GetDesc(&desc))){surface->UnlockRect();return D3DERR_INVALIDCALL;}uint64_t bytes=d3d9_lock_bytes(desc,region,x.Pitch);if(!x.pBits||!bytes||bytes>D3D9_GUEST_SIZE){surface->UnlockRect();return D3DERR_INVALIDCALL;}uint32_t size=uint32_t(bytes),at=d3d9_guest_buffer(h,c,size);c.mem.write_bytes(at,x.pBits,size);h.d3d9_locks[{p.guest,0}]={(c.arg(3)&D3DLOCK_READONLY)?nullptr:x.pBits,(c.arg(3)&D3DLOCK_READONLY)?0u:size,at};c.mem.w32(c.arg(1),uint32_t(x.Pitch));c.mem.w32(c.arg(1)+4,at);}return uint32_t(hr);});
-    method("IDirect3DSurface9",14,1,[&h](Proxy& p,Cpu& c)->uint32_t {auto it=h.d3d9_locks.find({p.guest,0});if(it!=h.d3d9_locks.end()&&std::get<0>(it->second)&&std::get<1>(it->second)){auto bytes=c.mem.read_bytes(std::get<2>(it->second),std::get<1>(it->second));memcpy(std::get<0>(it->second),bytes.data(),bytes.size());}HRESULT hr=static_cast<IDirect3DSurface9*>(p.host)->UnlockRect();h.d3d9_locks.erase({p.guest,0});return uint32_t(hr);});
+    method("IDirect3DSurface9",13,4,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;RECT rect{};RECT* region=nullptr;if(c.arg(2)){rect=d3d9_read_struct<RECT>(c,c.arg(2));region=&rect;}D3DLOCKED_RECT x{};auto* surface=static_cast<IDirect3DSurface9*>(p.host);HRESULT hr=surface->LockRect(&x,region,c.arg(3));if(SUCCEEDED(hr)){D3DSURFACE_DESC desc{};if(FAILED(surface->GetDesc(&desc))){surface->UnlockRect();return D3DERR_INVALIDCALL;}uint64_t bytes=d3d9_lock_bytes(desc,region,x.Pitch);if(!x.pBits||!bytes||bytes>D3D9_GUEST_SIZE){surface->UnlockRect();return D3DERR_INVALIDCALL;}uint32_t at=d3d9_track_lock(h,c,p.guest,0,x.pBits,uint32_t(bytes),(c.arg(3)&D3DLOCK_READONLY)!=0);c.mem.w32(c.arg(1),uint32_t(x.Pitch));c.mem.w32(c.arg(1)+4,at);}return uint32_t(hr);});
+    method("IDirect3DSurface9",14,1,[&h](Proxy& p,Cpu& c)->uint32_t {d3d9_write_back_lock(h,c,p.guest,0);HRESULT hr=static_cast<IDirect3DSurface9*>(p.host)->UnlockRect();d3d9_drop_lock(h,p.guest,0);return uint32_t(hr);});
     method("IDirect3DSurface9",15,2,[&h](Proxy& p,Cpu& c)->uint32_t {d3d9_gap(h,p,c,"GetDC unsupported");return D3D9_E_NOTIMPL;});
     method("IDirect3DSurface9",16,2,[&h](Proxy& p,Cpu& c)->uint32_t {d3d9_gap(h,p,c,"ReleaseDC unsupported");return D3D9_E_NOTIMPL;});
     method("IDirect3DTexture9",11,2,[](Proxy& p,Cpu& c){return static_cast<IDirect3DTexture9*>(p.host)->SetLOD(c.arg(1));});
@@ -460,8 +550,8 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     method("IDirect3DTexture9",16,1,[](Proxy& p,Cpu&){static_cast<IDirect3DTexture9*>(p.host)->GenerateMipSubLevels();return 0u;});
     method("IDirect3DTexture9",17,3,[](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;D3DSURFACE_DESC x{};HRESULT hr=static_cast<IDirect3DTexture9*>(p.host)->GetLevelDesc(c.arg(1),&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(2),&x,sizeof(x));return uint32_t(hr);});
     method("IDirect3DTexture9",18,3,[&s](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;IDirect3DSurface9* x=nullptr;HRESULT hr=static_cast<IDirect3DTexture9*>(p.host)->GetSurfaceLevel(c.arg(1),&x);if(SUCCEEDED(hr))c.mem.w32(c.arg(2),d3d9_wrap(s,c,"IDirect3DSurface9",x));else c.mem.w32(c.arg(2),0);return uint32_t(hr);});
-    method("IDirect3DTexture9",19,5,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;RECT rect{};RECT* region=nullptr;if(c.arg(3)){rect=d3d9_read_struct<RECT>(c,c.arg(3));region=&rect;}D3DLOCKED_RECT x{};auto* texture=static_cast<IDirect3DTexture9*>(p.host);HRESULT hr=texture->LockRect(c.arg(1),&x,region,c.arg(4));if(SUCCEEDED(hr)){D3DSURFACE_DESC desc{};if(FAILED(texture->GetLevelDesc(c.arg(1),&desc))){texture->UnlockRect(c.arg(1));return D3DERR_INVALIDCALL;}uint64_t bytes=d3d9_lock_bytes(desc,region,x.Pitch);if(!x.pBits||!bytes||bytes>D3D9_GUEST_SIZE){texture->UnlockRect(c.arg(1));return D3DERR_INVALIDCALL;}uint32_t size=uint32_t(bytes),at=d3d9_guest_buffer(h,c,size);c.mem.write_bytes(at,x.pBits,size);h.d3d9_locks[{p.guest,c.arg(1)}]={(c.arg(4)&D3DLOCK_READONLY)?nullptr:x.pBits,(c.arg(4)&D3DLOCK_READONLY)?0u:size,at};c.mem.w32(c.arg(2),uint32_t(x.Pitch));c.mem.w32(c.arg(2)+4,at);}return uint32_t(hr);});
-    method("IDirect3DTexture9",20,2,[&h](Proxy& p,Cpu& c)->uint32_t {auto it=h.d3d9_locks.find({p.guest,c.arg(1)});if(it!=h.d3d9_locks.end()&&std::get<0>(it->second)&&std::get<1>(it->second)){auto b=c.mem.read_bytes(std::get<2>(it->second),std::get<1>(it->second));memcpy(std::get<0>(it->second),b.data(),b.size());}HRESULT hr=static_cast<IDirect3DTexture9*>(p.host)->UnlockRect(c.arg(1));h.d3d9_locks.erase({p.guest,c.arg(1)});return uint32_t(hr);});
+    method("IDirect3DTexture9",19,5,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;RECT rect{};RECT* region=nullptr;if(c.arg(3)){rect=d3d9_read_struct<RECT>(c,c.arg(3));region=&rect;}D3DLOCKED_RECT x{};auto* texture=static_cast<IDirect3DTexture9*>(p.host);HRESULT hr=texture->LockRect(c.arg(1),&x,region,c.arg(4));if(SUCCEEDED(hr)){D3DSURFACE_DESC desc{};if(FAILED(texture->GetLevelDesc(c.arg(1),&desc))){texture->UnlockRect(c.arg(1));return D3DERR_INVALIDCALL;}uint64_t bytes=d3d9_lock_bytes(desc,region,x.Pitch);if(!x.pBits||!bytes||bytes>D3D9_GUEST_SIZE){texture->UnlockRect(c.arg(1));return D3DERR_INVALIDCALL;}uint32_t at=d3d9_track_lock(h,c,p.guest,c.arg(1),x.pBits,uint32_t(bytes),(c.arg(4)&D3DLOCK_READONLY)!=0);c.mem.w32(c.arg(2),uint32_t(x.Pitch));c.mem.w32(c.arg(2)+4,at);}return uint32_t(hr);});
+    method("IDirect3DTexture9",20,2,[&h](Proxy& p,Cpu& c)->uint32_t {d3d9_write_back_lock(h,c,p.guest,c.arg(1));HRESULT hr=static_cast<IDirect3DTexture9*>(p.host)->UnlockRect(c.arg(1));d3d9_drop_lock(h,p.guest,c.arg(1));return uint32_t(hr);});
     method("IDirect3DTexture9",21,2,[](Proxy& p,Cpu& c)->uint32_t {RECT x{},*r=nullptr;if(c.arg(1)){x=d3d9_read_struct<RECT>(c,c.arg(1));r=&x;}return uint32_t(static_cast<IDirect3DTexture9*>(p.host)->AddDirtyRect(r));});
     method("IDirect3DCubeTexture9",11,2,[](Proxy& p,Cpu& c){return static_cast<IDirect3DCubeTexture9*>(p.host)->SetLOD(c.arg(1));});
     method("IDirect3DCubeTexture9",12,1,[](Proxy& p,Cpu&){return static_cast<IDirect3DCubeTexture9*>(p.host)->GetLOD();});
@@ -471,11 +561,11 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     method("IDirect3DCubeTexture9",16,1,[](Proxy& p,Cpu&){static_cast<IDirect3DCubeTexture9*>(p.host)->GenerateMipSubLevels();return 0u;});
     method("IDirect3DCubeTexture9",17,3,[](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(2))return E_POINTER;D3DSURFACE_DESC x{};HRESULT hr=static_cast<IDirect3DCubeTexture9*>(p.host)->GetLevelDesc(c.arg(1),&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(2),&x,sizeof(x));return uint32_t(hr);});
     method("IDirect3DCubeTexture9",18,4,[&s](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(3))return E_POINTER;IDirect3DSurface9* x=nullptr;HRESULT hr=static_cast<IDirect3DCubeTexture9*>(p.host)->GetCubeMapSurface(D3DCUBEMAP_FACES(c.arg(1)),c.arg(2),&x);if(SUCCEEDED(hr))c.mem.w32(c.arg(3),d3d9_wrap(s,c,"IDirect3DSurface9",x));else c.mem.w32(c.arg(3),0);return uint32_t(hr);});
-    method("IDirect3DCubeTexture9",19,6,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(3))return E_POINTER;uint32_t face=c.arg(1),level=c.arg(2);if(face>5||level>=65536u)return D3DERR_INVALIDCALL;RECT rect{};RECT* region=nullptr;if(c.arg(4)){rect=d3d9_read_struct<RECT>(c,c.arg(4));region=&rect;}D3DLOCKED_RECT x{};auto* cube=static_cast<IDirect3DCubeTexture9*>(p.host);HRESULT hr=cube->LockRect(D3DCUBEMAP_FACES(face),level,&x,region,c.arg(5));if(SUCCEEDED(hr)){D3DSURFACE_DESC desc{};if(FAILED(cube->GetLevelDesc(level,&desc))){cube->UnlockRect(D3DCUBEMAP_FACES(face),level);return D3DERR_INVALIDCALL;}uint64_t bytes=d3d9_lock_bytes(desc,region,x.Pitch);if(!x.pBits||!bytes||bytes>D3D9_GUEST_SIZE){cube->UnlockRect(D3DCUBEMAP_FACES(face),level);return D3DERR_INVALIDCALL;}uint32_t size=uint32_t(bytes),at=d3d9_guest_buffer(h,c,size);c.mem.write_bytes(at,x.pBits,size);h.d3d9_locks[{p.guest,(face<<16)|level}]={(c.arg(5)&D3DLOCK_READONLY)?nullptr:x.pBits,(c.arg(5)&D3DLOCK_READONLY)?0u:size,at};c.mem.w32(c.arg(3),uint32_t(x.Pitch));c.mem.w32(c.arg(3)+4,at);}return uint32_t(hr);});
-    method("IDirect3DCubeTexture9",20,3,[&h](Proxy& p,Cpu& c)->uint32_t {uint32_t face=c.arg(1),level=c.arg(2);if(face>5||level>=65536u)return D3DERR_INVALIDCALL;uint32_t key=(face<<16)|level;auto it=h.d3d9_locks.find({p.guest,key});if(it!=h.d3d9_locks.end()&&std::get<0>(it->second)&&std::get<1>(it->second)){auto b=c.mem.read_bytes(std::get<2>(it->second),std::get<1>(it->second));memcpy(std::get<0>(it->second),b.data(),b.size());}HRESULT hr=static_cast<IDirect3DCubeTexture9*>(p.host)->UnlockRect(D3DCUBEMAP_FACES(face),level);h.d3d9_locks.erase({p.guest,key});return uint32_t(hr);});
+    method("IDirect3DCubeTexture9",19,6,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(3))return E_POINTER;uint32_t face=c.arg(1),level=c.arg(2);if(face>5||level>=65536u)return D3DERR_INVALIDCALL;RECT rect{};RECT* region=nullptr;if(c.arg(4)){rect=d3d9_read_struct<RECT>(c,c.arg(4));region=&rect;}D3DLOCKED_RECT x{};auto* cube=static_cast<IDirect3DCubeTexture9*>(p.host);HRESULT hr=cube->LockRect(D3DCUBEMAP_FACES(face),level,&x,region,c.arg(5));if(SUCCEEDED(hr)){D3DSURFACE_DESC desc{};if(FAILED(cube->GetLevelDesc(level,&desc))){cube->UnlockRect(D3DCUBEMAP_FACES(face),level);return D3DERR_INVALIDCALL;}uint64_t bytes=d3d9_lock_bytes(desc,region,x.Pitch);if(!x.pBits||!bytes||bytes>D3D9_GUEST_SIZE){cube->UnlockRect(D3DCUBEMAP_FACES(face),level);return D3DERR_INVALIDCALL;}uint32_t at=d3d9_track_lock(h,c,p.guest,(face<<16)|level,x.pBits,uint32_t(bytes),(c.arg(5)&D3DLOCK_READONLY)!=0);c.mem.w32(c.arg(3),uint32_t(x.Pitch));c.mem.w32(c.arg(3)+4,at);}return uint32_t(hr);});
+    method("IDirect3DCubeTexture9",20,3,[&h](Proxy& p,Cpu& c)->uint32_t {uint32_t face=c.arg(1),level=c.arg(2);if(face>5||level>=65536u)return D3DERR_INVALIDCALL;uint32_t key=(face<<16)|level;d3d9_write_back_lock(h,c,p.guest,key);HRESULT hr=static_cast<IDirect3DCubeTexture9*>(p.host)->UnlockRect(D3DCUBEMAP_FACES(face),level);d3d9_drop_lock(h,p.guest,key);return uint32_t(hr);});
     method("IDirect3DCubeTexture9",21,3,[](Proxy& p,Cpu& c)->uint32_t {RECT x{},*r=nullptr;if(c.arg(2)){x=d3d9_read_struct<RECT>(c,c.arg(2));r=&x;}return uint32_t(static_cast<IDirect3DCubeTexture9*>(p.host)->AddDirtyRect(D3DCUBEMAP_FACES(c.arg(1)),r));});
-    method("IDirect3DIndexBuffer9",11,5,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(3))return E_POINTER;auto* buffer=static_cast<IDirect3DIndexBuffer9*>(p.host);D3DINDEXBUFFER_DESC desc{};if(FAILED(buffer->GetDesc(&desc))||c.arg(1)>desc.Size||(c.arg(2)&&c.arg(2)>desc.Size-c.arg(1)))return D3DERR_INVALIDCALL;void* x=nullptr;HRESULT hr=buffer->Lock(c.arg(1),c.arg(2),&x,c.arg(4));if(SUCCEEDED(hr)){uint32_t size=c.arg(2)?c.arg(2):desc.Size-c.arg(1);if(!x||!size){buffer->Unlock();return D3DERR_INVALIDCALL;}uint32_t at=d3d9_guest_buffer(h,c,size);c.mem.write_bytes(at,x,size);h.d3d9_locks[{p.guest,0}]={(c.arg(4)&D3DLOCK_READONLY)?nullptr:x,(c.arg(4)&D3DLOCK_READONLY)?0u:size,at};c.mem.w32(c.arg(3),at);}return uint32_t(hr);});
-    method("IDirect3DIndexBuffer9",12,1,[&h](Proxy& p,Cpu& c)->uint32_t {auto it=h.d3d9_locks.find({p.guest,0});if(it!=h.d3d9_locks.end()&&std::get<0>(it->second)&&std::get<1>(it->second)){auto b=c.mem.read_bytes(std::get<2>(it->second),std::get<1>(it->second));memcpy(std::get<0>(it->second),b.data(),b.size());}HRESULT hr=static_cast<IDirect3DIndexBuffer9*>(p.host)->Unlock();h.d3d9_locks.erase({p.guest,0});return uint32_t(hr);});
+    method("IDirect3DIndexBuffer9",11,5,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(3))return E_POINTER;auto* buffer=static_cast<IDirect3DIndexBuffer9*>(p.host);D3DINDEXBUFFER_DESC desc{};if(FAILED(buffer->GetDesc(&desc))||c.arg(1)>desc.Size||(c.arg(2)&&c.arg(2)>desc.Size-c.arg(1)))return D3DERR_INVALIDCALL;void* x=nullptr;HRESULT hr=buffer->Lock(c.arg(1),c.arg(2),&x,c.arg(4));if(SUCCEEDED(hr)){uint32_t size=c.arg(2)?c.arg(2):desc.Size-c.arg(1);if(!x||!size){buffer->Unlock();return D3DERR_INVALIDCALL;}uint32_t at=d3d9_track_lock(h,c,p.guest,0,x,size,(c.arg(4)&D3DLOCK_READONLY)!=0);c.mem.w32(c.arg(3),at);}return uint32_t(hr);});
+    method("IDirect3DIndexBuffer9",12,1,[&h](Proxy& p,Cpu& c)->uint32_t {d3d9_write_back_lock(h,c,p.guest,0);HRESULT hr=static_cast<IDirect3DIndexBuffer9*>(p.host)->Unlock();d3d9_drop_lock(h,p.guest,0);return uint32_t(hr);});
     method("IDirect3DIndexBuffer9",13,2,[](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;D3DINDEXBUFFER_DESC x{};HRESULT hr=static_cast<IDirect3DIndexBuffer9*>(p.host)->GetDesc(&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(1),&x,sizeof(x));return uint32_t(hr);});
     method("IDirect3DSwapChain9",3,6,[&h](Proxy& p,Cpu& c)->uint32_t {if(c.arg(4)){d3d9_gap(h,p,c,"Present dirty-region");return D3D9_E_NOTIMPL;}RECT a{},b{};RECT* ap=nullptr;RECT* bp=nullptr;if(c.arg(1)){a=d3d9_read_struct<RECT>(c,c.arg(1));ap=&a;}if(c.arg(2)){b=d3d9_read_struct<RECT>(c,c.arg(2));bp=&b;}HWND window=reinterpret_cast<HWND>(h.d3d9_window?h.d3d9_window(c.arg(3)):(c.arg(3)?0:0));return uint32_t(static_cast<IDirect3DSwapChain9*>(p.host)->Present(ap,bp,window,nullptr,c.arg(5)));});
     method("IDirect3DSwapChain9",5,4,[&s](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(3))return E_POINTER;IDirect3DSurface9* x=nullptr;HRESULT hr=static_cast<IDirect3DSwapChain9*>(p.host)->GetBackBuffer(c.arg(1),D3DBACKBUFFER_TYPE(c.arg(2)),&x);if(SUCCEEDED(hr))c.mem.w32(c.arg(3),d3d9_wrap(s,c,"IDirect3DSurface9",x));else c.mem.w32(c.arg(3),0);return uint32_t(hr);});
@@ -496,8 +586,8 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
     method("IDirect3DQuery9",5,1,[](Proxy& p,Cpu&){return static_cast<IDirect3DQuery9*>(p.host)->GetDataSize();});
     method("IDirect3DQuery9",6,2,[](Proxy& p,Cpu& c){return uint32_t(static_cast<IDirect3DQuery9*>(p.host)->Issue(c.arg(1)));});
     method("IDirect3DQuery9",7,4,[](Proxy& p,Cpu& c)->uint32_t {uint32_t guest_data=c.arg(1),size=c.arg(2),flags=c.arg(3);if(size&&!guest_data)return D3DERR_INVALIDCALL;auto* query=static_cast<IDirect3DQuery9*>(p.host);if(!guest_data||!size)return uint32_t(query->GetData(nullptr,0,flags));DWORD query_size=query->GetDataSize();DWORD host_size=std::min<DWORD>(size,std::max<DWORD>(query_size,64u));std::vector<uint8_t> data(host_size);HRESULT hr=query->GetData(data.data(),host_size,flags);if(hr==S_OK){DWORD copy=query_size?std::min<DWORD>(size,query_size):host_size;if(copy)c.mem.write_bytes(guest_data,data.data(),copy);}return uint32_t(hr);});
-    method("IDirect3DVertexBuffer9",11,5,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(3))return E_POINTER;auto* buffer=static_cast<IDirect3DVertexBuffer9*>(p.host);D3DVERTEXBUFFER_DESC desc{};if(FAILED(buffer->GetDesc(&desc))||c.arg(1)>desc.Size||(c.arg(2)&&c.arg(2)>desc.Size-c.arg(1)))return D3DERR_INVALIDCALL;void* x=nullptr;HRESULT hr=buffer->Lock(c.arg(1),c.arg(2),&x,c.arg(4));if(SUCCEEDED(hr)){uint32_t size=c.arg(2)?c.arg(2):desc.Size-c.arg(1);if(!x||!size){buffer->Unlock();return D3DERR_INVALIDCALL;}uint32_t at=d3d9_guest_buffer(h,c,size);c.mem.write_bytes(at,x,size);h.d3d9_locks[{p.guest,0}]={(c.arg(4)&D3DLOCK_READONLY)?nullptr:x,(c.arg(4)&D3DLOCK_READONLY)?0u:size,at};c.mem.w32(c.arg(3),at);}return uint32_t(hr);});
-    method("IDirect3DVertexBuffer9",12,1,[&h](Proxy& p,Cpu& c)->uint32_t {auto it=h.d3d9_locks.find({p.guest,0});if(it!=h.d3d9_locks.end()&&std::get<0>(it->second)&&std::get<1>(it->second)){auto bytes=c.mem.read_bytes(std::get<2>(it->second),std::get<1>(it->second));memcpy(std::get<0>(it->second),bytes.data(),bytes.size());}HRESULT hr=static_cast<IDirect3DVertexBuffer9*>(p.host)->Unlock();h.d3d9_locks.erase({p.guest,0});return uint32_t(hr);});
+    method("IDirect3DVertexBuffer9",11,5,[&h](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(3))return E_POINTER;auto* buffer=static_cast<IDirect3DVertexBuffer9*>(p.host);D3DVERTEXBUFFER_DESC desc{};if(FAILED(buffer->GetDesc(&desc))||c.arg(1)>desc.Size||(c.arg(2)&&c.arg(2)>desc.Size-c.arg(1)))return D3DERR_INVALIDCALL;void* x=nullptr;HRESULT hr=buffer->Lock(c.arg(1),c.arg(2),&x,c.arg(4));if(SUCCEEDED(hr)){uint32_t size=c.arg(2)?c.arg(2):desc.Size-c.arg(1);if(!x||!size){buffer->Unlock();return D3DERR_INVALIDCALL;}uint32_t at=d3d9_track_lock(h,c,p.guest,0,x,size,(c.arg(4)&D3DLOCK_READONLY)!=0);c.mem.w32(c.arg(3),at);}return uint32_t(hr);});
+    method("IDirect3DVertexBuffer9",12,1,[&h](Proxy& p,Cpu& c)->uint32_t {d3d9_write_back_lock(h,c,p.guest,0);HRESULT hr=static_cast<IDirect3DVertexBuffer9*>(p.host)->Unlock();d3d9_drop_lock(h,p.guest,0);return uint32_t(hr);});
     method("IDirect3DVertexBuffer9",13,2,[](Proxy& p,Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;D3DVERTEXBUFFER_DESC x{};HRESULT hr=static_cast<IDirect3DVertexBuffer9*>(p.host)->GetDesc(&x);if(SUCCEEDED(hr))c.mem.write_bytes(c.arg(1),&x,sizeof(x));return uint32_t(hr);});
     static constexpr unsigned d3d9_arities[]={3,1,1,2,1,4,3,5,3,6,7,7,6,5,4,2,7};
     static constexpr unsigned d3d9ex_arities[]={3,1,1,2,1,4,3,5,3,6,7,7,6,5,4,2,7,3,5,4,8,3};
@@ -531,6 +621,9 @@ inline void register_d3d9_com(ComSpace& s, Host& h) {
 }
 inline void register_d3d9(Registry& r, Host& h) {
     register_d3d9_com(h.com,h);
+    // IUnknown::Release overrides, kept apart from register_d3d9_com so that it holds only the slots after IUnknown.
+    for(const char* iface:{"IDirect3DSurface9","IDirect3DTexture9","IDirect3DCubeTexture9","IDirect3DVertexBuffer9","IDirect3DIndexBuffer9"})
+        h.com.method(iface,2,1,[&h](Proxy& p,Cpu& c){return d3d9_release_lockable(h,p,c);});
     register_d3d9_perf(r);
     r.add("d3d9.dll","Direct3DCreate9",Conv::Stdcall,1,[&h](Cpu& c)->uint32_t {if(!h.d3d9_factory)return 0;uintptr_t result=0;h.d3d9_factory(false,c.arg(0)==0x80000020u?0x20u:c.arg(0),&result);return result?d3d9_wrap(h.com,c,"IDirect3D9",reinterpret_cast<IUnknown*>(result)):0;});
     r.add("d3d9.dll","Direct3DCreate9Ex",Conv::Stdcall,2,[&h](Cpu& c)->uint32_t {if(!c.arg(1))return E_POINTER;if(!h.d3d9_factory){c.mem.w32(c.arg(1),0);return E_NOTIMPL;}uintptr_t result=0;HRESULT hr=HRESULT(h.d3d9_factory(true,c.arg(0)==0x80000020u?0x20u:c.arg(0),&result));c.mem.w32(c.arg(1),result?d3d9_wrap(h.com,c,"IDirect3D9Ex",reinterpret_cast<IUnknown*>(result)):0);return uint32_t(hr);});

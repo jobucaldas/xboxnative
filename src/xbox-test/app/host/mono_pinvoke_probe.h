@@ -46,22 +46,33 @@ inline bool is_pe32_i386_header(const uint8_t* bytes, size_t size) {
     return detail::le16(nt + 24) == kMagicPe32;
 }
 
+namespace detail {
+enum class ClrDirectory { None, Present, Unreadable };
+
+// Classifies data directory 14 (the CLR runtime header) of an image that is_pe32_i386_header has accepted.
+// PE32 data directories start at optional header offset 96; NumberOfRvaAndSizes sits at offset 92.
+inline ClrDirectory clr_directory(const uint8_t* bytes, size_t size) {
+    constexpr uint64_t kClrDirectory = 96 + 14 * 8;
+    const uint64_t nt = le32(bytes + 0x3C);
+    const uint64_t optional = nt + 24;
+    if (le16(bytes + nt + 20) < kClrDirectory + 8) return ClrDirectory::None;
+    if (optional + 96 > size) return ClrDirectory::Unreadable;
+    if (le32(bytes + optional + 92) <= 14) return ClrDirectory::None;
+    if (optional + kClrDirectory + 8 > size) return ClrDirectory::Unreadable;
+    const uint8_t* clr = bytes + optional + kClrDirectory;
+    return (le32(clr) != 0 && le32(clr + 4) != 0) ? ClrDirectory::Present : ClrDirectory::None;
+}
+}  // namespace detail
+
 // A PE32 image that carries a CLR runtime header (data directory 14). An AnyCPU managed assembly is a PE32 i386
 // image too, but it is not a native library a P/Invoke can bind to.
 inline bool has_clr_header(const uint8_t* bytes, size_t size) {
-    constexpr size_t kOptionalHeaderOffset = 24;
-    constexpr size_t kClrDirectory = 96 + 14 * 8;  // PE32 data directories start at 96
-    if (!is_pe32_i386_header(bytes, size)) return false;
-    const size_t nt = detail::le32(bytes + 0x3C);
-    const size_t optional = nt + kOptionalHeaderOffset;
-    if (detail::le16(bytes + nt + 20) < kClrDirectory + 8) return false;
-    if (static_cast<uint64_t>(optional) + kClrDirectory + 8 > size) return false;
-    if (detail::le32(bytes + optional + 92) <= 14) return false;  // NumberOfRvaAndSizes
-    return detail::le32(bytes + optional + kClrDirectory) != 0 && detail::le32(bytes + optional + kClrDirectory + 4) != 0;
+    return is_pe32_i386_header(bytes, size) && detail::clr_directory(bytes, size) == detail::ClrDirectory::Present;
 }
 
+// A truncated image may still be managed, so a CLR directory that cannot be read makes the image not native.
 inline bool is_native_pe32_i386(const uint8_t* bytes, size_t size) {
-    return is_pe32_i386_header(bytes, size) && !has_clr_header(bytes, size);
+    return is_pe32_i386_header(bytes, size) && detail::clr_directory(bytes, size) == detail::ClrDirectory::None;
 }
 
 // Whether the bridge may serve a normalized module key (lowercase leaf with ".dll"). app_local_allowed is the

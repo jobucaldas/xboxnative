@@ -31,7 +31,7 @@ namespace iocp_desktop {
 
 // Win32 error codes (winerror.h) and wait results (winbase.h).
 constexpr uint32_t kErrInvalidHandle = 6u, kErrNotEnoughMemory = 8u, kErrInvalidParameter = 87u;
-constexpr uint32_t kErrBusy = 170u, kErrNoAccess = 998u, kWaitTimeout = 258u;
+constexpr uint32_t kErrBusy = 170u, kErrNoAccess = 998u, kWaitTimeout = 258u, kErrAbandonedWait0 = 735u;
 constexpr uint32_t kInvalidHandleValue = 0xFFFFFFFFu, kInfinite = 0xFFFFFFFFu;
 
 // Handle values. Each kind has its own base, and the n-th object of a kind is base + n. The defaults are the first of their kind.
@@ -123,13 +123,16 @@ inline uint32_t post_queued_completion_status(Guest& g, Cpu& c) {
     if (port == g.iocp_ports.end()) return fail(g, kErrInvalidHandle);
     if (port->second.queue.size() >= kMaxQueuedPackets) return fail(g, kErrNotEnoughMemory);
     port->second.queue.push_back(Guest::IocpPacket{c.arg(1), c.arg(2), c.arg(3)});
+    g.wake_parked_waiters();  // a worker parked in GetQueuedCompletionStatus may dequeue it
     return fail(g, 0u, 1u);
 }
 
 // GetQueuedCompletionStatus(CompletionPort, lpNumberOfBytesTransferred, lpCompletionKey, lpOverlapped, dwMilliseconds).
 // The oldest packet is returned. An empty queue gives WAIT_TIMEOUT with *lpOverlapped set to NULL, and a finite wait counts
-// toward a worker body's idle streak. An INFINITE wait on an empty queue parks a worker body on its first call. On the main
-// thread it throws an Unsupported fault, since nothing in this model can satisfy it.
+// toward a worker body's idle streak. An INFINITE wait on an empty queue (or repeated timed waits) parks a worker body on its
+// first call: resumably when allowed, until a packet is posted, the port is closed (FALSE, ERROR_ABANDONED_WAIT_0) or its
+// timeout passes; otherwise the body is abandoned. On the main thread an INFINITE wait pumps the parked workers, which may
+// post or close the port, and throws an Unsupported fault when nothing can.
 inline uint32_t get_queued_completion_status(Guest& g, Cpu& c) {
     const uint32_t port = c.arg(0), bytes_at = c.arg(1), key_at = c.arg(2), overlapped_at = c.arg(3), timeout = c.arg(4);
     if (!bytes_at || !key_at || !overlapped_at) return fail(g, kErrInvalidParameter);
@@ -137,6 +140,10 @@ inline uint32_t get_queued_completion_status(Guest& g, Cpu& c) {
         return writable_dword(g.mem, bytes_at) && writable_dword(g.mem, key_at) && writable_dword(g.mem, overlapped_at);
     };
     if (!outputs_writable()) return fail(g, kErrNoAccess);
+    if (auto t = g.take_resume_token(c, Guest::WaitKind::Iocp)) {  // a resumed worker whose wait ended without a packet
+        g.mem.w32(overlapped_at, 0u);
+        return t->abandoned ? fail(g, kErrAbandonedWait0) : fail(g, kWaitTimeout, 0u);
+    }
     // A port that is not open gives NULL through lpOverlapped, the same as an empty queue does.
     auto closed = [&g, overlapped_at]() -> uint32_t {
         g.mem.w32(overlapped_at, 0u);
@@ -164,13 +171,21 @@ inline uint32_t get_queued_completion_status(Guest& g, Cpu& c) {
     }
     g.mem.w32(overlapped_at, 0u);
     c.wait_heartbeat(timeout);
+    Guest::WaitDescriptor park; park.kind = Guest::WaitKind::Iocp; park.key = port;
     if (timeout == kInfinite) {
-        g.park_unsatisfiable_worker("GetQueuedCompletionStatus");  // a worker body parks here and never returns
+        if (g.in_thread_body && g.resumable_park_allowed(c)) g.park_resumable("GetQueuedCompletionStatus", park, Guest::kInfiniteParkNote);
+        if (!g.in_thread_body && g.main_pump_wait(c, [&g, port] {
+                auto p = g.iocp_ports.find(port);
+                return p == g.iocp_ports.end() || !p->second.queue.empty(); })) {
+            if (!g.iocp_ports.count(port)) return fail(g, kErrAbandonedWait0);  // closed while the main thread waited
+            return get_queued_completion_status(g, c);                          // a packet is queued now
+        }
+        g.park_unsatisfiable_worker("GetQueuedCompletionStatus");  // a worker body that cannot park resumably never returns
         throw Fault(FaultKind::Unsupported, c.eip, c.eip,
                     "GetQueuedCompletionStatus: empty infinite wait on handle " + std::to_string(port));
     }
     if (timeout != 0u && !g.in_thread_body) std::this_thread::sleep_for(std::chrono::milliseconds(timeout));
-    g.wait_timed_out(timeout, "GetQueuedCompletionStatus");
+    g.wait_timed_out(timeout, "GetQueuedCompletionStatus", &c, std::move(park));
     return fail(g, kWaitTimeout, 0u);
 }
 
