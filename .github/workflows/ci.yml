@@ -806,6 +806,12 @@ jobs:
         run: bash src/xbox-test/app/tests/mono-pinvoke-bridge.sh
       - name: "x86 headless modal DialogBoxParam runner"
         run: bash src/xbox-test/app/tests/x86-dialog-headless.sh
+      - name: "x86 dedicated cooperative worker stacks and guard pages"
+        run: bash src/xbox-test/app/tests/x86-worker-stack.sh
+      - name: "x86 resumable cooperative workers across INFINITE waits"
+        run: bash src/xbox-test/app/tests/x86-worker-resume.sh
+      - name: "x86 Direct3D 8 COM bridge over host Direct3D 9"
+        run: bash src/xbox-test/app/tests/x86-d3d8.sh
       - name: "uwph shared regb state guard"
         run: bash src/xbox-test/uwph/host/reg-builtin-state.sh
   # TODO: on-device sections of src/xbox-test/smoke-all.sh need a console and cannot run in GitHub Actions.

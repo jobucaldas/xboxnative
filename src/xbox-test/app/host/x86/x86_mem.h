@@ -47,7 +47,11 @@ struct Memory {
     std::vector<uint8_t*> page = std::vector<uint8_t*>(1u << 20, nullptr);
     std::vector<uint8_t> prot = std::vector<uint8_t>(1u << 20, 0);
     std::vector<uint32_t> generation = std::vector<uint32_t>(1u << 20, 1);
-    std::vector<std::unique_ptr<uint8_t[]>> blocks;
+    struct SparseBlock {
+        std::unique_ptr<uint8_t[]> data;
+        uint32_t first_page = 0, page_count = 0, live_pages = 0;
+    };
+    std::vector<SparseBlock> blocks;
     void touch(uint32_t addr, uint32_t size) {
         if (!size || uint64_t(addr) + size > ADDRESS_SPACE_SIZE) return;
         uint32_t first = addr >> 12, last = uint32_t((uint64_t(addr) + size - 1) >> 12);
@@ -133,7 +137,10 @@ struct Memory {
         size_t n = size_t((end - addr) / PAGE);
         uint8_t* block = nullptr;
         if (storage) commit(addr, n * PAGE);
-        else { blocks.emplace_back(new uint8_t[n * PAGE]()); block = blocks.back().get(); }
+        else {
+            blocks.push_back(SparseBlock{std::unique_ptr<uint8_t[]>(new uint8_t[n * PAGE]()), addr >> 12, uint32_t(n), uint32_t(n)});
+            block = blocks.back().data.get();
+        }
         for (size_t i = 0; i < n; ++i) { page[(addr >> 12) + i] = storage ? base() + addr + i * PAGE : block + i * PAGE; prot[(addr >> 12) + i] = p; }
         touch(addr, uint32_t(n * PAGE));
     }
@@ -143,14 +150,33 @@ struct Memory {
         uint64_t end = (uint64_t(addr) + size + PAGE - 1) & ~uint64_t(PAGE - 1);
         if (end > ADDRESS_SPACE_SIZE) throw std::runtime_error("x86 unmap: beyond 4 GiB");
         uint32_t first = addr & ~(PAGE - 1);
-        for (uint64_t a = first; a < end;) {
-            if (!page[a >> 12]) { a += PAGE; continue; }
-            uint64_t run = a;
-            do { a += PAGE; } while (a < end && page[a >> 12]);
-            decommit(uint32_t(run), size_t(a - run));
+        if (storage) {
+            for (uint64_t a = first; a < end;) {
+                if (!page[a >> 12]) { a += PAGE; continue; }
+                uint64_t run = a;
+                do { a += PAGE; } while (a < end && page[a >> 12]);
+                decommit(uint32_t(run), size_t(a - run));
+            }
+        } else {
+            const uint32_t first_page = first >> 12, end_page = uint32_t(end >> 12);
+            for (size_t bi = 0; bi < blocks.size();) {
+                SparseBlock& b = blocks[bi];
+                const uint32_t lo = std::max(first_page, b.first_page);
+                const uint32_t hi = std::min(end_page, b.first_page + b.page_count);
+                uint32_t cleared = 0;
+                for (uint32_t p = lo; p < hi; ++p)
+                    if (page[p] == b.data.get() + size_t(p - b.first_page) * PAGE) ++cleared;
+                if (cleared >= b.live_pages) {
+                    blocks[bi] = std::move(blocks.back());
+                    blocks.pop_back();
+                } else {
+                    b.live_pages -= cleared;
+                    ++bi;
+                }
+            }
         }
-        for (uint64_t a = addr; a < end; a += PAGE) { page[a >> 12] = nullptr; prot[a >> 12] = 0; }
-        if (end > addr) touch(addr, uint32_t(end - addr));
+        for (uint64_t a = first; a < end; a += PAGE) { page[a >> 12] = nullptr; prot[a >> 12] = 0; }
+        if (end > first) touch(first, uint32_t(end - first));
     }
     void protect(uint32_t addr, uint32_t size, uint8_t p) {
         if (addr % PAGE) throw std::runtime_error("x86 protect: unaligned");

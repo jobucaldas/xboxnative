@@ -1261,10 +1261,14 @@ inline void register_k32_tail(Guest& g) {
             return 0;
         }
         g.thread_exit_codes[h] = code;
+        // A parked (resumable) worker ends here: its stack and TEB are unmapped and its mutexes abandoned, with no
+        // DLL_THREAD_DETACH, as TerminateThread skips the thread's notifications.
+        g.terminate_parked_worker(c, h);
         g.pending_threads.erase(
             std::remove_if(g.pending_threads.begin(), g.pending_threads.end(),
                            [h](const auto& t) { return std::get<0>(t) == h; }),
             g.pending_threads.end());
+        g.thread_stack_sizes.erase(h);
         g.set_last_error(0);
         return 1;
     });

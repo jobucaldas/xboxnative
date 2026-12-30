@@ -11,6 +11,7 @@
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <csignal>
 #include <cstdio>
 #include <cstring>
@@ -32,7 +33,8 @@ static int failures = 0;
 static void put32(std::vector<uint8_t>& code, uint32_t v) { for (unsigned i = 0; i < 4; ++i) code.push_back(uint8_t(v >> (8 * i))); }
 
 // Host-side native event backend. Events are flags, and wait_multiple blocks on a condition variable up to the
-// caller's timeout, the way a host event object does. Single-handle, any-mode waits only (all this suite needs).
+// caller's timeout, the way a host event object does. Any-mode waits take the lowest signaled handle; wait-all
+// acquires only once every handle is signaled. Auto-reset events are consumed by the handles that were acquired.
 struct FakeNative {
     std::mutex m; std::condition_variable cv;
     std::map<uintptr_t, bool> signaled, manual;
@@ -52,14 +54,27 @@ struct FakeNative {
     uint32_t wait_multiple(const uintptr_t* handles, uint32_t count, bool wait_all, uint32_t timeout) {
         std::unique_lock<std::mutex> lk(m);
         timeouts.push_back(timeout);
-        if (count != 1 || wait_all) return 0xffffffffu;
-        auto ready = [&] { return signaled[handles[0]]; };
+        if (hook) { auto h = hook; lk.unlock(); h(); lk.lock(); }
+        auto first = [&]() -> uint32_t {
+            if (wait_all) {
+                for (uint32_t i = 0; i < count; ++i) if (!signaled[handles[i]]) return 0xffffffffu;
+                return 0u;
+            }
+            for (uint32_t i = 0; i < count; ++i) if (signaled[handles[i]]) return i;
+            return 0xffffffffu;
+        };
+        auto ready = [&] { return first() != 0xffffffffu; };
         if (timeout == 0xffffffffu) cv.wait(lk, ready);
         else if (timeout) cv.wait_for(lk, std::chrono::milliseconds(timeout), ready);
-        if (!ready()) return 258u;
-        if (!manual[handles[0]]) signaled[handles[0]] = false;
-        return 0u;
+        const uint32_t hit = first();
+        if (hit == 0xffffffffu) return 258u;
+        for (uint32_t i = wait_all ? 0u : hit; i < (wait_all ? count : hit + 1u); ++i)
+            if (!manual[handles[i]]) signaled[handles[i]] = false;
+        return hit;
     }
+    uint32_t max_timeout() { std::lock_guard<std::mutex> lk(m); uint32_t r = 0; for (uint32_t t : timeouts) if (t != 0xffffffffu) r = std::max(r, t); return r; }
+    bool saw_infinite() { std::lock_guard<std::mutex> lk(m); return std::count(timeouts.begin(), timeouts.end(), 0xffffffffu) != 0; }
+    std::function<void()> hook;  // runs on the waiting thread at the start of each wait, before it blocks
 };
 
 // Guest surface on an in-memory image: TEB and stack at 0x1000-0x30000, code at 0x40000, thunks at 0x7FFE0000.
@@ -277,6 +292,120 @@ static void test_creator_wait_faults_after_park() {
     }
 }
 
+// A main-thread INFINITE wait on a native-backed event is sliced (never a host INFINITE), so these hold:
+// a host producer wakes it within a slice, nothing-can-wake faults within the cap, and a worker queued during
+// the wait is pumped between slices.
+static long elapsed_ms(std::chrono::steady_clock::time_point t0) {
+    return (long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+}
+static bool faults_unsupported(const std::function<void()>& fn, const char* needle) {
+    try { fn(); }
+    catch (const Fault& f) { return f.kind == FaultKind::Unsupported && std::string(f.what()).find(needle) != std::string::npos; }
+    return false;
+}
+
+static void test_main_infinite_native_wait_woken_by_host() {
+    FakeNative native;
+    GuestRig rig;
+    rig.enable_native(native);
+    const uint32_t ev = rig.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+    const uintptr_t native_h = native.last;
+    std::thread producer([&] { std::this_thread::sleep_for(std::chrono::milliseconds(80)); native.set(native_h); });
+    const auto t0 = std::chrono::steady_clock::now();
+    uint32_t r = rig.call("kernel32.dll", "WaitForSingleObject", {ev, 0xFFFFFFFFu});
+    const long took = elapsed_ms(t0);
+    producer.join();
+    EXPECT(r == 0u, "main INFINITE native wait returned %u, want WAIT_OBJECT_0", r);
+    EXPECT(took < 1000, "wake took %ld ms", took);
+    EXPECT(!native.saw_infinite(), "main INFINITE wait reached the host unsliced");
+    EXPECT(native.max_timeout() <= Guest::kMainWaitSliceMs, "slice %u ms exceeds %u", native.max_timeout(), Guest::kMainWaitSliceMs);
+    // The auto-reset event was consumed by the wake.
+    EXPECT(rig.call("kernel32.dll", "WaitForSingleObject", {ev, 0}) == 258u, "auto-reset native event not consumed by the wake");
+
+    // The same for WaitForMultipleObjects (any and all).
+    const uint32_t ev2 = rig.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+    const uintptr_t native_h2 = native.last;
+    rig.mem.w32(0x3100, ev); rig.mem.w32(0x3104, ev2);
+    std::thread producer2([&] { std::this_thread::sleep_for(std::chrono::milliseconds(80)); native.set(native_h2); });
+    r = rig.call("kernel32.dll", "WaitForMultipleObjects", {2, 0x3100, 0, 0xFFFFFFFFu});
+    producer2.join();
+    EXPECT(r == 1u, "WaitForMultipleObjects(any) returned %u, want 1", r);
+    std::thread producer3([&] { std::this_thread::sleep_for(std::chrono::milliseconds(80)); native.set(native_h); native.set(native_h2); });
+    r = rig.call("kernel32.dll", "WaitForMultipleObjects", {2, 0x3100, 1, 0xFFFFFFFFu});
+    producer3.join();
+    EXPECT(r == 0u, "WaitForMultipleObjects(all) returned %u, want 0", r);
+    EXPECT(!native.saw_infinite(), "a main INFINITE multi wait reached the host unsliced");
+}
+
+static void test_main_infinite_native_wait_bounded() {
+    FakeNative native;
+    GuestRig rig;
+    rig.enable_native(native);
+    rig.g.main_infinite_wait_cap_ms = 150;
+    const uint32_t ev = rig.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+    const uint32_t ev2 = rig.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+    const uintptr_t native_h2 = native.last;
+    const uint32_t guest_only = rig.call("kernel32.dll", "CreateSemaphoreA", {0, 0, 1, 0});  // guest-only, unsignaled
+    rig.mem.w32(0x3100, ev); rig.mem.w32(0x3104, ev2); rig.mem.w32(0x3108, guest_only);
+
+    auto t0 = std::chrono::steady_clock::now();
+    EXPECT(faults_unsupported([&] { rig.call("kernel32.dll", "WaitForSingleObject", {ev, 0xFFFFFFFFu}); }, "unsignaled infinite wait"),
+           "single native INFINITE wait with no producer did not fault");
+    EXPECT(faults_unsupported([&] { rig.call("kernel32.dll", "WaitForMultipleObjects", {2, 0x3100, 0, 0xFFFFFFFFu}); }, "unsignaled infinite wait"),
+           "any-mode native INFINITE wait with no producer did not fault");
+    EXPECT(faults_unsupported([&] { rig.call("kernel32.dll", "WaitForMultipleObjects", {2, 0x3100, 1, 0xFFFFFFFFu}); }, "unsignaled infinite wait"),
+           "wait-all native INFINITE wait with no producer did not fault");
+    EXPECT(faults_unsupported([&] { rig.call("kernel32.dll", "WaitForMultipleObjects", {3, 0x3100, 0, 0xFFFFFFFFu}); }, "unsignaled infinite wait"),
+           "mixed native+guest any-mode INFINITE wait with no producer did not fault");
+    const long took = elapsed_ms(t0);
+    EXPECT(took < 2000, "four bounded faults took %ld ms", took);
+    EXPECT(!native.saw_infinite(), "a bounded main wait reached the host unsliced");
+
+    // A faulted wait-all consumed nothing: one signaled auto-reset event is still signaled, and the guest semaphore keeps its count.
+    native.set(native_h2);
+    EXPECT(faults_unsupported([&] { rig.call("kernel32.dll", "WaitForMultipleObjects", {2, 0x3100, 1, 0xFFFFFFFFu}); }, "unsignaled infinite wait"),
+           "wait-all with one unsignaled event did not fault");
+    EXPECT(rig.call("kernel32.dll", "WaitForSingleObject", {ev2, 0}) == 0u, "a faulted wait-all consumed a signaled native event");
+
+    // Finite timeouts stay exact: a short timed native wait times out in roughly its own length, not the cap.
+    t0 = std::chrono::steady_clock::now();
+    EXPECT(rig.call("kernel32.dll", "WaitForSingleObject", {ev, 30}) == 258u, "finite native wait did not time out");
+    EXPECT(rig.call("kernel32.dll", "WaitForMultipleObjects", {2, 0x3100, 0, 30}) == 258u, "finite any-mode wait did not time out");
+    EXPECT(elapsed_ms(t0) < 140, "finite waits took %ld ms", elapsed_ms(t0));
+}
+
+// A worker queued while the main thread is inside its sliced wait (here from the host wait hook, on the main thread)
+// is pumped after an idle slice, signals the awaited event, and satisfies the wait before the 150 ms cap expires.
+static void test_main_infinite_native_wait_pumps_workers() {
+    constexpr uint32_t CODE = 0x40000;
+    for (int variant = 0; variant < 3; ++variant) {  // 0: single, 1: any, 2: all
+        FakeNative native;
+        GuestRig rig;
+        rig.enable_native(native);
+        rig.g.main_infinite_wait_cap_ms = 150;
+        const uint32_t set_event = rig.stub("kernel32.dll", "SetEvent", Conv::Stdcall, 1);
+        const uint32_t ev = rig.call("kernel32.dll", "CreateEventA", {0, 0, 0, 0});
+        // Body: push ev; call SetEvent; ret
+        std::vector<uint8_t> code;
+        code.push_back(0x68); put32(code, ev);
+        code.push_back(0xE8); put32(code, set_event - (CODE + uint32_t(code.size()) + 4));
+        code.push_back(0xC3);
+        rig.mem.write_bytes(CODE, code.data(), uint32_t(code.size()));
+        rig.mem.protect(CODE, 4096, PROT_R | PROT_W | PROT_X);
+        rig.mem.w32(0x3100, ev);
+        int waits = 0;
+        native.hook = [&] { if (++waits == 2) rig.call("kernel32.dll", "CreateThread", {0, 0, CODE, 0, 0, 0}); };  // after the first slice timed out
+        uint32_t r = 0xdeadbeefu; bool threw = false;
+        const auto t0 = std::chrono::steady_clock::now();
+        try {
+            r = variant == 0 ? rig.call("kernel32.dll", "WaitForSingleObject", {ev, 0xFFFFFFFFu})
+                             : rig.call("kernel32.dll", "WaitForMultipleObjects", {1, 0x3100, variant == 2 ? 1u : 0u, 0xFFFFFFFFu});
+        } catch (const Fault& f) { threw = true; printf("  fault: %s\n", f.what()); }
+        EXPECT(!threw && r == 0u, "variant %d: wait with a queued worker returned %u (threw=%d), want 0", variant, r, int(threw));
+        EXPECT(elapsed_ms(t0) < 1000, "variant %d: pumped wait took %ld ms", variant, elapsed_ms(t0));
+    }
+}
+
 int main() {
     // Hang guard: a livelock fails the run rather than blocking it.
     std::signal(SIGALRM, [](int) {
@@ -288,10 +417,13 @@ int main() {
     test_worker_signal_then_block();
     test_worker_native_wait_satisfied_by_host();
     test_creator_wait_faults_after_park();
+    test_main_infinite_native_wait_woken_by_host();
+    test_main_infinite_native_wait_bounded();
+    test_main_infinite_native_wait_pumps_workers();
     test_msgwait_heartbeat();
     test_watchdog_stalled_host_call();
     test_watchdog_quiet_and_join();
     if (failures) { printf("X86-COOP-WAIT FAIL: %d check(s)\n", failures); return 1; }
-    printf("X86-COOP-WAIT PASS: a worker that signals then blocks on an INFINITE wait is parked, not spun; MsgWaitForMultipleObjects forwards its real timeout to the heartbeat; the PE32 watchdog reports a stalled host call and joins on every exit\n");
+    printf("X86-COOP-WAIT PASS: a worker that signals then blocks on an INFINITE wait is parked, not spun; a main-thread INFINITE native wait is sliced (host wake, bounded fault, worker pump); MsgWaitForMultipleObjects forwards its real timeout to the heartbeat; the PE32 watchdog reports a stalled host call and joins on every exit\n");
     return 0;
 }

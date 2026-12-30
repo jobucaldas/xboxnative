@@ -506,6 +506,26 @@ struct Cpu {
         reg[ESP] = saved_esp; eip = saved_eip; reg[ECX] = keep[ECX]; reg[EDX] = keep[EDX];
         return r;
     }
+    // Re-enters a guest thread whose CPU state the caller has loaded: eip at the blocking stub, ESP at that
+    // stub's return address. A host handler that throws leaves exactly that state (host_call reads the return
+    // address but moves neither ESP nor eip, and thunk PCs are never translated, so no DBT state is pending).
+    // The thread's stack already holds the bottom frame that returns to the sentinel, pushed by the call() that
+    // first entered the body; `entry_esp` is the entry ESP that call() recorded, so call_entry_esps reads the same
+    // to SEH unwinding and longjmp as it did then. Returns EAX once that frame returns. Registers are the
+    // thread's own afterwards: the caller restores its own state.
+    uint32_t resume_call(uint32_t entry_esp) {
+        if (exited) return 0;
+        if (depth >= 64) throw Fault(FaultKind::Unsupported, eip, eip, "guest callback nesting too deep");
+        if (!thunks.capacity) throw Fault(FaultKind::Unsupported, eip, eip, "resume_call: no fixed return sentinel (thunk page not mapped)");
+        struct GuestTime {
+            Cpu& c; int64_t saved; bool on;
+            ~GuestTime() { if (on) c.watch.host_call_ns.store(saved); }
+        } guest_time{*this, trace_fault_context ? watch.host_call_ns.exchange(0) : 0, trace_fault_context};
+        call_entry_esps.push_back(entry_esp); ++depth;
+        struct Frame { Cpu& c; ~Frame() { --c.depth; c.call_entry_esps.pop_back(); } } frame{*this};
+        run(thunks.sentinel());
+        return reg[EAX];
+    }
     // Windows commits stack below ESP on demand while it builds the record/CONTEXT, so an exception
     // raised just above the committed limit still dispatches: touch the pages of [low, low+bytes)
     // top-down to grow the guard. Used by SEH dispatch and RtlUnwind for their scratch blocks.
