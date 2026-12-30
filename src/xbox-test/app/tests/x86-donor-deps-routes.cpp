@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Offline contract test for the donor dependency routes (x86_donor_deps_routes.h, issue #575). Guest::register_all()
-// binds all 62 names with their slot counts and calling conventions, and calling register_donor_deps_routes() again
-// changes nothing. On a blank registry register_donor_deps_routes() adds exactly 62 names, and a name bound earlier is
+// Offline contract test for the donor dependency routes (x86_donor_deps_routes.h). Guest::register_all()
+// binds all 63 names with their slot counts and calling conventions, and calling register_donor_deps_routes() again
+// changes nothing. On a blank registry register_donor_deps_routes() adds exactly 63 names, and a name bound earlier is
 // kept. Each route runs with a sentinel
 // just past its arguments and is checked against its result, its last error or errno, and the guest memory it writes.
 // The destructive file guard is a recording stub, so no file is opened, created, moved or deleted.
@@ -40,7 +40,7 @@ static const Expected expected[] = {
     {"oleaut32.dll", "BSTR_UserUnmarshal", 3, Conv::Stdcall}, {"oleaut32.dll", "BSTR_UserFree", 2, Conv::Stdcall},
     {"oleaut32.dll", "LPSAFEARRAY_UserSize", 3, Conv::Stdcall}, {"oleaut32.dll", "LPSAFEARRAY_UserMarshal", 3, Conv::Stdcall},
     {"oleaut32.dll", "LPSAFEARRAY_UserUnmarshal", 3, Conv::Stdcall}, {"oleaut32.dll", "LPSAFEARRAY_UserFree", 2, Conv::Stdcall},
-    {"oleaut32.dll", "VariantCopy", 2, Conv::Stdcall},
+    {"oleaut32.dll", "VariantCopy", 2, Conv::Stdcall}, {"oleaut32.dll", "VariantCopyInd", 2, Conv::Stdcall},
     {"propsys.dll", "PropVariantChangeType", 4, Conv::Stdcall}, {"propsys.dll", "PropVariantCompareEx", 4, Conv::Stdcall},
     {"rpcrt4.dll", "UuidFromStringW", 2, Conv::Stdcall}, {"rpcrt4.dll", "NdrOleAllocate", 1, Conv::Stdcall},
     {"rpcrt4.dll", "NdrOleFree", 1, Conv::Stdcall}, {"rpcrt4.dll", "CStdStubBuffer_AddRef", 1, Conv::Stdcall},
@@ -55,7 +55,7 @@ static const Expected expected[] = {
     {"rpcrt4.dll", "NdrStubCall2", 4, Conv::Stdcall}, {"rpcrt4.dll", "NdrStubForwardingFunction", 4, Conv::Stdcall},
     {"shlwapi.dll", "SHStrDupW", 2, Conv::Stdcall}, {"shlwapi.dll", "SHCreateStreamOnFileW", 3, Conv::Stdcall},
 };
-static_assert(sizeof expected / sizeof expected[0] == 62, "62 donor dependency exports in 7 DLLs");
+static_assert(sizeof expected / sizeof expected[0] == 63, "63 donor dependency exports in 7 DLLs");
 
 constexpr uint32_t kStack = 0x2f000u;
 constexpr uint32_t kSentinel = 0xdeadbeefu;
@@ -172,8 +172,44 @@ static void write_variant_i4(Rig& r, uint32_t p, uint32_t value) {
     r.mem.w32(p + 8, value);
 }
 
+// Writes a VT_BYREF | base value at p that points at target.
+static void put_byref(Rig& r, uint32_t p, uint32_t vt, uint32_t target) {
+    r.mem.w(p, vt, 2);
+    r.mem.w32(p + 8, target);
+}
+
+// A BSTR block with its byte-length prefix and terminating NUL, returned as the BSTR pointer.
+static uint32_t put_bstr(Rig& r, const std::u16string& s) {
+    const uint32_t block = r.guest.heap.alloc(uint32_t(s.size() * 2u) + 6u);
+    r.mem.w32(block, uint32_t(s.size() * 2u));
+    for (size_t i = 0; i <= s.size(); ++i) r.mem.w(block + 4u + 2u * uint32_t(i), i < s.size() ? uint32_t(s[i]) : 0u, 2);
+    return block + 4u;
+}
+
+static void fill16(Rig& r, uint32_t p, uint8_t b) {
+    r.mem.write_bytes(p, std::vector<uint8_t>(16, b).data(), 16);
+}
+
+static bool is_filled16(Rig& r, uint32_t p, uint8_t b) {
+    for (uint32_t i = 0; i < 16; ++i)
+        if (r.mem.r8(p + i) != b) return false;
+    return true;
+}
+
+// A chain of len VT_BYREF | VT_VARIANT nodes ending at an I4 holding 99. Returns the first node.
+static uint32_t build_variant_chain(Rig& r, uint32_t len) {
+    uint32_t next = alloc_zero(r, 16);
+    write_variant_i4(r, next, 99u);
+    for (uint32_t i = 1; i < len; ++i) {
+        const uint32_t node = alloc_zero(r, 16);
+        put_byref(r, node, 0x400Cu, next);
+        next = node;
+    }
+    return next;
+}
+
 static void check_collisions_and_bindings() {
-    // Guest::register_all() binds all 62 donor routes, and a second call adds nothing.
+    // Guest::register_all() binds all 63 donor routes, and a second call adds nothing.
     Rig r;
     r.guest.register_all();
     const size_t before = r.reg.map.size();
@@ -190,19 +226,19 @@ static void check_collisions_and_bindings() {
     CHECK(r.reg.map.size() == before);
     CHECK(r.reg.data.size() == data_before);
 
-    // A blank registry gets exactly the 62 names and zero data entries, and a second call adds nothing.
+    // A blank registry gets exactly the 63 names and zero data entries, and a second call adds nothing.
     Rig blank;
     register_donor_deps_routes(blank.guest);
-    CHECK(blank.reg.map.size() == 62u);
+    CHECK(blank.reg.map.size() == 63u);
     CHECK(blank.reg.data.empty());
     register_donor_deps_routes(blank.guest);
-    CHECK(blank.reg.map.size() == 62u);
+    CHECK(blank.reg.map.size() == 63u);
 
     // A name bound before the donor routes is kept.
     Rig kept;
     kept.reg.add("advapi32.dll", "RegDeleteTreeW", Conv::Stdcall, 2, [](Cpu&) -> uint32_t { return 0x1234u; });
     register_donor_deps_routes(kept.guest);
-    CHECK(kept.reg.map.size() == 62u);
+    CHECK(kept.reg.map.size() == 63u);
     CHECK(invoke(kept, "advapi32.dll", "RegDeleteTreeW", {1u, 0u}).ret == 0x1234u);
 }
 
@@ -404,6 +440,114 @@ static void check_fail_closed_and_rpc_ole() {
     CHECK(invoke(r, "oleaut32.dll", "VariantCopy", {0u, src}).ret == kHrInvalidArg);
 }
 
+static void check_variant_copy_ind() {
+    Rig r;
+    setup(r);
+    CHECK(r.reg.ordinals.at({"oleaut32.dll", 11}) == Registry::key_sym("VariantCopyInd"));
+    Rig kept;
+    kept.reg.add_ordinal("oleaut32.dll", 11, "SomethingElse");
+    register_donor_deps_routes(kept.guest);
+    CHECK(kept.reg.ordinals.at({"oleaut32.dll", 11}) == Registry::key_sym("SomethingElse"));
+
+    const uint32_t dst = alloc_zero(r, 16), src = alloc_zero(r, 16), pointee = alloc_zero(r, 16);
+    const auto ind = [&r](uint32_t d, uint32_t s) { return invoke(r, "oleaut32.dll", "VariantCopyInd", {d, s}).ret; };
+
+    // Not by reference: a scalar copies, equal pointers succeed in place, and a BSTR is duplicated.
+    write_variant_i4(r, src, 9u);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 3u && r.mem.r32(dst + 8) == 9u);
+    CHECK(ind(src, src) == 0u && r.mem.r(src, 2) == 3u && r.mem.r32(src + 8) == 9u);
+    const uint32_t bstr = put_bstr(r, u"xy");
+    r.mem.w(src, 8u, 2);
+    r.mem.w32(src + 8, bstr);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 8u && r.mem.r32(dst + 8) != bstr);
+    CHECK(get_wide(r, r.mem.r32(dst + 8)) == u"xy");
+    CHECK(ind(0u, src) == kHrInvalidArg && ind(dst, 0u) == kHrInvalidArg && ind(dst, 0x40000000u) == kHrInvalidArg);
+
+    // VT_BYREF scalars copy their value, clear the rest of dst, and work in place.
+    r.mem.w32(pointee, 0x12345678u);
+    put_byref(r, src, 0x4003u, pointee);
+    fill16(r, dst, 0xAAu);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 3u && r.mem.r32(dst + 8) == 0x12345678u);
+    CHECK(r.mem.r(dst + 2, 2) == 0u && r.mem.r32(dst + 4) == 0u && r.mem.r32(dst + 12) == 0u);
+    r.mem.w(pointee, 0xFFFEu, 2);
+    put_byref(r, src, 0x4002u, pointee);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 2u && r.mem.r32(dst + 8) == 0xFFFEu && r.mem.r32(dst + 12) == 0u);
+    r.mem.w(pointee, 0xFFFFu, 2);
+    put_byref(r, src, 0x400Bu, pointee);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 11u && r.mem.r32(dst + 8) == 0xFFFFu);
+    r.mem.w(pointee, 0xABu, 1);
+    put_byref(r, src, 0x4011u, pointee);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 17u && r.mem.r32(dst + 8) == 0xABu);
+    r.mem.w32(pointee, 0u);
+    r.mem.w32(pointee + 4, 0x3FF80000u);
+    put_byref(r, src, 0x4005u, pointee);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 5u && read_double_at(r, dst + 8) == 1.5);
+    r.mem.w32(pointee, 77u);
+    put_byref(r, src, 0x4003u, pointee);
+    CHECK(ind(src, src) == 0u && r.mem.r(src, 2) == 3u && r.mem.r32(src + 8) == 77u);
+    put_byref(r, src, 0x4003u, 0u);
+    fill16(r, dst, 0xAAu);
+    CHECK(ind(dst, src) == kHrInvalidArg && is_filled16(r, dst, 0xAAu));
+    put_byref(r, src, 0x4003u, 0x40000000u);
+    CHECK(ind(dst, src) == kHrInvalidArg && is_filled16(r, dst, 0xAAu));
+
+    // VT_BYREF | VT_BSTR copies the string, and a null BSTR copies as null.
+    const uint32_t stored = put_bstr(r, u"xy");
+    r.mem.w32(pointee, stored);
+    put_byref(r, src, 0x4008u, pointee);
+    fill16(r, dst, 0xAAu);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 8u && r.mem.r32(dst + 8) != stored);
+    CHECK(get_wide(r, r.mem.r32(dst + 8)) == u"xy" && r.mem.r32(r.mem.r32(dst + 8) - 4u) == 4u);
+    r.mem.w32(pointee, stored);
+    CHECK(ind(src, src) == 0u && r.mem.r(src, 2) == 8u && get_wide(r, r.mem.r32(src + 8)) == u"xy");
+    r.mem.w32(pointee, 0u);
+    put_byref(r, src, 0x4008u, pointee);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 8u && r.mem.r32(dst + 8) == 0u);
+    r.mem.w32(pointee, 0x40000000u);
+    put_byref(r, src, 0x4008u, pointee);
+    fill16(r, dst, 0xAAu);
+    CHECK(ind(dst, src) == kHrInvalidArg && is_filled16(r, dst, 0xAAu));
+
+    // VT_BYREF | VT_VARIANT follows the chain to the VARIANT it names.
+    const uint32_t target = alloc_zero(r, 16);
+    write_variant_i4(r, target, 7u);
+    put_byref(r, src, 0x400Cu, target);
+    fill16(r, dst, 0xAAu);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 3u && r.mem.r32(dst + 8) == 7u);
+    const uint32_t hop = alloc_zero(r, 16);
+    put_byref(r, hop, 0x400Cu, target);
+    put_byref(r, src, 0x400Cu, hop);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 3u && r.mem.r32(dst + 8) == 7u);
+    r.mem.w32(pointee, 42u);
+    put_byref(r, hop, 0x4003u, pointee);
+    put_byref(r, src, 0x400Cu, hop);
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 3u && r.mem.r32(dst + 8) == 42u);
+    put_byref(r, src, 0x400Cu, target);
+    CHECK(ind(src, src) == 0u && r.mem.r(src, 2) == 3u && r.mem.r32(src + 8) == 7u);
+    put_byref(r, src, 0x400Cu, build_variant_chain(r, 8));
+    CHECK(ind(dst, src) == 0u && r.mem.r(dst, 2) == 3u && r.mem.r32(dst + 8) == 99u);
+    put_byref(r, src, 0x400Cu, build_variant_chain(r, 9));
+    fill16(r, dst, 0xAAu);
+    CHECK(ind(dst, src) == kHrInvalidArg && is_filled16(r, dst, 0xAAu));
+    put_byref(r, src, 0x400Cu, src);
+    CHECK(ind(dst, src) == kHrInvalidArg && is_filled16(r, dst, 0xAAu));
+    CHECK(ind(src, src) == kHrInvalidArg && r.mem.r(src, 2) == 0x400Cu && r.mem.r32(src + 8) == src);
+    const uint32_t dangling = alloc_zero(r, 16);
+    put_byref(r, dangling, 0x400Cu, 0u);
+    put_byref(r, src, 0x400Cu, dangling);
+    CHECK(ind(dst, src) == kHrInvalidArg);
+    put_byref(r, dangling, 0x4009u, pointee);
+    fill16(r, dst, 0xAAu);
+    CHECK(ind(dst, src) == kHrNotImpl && is_filled16(r, dst, 0xAAu));
+
+    // VT_BYREF | VT_DISPATCH and VT_BYREF | VT_ARRAY are not copied: E_NOTIMPL and dst is untouched.
+    put_byref(r, src, 0x4009u, pointee);
+    fill16(r, dst, 0xAAu);
+    CHECK(ind(dst, src) == kHrNotImpl && is_filled16(r, dst, 0xAAu));
+    put_byref(r, src, 0x6003u, pointee);
+    CHECK(ind(dst, src) == kHrNotImpl && is_filled16(r, dst, 0xAAu));
+}
+
 static void check_propsys() {
     Rig r;
     setup(r);
@@ -555,6 +699,7 @@ int main() {
     check_msvcrt_math_and_text();
     check_msvcrt_files_and_mbs();
     check_fail_closed_and_rpc_ole();
+    check_variant_copy_ind();
     check_propsys();
     check_rpc_and_shlwapi();
     check_scprintf_limits();
