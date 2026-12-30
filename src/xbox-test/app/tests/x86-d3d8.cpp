@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Portable contract test for the D3D8 bridge: guest layouts, the D3D9 to D3D8 conversions, the render state
-// translation and the three vtable arity tables.
+// translation, the resource layouts, the sampler state split, the per-device state and the vtable arity tables.
 #include <cstdio>
 #include <iterator>
+#include <map>
+#include <tuple>
 #include <utility>
 #include <vector>
 #include "../host/x86/x86_d3d8.h"
@@ -46,6 +48,38 @@ constexpr Slot kSurface[] = {
     {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"GetDevice", 2}, {"SetPrivateData", 5},
     {"GetPrivateData", 4}, {"FreePrivateData", 2}, {"GetContainer", 3}, {"GetDesc", 2}, {"LockRect", 4}, {"UnlockRect", 1}};
 
+constexpr Slot kResource[] = {
+    {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"GetDevice", 2}, {"SetPrivateData", 5},
+    {"GetPrivateData", 4}, {"FreePrivateData", 2}, {"SetPriority", 2}, {"GetPriority", 1}, {"PreLoad", 1}, {"GetType", 1}};
+constexpr Slot kTexture[] = {
+    {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"GetDevice", 2}, {"SetPrivateData", 5},
+    {"GetPrivateData", 4}, {"FreePrivateData", 2}, {"SetPriority", 2}, {"GetPriority", 1}, {"PreLoad", 1}, {"GetType", 1},
+    {"SetLOD", 2}, {"GetLOD", 1}, {"GetLevelCount", 1}, {"GetLevelDesc", 3}, {"GetSurfaceLevel", 3}, {"LockRect", 5},
+    {"UnlockRect", 2}, {"AddDirtyRect", 2}};
+constexpr Slot kCubeTexture[] = {
+    {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"GetDevice", 2}, {"SetPrivateData", 5},
+    {"GetPrivateData", 4}, {"FreePrivateData", 2}, {"SetPriority", 2}, {"GetPriority", 1}, {"PreLoad", 1}, {"GetType", 1},
+    {"SetLOD", 2}, {"GetLOD", 1}, {"GetLevelCount", 1}, {"GetLevelDesc", 3}, {"GetCubeMapSurface", 4}, {"LockRect", 6},
+    {"UnlockRect", 3}, {"AddDirtyRect", 3}};
+constexpr Slot kVolumeTexture[] = {
+    {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"GetDevice", 2}, {"SetPrivateData", 5},
+    {"GetPrivateData", 4}, {"FreePrivateData", 2}, {"SetPriority", 2}, {"GetPriority", 1}, {"PreLoad", 1}, {"GetType", 1},
+    {"SetLOD", 2}, {"GetLOD", 1}, {"GetLevelCount", 1}, {"GetLevelDesc", 3}, {"GetVolumeLevel", 3}, {"LockBox", 5},
+    {"UnlockBox", 2}, {"AddDirtyBox", 2}};
+constexpr Slot kVolume[] = {
+    {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"GetDevice", 2}, {"SetPrivateData", 5},
+    {"GetPrivateData", 4}, {"FreePrivateData", 2}, {"GetContainer", 3}, {"GetDesc", 2}, {"LockBox", 4}, {"UnlockBox", 1}};
+constexpr Slot kVertexBuffer[] = {
+    {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"GetDevice", 2}, {"SetPrivateData", 5},
+    {"GetPrivateData", 4}, {"FreePrivateData", 2}, {"SetPriority", 2}, {"GetPriority", 1}, {"PreLoad", 1}, {"GetType", 1},
+    {"Lock", 5}, {"Unlock", 1}, {"GetDesc", 2}};
+constexpr Slot kIndexBuffer[] = {
+    {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"GetDevice", 2}, {"SetPrivateData", 5},
+    {"GetPrivateData", 4}, {"FreePrivateData", 2}, {"SetPriority", 2}, {"GetPriority", 1}, {"PreLoad", 1}, {"GetType", 1},
+    {"Lock", 5}, {"Unlock", 1}, {"GetDesc", 2}};
+constexpr Slot kSwapChain[] = {
+    {"QueryInterface", 3}, {"AddRef", 1}, {"Release", 1}, {"Present", 5}, {"GetBackBuffer", 4}};
+
 template<std::size_t N> void check_arities(const char* iface, const Slot (&expected)[N], const unsigned* actual, std::size_t count) {
     CHECK(count == N);
     for (std::size_t slot = 0; slot < N && slot < count; ++slot)
@@ -82,6 +116,7 @@ void caps() {
     auto out = x86::d3d8_caps(in);
     CHECK(out.vertex_shader_version == 0xFFFE0101u && out.pixel_shader_version == 0xFFFF0104u);
     CHECK(out.max_texture_width == 4096u && out.max_pixel_shader_value > 7.9f);
+    CHECK((out.caps & 0x00000800u) == 0u && out.caps == (0xFFFFFFFFu & ~0x00000800u));  // D3DCAPS_OVERLAY is D3D9 only
     CHECK(out.caps2 == 0x3FFFFFFFu && out.caps3 == 0xFFFFF07Fu && out.primitive_misc_caps == 0xFFC03FFFu);
     CHECK(out.raster_caps == 0xF0FFFFFFu);  // ZBIAS kept because DEPTHBIAS was reported
     CHECK(out.src_blend_caps == 0xFFFF1FFFu && out.dest_blend_caps == 0xFFFF1FFFu && out.texture_caps == 0xFFDFFFFFu);
@@ -179,6 +214,189 @@ void render_states() {
     CHECK(x86::d3d8_get_render_state(164u, value, get, get_software) == 0u && value == 0x3F800000u);
     CHECK(gets.size() == asked);
 }
+
+void phase_8b_layouts() {
+    CHECK(sizeof(x86::D3dVolumeDesc8) == 32u && offsetof(x86::D3dVolumeDesc8, size) == 16u && offsetof(x86::D3dVolumeDesc8, depth) == 28u);
+    CHECK(sizeof(x86::D3dVolumeDesc9) == 28u && offsetof(x86::D3dVolumeDesc9, width) == 16u);
+    CHECK(sizeof(x86::D3dVertexBufferDesc) == 24u && offsetof(x86::D3dVertexBufferDesc, fvf) == 20u);
+    CHECK(sizeof(x86::D3dIndexBufferDesc) == 20u && offsetof(x86::D3dIndexBufferDesc, size) == 16u);
+    CHECK(sizeof(x86::D3dBox) == 24u && sizeof(x86::D3dClipStatus8) == 8u && sizeof(x86::D3d8Rect) == 16u && sizeof(x86::D3d8Point) == 8u);
+    CHECK(sizeof(x86::D3dLockedBox) == 12u && offsetof(x86::D3dLockedBox, bits) == 8u);  // 32-bit guest pointer, not the host's
+    CHECK(sizeof(x86::D3dLockedRect) == 8u && offsetof(x86::D3dLockedRect, bits) == 4u);
+
+    const x86::D3dVolumeDesc8 out = x86::d3d8_volume_desc({22, 4, 1, 2, 8, 4, 3});
+    CHECK(out.format == 22u && out.type == 4u && out.usage == 1u && out.pool == 2u);
+    CHECK(out.size == 8u * 4u * 4u * 3u && out.width == 8u && out.height == 4u && out.depth == 3u);
+    CHECK(x86::d3d8_volume_desc({0x31545844u, 4, 0, 1, 8, 8, 2}).size == 32u * 2u);  // DXT1 blocks
+    CHECK(x86::d3d8_volume_desc({22, 4, 0, 1, 0xFFFFu, 0xFFFFu, 0xFFFFu}).size == 0xFFFFFFFFu);  // saturates
+}
+
+void box_bytes() {
+    // 4 x 2 x 3 A8R8G8B8 with row pitch 16 and slice pitch 32: the last row and slice are not padded.
+    CHECK(x86::d3d8_box_lock_bytes(1, 4, 4, 2, 3, 16, 32) == 32u * 2u + 16u * 1u + 4u * 4u);
+    CHECK(x86::d3d8_box_lock_bytes(4, 8, 8, 8, 2, 16, 64) == 64u + 16u + 16u);  // DXT1: 2x2 blocks, 8 bytes each
+    CHECK(x86::d3d8_box_lock_bytes(1, 0, 4, 2, 3, 16, 32) == 96u);  // unknown format: whole slices
+    CHECK(x86::d3d8_box_lock_bytes(1, 4, 4, 2, 3, 0, 32) == 0u && x86::d3d8_box_lock_bytes(1, 4, 4, 2, 3, 16, 0) == 0u);
+    CHECK(x86::d3d8_box_lock_bytes(1, 4, 0, 2, 3, 16, 32) == 0u && x86::d3d8_box_lock_bytes(1, 4, 4, 2, 0, 16, 32) == 0u);
+}
+
+void stage_states() {
+    // Every sampler state D3D8 keeps among the stage states, with its D3D9 sampler state.
+    const std::pair<uint32_t, uint32_t> samplers[] = {{13, 1}, {14, 2}, {25, 3}, {15, 4}, {16, 5}, {17, 6}, {18, 7}, {19, 8}, {20, 9}, {21, 10}};
+    for (const auto& [d3d8, d3d9] : samplers) {
+        const auto mapped = x86::d3d8_stage_state(d3d8);
+        CHECK(mapped.kind == x86::D3d8StageState::Sampler && mapped.state == d3d9);
+    }
+    // The genuine stage states pass through unchanged.
+    for (uint32_t type : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 22u, 23u, 24u, 26u, 27u, 28u}) {
+        const auto mapped = x86::d3d8_stage_state(type);
+        CHECK(mapped.kind == x86::D3d8StageState::Stage && mapped.state == type);
+    }
+    for (uint32_t type : {0u, 12u, 29u, 30u, 0xFFFFFFFFu}) CHECK(x86::d3d8_stage_state(type).kind == x86::D3d8StageState::Invalid);
+
+    std::vector<std::tuple<char, uint32_t, uint32_t, uint32_t>> calls;
+    auto set_stage = [&](uint32_t stage, uint32_t state, uint32_t value) -> uint32_t { calls.emplace_back('t', stage, state, value); return 0x41u; };
+    auto set_sampler = [&](uint32_t stage, uint32_t state, uint32_t value) -> uint32_t { calls.emplace_back('s', stage, state, value); return 0x42u; };
+    CHECK(x86::d3d8_set_stage_state(3, 16, 2, set_stage, set_sampler) == 0x42u && calls.back() == std::make_tuple('s', 3u, 5u, 2u));
+    CHECK(x86::d3d8_set_stage_state(1, 4, 7, set_stage, set_sampler) == 0x41u && calls.back() == std::make_tuple('t', 1u, 4u, 7u));
+    const std::size_t made = calls.size();
+    CHECK(x86::d3d8_set_stage_state(0, 12, 1, set_stage, set_sampler) == 0u && x86::d3d8_set_stage_state(0, 99, 1, set_stage, set_sampler) == 0u);
+    CHECK(calls.size() == made);
+
+    auto get_stage = [](uint32_t stage, uint32_t state, uint32_t& value) -> uint32_t { value = 100u + stage * 10u + state; return 0x51u; };
+    auto get_sampler = [](uint32_t stage, uint32_t state, uint32_t& value) -> uint32_t { value = 200u + stage * 10u + state; return 0x52u; };
+    uint32_t value = 9;
+    CHECK(x86::d3d8_get_stage_state(2, 21, value, get_stage, get_sampler) == 0x52u && value == 200u + 20u + 10u);
+    CHECK(x86::d3d8_get_stage_state(2, 11, value, get_stage, get_sampler) == 0x51u && value == 100u + 20u + 11u);
+    value = 9;
+    CHECK(x86::d3d8_get_stage_state(2, 0, value, get_stage, get_sampler) == 0u && value == 9u);  // unknown: untouched
+}
+
+void vertex_shader_handles() {
+    CHECK(x86::d3d8_is_fvf_handle(0u) && x86::d3d8_is_fvf_handle(0x112u) && x86::d3d8_is_fvf_handle(0xF0000000u));
+    CHECK(!x86::d3d8_is_fvf_handle(0xF0000001u) && !x86::d3d8_is_fvf_handle(0xFFFFFFFFu));
+    CHECK(x86::d3d8_get_info(0) == 0x80004005u && x86::d3d8_get_info(3) == 0x80004005u && x86::d3d8_get_info(4) == 1u);
+}
+
+void device_state() {
+    int released = 0;
+    {
+        x86::D3d8DeviceState<int> state;
+        state.release = [&](int& block) { ++released; block = 0; };
+        CHECK(state.base_vertex_index == 0u && !state.recording);
+
+        // BaseVertexIndex follows SetIndices and is cleared by Reset.
+        state.set_base_vertex_index(7);
+        CHECK(state.base_vertex_index == 7u);
+        state.reset();
+        CHECK(state.base_vertex_index == 0u);
+
+        // A recording takes the SetIndices base into the block instead of the device.
+        state.set_base_vertex_index(5);
+        CHECK(!state.recording && state.begin_recording() && state.recording && !state.begin_recording());
+        state.set_base_vertex_index(9);
+        CHECK(state.base_vertex_index == 5u);
+        uint32_t recorded = 0;
+        CHECK(state.end_recording(11, recorded) && recorded != 0u && !state.recording);
+        uint32_t none = 0;
+        CHECK(!state.end_recording(12, none) && none == 0u);
+        state.set_base_vertex_index(1);
+        CHECK(state.find(recorded) && state.find(recorded)->has_base && state.find(recorded)->base_vertex_index == 9u);
+        state.applied(*state.find(recorded));
+        CHECK(state.base_vertex_index == 9u);
+
+        // A recording that never touched the indices keeps the device's base.
+        CHECK(state.begin_recording());
+        uint32_t plain = 0;
+        CHECK(state.end_recording(13, plain) && plain != recorded && state.find(plain) && !state.find(plain)->has_base);
+        state.set_base_vertex_index(4);
+        state.applied(*state.find(plain));
+        CHECK(state.base_vertex_index == 4u);
+
+        // CreateStateBlock: only an ALL block carries the base; Capture refreshes it.
+        const uint32_t all = state.create(14, true), pixel = state.create(15, false);
+        CHECK(all != 0u && pixel != 0u && all != pixel && all != recorded && all != plain && state.blocks.size() == 4u);
+        state.set_base_vertex_index(20);
+        state.captured(*state.find(all));
+        state.captured(*state.find(pixel));
+        state.set_base_vertex_index(2);
+        state.applied(*state.find(pixel));
+        CHECK(state.base_vertex_index == 2u);
+        state.applied(*state.find(all));
+        CHECK(state.base_vertex_index == 20u);
+
+        // Tokens: never 0, unknown tokens fail, delete releases exactly once.
+        CHECK(state.find(0) == nullptr && state.find(0xDEADu) == nullptr);
+        CHECK(!state.remove(0) && !state.remove(0xDEADu) && released == 0);
+        CHECK(state.remove(pixel) && released == 1 && state.find(pixel) == nullptr && !state.remove(pixel) && released == 1);
+        const uint32_t again = state.create(16, false);
+        CHECK(again != pixel && again != 0u);  // tokens are not reused while counting up
+
+        // Reset keeps the blocks.
+        state.reset();
+        CHECK(state.base_vertex_index == 0u && state.find(all) != nullptr);
+    }
+    CHECK(released == 1 + 4);  // the four blocks still held are released with the device
+}
+
+void token_allocation_skips_taken() {
+    x86::D3d8DeviceState<int> state;
+    uint32_t last = 0;
+    for (int i = 0; i < 100; ++i) {
+        const uint32_t token = state.create(i, false);
+        CHECK(token != 0u && token > last);
+        last = token;
+    }
+    CHECK(state.blocks.size() == 100u);
+}
+
+void copy_rects() {
+    std::vector<x86::D3d8CopyOp> ops;
+    // No lists: the whole surface, which must fit the destination.
+    CHECK(x86::d3d8_copy_plan(8, 4, 8, 4, 0, nullptr, nullptr, ops) && ops.size() == 1u);
+    CHECK(ops[0].src.left == 0 && ops[0].src.top == 0 && ops[0].src.right == 8 && ops[0].src.bottom == 4 && ops[0].dst_x == 0 && ops[0].dst_y == 0);
+    CHECK(x86::d3d8_copy_is_whole(ops[0], 8, 4, 8, 4) && !x86::d3d8_copy_is_whole(ops[0], 8, 4, 16, 4));
+    CHECK(!x86::d3d8_copy_plan(8, 4, 7, 4, 0, nullptr, nullptr, ops) && ops.empty());
+    // A zero count with a list copies nothing.
+    const x86::D3d8Rect rects[] = {{0, 0, 2, 2}, {4, 1, 8, 3}};
+    const x86::D3d8Point points[] = {{6, 2}, {0, 0}};
+    CHECK(x86::d3d8_copy_plan(8, 4, 8, 4, 0, rects, nullptr, ops) && ops.empty());
+    CHECK(x86::d3d8_copy_plan(8, 4, 8, 4, 0, nullptr, points, ops) && ops.empty());
+    // No points: every rectangle lands at the origin; with points each lands at its point.
+    CHECK(x86::d3d8_copy_plan(8, 4, 4, 4, 2, rects, nullptr, ops) && ops.size() == 2u && ops[1].dst_x == 0 && ops[1].dst_y == 0);
+    CHECK(x86::d3d8_copy_plan(8, 4, 8, 4, 2, rects, points, ops) && ops[0].dst_x == 6 && ops[0].dst_y == 2 && ops[1].src.left == 4 && ops[1].dst_x == 0);
+    // Bounds: counted rectangles need a list, stay inside the source, and their destination inside the destination.
+    CHECK(!x86::d3d8_copy_plan(8, 4, 8, 4, 2, nullptr, points, ops));
+    CHECK(!x86::d3d8_copy_plan(4, 4, 8, 4, 2, rects, points, ops));   // second rectangle leaves the source
+    CHECK(!x86::d3d8_copy_plan(8, 4, 7, 4, 2, rects, points, ops));   // first destination 6 + 2 > 7
+    const x86::D3d8Rect empty[] = {{2, 2, 2, 3}}, negative[] = {{-1, 0, 2, 2}};
+    CHECK(!x86::d3d8_copy_plan(8, 4, 8, 4, 1, empty, nullptr, ops) && !x86::d3d8_copy_plan(8, 4, 8, 4, 1, negative, nullptr, ops));
+    const x86::D3d8Point behind[] = {{-1, 0}};
+    CHECK(!x86::d3d8_copy_plan(8, 4, 8, 4, 1, rects, behind, ops));
+
+    // The host calls to try, by pool: 0 DEFAULT, 1 MANAGED, 2 SYSTEMMEM.
+    x86::D3d8CopyPath order[2]{};
+    CHECK(x86::d3d8_copy_order(2, 0, false, order) == 2u && order[0] == x86::D3d8CopyPath::UpdateSurface && order[1] == x86::D3d8CopyPath::LockCopy);
+    CHECK(x86::d3d8_copy_order(0, 2, true, order) == 2u && order[0] == x86::D3d8CopyPath::RenderTargetData && order[1] == x86::D3d8CopyPath::LockCopy);
+    CHECK(x86::d3d8_copy_order(0, 2, false, order) == 1u && order[0] == x86::D3d8CopyPath::LockCopy);
+    CHECK(x86::d3d8_copy_order(0, 0, true, order) == 2u && order[0] == x86::D3d8CopyPath::StretchRect && order[1] == x86::D3d8CopyPath::LockCopy);
+    CHECK(x86::d3d8_copy_order(1, 1, true, order) == 1u && order[0] == x86::D3d8CopyPath::LockCopy);
+    CHECK(x86::d3d8_copy_order(2, 2, true, order) == 1u && order[0] == x86::D3d8CopyPath::LockCopy);
+
+    // The locked copy: 4 byte pixels, source pitch 16 (4 wide) into a destination of pitch 24 (6 wide).
+    std::vector<uint8_t> from(16 * 4), into(24 * 4, 0xEE);
+    for (std::size_t i = 0; i < from.size(); ++i) from[i] = uint8_t(i);
+    CHECK(x86::d3d8_copy_rows(into.data(), 24, from.data(), 16, 1, 4, {{1, 1, 3, 3}, 2, 0}));
+    CHECK(into[0 * 24 + 2 * 4] == from[1 * 16 + 1 * 4] && into[1 * 24 + 3 * 4 + 3] == from[2 * 16 + 2 * 4 + 3] && into[0] == 0xEEu && into[0 * 24 + 4 * 4] == 0xEEu);
+    CHECK(!x86::d3d8_copy_rows(into.data(), 24, from.data(), 16, 1, 0, {{0, 0, 1, 1}, 0, 0}));  // unknown format
+    // DXT: 8 byte blocks, rectangles on block boundaries, sizes rounded up to whole blocks.
+    std::vector<uint8_t> blocks(2 * 2 * 8), target(2 * 2 * 8, 0);
+    for (std::size_t i = 0; i < blocks.size(); ++i) blocks[i] = uint8_t(i + 1);
+    CHECK(x86::d3d8_copy_rows(target.data(), 16, blocks.data(), 16, 4, 8, {{4, 0, 6, 5}, 0, 0}));  // one block column, two block rows
+    CHECK(target[0] == blocks[8] && target[7] == blocks[15] && target[16] == blocks[24] && target[8] == 0u && target[24] == 0u);
+    CHECK(!x86::d3d8_copy_rows(target.data(), 16, blocks.data(), 16, 4, 8, {{1, 0, 5, 4}, 0, 0}));  // misaligned
+    CHECK(!x86::d3d8_copy_rows(target.data(), 16, blocks.data(), 16, 4, 8, {{0, 0, 4, 4}, 0, 2}));  // misaligned destination
+}
 }  // namespace
 
 int main() {
@@ -188,9 +406,28 @@ int main() {
     display_modes();
     surfaces();
     render_states();
+    phase_8b_layouts();
+    box_bytes();
+    stage_states();
+    vertex_shader_handles();
+    device_state();
+    token_allocation_skips_taken();
+    copy_rects();
     check_arities("IDirect3D8", kD3d8, x86::kD3d8Arities, std::size(x86::kD3d8Arities));
     check_arities("IDirect3DDevice8", kDevice, x86::kD3d8DeviceArities, std::size(x86::kD3d8DeviceArities));
     check_arities("IDirect3DSurface8", kSurface, x86::kD3d8SurfaceArities, std::size(x86::kD3d8SurfaceArities));
+    check_arities("IDirect3DTexture8", kTexture, x86::kD3d8TextureArities, std::size(x86::kD3d8TextureArities));
+    check_arities("IDirect3DCubeTexture8", kCubeTexture, x86::kD3d8CubeTextureArities, std::size(x86::kD3d8CubeTextureArities));
+    check_arities("IDirect3DVolumeTexture8", kVolumeTexture, x86::kD3d8VolumeTextureArities, std::size(x86::kD3d8VolumeTextureArities));
+    check_arities("IDirect3DVolume8", kVolume, x86::kD3d8VolumeArities, std::size(x86::kD3d8VolumeArities));
+    check_arities("IDirect3DVertexBuffer8", kVertexBuffer, x86::kD3d8VertexBufferArities, std::size(x86::kD3d8VertexBufferArities));
+    check_arities("IDirect3DIndexBuffer8", kIndexBuffer, x86::kD3d8IndexBufferArities, std::size(x86::kD3d8IndexBufferArities));
+    check_arities("IDirect3DSwapChain8", kSwapChain, x86::kD3d8SwapChainArities, std::size(x86::kD3d8SwapChainArities));
+    // The resource base is the same prefix of every resource interface.
+    for (const unsigned* table : {x86::kD3d8TextureArities, x86::kD3d8CubeTextureArities, x86::kD3d8VolumeTextureArities, x86::kD3d8VertexBufferArities, x86::kD3d8IndexBufferArities})
+        for (std::size_t slot = 0; slot < std::size(kResource); ++slot) CHECK(table[slot] == kResource[slot].argc);
+    static_assert(std::size(kTexture) == 19 && std::size(kCubeTexture) == 19 && std::size(kVolumeTexture) == 19 && std::size(kVolume) == 11 &&
+                  std::size(kVertexBuffer) == 14 && std::size(kIndexBuffer) == 14 && std::size(kSwapChain) == 5, "expected tables");
     static_assert(std::size(kD3d8) == 16 && std::size(kDevice) == 97 && std::size(kSurface) == 11, "expected tables");
     if (failures) { std::fprintf(stderr, "x86-d3d8: %d failures\n", failures); return 1; }
     std::puts("x86-d3d8: PASS");

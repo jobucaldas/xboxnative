@@ -33,6 +33,7 @@
 // later call through the stale pointer is a named Fault, not a host crash.
 #pragma once
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <string>
 #include <string_view>
@@ -68,6 +69,9 @@ struct ComSpace {
     struct D3D9DeviceMetadata { uint32_t focus_window = 0; std::function<void()> host_release; };
     std::map<std::string, Iface> ifaces;
     std::unordered_map<void*, D3D9DeviceMetadata> d3d9_focus_windows;
+    // Per host object state a bridge keeps beside its proxy (the D3D8 device's index base and state block tokens). A
+    // bridge creates it on first use and drops it when the last proxy of the object goes; teardown drops what is left.
+    std::unordered_map<void*, std::shared_ptr<void>> host_state;
 
     void interface_(const char* iface, unsigned slots) { ifaces[iface] = Iface{slots, 0, {}}; }
     void method(const char* iface, unsigned slot, unsigned argc, Marshaller fn) { ifaces[iface].methods[slot] = Slot{argc, std::move(fn)}; }
@@ -221,6 +225,7 @@ struct ComSpace {
     void destroy_all() {
         if (torn_down) return;
         torn_down = true;
+        host_state.clear();  // before the host objects it belongs to
         for (auto& [guest, p] : proxies) if (p.host_release) p.host_release();
         proxies.clear();
         for (auto& [host, metadata] : d3d9_focus_windows) if (metadata.host_release) metadata.host_release();
