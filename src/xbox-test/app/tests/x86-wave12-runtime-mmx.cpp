@@ -198,11 +198,11 @@ static void test_worker_idle_waits() {
         Rig r;
         r.g.worker_idle_waits = 2;
         {
-            Guest::ThreadScope scope(r.g, r.cpu, 0x5000, 1000000);
+            Guest::ThreadScope scope(r.g, r.cpu, 0x5000, {}, 1000000);
             EXPECT(r.g.in_thread_body && r.g.worker_idle_waits == 0, "a new body starts at zero (%u)", r.g.worker_idle_waits);
             r.g.worker_idle_waits = 3;
             try {
-                Guest::ThreadScope inner(r.g, r.cpu, 0x6000, 1000000);
+                Guest::ThreadScope inner(r.g, r.cpu, 0x6000, {}, 1000000);
                 EXPECT(r.g.worker_idle_waits == 0, "a nested body starts at zero");
                 r.g.worker_idle_waits = 1;
                 throw Guest::ThreadPark{};
