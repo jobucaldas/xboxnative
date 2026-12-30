@@ -597,10 +597,13 @@ inline void register_kernel32(Guest& g) {
         return 0;
     });
     add_route(g, "kernel32.dll", "SuspendThread", Conv::Stdcall, 1, [thread_handle](Guest& g, Cpu& c) -> uint32_t {
-        // In single-threaded cooperative mode a worker that suspends itself is unwound and parked for good so the main thread can
-        // proceed; ResumeThread later clears the marker and reports the prior count without re-entering the body.
+        // In single-threaded cooperative mode a worker that suspends itself is parked so the main thread can proceed: resumably
+        // when allowed (its stack and TEB kept, suspend count 1), otherwise unwound for good. ResumeThread clears the marker and
+        // reports the prior count; a resumably parked body then runs on from here, this call returning the prior count, 0.
         if (g.in_thread_body && (c.arg(0) == 0xFFFFFFFEu || (g.current_worker_handle != 0 && c.arg(0) == g.current_worker_handle))) {
+            if (g.take_resume_token(c, Guest::WaitKind::Suspend)) return 0;
             if (g.current_worker_handle != 0) g.parked_threads.insert(g.current_worker_handle);
+            g.park_suspended_worker(c);
             g.park_unsatisfiable_worker("SuspendThread");
             return 0;
         }
