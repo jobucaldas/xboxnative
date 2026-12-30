@@ -6,6 +6,7 @@
 // The SDK slot order itself is proven at build time by x86-d3d11-slots.cpp.
 #include <cstdarg>
 #include <cstdio>
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <cwchar>
@@ -1112,6 +1113,62 @@ static void test_routes() {
         EXPECT(guest_is(at, 0, 32, 0xBB), "staging WRITE: seeded from the host");
         put_guest(at, 3, 1, 0xCC); stg.second->mem[10] = 0xEE; r = unmap(stg.first, 0); LOG(ulog(stg.second, 0));
         EXPECT(stg.second->mem[3] == 0xCC && stg.second->mem[10] == 0xEE && stg.second->mem[0] == 0xBB, "staging WRITE: only the dirty byte is copied");
+    }
+    {   // a write-only staging buffer nothing has written: the first WRITE is zeroed and copied back whole
+        auto stg = create_buffer(32, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_WRITE);
+        std::fill(stg.second->mem.begin(), stg.second->mem.end(), uint8_t(0xAA));
+        r = map(stg.first, 0, D3D11_MAP_WRITE, mapped); HR(r, S_OK); LOG(mlog(stg.second, 0, 2)); at = e.mem.r32(mapped);
+        EXPECT(guest_is(at, 0, 32, 0x00), "write-only staging: the scratch is zeroed");
+        put_guest(at, 0, 8, 0x11); r = unmap(stg.first, 0); LOG(ulog(stg.second, 0));
+        EXPECT(host_is(stg.second, 0, 8, 0x11) && host_is(stg.second, 8, 24, 0x00), "write-only staging: the whole scratch is written back");
+        stg.second->mem[20] = 0xEE;
+        r = map(stg.first, 0, D3D11_MAP_WRITE, mapped); HR(r, S_OK); LOG(mlog(stg.second, 0, 2)); at = e.mem.r32(mapped);
+        EXPECT(guest_is(at, 0, 8, 0x11) && guest_is(at, 8, 24, 0x00), "write-only staging: the next WRITE is seeded from the shadow");
+        put_guest(at, 3, 1, 0xCC); r = unmap(stg.first, 0); LOG(ulog(stg.second, 0));
+        EXPECT(stg.second->mem[3] == 0xCC && stg.second->mem[20] == 0xEE, "write-only staging: only the dirty byte is copied");
+        // another context has no shadow of those bytes and must not zero over them
+        Fake* other = make(vt_ctx); const uint32_t other_g = e.proxy("ID3D11DeviceContext", other);
+        g_gaps.clear(); r = e.call("ID3D11DeviceContext", 14, {other_g, stg.first, 0, D3D11_MAP_WRITE, 0, mapped}); HR(r, x86::D3D11_GAP_HRESULT);
+        LOG(); EXPECT(g_gaps.size() == 1 && g_gaps[0] == no_write, "gap lines (%zu)", g_gaps.size());
+    }
+    {   // initial data, an update or a copy leaves contents the bridge cannot read: WRITE stays a gap
+        const uint32_t data = e.put(std::vector<uint8_t>(32, 0x5A).data(), 32), o = e.alloc(4);
+        r = e.call("ID3D11Device", 3, {dev_g, e.words({32, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_WRITE, 0, 0}), e.words({data, 0, 0}), o});
+        HR(r, S_OK); LOG("CreateBuffer bytes=32 usage=3 init=ptr");
+        const uint32_t init_g = e.mem.r32(o);
+        g_gaps.clear(); r = map(init_g, 0, D3D11_MAP_WRITE, mapped); HR(r, x86::D3D11_GAP_HRESULT); LOG();
+        auto updated = create_buffer(32, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_WRITE);
+        r = update(updated.first, 0, {}, 32, 0, 0); HR(r, S_OK); LOG(F("UpdateSubresource dst=%d sub=0 box=null rp=0 dp=0 first=119", updated.second->id));
+        r = map(updated.first, 0, D3D11_MAP_WRITE, mapped); HR(r, x86::D3D11_GAP_HRESULT); LOG();
+        auto copied = create_buffer(32, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_WRITE);
+        r = e.call("ID3D11DeviceContext", 47, {ctx_g, copied.first, buf_g}); LOG(F("CopyResource dst=%d src=%d", copied.second->id, buf->id));
+        r = map(copied.first, 0, D3D11_MAP_WRITE, mapped); HR(r, x86::D3D11_GAP_HRESULT); LOG();
+        auto region = create_buffer(32, D3D11_USAGE_STAGING, D3D11_CPU_ACCESS_WRITE);
+        r = e.call("ID3D11DeviceContext", 46, {ctx_g, region.first, 0, 0, 0, 0, buf_g, 0, 0});
+        LOG(F("CopySubresourceRegion dst=%d/0 at=0,0,0 src=%d/0 box=null", region.second->id, buf->id));
+        r = map(region.first, 0, D3D11_MAP_WRITE, mapped); HR(r, x86::D3D11_GAP_HRESULT); LOG();
+        EXPECT(g_gaps.size() == 4 && std::count(g_gaps.begin(), g_gaps.end(), no_write) == 4, "gap lines (%zu)", g_gaps.size());
+        // releasing a resource forgets its contents, so a later one at the same address starts fresh
+        Fake* reused = copied.second;
+        e.host.com.guest_release(e.host.com.by_guest(copied.first));
+        const uint32_t reused_g = e.proxy("ID3D11Buffer", reused);
+        r = map(reused_g, 0, D3D11_MAP_WRITE, mapped); HR(r, S_OK); LOG(mlog(reused, 0, 2)); r = unmap(reused_g, 0); LOG(ulog(reused, 0));
+    }
+    {   // a write-only staging texture tracks contents per subresource
+        const uint32_t o = e.alloc(4);
+        r = e.call("ID3D11Device", 5, {dev_g, e.words({4, 4, 1, 3, 28, 1, 0, D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_WRITE, 0}), 0, o});
+        HR(r, S_OK); LOG("CreateTexture2D 4x4 mips=1 arr=3 fmt=28 init=null");
+        const uint32_t st_g = e.mem.r32(o); Fake* st = &g_pool.back();
+        st->mem.assign(128, 0xAA); st->row_pitch = 32;
+        r = e.call("ID3D11DeviceContext", 46, {ctx_g, st_g, 1, 0, 0, 0, tex_g, 0, 0});
+        LOG(F("CopySubresourceRegion dst=%d/1 at=0,0,0 src=%d/0 box=null", st->id, tex->id));
+        r = map(st_g, 0, D3D11_MAP_WRITE, mapped); HR(r, S_OK); LOG(mlog(st, 0, 2)); at = e.mem.r32(mapped);
+        EXPECT(guest_is(at, 0, 112, 0x00), "write-only staging texture: the scratch is zeroed");
+        put_guest(at, 32, 16, 0x22); r = unmap(st_g, 0); LOG(ulog(st, 0));
+        EXPECT(host_is(st, 0, 32, 0x00) && host_is(st, 32, 16, 0x22) && host_is(st, 48, 64, 0x00) && host_is(st, 112, 16, 0xAA), "write-only staging texture: the image span is written back");
+        g_gaps.clear(); r = map(st_g, 1, D3D11_MAP_WRITE, mapped); HR(r, x86::D3D11_GAP_HRESULT); LOG();
+        r = map(st_g, 2, D3D11_MAP_WRITE, mapped); HR(r, S_OK); LOG(mlog(st, 2, 2)); r = unmap(st_g, 2); LOG(ulog(st, 2));
+        EXPECT(g_gaps.size() == 1 && g_gaps[0] == no_write, "gap lines (%zu)", g_gaps.size());
     }
     {   // one active map per subresource, an Unmap with none is a no-op, and failures never leave the host mapped
         r = map(buf_g, 0, D3D11_MAP_WRITE_DISCARD, mapped); HR(r, S_OK); LOG(mlog(buf, 0, 4));
