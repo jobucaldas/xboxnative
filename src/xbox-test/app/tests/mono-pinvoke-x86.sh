@@ -9,7 +9,7 @@ for cxx in g++ clang++; do
     "$cxx" -std=c++17 -Wall -Wextra -Werror -Wconversion -Wsign-conversion -Wshadow \
         -fsyntax-only "$tmp/header_check.cpp"
 done
-g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined \
+g++ -std=c++17 -O2 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined \
     -fno-sanitize-recover=undefined -fno-omit-frame-pointer \
     "$app/tests/mono-pinvoke-x86.cpp" -o "$tmp/mono-pinvoke-x86"
 "$tmp/mono-pinvoke-x86"
